@@ -1,0 +1,57 @@
+/// Connects the HTTP server's rounds to the scheduler's.
+namespace bie.app
+
+/// Runs one [[bie.server.Turn]]: cancels, submits, steps once, and reports.
+pub fn Runner.turn(mut r: Runner, data: [u8], mut t: bie.server.Turn) needs { std.tasks.Tasks } {
+    for id in t.cancels { r.engine.cancel(id) }
+    for job in move std.mem.take(mut t.jobs) {
+        let id = job.id
+        if r.admit(move job) is .Some(why) { t.replies.push(.Refused { id, why: move why }) }
+    }
+    let events: Vec<bie.sched.Event> = []
+    r.step(data, mut events)
+    for e in move events {
+        match move e {
+            .Text { id, text } => { t.replies.push(.Text { id, text }) }
+            .Done { id, finish, prompt_tokens, completion_tokens } => {
+                let finish: bie.server.Finish = match finish {
+                    .Stop => .Stop
+                    .Length => .Length
+                    // The client is gone.
+                    .Cancelled => continue
+                }
+                t.replies.push(.Done { id, finish, prompt_tokens, completion_tokens })
+            }
+        }
+    }
+    t.busy = r.engine.has_work()
+}
+
+/// Queues a job, or answers why it can't run.
+priv fn Runner.admit(mut r: Runner, move job: bie.server.Job) -> Option<bie.server.Refusal> {
+    let bie.server.Job { id, input, max_tokens, temperature, top_p, top_k, seed, stops } = move job
+    let prompt: Vec<u32> = match move input {
+        .Text(text) => r.encode_raw(text)
+        .Chat(messages) => {
+            let turns: Vec<bie.tok.ChatMessage> = [bie.tok.ChatMessage { role: m.role.clone(), content: m.content.clone() } for m in messages]
+            match try r.tok.encode_chat(turns) {
+                .Ok(ids) => ids
+                .Err(e) => return .Some(.Failed(e.message.clone()))
+            }
+        }
+    }
+    let tokens = prompt.len()
+    let request = bie.sched.Request {
+        id
+        prompt
+        max_tokens
+        params: bie.sample.Params { temperature, top_k, top_p, seed }
+        stops
+    }
+    match try r.engine.submit(move request) {
+        .Ok(_) => .None
+        .Err(.EmptyPrompt) => .Some(.EmptyPrompt)
+        .Err(.PromptTooLong) => .Some(.PromptTooLong { tokens, ctx: r.ctx })
+        .Err(e) => .Some(.Failed(e.text()))
+    }
+}

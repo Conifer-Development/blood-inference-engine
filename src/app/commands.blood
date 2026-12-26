@@ -1,0 +1,151 @@
+/// The five commands.
+namespace bie.app
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+priv fn fixed(x: f64) -> str { std.text.fmt_f64_fixed(x, 1) }
+
+/// Runs `o.command` on the model file.
+pub fn run(o: Options) needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random
+} fails { std.sys.IoError, std.os.Errno, bie.gguf.Error, bie.model.Error, bie.tok.Error, Usage } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(o.model))?
+    defer std.ReadMap.close(move map)?
+    let data = map.view_of()
+    let f = bie.gguf.parse(data)?
+    match o.command {
+        "inspect" => inspect(f)?
+        "tokenize" => tokenize(f, o)?
+        "generate" => generate(f, data, o)?
+        "bench" => bench(f, data, o)?
+        _ => serve(f, data, o)?
+    }
+}
+
+priv fn inspect(f: bie.gguf.File) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    say("GGUF v${f.version}")?
+    for key in f.metadata_keys() { say("$key = ${f.describe(key) ?? ""}")? }
+    let total: u64 = 0
+    for t in f.tensors() {
+        say("${t.name}  ${t.dtype}  ${t.dims}")?
+        total += t.bytes
+    }
+    say("${f.tensors().len()} tensors, $total bytes")?
+}
+
+priv fn tokenize(f: bie.gguf.File, o: Options) needs { std.sys.Stdio } fails { std.sys.IoError, bie.tok.Error } {
+    let ids = bie.tok.Tokenizer.from_gguf(f)?.encode(o.text.view_of().join(" "), true)
+    say("$ids")?
+}
+
+priv fn seconds(from: u64) -> f64 { (std.perf.now_ns() - from).to_f64() / 1.0e9 }
+
+priv fn generate(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.Tasks, std.sys.Stdio } fails {
+    std.sys.IoError, bie.model.Error, bie.tok.Error, Usage
+} {
+    let r = Runner.new(f, o, 1)?
+    let text = o.text.view_of().join(" ")
+    let prompt = if o.raw { r.encode_raw(text) } else { r.tok.encode_chat([bie.tok.ChatMessage { role: "user", content: text }])? }
+    let request = bie.sched.Request {
+        id: 0
+        prompt
+        max_tokens: o.max_tokens
+        params: bie.sample.Params { temperature: o.temperature, top_k: o.top_k, top_p: o.top_p, seed: o.seed }
+        stops: []
+    }
+    try { r.engine.submit(move request)? } catch { e => fail Usage { message: e.text() } }
+    let start = std.perf.now_ns()
+    let first = 0.0
+    let events: Vec<bie.sched.Event> = []
+    while r.engine.has_work() {
+        events.clear()
+        r.step(data, mut events)
+        for e in events {
+            match e {
+                .Text { text, .. } => {
+                    if first == 0.0 { first = seconds(start) }
+                    std.sys.Stdio.write_out(text)?
+                }
+                .Done { prompt_tokens, completion_tokens, .. } => {
+                    let all = seconds(start)
+                    say("")?
+                    std.sys.Stdio.eprintln("$prompt_tokens prompt tokens, $completion_tokens generated, first text after ${fixed(first * 1000.0)} ms, ${fixed(all)} s in all")
+                }
+            }
+        }
+    }
+}
+
+/// Prints the median and the range of some rates.
+priv fn report(what: str, move rates: Vec<f64>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.slice.sort_unstable_by(mut rates.view_of_mut()) { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let n = rates.len()
+    say("$what: ${fixed(rates[n / 2])} tokens/s (${fixed(rates[0])} to ${fixed(rates[n - 1])}, $n runs)")?
+}
+
+/// Times forward passes alone, over made-up tokens: a prompt that wants one row of logits, then
+/// `parallel` sequences that each grow a token at a time from an empty cache.
+priv fn bench(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.Tasks, std.sys.Stdio } fails {
+    std.sys.IoError, bie.model.Error, bie.tok.Error, Usage
+} {
+    let r = Runner.new(f, o, o.parallel)?
+    if o.prompt_tokens > r.ctx || o.max_tokens > r.ctx { fail Usage { message: "--prompt and -n must fit --ctx ${r.ctx}" } }
+    let vocab = r.model.config.vocab
+    let rng = std.rand.seeded(o.seed)
+    let logits: Vec<f32> = []
+    let batch: Vec<bie.model.Step> = []
+    let prompt: Vec<f64> = []
+    let decode: Vec<f64> = []
+    // The first round only warms the caches and grows the buffers.
+    for round in 0..o.repeat + 1 {
+        let start = std.perf.now_ns()
+        let at: u64 = 0
+        while at < o.prompt_tokens {
+            batch.clear()
+            for pos in at..std.num.min(at + o.batch, o.prompt_tokens) {
+                let token = (rng.next_u64() % vocab).to_u32()
+                batch.push(bie.model.Step { token, pos: pos.to_u32(), slot: 0, logits: pos + 1 == o.prompt_tokens })
+            }
+            at += batch.len()
+            r.forward(data, batch, mut logits)
+        }
+        if round > 0 { prompt.push(o.prompt_tokens.to_f64() / seconds(start)) }
+        start = std.perf.now_ns()
+        for pos in 0..o.max_tokens {
+            batch.clear()
+            for slot in 0..o.parallel {
+                let token = (rng.next_u64() % vocab).to_u32()
+                batch.push(bie.model.Step { token, pos: pos.to_u32(), slot: slot.to_u32(), logits: true })
+            }
+            r.forward(data, batch, mut logits)
+        }
+        if round > 0 { decode.push((o.max_tokens * o.parallel).to_f64() / seconds(start)) }
+    }
+    say("${std.tasks.Tasks.width()} threads")?
+    report("prompt of ${o.prompt_tokens}", move prompt)?
+    report("${o.max_tokens} tokens for ${o.parallel} at once", move decode)?
+}
+
+priv fn serve(f: bie.gguf.File, data: [u8], o: Options) needs {
+    std.tasks.Tasks, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random
+} fails { std.sys.IoError, bie.model.Error, bie.tok.Error, Usage } {
+    // The pool's threads must start with these blocked, or a signal would end the process at once.
+    let mask = std.sys.Signals.open([.Int, .Term])?
+    defer mask.close() ?? ()
+    let r = Runner.new(f, o, o.slots)?
+    let options = bie.server.Options {
+        host: o.host.clone()
+        port: o.port
+        slots: o.slots
+        ctx: r.ctx
+        model_id: if o.id == "" { file_stem(o.model) } else { o.id.clone() }
+        max_queue: o.queue
+    }
+    bie.server.serve(options, { mut t => r.turn(data, mut t) })?
+}
+
+/// `a/b.gguf` as `b`.
+priv fn file_stem(path: str) -> str {
+    let name: view str = path.split("/").last() ?? path
+    if name.ends_with(".gguf") { name[..name.len() - 5].to_owned() } else { name.to_owned() }
+}

@@ -1,9 +1,28 @@
-/// Command line entry point. Subcommands: `inspect`, `tokenize`, `generate`, `bench`, `serve`.
+/// Command line entry point. `bie.app` holds the commands.
 namespace bie
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        std.sys.Stdio.eprintln("usage: bie <inspect|tokenize|generate|bench|serve> MODEL.gguf [options]")
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            bie.app.run(bie.app.parse_args(std.os.args())?)?
+            0
+        } catch {
+            bie.app.Usage { message } => {
+                std.sys.Stdio.eprintln("bie: $message\n\n${bie.app.HELP}")
+                2
+            }
+            bie.gguf.Error { message, at } => {
+                std.sys.Stdio.eprintln("bie: not a usable GGUF file: $message (byte $at)")
+                1
+            }
+            bie.tok.Error { message } => {
+                std.sys.Stdio.eprintln("bie: $message")
+                1
+            }
+            e => {
+                std.sys.Stdio.eprintln("bie: $e")
+                1
+            }
+        }
     }
-    2
 }

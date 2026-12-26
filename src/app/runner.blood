@@ -1,0 +1,61 @@
+/// A loaded model with its cache, its scheduler and its tokenizer.
+namespace bie.app
+
+/// Everything `forward` needs besides the bytes of the file.
+pub struct Runner {
+    pub model: bie.model.Model
+    pub tok: bie.tok.Tokenizer
+    pub engine: bie.sched.Engine
+    pub ctx: u64
+    cache: bie.model.Cache
+    work: bie.model.Workspace
+}
+
+priv const DEFAULT_CTX: u64 = 4096
+
+/// Memory one KV cache may take. A larger one is a mistyped option.
+priv const MAX_CACHE_BYTES: u64 = 1 << 40
+
+/// Sets up `slots` sequences for the model in `f`.
+pub fn Runner.new(f: bie.gguf.File, o: Options, slots: u64) -> Runner fails { Usage, bie.model.Error, bie.tok.Error } {
+    let model = bie.model.Model.load(f)?
+    let tok = bie.tok.Tokenizer.from_gguf(f)?
+    let c = model.config
+    let ctx = if o.ctx == 0 { std.num.min(DEFAULT_CTX, c.ctx_train) } else { o.ctx }
+    if ctx > c.ctx_train { fail Usage { message: "--ctx $ctx is more than the ${c.ctx_train} positions the model was trained for" } }
+    // `ctx`, `slots` and the width are at most 2^24 each, and the layers all exist in the file.
+    let position = c.layers * c.kv_heads * c.head_dim * 8
+    if slots * ctx > MAX_CACHE_BYTES / position { fail Usage { message: "$slots sequences of $ctx positions need too much memory" } }
+    let vocab = c.vocab
+    let cache = bie.model.Cache.new(c, slots, ctx)
+    Runner {
+        model
+        tok
+        engine: bie.sched.Engine.new(slots, ctx, std.num.max(o.batch, slots), vocab)
+        ctx
+        cache
+        work: bie.model.Workspace.new()
+    }
+}
+
+/// One scheduling round over the model in `data`.
+pub fn Runner.step(mut r: Runner, data: [u8], mut events: Vec<bie.sched.Event>) needs { std.tasks.Tasks } {
+    r.engine.step(r.tok, mut events) { batch, mut logits =>
+        r.model.forward(data, mut r.cache, mut r.work, batch, mut logits)
+    }
+}
+
+/// One forward pass without the scheduler, for `bench`.
+pub fn Runner.forward(mut r: Runner, data: [u8], batch: [bie.model.Step], mut logits: Vec<f32>) needs { std.tasks.Tasks } {
+    r.model.forward(data, mut r.cache, mut r.work, batch, mut logits)
+}
+
+/// The tokens of a raw prompt, after BOS if the model wants one.
+pub fn Runner.encode_raw(r: Runner, text: str) -> Vec<u32> {
+    let ids = r.tok.encode(text, true)
+    let .Some(bos) = r.tok.bos() else { return ids }
+    if ids.len() > 0 && ids[0] == bos { return ids }
+    let out: Vec<u32> = [bos]
+    out.append_copy(ids)
+    out
+}

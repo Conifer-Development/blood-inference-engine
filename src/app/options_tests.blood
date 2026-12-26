@@ -1,0 +1,33 @@
+namespace bie.app
+
+fn refused(args: [str]) -> str {
+    match try parse_args(args) {
+        .Ok(_) => "accepted"
+        .Err(e) => e.message.clone()
+    }
+}
+
+test "options may stand anywhere, and the rest is the model and its text" {
+    let o = parse_args(["generate", "-n", "7", "m.gguf", "Hi", "--temperature", "0.5", "there", "--raw"])?
+    assert o.command == "generate" && o.model == "m.gguf"
+    assert o.text == ["Hi", "there"]
+    assert o.max_tokens == 7 && o.temperature == 0.5 && o.raw
+}
+
+test "text after -- may look like an option" {
+    let o = parse_args(["tokenize", "m.gguf", "--", "-n", "--raw"])?
+    assert o.text == ["-n", "--raw"]
+    assert !o.raw
+}
+
+test "bad command lines say what is wrong" {
+    assert refused([]) == "no command"
+    assert refused(["fly", "m.gguf"]) == "unknown command \"fly\""
+    assert refused(["serve"]) == "serve needs a model file"
+    assert refused(["serve", "m", "--wings", "2"]) == "unknown option --wings"
+    assert refused(["serve", "m", "--port"]).contains("--port")
+    assert refused(["serve", "m", "--port", "65536"]).contains("65535")
+    assert refused(["serve", "m", "--slots", "0"]).contains("from 1")
+    assert refused(["generate", "m", "--top-p", "NaN"]).contains("from 0 to 1")
+    assert refused(["generate", "m", "--seed", "x"]).contains("--seed")
+}
