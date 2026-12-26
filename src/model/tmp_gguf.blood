@@ -1,0 +1,115 @@
+/// Stand-in for the real GGUF reader, to be deleted at integration. It keeps scalar metadata only.
+namespace bie.gguf
+
+@derive(Show) pub struct Error { pub message: str }
+
+pub struct TensorInfo { pub name: str, pub dims: Vec<u64>, pub dtype: bie.kernel.DType, pub offset: u64, pub bytes: u64 }
+
+priv enum Value { Int { v: u64 }, Real { v: f32 }, Flag { v: bool } }
+
+pub struct File { priv keys: Map<str, Value>, priv texts: Map<str, str>, priv list: Vec<TensorInfo> }
+
+priv fn need<T>(move v: Option<T>) -> T fails { Error } {
+    let .Some(x) = move v else { fail Error { message: "truncated GGUF" } }
+    x
+}
+
+priv fn text(mut r: std.bytes.Reader) -> str fails { Error } {
+    let n = need(r.u64_le())?
+    let .Some(bytes) = r.take(n) else { fail Error { message: "truncated GGUF" } }
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn width(kind: u32) -> u64 fails { Error } {
+    match kind {
+        0 | 1 | 7 => 1
+        2 | 3 => 2
+        4 | 5 | 6 => 4
+        10 | 11 | 12 => 8
+        _ => fail Error { message: "bad GGUF value type" }
+    }
+}
+
+priv fn skip_array(mut r: std.bytes.Reader) fails { Error } {
+    let kind = need(r.u32_le())?
+    let n = need(r.u64_le())?
+    if kind == 8 {
+        for _ in 0..n {
+            let len = need(r.u64_le())?
+            need(r.skip(len))?
+        }
+    } else {
+        need(r.skip(n * width(kind)?))?
+    }
+}
+
+/// Reads scalar metadata and the tensor table.
+pub fn parse(bytes: [u8]) -> File fails { Error } {
+    let r = std.bytes.Reader.new(bytes)
+    if need(r.u32_le())? != 0x4655_4747 { fail Error { message: "not a GGUF file" } }
+    let _version = need(r.u32_le())?
+    let tensors = need(r.u64_le())?
+    let count = need(r.u64_le())?
+    let keys: Map<str, Value> = Map.new()
+    let texts: Map<str, str> = Map.new()
+    for _ in 0..count {
+        let key = text(mut r)?
+        let kind = need(r.u32_le())?
+        match kind {
+            4 => keys.insert(move key, .Int { v: need(r.u32_le())?.to_u64() })
+            5 => keys.insert(move key, .Int { v: need(r.u32_le())?.to_u64() })
+            10 => keys.insert(move key, .Int { v: need(r.u64_le())? })
+            6 => keys.insert(move key, .Real { v: std.f32.from_bits(need(r.u32_le())?) })
+            7 => keys.insert(move key, .Flag { v: need(r.u8())? != 0 })
+            8 => texts.insert(move key, text(mut r)?)
+            9 => skip_array(mut r)?
+            _ => need(r.skip(width(kind)?))?
+        }
+    }
+    let list: Vec<TensorInfo> = []
+    for _ in 0..tensors {
+        let name = text(mut r)?
+        let rank = need(r.u32_le())?
+        let dims: Vec<u64> = []
+        let total: u64 = 1
+        for _ in 0..rank {
+            let d = need(r.u64_le())?
+            total *= d
+            dims.push(d)
+        }
+        let id = need(r.u32_le())?
+        let offset = need(r.u64_le())?
+        let .Some(dtype) = bie.kernel.DType.from_ggml(id) else {
+            fail Error { message: "tensor $name has unsupported type $id" }
+        }
+        list.push(TensorInfo { name: move name, dims: move dims, dtype, offset, bytes: dtype.row_bytes(total) })
+    }
+    let align: u64 = 32
+    let base = (r.pos() + align - 1) / align * align
+    for t in mut list {
+        t.offset += base
+        if t.offset > bytes.len() || t.bytes > bytes.len() - t.offset { fail Error { message: "tensor outside the file" } }
+    }
+    File { keys: move keys, texts: move texts, list: move list }
+}
+
+pub fn File.get_u64(f: File, key: str) -> Option<u64> {
+    if f.keys.get_view(key) is .Some(.Int { v }) { .Some(v) } else { .None }
+}
+
+pub fn File.get_f32(f: File, key: str) -> Option<f32> {
+    if f.keys.get_view(key) is .Some(.Real { v }) { .Some(v) } else { .None }
+}
+
+pub fn File.get_bool(f: File, key: str) -> Option<bool> {
+    if f.keys.get_view(key) is .Some(.Flag { v }) { .Some(v) } else { .None }
+}
+
+pub fn File.get_str(f: File, key: str) -> Option<view str> { f.texts.get_view(key) }
+
+pub fn File.tensor(f: File, name: str) -> Option<view TensorInfo> {
+    let .Some(i) = std.slice.find_index(f.list) { t => t.name == name } else { return .None }
+    f.list.get_view(i)
+}
+
+pub fn File.tensors(f: File) -> [TensorInfo] { f.list.view_of() }

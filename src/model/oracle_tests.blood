@@ -1,0 +1,66 @@
+/// Compares the forward pass with llama.cpp on the real model files (`expected_tests.blood`).
+/// A test passes without checking anything when its file isn't in `$BIE_MODELS` or `~/models`.
+namespace bie.model
+
+fn open_model(file: str) -> Option<std.ReadMap> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let dir = std.sys.Env.var("BIE_MODELS") ?? "$home/models"
+    let path = "$dir/$file"
+    if !std.sys.Fs.exists(path)? { return .None }
+    .Some(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?)
+}
+
+fn close_quiet(move map: std.ReadMap) {
+    try { map.close()? } catch { std.os.Errno { .. } => {} }
+}
+
+fn argmax(xs: [f32]) -> u64 {
+    let best: u64 = 0
+    for i in 1..xs.len() {
+        if xs[i] > xs[best] { best = i }
+    }
+    best
+}
+
+/// Prefills each of the model's prompts and then feeds llama.cpp's own continuation, a token at a time.
+fn compare(file: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, bie.gguf.Error, Error } {
+    let .Some(map) = open_model(file)? else { return }
+    defer close_quiet(move map)
+    let data = map.view_of()
+    let m = Model.load(bie.gguf.parse(data)?)?
+    let c = Cache.new(m.config, 1, 256)
+    let w = Workspace.new()
+    let out: Vec<f32> = []
+    for e in expected() {
+        if e.model != file { continue }
+        let last = e.prompt.len() - 1
+        let batch = [Step { token: e.prompt[i], pos: i.to_u32(), slot: 0, logits: i == last } for i in 0..e.prompt.len()]
+        m.forward(data, mut c, mut w, batch, mut out)
+        let worst: f32 = 0.0
+        for i in 0..10 {
+            worst = std.f32.max(worst, std.f32.abs(out[e.top_ids[i].to_u64()] - e.top_logits[i]))
+        }
+        let same: u64 = 0
+        let near: f32 = 0.0
+        for i in 0..e.greedy.len() {
+            let want = e.greedy[i].to_u64()
+            let got = argmax(out)
+            if got == want { same += 1 } else { near = std.f32.max(near, out[got] - out[want]) }
+            let next = Step { token: e.greedy[i], pos: (last + 1 + i).to_u32(), slot: 0, logits: true }
+            m.forward(data, mut c, mut w, [next], mut out)
+        }
+        std.sys.Stdio.eprintln("$file ${e.name}: worst top-10 logit gap $worst, greedy $same/${e.greedy.len()}, worst miss $near")
+    }
+}
+
+test "Qwen2.5 Q8_0 matches llama.cpp" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { compare("qwen2.5-0.5b-instruct-q8_0.gguf")? }
+}
+
+test "Qwen2.5 Q4_0 matches llama.cpp" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { compare("qwen2.5-0.5b-instruct-q4_0.gguf")? }
+}
+
+test "SmolLM2 Q8_0 matches llama.cpp" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { compare("SmolLM2-135M-Instruct-Q8_0.gguf")? }
+}

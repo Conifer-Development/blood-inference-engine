@@ -1,0 +1,163 @@
+/// Stand-in for the real kernels, to be deleted at integration. Simple, not tuned.
+namespace bie.kernel
+
+/// Reusable buffers for `matmul`: activations quantized to 8 bits, one scale per block.
+pub struct Scratch { priv q: Vec<i8>, priv scale: Vec<f32> }
+
+pub fn Scratch.new() -> Scratch { Scratch { q: [], scale: [] } }
+
+priv fn half_at(b: [u8], at: u64) -> f32 {
+    let bits = b[at].to_u16() | (b[at + 1].to_u16() << 8)
+    std.f16.from_bits(bits).to_f32()
+}
+
+priv fn f32_at(b: [u8], at: u64) -> f32 {
+    std.f32.from_bits(b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24))
+}
+
+priv fn quantize(x: [f32], mut q: [i8], mut scale: [f32]) {
+    for b in 0..scale.len() {
+        let top: f32 = 0.0
+        for v in x[b * BLOCK..(b + 1) * BLOCK] { top = std.f32.max(top, std.f32.abs(v)) }
+        let s = top / 127.0
+        let inv: f32 = if s > 0.0 { 1.0 / s } else { 0.0 }
+        scale[b] = s
+        for i in b * BLOCK..(b + 1) * BLOCK { q[i] = std.f32.round(x[i] * inv).to_i32().to_i8() }
+    }
+}
+
+priv fn nibbles(w: [u8], at: u64) -> simd<i8, 32> {
+    let out: [u8; 32] = [0; 32]
+    for j in 0..16 {
+        let b = w[at + j]
+        out[j] = b & 15
+        out[j + 16] = b >> 4
+    }
+    std.simd.i8x32.wrapping_sub(std.simd.i8x32.load(out, 0), std.simd.i8x32.splat(8))
+}
+
+priv fn dot_blocks(t: DType, w: [u8], q: [i8], scale: [f32]) -> f32 {
+    let sum = std.simd.f32x8.splat(0.0)
+    let zero = std.simd.i32x8.splat(0)
+    let size = t.block_bytes()
+    for b in 0..scale.len() {
+        let at = b * size
+        let ws = if t == .Q4_0 { nibbles(w, at + 2) } else { std.simd.i8x32.load(w, at + 2) }
+        let ints = std.simd.i8x32.sdot(zero, ws, std.simd.i8x32.load_slice(q, b * BLOCK))
+        let s = std.simd.f32x8.splat(half_at(w, at) * scale[b])
+        sum = std.simd.f32x8.fma(s, std.simd.i32x8.to_f32(ints), sum)
+    }
+    std.simd.f32x8.reduce_add(sum)
+}
+
+priv fn dot_plain(t: DType, w: [u8], x: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..x.len() {
+        sum += x[i] * if t == .F16 { half_at(w, i * 2) } else { f32_at(w, i * 4) }
+    }
+    sum
+}
+
+/// `y[i * rows + r] = dot(w.row(r), x.row(i))` for `n` input rows of `cols` floats.
+pub fn matmul(t: DType, w: [u8], rows: u64, cols: u64, x: [f32], n: u64, mut y: [f32], mut s: Scratch)
+    needs { std.tasks.Tasks }
+{
+    let row = t.row_bytes(cols)
+    let blocks = cols / BLOCK
+    let whole = t == .Q8_0 || t == .Q4_0
+    if whole {
+        while s.q.len() < n * cols { s.q.push(0) }
+        while s.scale.len() < n * blocks { s.scale.push(0.0) }
+        for i in 0..n {
+            quantize(x[i * cols..(i + 1) * cols], mut s.q.slice_mut(i * cols, (i + 1) * cols), mut s.scale.slice_mut(i * blocks, (i + 1) * blocks))
+        }
+    }
+    let q = s.q.view_of()
+    let scale = s.scale.view_of()
+    let chunk = std.num.max(rows * n / 16, 1)
+    std.tasks.par_for_chunks_mut(mut y[0..n * rows], chunk) { c, mut out =>
+        for k in 0..out.len() {
+            let at = c * chunk + k
+            let i = at / rows
+            let r = at % rows
+            let wr = w[r * row..(r + 1) * row]
+            out[k] = if whole {
+                dot_blocks(t, wr, q[i * cols..(i + 1) * cols], scale[i * blocks..(i + 1) * blocks])
+            } else {
+                dot_plain(t, wr, x[i * cols..(i + 1) * cols])
+            }
+        }
+    }
+}
+
+pub fn dequantize(t: DType, src: [u8], mut out: [f32]) {
+    for i in 0..out.len() {
+        let at = i / t.block_len() * t.block_bytes()
+        let j = i % BLOCK
+        out[i] = match t {
+            .F32 => f32_at(src, at)
+            .F16 => half_at(src, at)
+            .Q8_0 => half_at(src, at) * src[at + 2 + j].to_i8().to_f32()
+            .Q4_0 => {
+                let b = src[at + 2 + j % 16]
+                let v = if j < 16 { b & 15 } else { b >> 4 }
+                half_at(src, at) * (v.to_f32() - 8.0)
+            }
+        }
+    }
+}
+
+pub fn dot(a: [f32], b: [f32]) -> f32 {
+    let n = a.len()
+    let sum = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= n {
+        sum = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), sum)
+        i += 8
+    }
+    let total = std.simd.f32x8.reduce_add(sum)
+    while i < n {
+        total += a[i] * b[i]
+        i += 1
+    }
+    total
+}
+
+pub fn axpy(a: f32, x: [f32], mut y: [f32]) {
+    let n = x.len()
+    let k = std.simd.f32x8.splat(a)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let sum = std.simd.f32x8.fma(k, std.simd.f32x8.load_slice(x, i), std.simd.f32x8.load_slice(y, i))
+        std.simd.f32x8.store_slice(sum, mut y, i)
+        i += 8
+    }
+    while i < n {
+        y[i] += a * x[i]
+        i += 1
+    }
+}
+
+pub fn softmax(mut x: [f32]) {
+    let top = std.f32.NEG_INFINITY
+    for v in x { top = std.f32.max(top, v) }
+    let sum: f64 = 0.0
+    for i in 0..x.len() {
+        x[i] = std.f32.exp(x[i] - top)
+        sum += x[i].to_f64()
+    }
+    let inv = (1.0 / sum).to_f32()
+    for i in 0..x.len() { x[i] *= inv }
+}
+
+/// `out = x / sqrt(mean(x^2) + eps) * weight`
+pub fn rms_norm(x: [f32], weight: [f32], eps: f32, mut out: [f32]) {
+    let mean = dot(x, x) / x.len().to_f32()
+    let k = 1.0 / std.f32.sqrt(mean + eps)
+    for i in 0..x.len() { out[i] = x[i] * k * weight[i] }
+}
+
+/// `gate = silu(gate) * up`
+pub fn silu_mul(mut gate: [f32], up: [f32]) {
+    for i in 0..gate.len() { gate[i] = gate[i] / (1.0 + std.f32.exp(-gate[i])) * up[i] }
+}

@@ -1,0 +1,213 @@
+/// Hyperparameters and tensor locations, read and checked from a GGUF file.
+namespace bie.model
+
+/// The model families this engine runs. They differ in GGUF key prefix, in which biases must exist, and in
+/// which elements of a head rotary embedding pairs up.
+@derive(Copy, Eq, Show)
+pub enum Arch {
+    /// Rotates element `i` with `i + head_dim / 2`. Its Q, K and V projections have biases.
+    Qwen2
+    /// Rotates element `2i` with `2i + 1`: GGUF conversion permutes the Q and K weights to suit.
+    Llama
+}
+
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub arch: Arch
+    pub vocab: u64
+    /// Width of the residual stream.
+    pub dim: u64
+    pub layers: u64
+    pub heads: u64
+    /// Key and value heads. Each serves `heads / kv_heads` query heads.
+    pub kv_heads: u64
+    pub head_dim: u64
+    pub ffn_dim: u64
+    /// Context length the model was trained for.
+    pub ctx_train: u64
+    pub rope_base: f32
+    pub rms_eps: f32
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    /// A metadata key is absent or has the wrong type.
+    MissingKey { key: str }
+    /// A metadata value is out of range or disagrees with another.
+    BadValue { key: str }
+    MissingTensor { name: str }
+    /// A tensor's shape disagrees with the metadata.
+    BadTensor { name: str }
+    /// The file needs something this engine doesn't implement.
+    Unsupported { what: str }
+}
+
+/// Where one weight matrix (or vector, with `rows == 1`) lies in the file.
+@derive(Copy)
+priv struct Weight { t: bie.kernel.DType, at: u64, bytes: u64, rows: u64, cols: u64 }
+
+@derive(Copy)
+priv struct Layer {
+    attn_norm: Weight
+    q: Weight
+    k: Weight
+    v: Weight
+    o: Weight
+    q_bias: Option<Weight>
+    k_bias: Option<Weight>
+    v_bias: Option<Weight>
+    o_bias: Option<Weight>
+    ffn_norm: Weight
+    gate: Weight
+    up: Weight
+    down: Weight
+}
+
+/// A loaded model: where its tensors lie, not the bytes themselves.
+pub struct Model {
+    pub config: Config
+    priv embd: Weight
+    priv norm: Weight
+    /// The embedding matrix again when the file ties the two.
+    priv output: Weight
+    priv layers: Vec<Layer>
+    /// Radians per position for each of the `head_dim / 2` rotated pairs.
+    priv freqs: Vec<f64>
+    /// Divisors for `freqs` (`rope_freqs.weight`), which Llama 3.1 and later files carry.
+    priv freq_factors: Option<Weight>
+}
+
+/// Larger dimensions are refused, so products of two of them can't overflow.
+const MAX_DIM: u64 = 1 << 24
+
+priv fn find(f: bie.gguf.File, name: str, cols: u64, rows: u64) -> Option<Weight> fails { Error } {
+    let .Some(info) = f.tensor(name) else { return .None }
+    let shaped = if rows == 1 && info.dims.len() == 1 {
+        info.dims[0] == cols
+    } else {
+        info.dims.len() == 2 && info.dims[0] == cols && info.dims[1] == rows
+    }
+    let t = info.dtype
+    if !shaped || cols % t.block_len() != 0 || info.bytes != rows * t.row_bytes(cols) {
+        fail .BadTensor { name: name.clone() }
+    }
+    .Some(Weight { t, at: info.offset, bytes: info.bytes, rows, cols })
+}
+
+priv fn weight(f: bie.gguf.File, name: str, cols: u64, rows: u64) -> Weight fails { Error } {
+    let .Some(w) = find(f, name, cols, rows)? else { fail .MissingTensor { name: name.clone() } }
+    w
+}
+
+/// A metadata integer from 1 to `MAX_DIM`.
+priv fn dim(f: bie.gguf.File, key: str, fallback: Option<u64>) -> u64 fails { Error } {
+    let found = f.get_u64(key)
+    let .Some(n) = (if found.is_some() { found } else { fallback }) else { fail .MissingKey { key: key.clone() } }
+    if n == 0 || n > MAX_DIM { fail .BadValue { key: key.clone() } }
+    n
+}
+
+priv fn read_config(f: bie.gguf.File) -> Config fails { Error } {
+    let .Some(name) = f.get_str("general.architecture") else { fail .MissingKey { key: "general.architecture" } }
+    let arch: Arch = if name == "qwen2" {
+        .Qwen2
+    } else if name == "llama" {
+        .Llama
+    } else {
+        fail .Unsupported { what: "architecture $name" }
+    }
+    if (f.get_u64("$name.expert_count") ?? 0) > 0 { fail .Unsupported { what: "mixture of experts" } }
+    let layers = dim(f, "$name.block_count", .None)?
+    let width = dim(f, "$name.embedding_length", .None)?
+    let heads = dim(f, "$name.attention.head_count", .None)?
+    let kv_heads = dim(f, "$name.attention.head_count_kv", .Some(heads))?
+    if heads % kv_heads != 0 { fail .BadValue { key: "$name.attention.head_count_kv" } }
+    let head_dim = dim(f, "$name.attention.key_length", .Some(width / heads))?
+    if dim(f, "$name.attention.value_length", .Some(head_dim))? != head_dim {
+        fail .Unsupported { what: "value_length different from key_length" }
+    }
+    if head_dim % 2 != 0 || dim(f, "$name.rope.dimension_count", .Some(head_dim))? != head_dim {
+        fail .Unsupported { what: "rotating part of a head" }
+    }
+    if heads * head_dim > MAX_DIM { fail .BadValue { key: "$name.attention.key_length" } }
+    let rope_base = f.get_f32("$name.rope.freq_base") ?? 10000.0
+    if !(rope_base >= 1.0 && rope_base <= std.f32.MAX) { fail .BadValue { key: "$name.rope.freq_base" } }
+    let eps_key = "$name.attention.layer_norm_rms_epsilon"
+    let .Some(rms_eps) = f.get_f32(eps_key) else { fail .MissingKey { key: move eps_key } }
+    if !(rms_eps >= 0.0 && rms_eps < 1.0) { fail .BadValue { key: move eps_key } }
+    let .Some(embd) = f.tensor("token_embd.weight") else { fail .MissingTensor { name: "token_embd.weight" } }
+    if embd.dims.len() != 2 || embd.dims[1] == 0 || embd.dims[1] > MAX_DIM {
+        fail .BadTensor { name: "token_embd.weight" }
+    }
+    Config {
+        arch
+        vocab: embd.dims[1]
+        dim: width
+        layers
+        heads
+        kv_heads
+        head_dim
+        ffn_dim: dim(f, "$name.feed_forward_length", .None)?
+        ctx_train: dim(f, "$name.context_length", .None)?
+        rope_base
+        rms_eps
+    }
+}
+
+/// How much `linear` RoPE scaling stretches positions. 1 when the file asks for none.
+priv fn rope_stretch(f: bie.gguf.File, arch: str) -> f64 fails { Error } {
+    let kind = f.get_str("$arch.rope.scaling.type") ?? "linear"
+    if kind != "linear" && kind != "none" { fail .Unsupported { what: "RoPE scaling $kind" } }
+    if kind == "none" { return 1.0 }
+    let key = "$arch.rope.scaling.factor"
+    let factor = f.get_f32(key) ?? f.get_f32("$arch.rope.scale_linear") ?? 1.0
+    if factor == 0.0 { return 1.0 }
+    if !(factor > 0.0 && factor <= std.f32.MAX) { fail .BadValue { key: move key } }
+    factor.to_f64()
+}
+
+/// Reads the configuration and finds every tensor, checking its shape.
+pub fn Model.load(f: bie.gguf.File) -> Model fails { Error } {
+    let c = read_config(f)?
+    let arch: str = if c.arch == .Qwen2 { "qwen2" } else { "llama" }
+    let stretch = rope_stretch(f, arch)?
+    let half = c.head_dim / 2
+    let step = -2.0 / c.head_dim.to_f64()
+    let freqs = [std.f64.pow(c.rope_base.to_f64(), step * i.to_f64()) / stretch for i in 0..half]
+    let qdim = c.heads * c.head_dim
+    let kvdim = c.kv_heads * c.head_dim
+    let layers: Vec<Layer> = []
+    // Every layer must exist in the file, so a huge `block_count` fails before it can fill memory.
+    for i in 0..c.layers {
+        let b = "blk.$i"
+        let layer = Layer {
+            attn_norm: weight(f, "$b.attn_norm.weight", c.dim, 1)?
+            q: weight(f, "$b.attn_q.weight", c.dim, qdim)?
+            k: weight(f, "$b.attn_k.weight", c.dim, kvdim)?
+            v: weight(f, "$b.attn_v.weight", c.dim, kvdim)?
+            o: weight(f, "$b.attn_output.weight", qdim, c.dim)?
+            q_bias: find(f, "$b.attn_q.bias", qdim, 1)?
+            k_bias: find(f, "$b.attn_k.bias", kvdim, 1)?
+            v_bias: find(f, "$b.attn_v.bias", kvdim, 1)?
+            o_bias: find(f, "$b.attn_output.bias", c.dim, 1)?
+            ffn_norm: weight(f, "$b.ffn_norm.weight", c.dim, 1)?
+            gate: weight(f, "$b.ffn_gate.weight", c.dim, c.ffn_dim)?
+            up: weight(f, "$b.ffn_up.weight", c.dim, c.ffn_dim)?
+            down: weight(f, "$b.ffn_down.weight", c.ffn_dim, c.dim)?
+        }
+        if c.arch == .Qwen2 && (layer.q_bias.is_none() || layer.k_bias.is_none() || layer.v_bias.is_none()) {
+            fail .MissingTensor { name: "$b.attn_{q,k,v}.bias" }
+        }
+        layers.push(layer)
+    }
+    let embd = weight(f, "token_embd.weight", c.dim, c.vocab)?
+    Model {
+        config: c
+        embd
+        norm: weight(f, "output_norm.weight", c.dim, 1)?
+        output: find(f, "output.weight", c.dim, c.vocab)? ?? embd
+        layers: move layers
+        freqs: move freqs
+        freq_factors: find(f, "rope_freqs.weight", half, 1)?
+    }
+}
