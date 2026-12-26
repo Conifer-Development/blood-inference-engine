@@ -1,7 +1,7 @@
 /// A stand-in for the real engine, so the server can be tested without a model: one word is one
 /// token, and every running job gets one per round.
 ///
-///     blood run bie.server.fake.main -- PORT [DELAY_MS] [SLOTS] [MAX_QUEUE]
+///     blood run bie.server.fake.main -- PORT [DELAY_MS] [SLOTS] [MAX_QUEUE] [DRAIN_MS]
 namespace bie.server.fake
 
 priv struct Run {
@@ -36,7 +36,7 @@ priv fn script(job: bie.server.Job) -> (Vec<str>, u64) {
         .Text(s) => words(s).len()
     }
     if last.starts_with("!count ") {
-        let n = std.num.parse_u64(last[7..]) catch { _ => 0 }
+        let n = std.num.parse_u64(last[7..]) ?? 0
         return (["$i" for i in 0..n], all)
     }
     if last == "!job" { return (words("$job"), all) }
@@ -55,8 +55,12 @@ pub fn Fake.round(mut f: Fake, mut t: bie.server.Turn) needs { std.sys.Clock } {
     }
     let jobs = std.mem.take(mut t.jobs)
     for job in move jobs { f.waiting.push(move job) }
-    while f.running.len() < f.slots && !f.waiting.is_empty() {
-        let job = f.waiting.remove(0) ?? return
+    let queue = std.mem.take(mut f.waiting)
+    for job in move queue {
+        if f.running.len() >= f.slots {
+            f.waiting.push(move job)
+            continue
+        }
         let id = job.id
         let (said, prompt_tokens) = script(job)
         if prompt_tokens == 0 {
@@ -104,7 +108,7 @@ fn Fake.step(f: Fake, mut t: bie.server.Turn, mut r: Run) -> bool {
 }
 
 priv fn arg(args: Vec<str>, i: u64, fallback: u64) -> u64 {
-    if i < args.len() { std.num.parse_u64(args[i]) catch { _ => fallback } } else { fallback }
+    if i < args.len() { std.num.parse_u64(args[i]) ?? fallback } else { fallback }
 }
 
 pub fn main() -> u8 {
@@ -114,6 +118,7 @@ pub fn main() -> u8 {
             port: arg(args, 0, 8080).to_u16()
             slots: arg(args, 2, 4)
             max_queue: arg(args, 3, 64)
+            drain_ms: arg(args, 4, 30_000)
             model_id: "fake"
         }
         let f = Fake { slots: o.slots, ctx: o.ctx, delay_ms: arg(args, 1, 5) }

@@ -13,10 +13,10 @@ BIN = sys.argv[1]
 
 
 class Server:
-    """The fake engine, on a free port. `port`, `delay_ms`, `slots` and `max_queue` are its arguments."""
+    """The fake engine, on a free port. The keywords are its arguments."""
 
-    def __init__(self, delay_ms=5, slots=4, max_queue=64):
-        self.p = subprocess.Popen([BIN, "0", str(delay_ms), str(slots), str(max_queue)], stderr=subprocess.PIPE, text=True)
+    def __init__(self, delay_ms=5, slots=4, max_queue=64, drain_ms=30_000):
+        self.p = subprocess.Popen([BIN, "0", str(delay_ms), str(slots), str(max_queue), str(drain_ms)], stderr=subprocess.PIPE, text=True)
         atexit.register(self.p.kill)
         self.port = int(self.p.stderr.readline().rsplit(":", 1)[1])
         self.ai = openai.OpenAI(base_url=f"http://127.0.0.1:{self.port}/v1", api_key="x", max_retries=0, timeout=60)
@@ -189,6 +189,13 @@ def shutdown():
         pass
     assert text_of(r).split()[-1] == "99"
     assert s.p.wait(10) == 0
+    s = Server(delay_ms=10, drain_ms=300)
+    r = s.chat("!count 2000", stream=True)
+    next(iter(r))
+    t = time.perf_counter()
+    s.stop()
+    took = time.perf_counter() - t
+    assert 0.25 < took < 1, took
     s = Server()
     t = time.perf_counter()
     s.stop()
@@ -197,14 +204,14 @@ def shutdown():
 
 def stalled():
     s = Server(delay_ms=0, slots=4)
-    body = json.dumps({"messages": [{"role": "user", "content": "!count 2040"}], "stream": True}).encode()
-    k = s.raw(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+    c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=30)
+    c.request("POST", "/v1/chat/completions", json.dumps({"messages": [{"role": "user", "content": "!count 2040"}], "stream": True}))
     for _ in range(20):
         assert s.chat("not blocked").choices[0].message.content == "not blocked"
-    got = b""
-    while b"[DONE]" not in got:
-        got += k.recv(65536)
-    assert got.count(b"data: ") == 2043, got.count(b"data: ")
+    events = c.getresponse().read().split(b"\n\n")
+    assert events[-2:] == [b"data: [DONE]", b""] and len(events) == 2044, len(events)
+    said = [json.loads(e[6:])["choices"][0]["delta"].get("content", "") for e in events[:-2]]
+    assert "".join(said) == " ".join(map(str, range(2040)))
     s.stop()
 
 
@@ -263,7 +270,7 @@ def malformed():
     k = s.raw(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 99999999999\r\n\r\n")
     r = k.recv(4096)
     assert b" 413 " in r and b"request_too_large" in r, r
-    big = b'{"messages":[{"role":"user","content":"' + b"x" * 4_000_000 + b'"}]}'
+    big = b'{"messages":[{"role":"user","content":"' + b"x" * 1_000_000 + b'"}]}'
     assert s.post(big)[0] == 200
     for junk in (b"\0" * 5000, b"GET\r\n\r\n", b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: -1\r\n\r\n",
                  b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", b"GET /" + b"a" * 100_000 + b" HTTP/1.1\r\n\r\n",

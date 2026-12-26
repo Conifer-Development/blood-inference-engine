@@ -7,9 +7,12 @@ priv const CHAT: u32 = 3
 priv const TEXT: u32 = 4
 
 /// The largest request body.
-priv const MAX_BODY: u64 = 4_194_304
+priv const MAX_BODY: u64 = 1_048_576
 
-priv const MAX_CONNS: u64 = 1024
+/// Each connection can hold a body, so this also bounds memory. More are closed on arrival.
+priv fn max_conns(o: Options) -> u64 {
+    std.num.max(256, std.u64.saturating_mul(std.u64.saturating_add(o.slots, o.max_queue), 2))
+}
 
 priv fn models_response(o: Options, created: i64) -> http.Response {
     let out = std.bytes.Bytes.new()
@@ -151,10 +154,7 @@ priv fn address(host: str) -> u32 fails { std.sys.IoError } {
 }
 
 /// The reactor's task. However it ends, the engine loop ends with it.
-priv fn run_reactor(
-    o: Options,
-    link: Link,
-) needs {
+priv fn run_reactor(o: Options, link: Link) needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random
 } fails { std.sys.IoError } {
     defer link.hang_up()
@@ -198,11 +198,18 @@ pub fn serve(o: Options, engine: (mut Turn) -> ()) needs {
         addr: address(o.host)?
         port: o.port
         config: http.Config { max_body: MAX_BODY }
-        max_conns: MAX_CONNS
+        max_conns: max_conns(o)
         drain_ms: o.drain_ms
     })?
     defer handle.release()
     std.sys.Stdio.eprintln("Listening on http://${o.host}:${handle.port()}")
+    run(o, move server, handle, engine)?
+}
+
+/// Runs a bound server until a signal arrives.
+priv fn run(o: Options, move server: http.BoundServer, handle: http.ServerHandle, engine: (mut Turn) -> ()) needs {
+    std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random
+} fails { std.sys.IoError } {
     let link = Link.new(move server)
     defer link.release()
     scope {

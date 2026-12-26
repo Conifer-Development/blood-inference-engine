@@ -69,6 +69,8 @@ pub enum Refusal {
 pub enum Reply {
     Text { id: u64, text: str }
     Done { id: u64, finish: Finish, prompt_tokens: u64, completion_tokens: u64 }
+    /// Refuse a job in the round that brings it, and a stream still gets its own status. Later on the
+    /// client has a `200` already, so it gets an error event instead.
     Refused { id: u64, why: Refusal }
 }
 

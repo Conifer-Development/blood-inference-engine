@@ -1,0 +1,79 @@
+namespace bie.server
+
+priv fn options() -> Options { Options { model_id: "m", ctx: 100 } }
+
+priv fn ask(chat: bool, body: str) -> Ask fails { ApiError } { read_ask(chat, 7, body, options(), 42)? }
+
+/// The status and `param` a chat body is refused with, or `ok`.
+priv fn verdict(fields: str) -> str {
+    try {
+        let _ = ask(true, "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]$fields}")?
+        "ok"
+    } catch { ApiError { status, param, .. } => "$status $param" }
+}
+
+test "a chat gets OpenAI's defaults" {
+    let a = ask(true, r#"{"messages":[{"role":"developer","content":"a"},{"role":"user","content":[{"type":"text","text":"b"},{"type":"text","text":"c"}]}]}"#)?
+    assert a.job.input == .Chat([Message { role: "system", content: "a" }, Message { role: "user", content: "bc" }])
+    assert a.job.id == 7 && a.job.seed == 42
+    assert a.job.temperature == 1.0 && a.job.top_p == 1.0 && a.job.top_k == 0
+    assert a.job.max_tokens == 100
+    assert !a.stream && !a.usage
+}
+
+test "a completion generates 16 tokens unless told otherwise" {
+    assert ask(false, r#"{"prompt":"x"}"#)?.job.max_tokens == 16
+    assert ask(false, r#"{"prompt":["x"],"max_tokens":3}"#)?.job.input == .Text("x")
+    assert (try ask(false, r#"{"prompt":["x","y"]}"#)) is .Err(_)
+    assert (try ask(false, r#"{"prompt":[1,2]}"#)) is .Err(_)
+}
+
+test "every field reaches the job" {
+    let a = ask(true, r#"{"messages":[{"role":"user","content":"x"}],"model":"m","max_tokens":9,"max_completion_tokens":8,"temperature":0.5,"top_p":0.25,"top_k":3,"seed":-1,"stop":["a","b"],"stream":true,"stream_options":{"include_usage":true},"n":1}"#)?
+    assert a.job.max_tokens == 8 && a.job.temperature == 0.5 && a.job.top_p == 0.25 && a.job.top_k == 3
+    assert a.job.seed == std.u64.MAX && a.job.stops == ["a", "b"]
+    assert a.stream && a.usage
+}
+
+test "the newer token limit wins in either order, and both are capped by the context" {
+    let first = r#"{"messages":[{"role":"user","content":"x"}],"max_completion_tokens":8,"max_tokens":9}"#
+    assert ask(true, first)?.job.max_tokens == 8
+    let huge = r#"{"messages":[{"role":"user","content":"x"}],"max_tokens":18446744073709551615}"#
+    assert ask(true, huge)?.job.max_tokens == 100
+}
+
+test "wrong values name the field" {
+    assert verdict(",\"max_tokens\":0") == "400 max_tokens"
+    assert verdict(",\"max_tokens\":1e400") == "400 max_tokens"
+    assert verdict(",\"temperature\":2.5") == "400 temperature"
+    assert verdict(",\"temperature\":1e999") == "400 temperature"
+    assert verdict(",\"top_k\":4294967296") == "400 top_k"
+    assert verdict(",\"seed\":1.5") == "400 seed"
+    assert verdict(",\"stop\":[\"a\",\"b\",\"c\",\"d\",\"e\"]") == "400 stop"
+    assert verdict(",\"stop\":\"\"") == "400 stop"
+    assert verdict(",\"n\":2") == "400 n"
+    assert verdict(",\"model\":\"other\"") == "400 model"
+    assert verdict(",\"stream_options\":{\"include_usage\":true}") == "400 stream_options"
+    assert verdict(",\"logprobs\":true") == "400 logprobs"
+    assert verdict(",\"nonsense\":1") == "400 nonsense"
+}
+
+test "null and neutral values are the same as leaving a field out" {
+    assert verdict(",\"max_tokens\":null,\"stop\":null,\"tools\":null,\"n\":null") == "ok"
+    assert verdict(",\"logprobs\":false,\"tools\":[],\"presence_penalty\":0,\"response_format\":{\"type\":\"text\"}") == "ok"
+}
+
+test "hostile JSON is refused, not fatal" {
+    let deep = ""
+    for _ in 0..50_000 { deep.push("[") }
+    assert (try ask(true, deep)) is .Err(ApiError { code: "invalid_json", .. })
+    assert (try ask(true, "{\"messages\":$deep")) is .Err(ApiError { code: "invalid_json", .. })
+    assert (try ask(true, "")) is .Err(_)
+    assert (try ask(true, "[]")) is .Err(_)
+    assert (try read_ask(true, 1, b"{\"messages\":\"\xff\"}", options(), 0)) is .Err(ApiError { code: "invalid_json", .. })
+}
+
+test "a lone surrogate becomes U+FFFD" {
+    let a = ask(true, r#"{"messages":[{"role":"user","content":"\ud800!"}]}"#)?
+    assert a.job.input == .Chat([Message { role: "user", content: "\u{fffd}!" }])
+}
