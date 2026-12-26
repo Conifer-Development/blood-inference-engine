@@ -49,7 +49,10 @@ pub fn Runner.step(mut r: Runner, data: [u8], mut events: Vec<bie.sched.Event>) 
 priv fn round(mut e: bie.sched.Engine, tok: bie.tok.Tokenizer, mut net: Net, data: [u8], mut events: Vec<bie.sched.Event>)
     needs { std.tasks.Tasks }
 {
-    e.step(tok, mut events) { batch, mut logits => net.forward(data, batch, mut logits) }
+    e.step(tok, mut events) { copies, batch, mut logits =>
+        for c in copies { net.cache.copy_range(c.src, c.dst, c.start, c.end) }
+        net.forward(data, batch, mut logits)
+    }
 }
 
 pub fn Net.forward(mut n: Net, data: [u8], batch: [bie.model.Step], mut logits: Vec<f32>) needs { std.tasks.Tasks } {

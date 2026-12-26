@@ -22,7 +22,7 @@ priv fn say(script: [u32], max_tokens: u64, stops: Vec<str>) -> Vec<Event> fails
     let events: Vec<Event> = []
     let at: u64 = 0
     while e.has_work() {
-        round(mut e, toy(), mut events, { batch, mut out => scripted(script, mut at, batch, mut out) })
+        round(mut e, toy(), mut events, { _, batch, mut out => scripted(script, mut at, batch, mut out) })
     }
     events
 }
@@ -45,9 +45,9 @@ priv fn done(finish: Finish, completion_tokens: u64) -> Event {
 /// One round where every sampled token is `a`, on a forward that still checks its batch.
 priv fn all_a(mut e: Engine, mut f: Fake, mut events: Vec<Event>) {
     let zeros: Vec<u32> = [0 for _ in 0..f.max_batch]
-    round(mut e, toy(), mut events, { batch, mut out =>
+    round(mut e, toy(), mut events, { copies, batch, mut out =>
         let at: u64 = 0
-        fake_forward(mut f, batch, mut out)
+        fake_forward(mut f, copies, batch, mut out)
         scripted(zeros, mut at, batch, mut out)
     })
 }
@@ -65,7 +65,7 @@ test "submit refuses what can never run, and those requests get no events" {
     assert refusal(mut e, request(1, [0], 5, [])) == .Some(.DuplicateId)
     let f = fake(2, 4, 8)
     let events: Vec<Event> = []
-    round(mut e, toy(), mut events, { batch, mut out => fake_forward(mut f, batch, mut out) })
+    round(mut e, toy(), mut events, { copies, batch, mut out => fake_forward(mut f, copies, batch, mut out) })
     e.submit(request(1, [0], 5, []))?
     assert events.len() == 1
 }
@@ -126,7 +126,7 @@ test "max_tokens 0 finishes at once without a forward" {
     e.submit(request(3, [0, 1], 0, []))?
     let events: Vec<Event> = []
     let calls: u64 = 0
-    round(mut e, toy(), mut events, { _, mut _out => calls += 1 })
+    round(mut e, toy(), mut events, { _, _, mut _out => calls += 1 })
     assert calls == 0
     assert events == [.Done { id: 3, finish: .Length, prompt_tokens: 2, completion_tokens: 0 }]
     assert !e.has_work()
@@ -138,7 +138,7 @@ test "a full context ends in Length" {
     let events: Vec<Event> = []
     let at: u64 = 0
     while e.has_work() {
-        round(mut e, toy(), mut events, { batch, mut out => scripted([0, 0], mut at, batch, mut out) })
+        round(mut e, toy(), mut events, { _, batch, mut out => scripted([0, 0], mut at, batch, mut out) })
     }
     assert outcome(events, 1) == .Some(Outcome { text: "aa", finish: .Length, prompt_tokens: 3, completion_tokens: 2 })
 }
@@ -162,7 +162,7 @@ test "cancel works while waiting, inside the prompt and while decoding" {
     assert e.active.is_empty() && e.slots.all({ s => !s.busy })
     assert e.has_work()
     events.clear()
-    round(mut e, toy(), mut events, { batch, mut out => fake_forward(mut f, batch, mut out) })
+    round(mut e, toy(), mut events, { copies, batch, mut out => fake_forward(mut f, copies, batch, mut out) })
     assert events == [
         .Done { id: 3, finish: .Cancelled, prompt_tokens: 2, completion_tokens: 0 },
         .Done { id: 2, finish: .Cancelled, prompt_tokens: 6, completion_tokens: 0 },
@@ -177,13 +177,13 @@ test "a second turn only runs what the slot doesn't hold" {
     let f = fake(2, 64, 16)
     let events: Vec<Event> = []
     e.submit(request(1, [0, 1, 1, 0, 1], 1, []))?
-    round(mut e, toy(), mut events, { batch, mut out => fake_forward(mut f, batch, mut out) })
+    round(mut e, toy(), mut events, { copies, batch, mut out => fake_forward(mut f, copies, batch, mut out) })
     e.submit(request(2, [0, 1, 1, 0, 1, 2, 3], 1, []))?
-    round(mut e, toy(), mut events, { batch, mut out => fake_forward(mut f, batch, mut out) })
+    round(mut e, toy(), mut events, { copies, batch, mut out => fake_forward(mut f, copies, batch, mut out) })
     assert shape(f.batches[1]) == [(0, 5, false), (0, 6, true)]
     // The same prompt again still reruns its last token, for the logits.
     e.submit(request(3, [0, 1, 1, 0, 1, 2, 3], 1, []))?
-    round(mut e, toy(), mut events, { batch, mut out => fake_forward(mut f, batch, mut out) })
+    round(mut e, toy(), mut events, { copies, batch, mut out => fake_forward(mut f, copies, batch, mut out) })
     assert shape(f.batches[2]) == [(0, 6, true)]
 }
 
@@ -201,4 +201,46 @@ test "a prompt goes to the slot it shares most with, unless that wastes a longer
     assert pick_slot(slots, [1, 8]) == 2
     slots.push(Slot { cache: [] })
     assert pick_slot(slots, [1, 8]) == 3
+}
+
+test "a long shared prompt runs once across random batch boundaries" {
+    verify.property(seed: 47, trials: 300) { mut t =>
+        let batch = t.uint_span(4, 48)
+        let n = t.uint_span(8, 40)
+        let prefix: Vec<u32> = [t.pick(2).to_u32() for _ in 0..n]
+        let e = Engine.new(4, 64, batch, TOY_VOCAB)
+        let f = fake(4, 64, batch)
+        let events: Vec<Event> = []
+        for id in 0..4 {
+            let prompt = prefix.clone()
+            prompt.push(id.to_u32())
+            if refusal(mut e, request(id, prompt, 1, [])) is .Some(_) { return false }
+        }
+        let steps: u64 = 0
+        while e.has_work() {
+            if checked_round(mut e, mut f, toy(), mut events) is .Some(_) { return false }
+            steps += e.batch.len()
+            if steps > n + 4 { return false }
+        }
+        steps == n + 4 && events.count({ d => d is .Done }) == 4
+    }
+}
+
+test "copy from a busy decoder and from a long idle slot without evicting it" {
+    let e = Engine.new(3, 64, 32, TOY_VOCAB)
+    let f = fake(3, 64, 32)
+    let events: Vec<Event> = []
+    let long: Vec<u32> = [1 for _ in 0..24]
+    e.submit(request(1, long, 2, []))?
+    all_a(mut e, mut f, mut events)
+    e.submit(request(2, long[..9], 1, []))?
+    all_a(mut e, mut f, mut events)
+    assert shape(f.batches[1]) == [(0, 24, true), (1, 8, true)]
+    let other: Vec<u32> = [1 for _ in 0..11]
+    other.push(0)
+    e.submit(request(3, other, 1, []))?
+    all_a(mut e, mut f, mut events)
+    assert shape(f.batches[2]) == [(1, 11, true)]
+    assert f.kv[0].len() == 25 && f.kv[1] == other
+    assert f.fault == ""
 }
