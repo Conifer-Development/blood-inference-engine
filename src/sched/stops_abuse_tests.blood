@@ -1,0 +1,13 @@
+/// Stop strings that hold back as much text as they can.
+///
+/// A skipped test is an open finding of docs/SECURITY.md: it fails today. Remove its `@skip` with the fix.
+namespace bie.sched
+
+@skip("open finding 8 in docs/SECURITY.md")
+@timeout(ms: 5000)
+test "a stop that matches all the text so far costs time in step with the text" {
+    let text = ""
+    for _ in 0..2_000_000 { text.push("a") }
+    let stop = "${text}b"
+    assert stop_overlap(text, [stop]) == 2_000_000
+}
