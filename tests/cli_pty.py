@@ -279,4 +279,13 @@ def _():
     assert every.startswith(short) and "token_embd.weight" in every and "tokenizer.ggml.tokens = [" in every
 
 
+@check("--lookup changes the speed, not the answer")
+def _():
+    ask = ["generate", MODEL, "Repeat this list twice with one change each: apple, pear, plum, fig, date, lime, kiwi, apple, pear, plum, fig, grape", "-n", "60"]
+    plain_out, looked = run(*ask)[0], run(*ask, "--lookup")
+    assert looked[0] == plain_out and "from the cache" not in looked[1], looked
+    out, err = run("chat", MODEL, "--lookup", "--stats", "-n", "40", input=b"Say a b c d a b c d a b\nAgain\n")
+    assert err.count("generated") == 2 and "from the cache" in err, err
+
+
 print("all ok")

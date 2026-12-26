@@ -260,8 +260,8 @@ test "rates keep the runs in order and take the middle one" {
 }
 
 test "the speed line counts what the cache saved" {
-    assert stats(10, 5, 14, 0.5, 1.5).starts_with("10 prompt tokens, 5 generated at 4.0 tokens/s, first text after 500.0 ms")
-    assert stats(10, 5, 6, 0.5, 1.5).starts_with("10 prompt tokens (8 from the cache), 5")
-    assert stats(1, 1, 1, 0.1, 0.1).starts_with("1 prompt token, 1 generated, first")
+    assert stats(10, 5, 0, 0.5, 1.5).starts_with("10 prompt tokens, 5 generated at 4.0 tokens/s, first text after 500.0 ms")
+    assert stats(10, 5, 8, 0.5, 1.5).starts_with("10 prompt tokens (8 from the cache), 5")
+    assert stats(1, 1, 0, 0.1, 0.1).starts_with("1 prompt token, 1 generated, first")
     assert stats(10, 0, 0, 0.0, 0.2) == "stopped before the first token, after 0.2 s"
 }

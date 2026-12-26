@@ -38,13 +38,14 @@ activations to 8 bits magnifies the last-bit differences between two engines. Th
 BIE_ORACLE=full blood test --release src/model/oracle_tests.blood --show-output
 ```
 
-A test whose model file is missing says `skipped` and passes, so look for that word. `BIE_MODELS` names another
+`setup.sh` gets three of the seven files, so four models say `skipped`. The top of `src/model/oracle_tests.blood` lists
+where the rest come from. A skipped test passes, so look for that word. `BIE_MODELS` names another
 model folder.
 
 If the change touches the server, run it with the `openai` package:
 
 ```bash
-python3 -m venv /tmp/venv && /tmp/venv/bin/pip install openai
+python3 -m venv /tmp/venv && /tmp/venv/bin/pip install openai prometheus_client
 blood build --release --lto full -o /tmp/bie
 /tmp/venv/bin/python tests/serve_real.py /tmp/bie ~/models/SmolLM2-135M-Instruct-Q8_0.gguf
 blood build --release bie.server.fake.main -o /tmp/bie-fake

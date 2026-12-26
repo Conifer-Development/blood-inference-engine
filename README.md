@@ -87,7 +87,7 @@ A file must match one entry in each row:
 | Container | GGUF version 2 or 3, little-endian, one file |
 
 These files are tested against llama.cpp. The scores for the next token (logits) are close to llama.cpp's but not
-identical, so a long reply can take a different turn:
+identical, so a reply can take a different turn:
 
 | Model | File |
 |---|---|
@@ -146,7 +146,14 @@ The reply, with line breaks added:
 }
 ```
 
-With the [`openai`](https://pypi.org/project/openai/) package (`pip install openai`):
+With the [`openai`](https://pypi.org/project/openai/) package, which on Ubuntu goes into a virtual environment:
+
+```bash
+sudo apt-get install -y python3-venv
+python3 -m venv venv && venv/bin/pip install openai
+```
+
+Save this as `ask.py` and run `venv/bin/python ask.py`:
 
 ```python
 from openai import OpenAI
@@ -183,10 +190,12 @@ commands
   inspect    say what is in the file
   tokenize   print the token ids of a text
   help       print this
+  version    print the version
 
 the text of generate and tokenize
   Words after the model. Without any, or where a word is -, standard input.
   --file PATH       read it from a file, after any words
+  --                everything after it is text, also words that start with -
 
 chat and generate
   -n N              most tokens in an answer (generate 256, chat no limit)
@@ -226,7 +235,7 @@ every command that runs the model
   --ctx N           positions per sequence (4096, or the model's own limit if lower)
   --batch N         most tokens in one forward pass (512)
   --threads N       CPU threads (one per CPU)
-  --lookup          guess ahead from repeated text when one sequence runs alone
+  --lookup          chat, generate, serve: guess ahead from repeated text when one sequence runs alone
 
 In a chat, Ctrl-C stops the answer, and at the prompt it leaves. So does Ctrl-D, or /exit.
 /clear starts over. End a line with \ to go on with the next.

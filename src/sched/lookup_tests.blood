@@ -18,7 +18,7 @@ test "lookup accepts a whole overlapping draft then stops inside a short final b
     assert f.batches[1].len() == 8
     assert f.batches[2].len() == 4
     assert e.slots[0].cache.len() == 18
-    assert events[13] == .Done { id: 1, finish: .Length, prompt_tokens: 6, completion_tokens: 13 }
+    assert events[13] == .Done { id: 1, finish: .Length, prompt_tokens: 6, cached_tokens: 0, completion_tokens: 13 }
 }
 
 /// Force two hits then a miss. Subsequent logits depend on the actual KV history.
@@ -70,7 +70,7 @@ test "lookup stops mid draft without publishing trailing KV" {
     assert f.batches[1].len() == 8
     assert e.slots[0].cache.len() == 8
     assert events.len() == 1
-    assert events[0] == .Done { id: 1, finish: .Stop, prompt_tokens: 6, completion_tokens: 3 }
+    assert events[0] == .Done { id: 1, finish: .Stop, prompt_tokens: 6, cached_tokens: 0, completion_tokens: 3 }
 }
 
 test "lookup backs off after a miss even when the new suffix matches" {

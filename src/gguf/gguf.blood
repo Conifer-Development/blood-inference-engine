@@ -369,7 +369,7 @@ priv fn take_tensor(bytes: [u8], mut at: u64) -> TensorInfo fails { Error } {
     let id = take(bytes, mut at, 4, "a tensor's type")?.to_u32()
     let offset = take(bytes, mut at, 8, "a tensor's offset")?
     let .Some(dtype) = bie.kernel.DType.from_ggml(id) else {
-        fail Error { message: "tensor $name: type $id is not supported", at: start }
+        fail Error { message: "tensor $name: type ${type_name(id)} is not supported", at: start }
     }
     if dims[0] % dtype.block_len() != 0 {
         fail Error { message: "tensor $name: rows of ${dims[0]} are not whole blocks", at: start }
@@ -378,6 +378,15 @@ priv fn take_tensor(bytes: [u8], mut at: u64) -> TensorInfo fails { Error } {
         fail Error { message: "tensor $name: its dimensions are zero or too large", at: start }
     }
     TensorInfo { name: move name, dims: move dims, dtype, offset, bytes: size }
+}
+
+/// What ggml calls a type this engine doesn't run.
+priv fn type_name(id: u32) -> str {
+    match id {
+        3 => "Q4_1", 7 => "Q5_1", 10 => "Q2_K", 11 => "Q3_K", 16 => "IQ2_XXS", 17 => "IQ2_XS", 18 => "IQ3_XXS", 19 => "IQ1_S"
+        20 => "IQ4_NL", 21 => "IQ3_S", 22 => "IQ3_M", 23 => "IQ4_XS", 28 => "F64", 29 => "IQ1_M", 30 => "BF16", 34 => "TQ1_0", 35 => "TQ2_0"
+        _ => "number $id"
+    }
 }
 
 /// Bytes in a tensor, or `.None` if a dimension is zero or the size overflows.

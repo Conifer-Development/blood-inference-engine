@@ -13,8 +13,6 @@ pub struct Net {
     pub model: bie.model.Model
     priv cache: bie.model.Cache
     priv work: bie.model.Workspace
-    /// Tokens run so far. What the cache already held isn't in it.
-    pub ran: u64
 }
 
 /// The caller's `Tasks` with at most `most` threads at work.
@@ -67,7 +65,7 @@ pub fn Runner.new(f: bie.gguf.File, o: Options, slots: u64) -> Runner needs { st
     Runner {
         tok
         engine
-        net: Net { model, cache, work: bie.model.Workspace.new(), ran: 0 }
+        net: Net { model, cache, work: bie.model.Workspace.new() }
         ctx
     }
 }
@@ -88,7 +86,6 @@ priv fn round(mut e: bie.sched.Engine, tok: bie.tok.Tokenizer, mut net: Net, dat
 }
 
 pub fn Net.forward(mut n: Net, data: [u8], batch: [bie.model.Step], mut logits: Vec<f32>) needs { std.tasks.Tasks } {
-    n.ran += batch.len()
     n.model.forward(data, mut n.cache, mut n.work, batch, mut logits)
 }
 

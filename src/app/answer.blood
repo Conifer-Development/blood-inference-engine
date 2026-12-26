@@ -9,8 +9,6 @@ struct Answer {
     cut: str = ""
     /// One line on how long it took.
     stats: str = ""
-    /// Tokens the model had run before this answer.
-    priv before: u64
     priv start: u64
     /// Seconds until the first text.
     priv first: f64 = 0.0
@@ -18,6 +16,9 @@ struct Answer {
 
 /// Starts the answer to `prompt`. `Answer.round` goes on with it while the engine has work.
 fn Runner.begin(mut r: Runner, move prompt: Vec<u32>, o: Options) -> Answer fails { Failure } {
+    if prompt.len() >= r.ctx {
+        fail Failure { message: "the prompt has ${many(prompt.len(), "token")}, and the context holds ${r.ctx}. A larger --ctx may help." }
+    }
     let request = bie.sched.Request {
         id: 0
         prompt
@@ -26,7 +27,7 @@ fn Runner.begin(mut r: Runner, move prompt: Vec<u32>, o: Options) -> Answer fail
         stops: o.stops.clone()
     }
     try { r.engine.submit(move request)? } catch { e => fail Failure { message: "${e.text()} (${many(r.ctx, "position")})" } }
-    Answer { before: r.net.ran, start: std.perf.now_ns() }
+    Answer { start: std.perf.now_ns() }
 }
 
 /// Runs one scheduling round and prints what it gave. The answer always ends in a line break.
@@ -41,12 +42,13 @@ fn Answer.round(mut a: Answer, mut r: Runner, data: [u8], o: Options) needs { st
                 a.text.push(text)
                 std.sys.Stdio.write_out(if tty { harmless(text) } else { text.clone() })?
             }
-            .Done { finish, prompt_tokens, completion_tokens, .. } => {
+            .Done { finish, prompt_tokens, cached_tokens, completion_tokens, .. } => {
                 a.finish = .Some(finish)
-                a.stats = stats(prompt_tokens, completion_tokens, r.net.ran - a.before, a.first, seconds(a.start))
+                a.stats = stats(prompt_tokens, completion_tokens, cached_tokens, a.first, seconds(a.start))
                 if finish is .Length {
                     let why = if completion_tokens >= o.max_tokens { "-n ${o.max_tokens}" } else { "the context of ${r.ctx} positions" }
-                    a.cut = "The answer was cut off by $why."
+                    let thinking = a.text.contains("<think>") && !a.text.contains("</think>")
+                    a.cut = "The answer was cut off by $why.${if thinking { " The model was still thinking: raise that, or try --no-think." } else { "" }}"
                 }
                 if !a.text.ends_with("\n") { say("")? }
             }
@@ -56,11 +58,9 @@ fn Answer.round(mut a: Answer, mut r: Runner, data: [u8], o: Options) needs { st
 
 priv fn seconds(from: u64) -> f64 { (std.perf.now_ns() - from).to_f64() / 1.0e9 }
 
-/// How an answer went. `ran` is how many tokens the model processed for it. The last token of an answer is
-/// sampled but never run.
-priv fn stats(prompt: u64, made: u64, ran: u64, first: f64, all: f64) -> str {
+/// How an answer went.
+priv fn stats(prompt: u64, made: u64, reused: u64, first: f64, all: f64) -> str {
     if made == 0 { return "stopped before the first token, after ${fixed(all)} s" }
-    let reused = prompt + made - 1 - ran
     let cached = if reused > 0 { " ($reused from the cache)" } else { "" }
     let rate = if made > 1 && all > first { " at ${fixed((made - 1).to_f64() / (all - first))} tokens/s" } else { "" }
     "${many(prompt, "prompt token")}$cached, $made generated$rate, first text after ${fixed(first * 1000.0)} ms, ${fixed(all)} s in all"

@@ -39,7 +39,7 @@ priv fn refusal(mut e: Engine, move r: Request) -> Option<Refused> {
 
 /// The `Done` of request 1, after a prompt of one token.
 priv fn done(finish: Finish, completion_tokens: u64) -> Event {
-    .Done { id: 1, finish, prompt_tokens: 1, completion_tokens }
+    .Done { id: 1, finish, prompt_tokens: 1, cached_tokens: 0, completion_tokens }
 }
 
 /// One round where every sampled token is `a`, on a forward that still checks its batch.
@@ -91,7 +91,7 @@ test "a stop string that spans tokens is cut, and nothing of it leaks out first"
     // "a", "b", "ab" against "bab": the text "abab" stops after "a".
     assert say([0, 1, 2], 9, ["bab"])? == [
         .Text { id: 1, text: "a" },
-        .Done { id: 1, finish: .Stop, prompt_tokens: 1, completion_tokens: 3 },
+        .Done { id: 1, finish: .Stop, prompt_tokens: 1, cached_tokens: 0, completion_tokens: 3 },
     ]
 }
 
@@ -99,7 +99,7 @@ test "held text comes out as soon as it can't be a stop" {
     // "b" waits for "bb"; the next "a" clears it.
     assert say([1, 0, 7], 9, ["bb"])? == [
         .Text { id: 1, text: "ba" },
-        .Done { id: 1, finish: .Stop, prompt_tokens: 1, completion_tokens: 3 },
+        .Done { id: 1, finish: .Stop, prompt_tokens: 1, cached_tokens: 0, completion_tokens: 3 },
     ]
 }
 
@@ -118,7 +118,7 @@ test "a character split over two tokens comes out whole, and can be a stop" {
 }
 
 test "an end token says nothing and beats Length on the last allowed token" {
-    assert say([7], 1, [])? == [.Done { id: 1, finish: .Stop, prompt_tokens: 1, completion_tokens: 1 }]
+    assert say([7], 1, [])? == [.Done { id: 1, finish: .Stop, prompt_tokens: 1, cached_tokens: 0, completion_tokens: 1 }]
 }
 
 test "max_tokens 0 finishes at once without a forward" {
@@ -128,7 +128,7 @@ test "max_tokens 0 finishes at once without a forward" {
     let calls: u64 = 0
     round(mut e, toy(), mut events, { _, _, mut _out => calls += 1 })
     assert calls == 0
-    assert events == [.Done { id: 3, finish: .Length, prompt_tokens: 2, completion_tokens: 0 }]
+    assert events == [.Done { id: 3, finish: .Length, prompt_tokens: 2, cached_tokens: 0, completion_tokens: 0 }]
     assert !e.has_work()
 }
 
@@ -164,9 +164,9 @@ test "cancel works while waiting, inside the prompt and while decoding" {
     events.clear()
     round(mut e, toy(), mut events, { copies, batch, mut out => fake_forward(mut f, copies, batch, mut out) })
     assert events == [
-        .Done { id: 3, finish: .Cancelled, prompt_tokens: 2, completion_tokens: 0 },
-        .Done { id: 2, finish: .Cancelled, prompt_tokens: 6, completion_tokens: 0 },
-        .Done { id: 1, finish: .Cancelled, prompt_tokens: 1, completion_tokens: 2 },
+        .Done { id: 3, finish: .Cancelled, prompt_tokens: 2, cached_tokens: 0, completion_tokens: 0 },
+        .Done { id: 2, finish: .Cancelled, prompt_tokens: 6, cached_tokens: 0, completion_tokens: 0 },
+        .Done { id: 1, finish: .Cancelled, prompt_tokens: 1, cached_tokens: 0, completion_tokens: 2 },
     ]
     assert f.batches.len() == 2
     assert !e.has_work()

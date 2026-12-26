@@ -37,7 +37,8 @@ pub enum Finish {
 pub enum Event {
     Text { id: u64, text: str }
     /// `completion_tokens` counts every sampled token, including one that ended the completion.
-    Done { id: u64, finish: Finish, prompt_tokens: u64, completion_tokens: u64 }
+    /// `cached_tokens` counts the prompt tokens whose keys and values another request had left.
+    Done { id: u64, finish: Finish, prompt_tokens: u64, cached_tokens: u64, completion_tokens: u64 }
 }
 
 /// Why `Engine.submit` turned a request away. A refused request gets no events.
@@ -87,6 +88,8 @@ priv struct Job {
     last: u32 = 0
     /// Tokens sampled so far.
     made: u64 = 0
+    /// Prompt tokens that came from the cache.
+    reused: u64 = 0
     retry: u64 = 0
 }
 
@@ -156,7 +159,7 @@ pub fn Engine.submit(mut e: Engine, move r: Request) fails { Refused } {
     }
     if e.in_flight(r.id) { fail .DuplicateId }
     if r.max_tokens == 0 {
-        e.owed.push(.Done { id: r.id, finish: .Length, prompt_tokens: r.prompt.len(), completion_tokens: 0 })
+        e.owed.push(.Done { id: r.id, finish: .Length, prompt_tokens: r.prompt.len(), cached_tokens: 0, completion_tokens: 0 })
         return
     }
     let sampler = bie.sample.Sampler.new(r.params, r.prompt, r.logit_bias)
@@ -195,9 +198,11 @@ priv fn round<V: Vocab>(mut e: Engine, t: V, mut events: Vec<Event>, forward: ([
     events.append_move(std.mem.take(mut e.owed))
     e.copies.clear()
     // Claim last round's shared chunks before admission can recycle their slots.
-    for a in e.active {
+    for a in mut e.active {
         if a.job.made == 0 && !e.isolate {
+            let before = e.slots[a.slot].cache.len()
             reuse(mut e.slots, mut e.copies, a.slot, a.job.prompt)
+            a.job.reused += e.slots[a.slot].cache.len() - before
         }
     }
     e.admit()
@@ -237,6 +242,7 @@ priv fn Engine.admit(mut e: Engine) {
         let keep = if e.isolate { 0 } else { std.num.min(common_prefix(e.slots[slot].cache, job.prompt), job.prompt.len() - 1) }
         e.slots[slot].cache.truncate(keep)
         if !e.isolate { reuse(mut e.slots, mut e.copies, slot, job.prompt) }
+        job.reused = e.slots[slot].cache.len()
         e.slots[slot].busy = true
         e.active.push(Active { slot, job })
     }
@@ -354,7 +360,7 @@ priv fn common_prefix(a: [u32], b: [u32]) -> u64 {
 
 /// The event that ends this job.
 priv fn Job.done(j: Job, finish: Finish) -> Event {
-    .Done { id: j.id, finish, prompt_tokens: j.prompt.len(), completion_tokens: j.made }
+    .Done { id: j.id, finish, prompt_tokens: j.prompt.len(), cached_tokens: j.reused, completion_tokens: j.made }
 }
 
 /// Takes in the next sampled token and emits the text it settles. Answers how the job ended, if it did.

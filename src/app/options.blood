@@ -60,6 +60,9 @@ pub struct Options {
 @derive(Eq, Show)
 pub struct Usage { pub message: str }
 
+/// The version in package.blood.
+pub const VERSION: str = "0.1.0"
+
 pub const HELP: str = "usage: bie <command> MODEL.gguf [text] [options]
 
 commands
@@ -70,10 +73,12 @@ commands
   inspect    say what is in the file
   tokenize   print the token ids of a text
   help       print this
+  version    print the version
 
 the text of generate and tokenize
   Words after the model. Without any, or where a word is -, standard input.
   --file PATH       read it from a file, after any words
+  --                everything after it is text, also words that start with -
 
 chat and generate
   -n N              most tokens in an answer (generate 256, chat no limit)
@@ -113,7 +118,7 @@ every command that runs the model
   --ctx N           positions per sequence (4096, or the model's own limit if lower)
   --batch N         most tokens in one forward pass (512)
   --threads N       CPU threads (one per CPU)
-  --lookup          guess ahead from repeated text when one sequence runs alone
+  --lookup          chat, generate, serve: guess ahead from repeated text when one sequence runs alone
 
 In a chat, Ctrl-C stops the answer, and at the prompt it leaves. So does Ctrl-D, or /exit.
 /clear starts over. End a line with \\ to go on with the next."
@@ -150,7 +155,7 @@ priv const TAKERS: [(str, str); 29] = [
     ("--api-key-file", "serve")
     ("--cors", "serve")
     ("--max-body", "serve")
-    ("--lookup", "chat generate serve bench")
+    ("--lookup", "chat generate serve")
 ]
 
 /// The largest count any option takes. Buffer sizes are products of a few of them.
@@ -200,6 +205,7 @@ pub fn parse_args(args: [str]) -> Options fails { Usage } {
         if a == "--" { break }
         if a == "--help" || a == "-h" { return Options { command: "help", model: "" } }
     }
+    if command == "version" || command == "--version" || command == "-V" { return Options { command: "version", model: "" } }
     if command == "help" { return Options { command: "help", model: "" } }
     if !COMMANDS.any({ c => c == command }) { fail Usage { message: "unknown command \"$command\"${guess(command, COMMANDS)}" } }
     let o = Options { command: command.to_owned(), model: "" }
@@ -281,6 +287,7 @@ pub fn parse_args(args: [str]) -> Options fails { Usage } {
     if words.len() > 1 && command != "generate" && command != "tokenize" {
         fail Usage { message: "$command takes a model file and options, not \"${words[1]}\"" }
     }
+    if o.raw && o.no_think { fail Usage { message: "--no-think needs the chat template, which --raw turns off" } }
     if o.raw && o.system != "" { fail Usage { message: "--system needs the chat template, which --raw turns off" } }
     o.model = words[0].clone()
     for w in words[1..] { o.text.push(w.clone()) }

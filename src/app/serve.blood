@@ -13,7 +13,7 @@ pub fn Runner.turn(mut r: Runner, data: [u8], mut t: bie.server.Turn) needs { st
     for e in move events {
         match move e {
             .Text { id, text } => { t.replies.push(.Text { id, text }) }
-            .Done { id, finish, prompt_tokens, completion_tokens } => {
+            .Done { id, finish, prompt_tokens, completion_tokens, .. } => {
                 let finish: bie.server.Finish = match finish {
                     .Stop => .Stop
                     .Length => .Length

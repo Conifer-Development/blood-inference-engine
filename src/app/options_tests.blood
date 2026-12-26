@@ -59,6 +59,8 @@ test "bad command lines say what is wrong" {
     assert refused(["generate", "m", "--threads", "0"]).contains("from 1")
     assert refused(["generate", "m", "--raw=yes"]) == "--raw takes no value"
     assert refused(["generate", "m", "--stop", ""]) == "--stop needs some text"
+    assert refused(["generate", "m", "--raw", "--no-think"]).contains("--raw turns off")
+    assert refused(["bench", "m", "--lookup"]).contains("has no option")
     assert refused(["generate", "m", "--raw", "--system", "x"]).contains("--raw turns off")
 }
 
@@ -86,4 +88,11 @@ test "every option in the table is one the parser reads" {
         }
         assert o.repeat == 5
     }
+}
+
+test "the version is the package's" {
+    provide { std.sys.SystemFs } {
+        assert std.sys.Fs.read_text("package.blood")?.contains("version: \"$VERSION\"")
+    }
+    assert parse_args(["--version"])?.command == "version"
 }

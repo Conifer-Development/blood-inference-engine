@@ -85,6 +85,10 @@ fn chat(f: bie.gguf.File, data: [u8], o: Options) -> u8 needs {
         match message.trim() {
             "" => continue
             "/exit" | "/quit" | "/bye" => return 0
+            "/help" => {
+                note("/clear starts over, /exit leaves. A line that ends in \\ goes on with the next.")
+                continue
+            }
             "/clear" => {
                 talk.clear()
                 if prompts { note("Starting over.") }

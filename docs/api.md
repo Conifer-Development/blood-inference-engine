@@ -30,7 +30,7 @@
 | `repetition_penalty` | Above 0, up to 2. Also counts the prompt. Not part of OpenAI's API | 1 |
 | `logit_bias` | `{"TOKEN ID": BIAS}`, up to 1024 tokens, each from -100 to 100 | none |
 | `chat_template_kwargs` | Chat only. `{"enable_thinking": false}` turns off the thinking of Qwen3 and SmolLM3. Not part of OpenAI's API | thinking on |
-| `n` | 1 to 128, and no more than `--slots` and `--queue` together. The prompt is computed once | 1 |
+| `n` | 1 to 128, and no more than `--slots` and `--queue` together. The prompt is computed once, unless the server runs with `--isolate` | 1 |
 | `seed` | A 64-bit integer. With `n`, each choice gets its own | random |
 | `stop` | A string, or up to 4 of them, each up to 1024 bytes. The reply ends before the stop string | none |
 | `stream` | `true` sends server-sent events | `false` |
@@ -100,6 +100,8 @@ Errors have OpenAI's shape:
 
 A browser lets any page send requests to servers on your machine, so the server turns pages away unless you allow
 them. `--cors https://example.com` lets pages of that origin use the API, and `--cors '*'` lets all of them.
+
+Pages from this machine, on any port, are let in, but a browser shows them the reply only with `--cors`.
 
 Without an API key, a server on `127.0.0.1` also refuses requests whose `Host` isn't a name for this machine. If a reverse
 proxy passes on its own host name, use an API key or have the proxy send `Host: localhost`.
