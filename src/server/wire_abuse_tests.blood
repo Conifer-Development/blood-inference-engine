@@ -1,0 +1,131 @@
+/// Hostile bytes on a real socket. The framing itself belongs to Blood's `http` package; these pin what this
+/// server relies on, so an upgrade that loosens it fails here.
+namespace bie.server
+
+/// Sends `bytes` as they are and reads until the server closes.
+priv fn send_raw(port: u16, bytes: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, bytes)?
+    let got = std.bytes.Bytes.new()
+    while (std.sys.Net.recv(fd, mut got) ?? 0) > 0 {}
+    std.text.from_utf8_lossy(got)
+}
+
+/// Runs a server over the fake engine while `client` talks to its port.
+priv fn answers(requests: Vec<str>) -> Vec<str> needs {
+    std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Signals.TestControl, std.test.Asserts
+} fails { std.sys.IoError } {
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+    defer handle.release()
+    let port = handle.port()
+    scope {
+        let client = fork {
+            defer std.sys.Signals.Test.inject(.Int)
+            let got: Vec<str> = []
+            for r in requests { got.push(send_raw(port, r)?) }
+            got
+        }
+        let f = bie.server.fake.Fake { slots: 2, ctx: 100, delay_ms: 1 }
+        let served = try run(Options { model_id: "m" }, move server, handle, { mut t => f.round(mut t) })
+        let got = std.tasks.Task.join(move client)?
+        assert served is .Ok(_)
+        got
+    }
+}
+
+priv const POST: str = "POST /v1/completions HTTP/1.1\r\nHost: x\r\n"
+priv const BODY: str = "{\"prompt\":\"a b\"}"
+/// A second request, which only a confused server would find behind the first.
+priv const HIDDEN: str = "GET /v1/models HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+
+@timeout(ms: 20000)
+test "a request whose length is ambiguous is refused, and nothing after it is read as a request" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.Signals.Test
+    } {
+        let chunked = "10\r\n$BODY\r\n0\r\n\r\n"
+        let cases: Vec<str> = [
+            "${POST}Content-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n$chunked$HIDDEN"
+            "${POST}Content-Length: 16\r\nContent-Length: 0\r\n\r\n$BODY$HIDDEN"
+            "${POST}Content-Length: 16, 16\r\n\r\n$BODY$HIDDEN"
+            "${POST}Content-Length: +16\r\n\r\n$BODY$HIDDEN"
+            "${POST}Content-Length: 0x10\r\n\r\n$BODY$HIDDEN"
+            "${POST}Content-Length : 16\r\n\r\n$BODY$HIDDEN"
+            "${POST}Content-Length: 18446744073709551632\r\n\r\n$BODY$HIDDEN"
+            "${POST}Transfer-Encoding: identity, chunked\r\n\r\n$chunked$HIDDEN"
+            "${POST}Transfer-Encoding: xchunked\r\n\r\n$chunked$HIDDEN"
+            "${POST}Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n$chunked$HIDDEN"
+            "${POST}Transfer-Encoding: chunked\r\n\r\n10\n$BODY\n0\n\n$HIDDEN"
+            "${POST}Transfer-Encoding: chunked\r\n\r\n10000000000000010\r\n$BODY\r\n0\r\n\r\n$HIDDEN"
+            "${POST}X: a\r\n b\r\nContent-Length: 16\r\n\r\n$BODY$HIDDEN"
+        ]
+        let n = cases.len()
+        let got = answers(cases)?
+        assert got.len() == n
+        for g in got {
+            assert g.starts_with("HTTP/1.1 4") || g.starts_with("HTTP/1.1 501")
+            assert !g.contains("HTTP/1.1 200") && !g.contains("owned_by")
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "pipelined completions are answered in order, each with its own text" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.Signals.Test
+    } {
+        let burst = ""
+        for i in 0..20 {
+            let body = "{\"prompt\":\"mine$i x\"}"
+            burst.push("${POST}Content-Length: ${body.len()}\r\n\r\n$body")
+        }
+        burst.push(HIDDEN)
+        let got = answers([burst])?
+        let at: u64 = 0
+        for i in 0..20 { at = got[0].find_from("\"text\":\"mine$i x\"", at)? + 1 }
+        assert got[0][at..].contains("owned_by")
+    }
+}
+
+@timeout(ms: 20000)
+test "oversized heads and bodies are refused without being read to the end" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.Signals.Test
+    } {
+        let long = ""
+        for _ in 0..100_000 { long.push("a") }
+        let got = answers([
+            "GET /health HTTP/1.1\r\nHost: x\r\nX: $long\r\n\r\n"
+            "GET /$long HTTP/1.1\r\nHost: x\r\n\r\n"
+            "${POST}Content-Length: 1048577\r\n\r\n"
+            "${POST}Content-Length: 18446744073709551615\r\n\r\n"
+        ])?
+        assert got[0].starts_with("HTTP/1.1 431") && got[1].starts_with("HTTP/1.1 414")
+        assert got[2].starts_with("HTTP/1.1 413") && got[3].starts_with("HTTP/1.1 413")
+    }
+}
+
+test "random fields are taken within their limits or refused, never fatal" {
+    let keys: [str; 12] = [
+        "prompt", "messages", "stop", "max_tokens", "max_completion_tokens", "temperature", "top_p", "top_k", "seed", "stream", "stream_options", "\\ud800"
+    ]
+    let values: [str; 16] = [
+        "1", "0", "-1", "99999", "18446744073709551615", "1e999", "0.5", "true", "null", "{}", "[]", "\"\"", "\"a\"", "[\"a\",\"b\"]"
+        "[{\"role\":\"user\",\"content\":\"a\"}]", "[{\"role\":1}"
+    ]
+    verify.property(seed: 7, trials: 5000) { mut t =>
+        let chat = t.bool()
+        let body = if chat { "{\"messages\":[{\"role\":\"user\",\"content\":\"a\"}]" } else { "{\"prompt\":\"a\"" }
+        for _ in 0..t.uint_span(0, 3) { body.push(",\"${keys[t.pick(12)]}\":${values[t.pick(16)]}") }
+        body.push("}")
+        match try read_ask(chat, 1, body, Options { model_id: "m", ctx: 100 }, 0) {
+            .Ok(a) => a.job.max_tokens >= 1 && a.job.max_tokens <= 100 && a.job.stops.len() <= MAX_STOPS
+                && a.job.temperature >= 0.0 && a.job.temperature <= 2.0 && a.job.top_p <= 1.0
+            .Err(e) => e.status == 400
+        }
+    }
+}
