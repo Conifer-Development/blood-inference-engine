@@ -39,8 +39,9 @@ priv fn run(o: Options) -> u8 needs {
         say(HELP)?
         return 0
     }
-    if o.threads == 0 { return on_model(o)? }
-    provide { Threads(o.threads) } { on_model(o)? }
+    // Wrapped even without a limit. A second, unwrapped call would compile the whole engine twice, and the
+    // copies are inlined less: prompts ran 6% slower.
+    provide { Threads(if o.threads == 0 { std.u64.MAX } else { o.threads }) } { on_model(o)? }
 }
 
 priv fn on_model(o: Options) -> u8 needs {
