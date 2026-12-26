@@ -1,6 +1,6 @@
 /// Pre-tokenizers: cut text into the pieces that BPE merges within.
 ///
-/// Each one is a hand-written matcher for one regular expression. Both read every byte a bounded number
+/// Each one is a hand-written matcher for one regular expression, or for none. All of them read every byte a bounded number
 /// of times, whatever the text.
 namespace bie.tok
 
@@ -13,11 +13,26 @@ priv enum Pre {
     /// Every numeric character on its own, then between them
     /// `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`.
     SmolLm
+    /// The same expression as `Qwen2` but with `\p{N}{1,3}`, on text as it is. A piece that is a token is
+    /// that token, whatever the merges say.
+    Llama3
+    /// SentencePiece has no pre-tokenizer. When no token has a space after another character, no merge can
+    /// cross from a word to the space after it, and cutting there changes nothing but the speed.
+    Words
+    /// SentencePiece with a token that rules that out: one piece.
+    Whole
 }
+
+/// The names `pre_from_name` knows, for error messages.
+priv const PRE_NAMES: str = "\"qwen2\", \"smollm\", \"llama-bpe\" and \"smaug-bpe\""
+
+priv fn is_spm(pre: Pre) -> bool { pre is .Words | .Whole }
 
 priv fn pre_from_name(name: str) -> Option<Pre> {
     match name {
         "qwen2" => .Some(.Qwen2)
+        // SmolLM3 has the vocabulary and the rules of Llama 3, under the name of an earlier copy.
+        "llama-bpe" | "smaug-bpe" => .Some(.Llama3)
         "smollm" => .Some(.SmolLm)
         _ => .None
     }
@@ -26,12 +41,23 @@ priv fn pre_from_name(name: str) -> Option<Pre> {
 /// The end of the piece that starts at `at`, which is before `end`. The text is `s[..end]`.
 priv fn piece_end(pre: Pre, table: [u8], s: [u8], at: u64, end: u64) -> u64 {
     match pre {
-        .Qwen2 => qwen2_end(table, s, at, end)
+        .Qwen2 => qwen2_end(table, s, at, end, 1)
+        .Llama3 => qwen2_end(table, s, at, end, 3)
         .SmolLm => smollm_end(table, s, at, end)
+        .Words => word_end(s, at, end)
+        .Whole => end
     }
 }
 
-priv fn qwen2_end(table: [u8], s: [u8], at: u64, end: u64) -> u64 {
+/// The next space that follows something else, or the end.
+priv fn word_end(s: [u8], at: u64, end: u64) -> u64 {
+    let p = at
+    while p < end && s[p] == ' ' { p += 1 }
+    std.bytes.find_byte(s, p, end, ' ')
+}
+
+/// `digits` is the most numeric characters one piece holds.
+priv fn qwen2_end(table: [u8], s: [u8], at: u64, end: u64, digits: u64) -> u64 {
     let b = s[at]
     if b == '\'' {
         let n = contraction(s, at + 1, end, true)
@@ -41,7 +67,15 @@ priv fn qwen2_end(table: [u8], s: [u8], at: u64, end: u64) -> u64 {
     let class = c.class & CLASS
     let next = at + c.len
     if class == LETTER { return run_end(table, s, next, end, LETTER) }
-    if class == NUMBER { return next }
+    if class == NUMBER {
+        for _i in 1..digits {
+            if next >= end { break }
+            let d = look(table, s, next, end)
+            if d.class & CLASS != NUMBER { break }
+            next += d.len
+        }
+        return next
+    }
     if next < end {
         let after = look(table, s, next, end).class & CLASS
         if after == LETTER && b != '\r' && b != '\n' { return run_end(table, s, next, end, LETTER) }

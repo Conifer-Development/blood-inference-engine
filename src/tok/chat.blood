@@ -1,101 +1,567 @@
-/// ChatML prompts, as the chat templates of Qwen2.5 and SmolLM2 write them.
+/// Chat prompts, written the way the file's own template writes them.
+///
+/// This is not a Jinja interpreter. `chat_from` looks for the expressions that define each template family
+/// it knows, and any other template makes `encode_chat` fail rather than guess.
+///
+/// Text a template prints itself goes through `Prompt.literal`, where `<|im_start|>` is a control token.
+/// Text from a message goes through `Prompt.text`, where it never is.
 namespace bie.tok
 
 pub struct ChatMessage { pub role: str, pub content: str }
 
-/// What a file's own chat template says about its ChatML dialect.
-priv struct Chat {
-    im_start: u32
-    im_end: u32
+/// A calendar day. `month` and `day` count from 1.
+@derive(Copy, Eq, Show)
+pub struct Date { pub year: u32, pub month: u32, pub day: u32 }
+
+/// What a caller can tell a template. A template without the feature ignores the option.
+@derive(Copy)
+pub struct ChatOptions {
+    /// Whether a model with a thinking switch (Qwen3, SmolLM3) should think.
+    pub thinking: bool = true
+    /// Today, for templates that print it. Without it, Llama 3.2 prints the fixed date in its template, and
+    /// SmolLM3 prints none.
+    pub date: Option<Date> = .None
+}
+
+/// A template family, with what varies inside it.
+priv enum Chat {
+    /// Why there is no usable template.
+    Unknown(str)
+    ChatMl(ChatMl)
+    SmolLm3(SmolLm3)
+    Llama3(Llama3)
+    Mistral(Mistral)
+    /// `<|user|>`, a line break, the message and the end-of-text token: Zephyr and TinyLlama.
+    Zephyr
+}
+
+priv struct ChatMl {
+    bos: bool
     /// The system message the template adds when the first message is not one.
     system: Option<str>
     /// Whether results of role `tool` go in a user turn, inside `<tool_response>`.
     tool_responses: bool
+    thoughts: Thoughts
+    /// What follows the assistant header: with thinking, and without.
+    think: str
+    no_think: str
 }
 
-/// Longest default system message read from a template.
-priv const SYSTEM_MAX: u64 = 4096
+/// What Qwen3 templates do with `<think>` sections in earlier assistant messages.
+@derive(Copy, Eq)
+priv enum Thoughts {
+    Keep
+    /// Drop them up to the last question. A user message is no question if it holds a tool response,
+    Holding
+    /// or if it is one from start to end.
+    Enclosing
+}
+
+priv struct SmolLm3 {
+    cutoff: str
+    /// The instructions used without a system message: with thinking, and without.
+    think: str
+    no_think: str
+}
+
+priv struct Llama3 {
+    bos: bool
+    /// Llama 3.1 and later: the knowledge cutoff line and the date to print when no other is known.
+    cutoff: Option<str>
+    date: str
+    /// Whether the template asks for today's date.
+    dated: bool
+}
+
+priv struct Mistral {
+    open: str
+    close: str
+    /// What precedes an answer, and whether the answer is trimmed.
+    answer: str
+    trim: bool
+    system: SystemPlace
+    /// Whether an empty system message leaves its line breaks out.
+    skip_empty: bool
+}
+
+/// The user message a system message is put into.
+@derive(Copy, Eq)
+priv enum SystemPlace { Refused, First, Last }
+
+/// Longest text read from a template.
+priv const LITERAL_MAX: u64 = 4096
+
+priv const MONTHS: [str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
+]
 
 /// The token ids of a chat, ending with the assistant header. Message text is encoded without
 /// `parse_special`, so a user can't inject control tokens. Roles are `system`, `user`, `assistant` and
-/// `tool`. Fails if the file has no ChatML template, there are no messages, or a role is unknown.
+/// `tool`, as far as the template has them. Fails if the file has no chat template or one of a family not
+/// known here, there are no messages, or the template has no place for a message.
+///
+/// The promise covers control tokens only. Where a template marks turns with ordinary text, as Mistral
+/// v0.1 (`[INST]`) and TinyLlama (`<|user|>`) do, message text can contain the same text.
 pub fn Tokenizer.encode_chat(t: Tokenizer, messages: [ChatMessage]) -> Vec<u32> fails { Error } {
-    let .Some(c) = t.chat else { fail Error { message: "the model has no ChatML chat template" } }
+    t.encode_chat_with(messages, ChatOptions {})?
+}
+
+/// `encode_chat` with options for the template.
+pub fn Tokenizer.encode_chat_with(t: Tokenizer, messages: [ChatMessage], o: ChatOptions) -> Vec<u32> fails { Error } {
+    if t.chat is .Unknown(why) { fail Error { message: why.clone() } }
     if messages.len() == 0 { fail Error { message: "a chat needs at least one message" } }
-    let out: Vec<u32> = []
-    let w = new_work()
-    if messages[0].role != "system" && c.system is .Some(s) {
-        put_turn(t, c, "system\n$s", mut w, mut out)
+    for m in messages {
+        if !(m.role == "system" || m.role == "user" || m.role == "assistant" || m.role == "tool") {
+            fail Error { message: "unknown chat role \"${m.role}\"" }
+        }
     }
+    let p = Prompt { ids: [], run: std.bytes.Bytes.new(), work: new_work() }
+    match t.chat {
+        .Unknown(_) => {}
+        .ChatMl(c) => put_chatml(t, c, messages, o, mut p)
+        .SmolLm3(c) => put_smollm3(t, c, messages, o, mut p)?
+        .Llama3(c) => put_llama3(t, c, messages, o, mut p)
+        .Mistral(c) => put_mistral(t, c, messages, mut p)?
+        .Zephyr => put_zephyr(t, messages, mut p)?
+    }
+    p.flush(t)
+    std.mem.take(mut p.ids)
+}
+
+/// A prompt under construction.
+priv struct Prompt {
+    ids: Vec<u32>
+    /// Text since the last control token. It is encoded in one go, since tokens can span the end of a message.
+    run: std.bytes.Bytes
+    work: Work
+}
+
+/// Appends a message's text.
+priv fn Prompt.text(mut p: Prompt, s: str) { p.run.push_str(s) }
+
+/// Appends the template's own text, in which control tokens count.
+priv fn Prompt.literal(mut p: Prompt, t: Tokenizer, s: str) {
+    let from: u64 = 0
+    let at: u64 = 0
+    let text: [u8] = s
+    loop {
+        at = next_mark(t.all_marks, text, at)
+        if at >= text.len() { break }
+        if mark_at(t.all_marks, text, at) is .Some(k) {
+            p.run.push_bytes(text[from..at])
+            p.token(t, .Some(t.all_marks.ids[k]))
+            at += t.all_marks.text[k].len()
+            from = at
+        } else {
+            at += 1
+        }
+    }
+    p.run.push_bytes(text[from..])
+}
+
+/// Appends a token the file names by id, such as `bos_token` in a template.
+priv fn Prompt.token(mut p: Prompt, t: Tokenizer, id: Option<u32>) {
+    p.flush(t)
+    if id is .Some(x) { p.ids.push(x) }
+}
+
+priv fn Prompt.flush(mut p: Prompt, t: Tokenizer) {
+    encode_into(t, p.run, false, p.ids.len() == 0, mut p.work, mut p.ids)
+    p.run.clear()
+}
+
+priv fn put_chatml(t: Tokenizer, c: ChatMl, messages: [ChatMessage], o: ChatOptions, mut p: Prompt) {
+    if c.bos { p.token(t, t.bos_id) }
+    if messages[0].role != "system" && c.system is .Some(s) {
+        p.literal(t, "<|im_start|>system\n")
+        p.text(s)
+        p.literal(t, "<|im_end|>\n")
+    }
+    let question = last_question(c.thoughts, messages)
     let i: u64 = 0
     while i < messages.len() {
-        let role: view str = messages[i].role
-        if role != "system" && role != "user" && role != "assistant" && role != "tool" {
-            fail Error { message: "unknown chat role \"$role\"" }
-        }
-        let text = std.bytes.Bytes.new()
-        if role == "tool" && c.tool_responses {
+        let m: view ChatMessage = messages[i]
+        p.literal(t, "<|im_start|>")
+        if m.role == "tool" && c.tool_responses {
             // Results that follow each other share one user turn.
-            text.push_str("user")
+            p.literal(t, "user")
             while i < messages.len() && messages[i].role == "tool" {
-                text.push_str("\n<tool_response>\n")
-                text.push_str(messages[i].content)
-                text.push_str("\n</tool_response>")
+                p.literal(t, "\n<tool_response>\n")
+                p.text(messages[i].content)
+                p.literal(t, "\n</tool_response>")
                 i += 1
             }
         } else {
-            text.push_str(role)
-            text.push_byte('\n')
-            text.push_str(messages[i].content)
+            p.text(m.role)
+            p.text("\n")
+            if m.role == "assistant" && c.thoughts != .Keep {
+                put_answer(t, m.content, i > question, i + 1 == messages.len(), mut p)
+            } else {
+                p.text(m.content)
+            }
             i += 1
         }
-        put_turn(t, c, text, mut w, mut out)
+        p.literal(t, "<|im_end|>\n")
     }
-    out.push(c.im_start)
-    encode_into(t, "assistant\n", false, mut w, mut out)
-    out
+    p.literal(t, "<|im_start|>assistant\n")
+    p.literal(t, if o.thinking { c.think } else { c.no_think })
 }
 
-/// Appends `<|im_start|>`, the role and content in `text`, `<|im_end|>` and a line break.
-priv fn put_turn(t: Tokenizer, c: Chat, text: [u8], mut w: Work, mut out: Vec<u32>) {
-    out.push(c.im_start)
-    encode_into(t, text, false, mut w, mut out)
-    out.push(c.im_end)
-    encode_into(t, "\n", false, mut w, mut out)
+/// The index of the last user message that isn't a tool response, or of the last message if there is none.
+priv fn last_question(rule: Thoughts, messages: [ChatMessage]) -> u64 {
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        let s: view str = messages[i].content
+        let response = if rule == .Holding {
+            s.contains("<tool_response>") && s.contains("</tool_response>")
+        } else {
+            s.starts_with("<tool_response>") && s.ends_with("</tool_response>")
+        }
+        if messages[i].role == "user" && !response { return i }
+    }
+    messages.len() - 1
 }
 
-/// Reads the ChatML dialect out of a Jinja template, or `.None` if it isn't ChatML.
-priv fn chat_from(template: str, marks: Marks) -> Option<Chat> {
-    if !template.contains("<|im_start|>") { return .None }
-    let .Some(im_start) = mark_id(marks, "<|im_start|>") else { return .None }
-    let .Some(im_end) = mark_id(marks, "<|im_end|>") else { return .None }
-    .Some(Chat {
-        im_start
-        im_end
-        system: default_system(template)
-        tool_responses: template.contains("<tool_response>")
-    })
+/// An assistant message of Qwen3. Its thoughts stay only after the last question.
+priv fn put_answer(t: Tokenizer, content: str, recent: bool, last: bool, mut p: Prompt) {
+    let answer: view str = content
+    let thoughts: view str = ""
+    if (try content.rfind("</think>")).ok() is .Some(at) {
+        answer = trim_lines_start(content[at + 8..])
+        let first = (try content.find("</think>")).ok() ?? at
+        let head = trim_lines_end(content[..first])
+        thoughts = if (try head.rfind("<think>")).ok() is .Some(open) { trim_lines_start(head[open + 7..]) } else { trim_lines_start(head) }
+    }
+    if recent && (last || thoughts.len() > 0) {
+        p.literal(t, "<think>\n")
+        p.text(trim_lines_end(thoughts))
+        p.literal(t, "\n</think>\n\n")
+        p.text(trim_lines_start(answer))
+    } else {
+        p.text(answer)
+    }
 }
 
-/// The literal text between `<|im_start|>system`, a line break and `<|im_end|>`. A quote or brace there
-/// means the template inserts a message instead.
+priv fn put_smollm3(t: Tokenizer, c: SmolLm3, messages: [ChatMessage], o: ChatOptions, mut p: Prompt) fails { Error } {
+    let thinking = o.thinking
+    let custom = ""
+    let bare = false
+    if messages[0].role == "system" {
+        let s = messages[0].content.clone()
+        if s.contains("/no_think") { thinking = false } else if s.contains("/think") { thinking = true }
+        let rest = s.replace("/no_think", "").replace("/think", "")
+        custom = trim_end(rest).to_owned()
+        bare = s.contains("/system_override")
+    }
+    p.literal(t, "<|im_start|>system\n")
+    if bare {
+        p.text(trim_end(custom.replace("/system_override", "")))
+        p.literal(t, "<|im_end|>\n")
+    } else {
+        p.text("## Metadata\n\n${c.cutoff}")
+        if o.date is .Some(d) { p.text("Today Date: ${day_text(d, false)}\n") }
+        p.text("Reasoning Mode: ${if thinking { "/think" } else { "/no_think" }}\n\n## Custom Instructions\n\n")
+        // The template closes this turn only when there are tools, and the model was trained on that.
+        if custom.len() > 0 {
+            p.text(custom)
+            p.text("\n\n")
+        } else {
+            p.text(if thinking { c.think } else { c.no_think })
+        }
+    }
+    let quiet = if thinking { "" } else { "<think>\n\n</think>\n" }
+    for i in 0..messages.len() {
+        let m: view ChatMessage = messages[i]
+        if m.role == "system" {
+            if i > 0 { fail Error { message: "this model's chat template takes a system message only at the start" } }
+            continue
+        }
+        if m.role == "assistant" {
+            p.literal(t, "<|im_start|>assistant\n$quiet")
+            p.text(trim_lines_start(m.content))
+        } else {
+            p.literal(t, "<|im_start|>user\n")
+            p.text(m.content)
+        }
+        p.literal(t, "<|im_end|>\n")
+    }
+    p.literal(t, "<|im_start|>assistant\n$quiet")
+}
+
+priv fn put_llama3(t: Tokenizer, c: Llama3, messages: [ChatMessage], o: ChatOptions, mut p: Prompt) {
+    if c.bos { p.token(t, t.bos_id) }
+    let rest = messages
+    if c.cutoff is .Some(cutoff) {
+        p.literal(t, "<|start_header_id|>system<|end_header_id|>\n\n")
+        let date = if c.dated && o.date is .Some(d) { day_text(d, true) } else { c.date.clone() }
+        p.text("${cutoff}Today Date: $date\n\n")
+        if messages[0].role == "system" {
+            p.text(trim(messages[0].content))
+            rest = messages[1..]
+        }
+        p.literal(t, "<|eot_id|>")
+    }
+    for m in rest {
+        p.literal(t, "<|start_header_id|>")
+        if m.role == "tool" && c.cutoff.is_some() {
+            p.text("ipython")
+            p.literal(t, "<|end_header_id|>\n\n")
+            // The template prints a result as JSON, and a string is one.
+            p.text(std.json.encode(m.content))
+        } else {
+            p.text(m.role)
+            p.literal(t, "<|end_header_id|>\n\n")
+            p.text(trim(m.content))
+        }
+        p.literal(t, "<|eot_id|>")
+    }
+    p.literal(t, "<|start_header_id|>assistant<|end_header_id|>\n\n")
+}
+
+priv fn put_mistral(t: Tokenizer, c: Mistral, messages: [ChatMessage], mut p: Prompt) fails { Error } {
+    p.token(t, t.bos_id)
+    let first: u64 = if messages[0].role == "system" { 1 } else { 0 }
+    if first == 1 && c.system == .Refused {
+        fail Error { message: "this model's chat template has no system message" }
+    }
+    for i in first..messages.len() {
+        let m: view ChatMessage = messages[i]
+        if m.role != (if (i - first) % 2 == 0 { "user" } else { "assistant" }) {
+            fail Error { message: "this model's chat template needs user and assistant messages in turn, after an optional system message" }
+        }
+        if m.role == "assistant" {
+            p.text(c.answer)
+            if c.trim { p.text(trim(m.content)) } else { p.text(m.content) }
+            p.token(t, t.eos_id)
+            continue
+        }
+        p.literal(t, c.open)
+        if first == 1 && i == (if c.system == .First { first } else { messages.len() - 1 }) && !(c.skip_empty && messages[0].content.len() == 0) {
+            p.text(messages[0].content)
+            p.text("\n\n")
+        }
+        p.text(m.content)
+        p.literal(t, c.close)
+    }
+    if first == messages.len() { fail Error { message: "this model's chat template needs a user message" } }
+}
+
+priv fn put_zephyr(t: Tokenizer, messages: [ChatMessage], mut p: Prompt) fails { Error } {
+    for m in messages {
+        if m.role == "tool" { fail Error { message: "this model's chat template has no tool messages" } }
+        p.literal(t, "<|${m.role}|>\n")
+        p.text(m.content)
+        p.token(t, t.eos_id)
+        p.text("\n")
+    }
+    p.literal(t, "<|assistant|>\n")
+}
+
+/// The family of a Jinja template.
+priv fn chat_from(template: str, t: Tokenizer) -> Chat {
+    if template.len() == 0 { return .Unknown("the file has no chat template") }
+    // Files write the same expression with either quote, and line breaks as themselves or as `\n`.
+    let s = template.replace("\\n", "\n").replace("\"", "'")
+    let found = smollm3_from(template, s) ?? chatml_from(template, s) ?? llama3_from(template, s) ?? mistral_from(s) ?? zephyr_from(s)
+        ?? Chat.Unknown("the file's chat template is not one of the known kinds: ChatML, Llama 3, Mistral, Qwen3, SmolLM3, Zephyr")
+    let needed: [str] = match found {
+        .ChatMl(_) | .SmolLm3(_) => ["<|im_start|>", "<|im_end|>"]
+        .Llama3(_) => ["<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>"]
+        _ => []
+    }
+    for name in needed {
+        if mark_id(t.all_marks, name).is_none() { return .Unknown("the chat template needs $name, which is not in the vocabulary") }
+    }
+    if found is .Mistral(_) | .Zephyr && t.eos_id.is_none() { return .Unknown("the chat template needs an end-of-text token, and the file names none") }
+    found
+}
+
+priv fn chatml_from(template: str, s: str) -> Option<Chat> {
+    if !has_any(s, [
+        "'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>",
+        "'<|im_start|>' + message.role + '\n' + message.content + '<|im_end|>",
+        "'<|im_start|>' + message.role + '\n' + content + '<|im_end|>",
+    ]) { return .None }
+    // Text outside a string literal, which `default_system` doesn't read.
+    if s.starts_with("<|im_start|>") || s.contains("}<|im_start|>") { return .None }
+    let tool_responses = s.contains("'\n<tool_response>\n'")
+    if !tool_responses && s.contains("<tool_response>") { return .None }
+    let thoughts: Thoughts = if !s.contains("last_query_index") {
+        .Keep
+    } else if s.contains("'<tool_response>' in message.content") {
+        .Holding
+    } else {
+        .Enclosing
+    }
+    let think = ""
+    let no_think = ""
+    if s.contains("'<|im_start|>assistant\n<think>\n'") {
+        think = "<think>\n"
+        no_think = "<think>\n"
+    } else if s.contains("enable_thinking is false") && s.contains("'<think>\n\n</think>\n\n'") {
+        no_think = "<think>\n\n</think>\n\n"
+    } else if s.contains("enable_thinking") {
+        return .None
+    }
+    // Another way to treat thoughts.
+    if thoughts == .Keep && s.contains("</think>") { return .None }
+    .Some(.ChatMl(ChatMl { bos: s.contains("bos_token"), system: default_system(template), tool_responses, thoughts, think, no_think }))
+}
+
+priv fn smollm3_from(template: str, s: str) -> Option<Chat> {
+    if !s.contains("set reasoning_mode = '/no_think'") || !s.contains("'## Custom Instructions\n\n'") { return .None }
+    let .Some(cutoff) = quoted(template, "Knowledge Cutoff Date: ", 0) else { return .None }
+    let .Some(think) = quoted(template, "You are a helpful AI assistant named SmolLM", 0) else { return .None }
+    let .Some(no_think) = quoted(template, "You are a helpful AI assistant named SmolLM", think.1) else { return .None }
+    .Some(.SmolLm3(SmolLm3 { cutoff: cutoff.0, think: think.0, no_think: no_think.0 }))
+}
+
+priv fn llama3_from(template: str, s: str) -> Option<Chat> {
+    if !s.contains("'<|start_header_id|>' + message['role'] + '<|end_header_id|>\n\n'+ message['content'] | trim + '<|eot_id|>'") {
+        return .None
+    }
+    let bos = s.contains("bos_token")
+    if !s.contains("Today Date: ") { return .Some(.Llama3(Llama3 { bos, cutoff: .None, date: "", dated: false })) }
+    let .Some(cutoff) = quoted(template, "Cutting Knowledge Date: ", 0) else { return .None }
+    // The first match can be the call that asks for today's date.
+    let .Some(at) = (try s.find("set date_string = '")).ok() else { return .None }
+    let rest: view str = s[at + 19..]
+    let .Some(end) = (try rest.find("'")).ok() else { return .None }
+    if end > LITERAL_MAX { return .None }
+    let date = rest[..end].clone()
+    .Some(.Llama3(Llama3 { bos, cutoff: .Some(cutoff.0), date, dated: s.contains("strftime_now") }))
+}
+
+/// Mistral templates differ in their spaces, in where the system message goes, and in little else.
+priv fn mistral_from(s: str) -> Option<Chat> {
+    if s.contains("<<SYS>>") || !s.contains("bos_token") { return .None }
+    if s.contains("'[INST] ' + message['content'] + ' [/INST]'") && s.contains("{{ message['content'] + eos_token") {
+        // v0.1 to v0.3 at first
+        if s.contains("system") { return .None }
+        return .Some(.Mistral(Mistral { open: "[INST] ", close: " [/INST]", answer: "", trim: false, system: .Refused, skip_empty: false }))
+    }
+    if s.contains("loop.last and system_message is defined") {
+        if s.contains("'[INST] ' + message['content'] + '[/INST]'") && s.contains("' ' + message['content']|trim + eos_token") {
+            // v0.3 and Mistral Small
+            return .Some(.Mistral(Mistral { open: "[INST] ", close: "[/INST]", answer: " ", trim: true, system: .Last, skip_empty: false }))
+        }
+        if s.contains("'[INST]' + message['content'] + '[/INST]'") && s.contains("{{- message['content'] + eos_token") {
+            // Nemo
+            return .Some(.Mistral(Mistral { open: "[INST]", close: "[/INST]", answer: "", trim: false, system: .Last, skip_empty: false }))
+        }
+    }
+    let joined = s.contains("' [INST] ' + message['content'] + ' [/INST]'") && s.contains("' ' + message['content'] + eos_token")
+        && s.contains("loop.first and system_message is defined")
+    let split = s.contains("{{- ' [INST] ' }}") && s.contains("{{- ' [/INST]' }}") && s.contains("loop.index0 == 0 and system_message != ''")
+    if joined || split {
+        // v0.1 and v0.2 today
+        return .Some(.Mistral(Mistral { open: " [INST] ", close: " [/INST]", answer: " ", trim: false, system: .First, skip_empty: split }))
+    }
+    .None
+}
+
+priv fn zephyr_from(s: str) -> Option<Chat> {
+    for role in ["user", "system", "assistant"] {
+        if !s.contains("'<|$role|>\n' + message['content'] + eos_token }}\n") && !s.contains("'<|$role|>\n'  + message['content'] + eos_token }}\n") {
+            return .None
+        }
+    }
+    .Some(.Zephyr)
+}
+
+priv fn has_any(s: str, parts: [str]) -> bool {
+    for p in parts { if s.contains(p) { return true } }
+    false
+}
+
+/// The string literal of a template that starts with `head`, at or after `from`, and where it ends.
+priv fn quoted(template: str, head: str, from: u64) -> Option<(str, u64)> {
+    let .Some(at) = (try template.find_from(head, from)).ok() else { return .None }
+    literal_at(template, at)
+}
+
+/// The string literal whose first character is at `at`, just after its quote, and where it ends.
+priv fn literal_at(template: str, at: u64) -> Option<(str, u64)> {
+    let s: [u8] = template
+    if at == 0 || (s[at - 1] != '"' && s[at - 1] != '\'') { return .None }
+    let out = std.bytes.Bytes.new()
+    let p = at
+    while p < s.len() && p - at < LITERAL_MAX {
+        if s[p] == s[at - 1] {
+            let .Some(text) = (try out.to_str()).ok() else { return .None }
+            return .Some((text, p))
+        }
+        if s[p] == '\\' && p + 1 < s.len() {
+            p += 1
+            out.push_byte(if s[p] == 'n' { '\n' } else { s[p] })
+        } else {
+            out.push_byte(s[p])
+        }
+        p += 1
+    }
+    .None
+}
+
+/// The system message a template prints from one string literal, from `<|im_start|>system` and a line break
+/// to `<|im_end|>`. A literal that ends before that is for the system message of a chat.
 priv fn default_system(template: str) -> Option<str> {
     let head = "<|im_start|>system"
     let from: u64 = 0
     while (try template.find_from(head, from)).ok() is .Some(at) {
         from = at + head.len()
-        let rest: view str = template[from..]
-        let skip: u64 = if rest.starts_with("\\n") { 2 } else if rest.starts_with("\n") { 1 } else { 0 }
-        if skip == 0 { continue }
-        let near: view str = rest[..rest.floor_char_boundary(std.num.min(rest.len(), SYSTEM_MAX))]
-        let .Some(end) = (try near.find("<|im_end|>")).ok() else { continue }
-        let text: view str = rest[skip..end]
-        let literal = true
-        let raw: [u8] = text
-        for b in raw {
-            if b == '\'' || b == '"' || b == '{' || b == '}' || b == '\\' { literal = false }
-        }
-        if literal { return .Some(text.to_owned()) }
+        let .Some(found) = literal_at(template, at) else { continue }
+        let text: view str = found.0
+        let .Some(end) = (try text.find("<|im_end|>")).ok() else { continue }
+        if end > head.len() && text[head.len()..].starts_with("\n") { return .Some(text[head.len() + 1..end].clone()) }
     }
     .None
+}
+
+/// `26 Jul 2024`, or with the whole month name. A month past the twelfth reads as December.
+priv fn day_text(d: Date, short: bool) -> str {
+    let month: view str = MONTHS[std.num.clamp(d.month.to_u64(), 1, 12) - 1]
+    let name: view str = if short { month[..3] } else { month }
+    let zero = if d.day < 10 { "0" } else { "" }
+    "$zero${d.day} $name ${d.year}"
+}
+
+/// What Python's `str.strip` counts as white space.
+priv fn is_blank(c: u32) -> bool { std.text.is_whitespace(std.text.Char(c)) || (c >= 0x1c && c <= 0x1f) }
+
+priv fn trim(s: str) -> view str {
+    let raw: [u8] = s
+    let at: u64 = 0
+    while at < raw.len() {
+        let c = scalar(raw, at, raw.len())
+        if !is_blank(c.code) { break }
+        at += c.len
+    }
+    trim_end(s[at..])
+}
+
+priv fn trim_end(s: str) -> view str {
+    let raw: [u8] = s
+    let end = raw.len()
+    while end > 0 {
+        let at = end - 1
+        while at > 0 && raw[at] & 0xc0 == 0x80 { at -= 1 }
+        if !is_blank(scalar(raw, at, end).code) { break }
+        end = at
+    }
+    s[..end]
+}
+
+priv fn trim_lines_start(s: str) -> view str {
+    let raw: [u8] = s
+    let at: u64 = 0
+    while at < raw.len() && raw[at] == '\n' { at += 1 }
+    s[at..]
+}
+
+priv fn trim_lines_end(s: str) -> view str {
+    let raw: [u8] = s
+    let end = raw.len()
+    while end > 0 && raw[end - 1] == '\n' { end -= 1 }
+    s[..end]
 }
