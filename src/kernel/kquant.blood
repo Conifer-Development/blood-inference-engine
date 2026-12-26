@@ -293,15 +293,20 @@ priv fn matmul_k(t: DType, w: [u8], rows: u64, cols: u64, x: [f32], n: u64, mut 
     for i in 0..n {
         let xs = inputs[i * stride..(i + 1) * stride]
         std.tasks.par_for_chunks_mut(mut y[i * rows + tail..(i + 1) * rows], step) { c, mut out =>
-            for j in 0..out.len() {
-                let r = tail + c * step + j
-                let v = w[r * row..(r + 1) * row]
-                out[j] = if u is .Madd { direct_k(t, .Madd, v, xs, blocks) }
-                    else if t is .Q5_0 { direct_k(.Q5_0, .Dot, v, xs, blocks) }
-                    else if t is .Q6_K { super_dot(.Q6_K, v, xs, blocks) }
-                    else if t is .Q4_K { super_dot(.Q4_K, v, xs, blocks) }
-                    else { super_dot(.Q5_K, v, xs, blocks) }
-            }
+            rows_k(t, u, w, row, tail + c * step, xs, blocks, mut out)
         }
+    }
+}
+
+/// `y[j] = dot(w.row(first + j), x)`, reading rows where they lie.
+priv fn rows_k(t: DType, u: Unit, w: [u8], row: u64, first: u64, x: [u8], blocks: u64, mut y: [f32]) {
+    for j in 0..y.len() {
+        let r = first + j
+        let v = w[r * row..(r + 1) * row]
+        y[j] = if u is .Madd { direct_k(t, .Madd, v, x, blocks) }
+            else if t is .Q5_0 { direct_k(.Q5_0, .Dot, v, x, blocks) }
+            else if t is .Q6_K { super_dot(.Q6_K, v, x, blocks) }
+            else if t is .Q4_K { super_dot(.Q4_K, v, x, blocks) }
+            else { super_dot(.Q5_K, v, x, blocks) }
     }
 }

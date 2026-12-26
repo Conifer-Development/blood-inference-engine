@@ -97,6 +97,29 @@ priv fn attend_one(mut work: [f32], at: u64, scores: u64, keys: [f32], vals: [f3
     mix(mut work, at, scores, vals, hd)
 }
 
+/// Replaces the query at `work[at..at + hd]` with its attention over positions `0..n`, with the bits `attend_one`
+/// gives. The cache doesn't hold the last position yet: `newest` is its key and then its value.
+///
+/// `tail` has room for eight keys.
+fn attend_ahead(mut work: [f32], at: u64, scores: u64, keys: [f32], vals: [f32], newest: [f32], mut tail: [f32], hd: u64) {
+    let old = keys.len() / hd
+    // `score` takes rows by eight, so the split must be at a multiple of eight.
+    let whole = old / 8 * 8
+    let left = (old - whole) * hd
+    let _ = std.slice.copy_from(mut tail[0..left], keys[whole * hd..])
+    let _ = std.slice.copy_from(mut tail[left..left + hd], newest[0..hd])
+    let scale = 1.0 / std.f32.sqrt(hd.to_f32())
+    score(mut work, at, scores, keys[0..whole * hd], hd, scale)
+    score(mut work, at, scores + whole, tail[0..left + hd], hd, scale)
+    bie.kernel.softmax(mut work[scores..scores + old + 1])
+    mix(mut work, at, scores, vals, hd)
+    let share = work[scores + old]
+    let v = newest[hd..2 * hd]
+    let wide = hd / 8 * 8
+    bie.kernel.axpy(share, v[0..wide], mut work[at..at + wide])
+    for j in wide..hd { work[at + j] += share * v[j] }
+}
+
 @inline(always)
 priv fn outer_row(q: simd<f32, 8>, x0: simd<f32, 8>, x1: simd<f32, 8>, x2: simd<f32, 8>, x3: simd<f32, 8>,
                   mut a: simd<f32, 8>, mut b: simd<f32, 8>, mut c: simd<f32, 8>, mut d: simd<f32, 8>) {

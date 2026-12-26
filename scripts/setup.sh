@@ -17,7 +17,7 @@ blood_job() {
   [ -x "$HOME/.blood/toolchains/v$BLOOD_VERSION/blood" ] && return
   local script
   script="$(mktemp)"
-  curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o "$script"
+  curl -fsSL --retry 3 "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o "$script"
   sh "$script" --version "$BLOOD_VERSION" >/dev/null
   rm -f "$script"
 }

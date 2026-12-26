@@ -1,0 +1,30 @@
+/// The single-token path must give the bits of the layer loop it stands in for.
+namespace bie.model
+
+priv fn bits(v: [f32]) -> Vec<u32> { [x.to_bits() for x in v] }
+
+/// Every logit, key and value of 64 tokens, one token a call.
+priv fn token_by_token(m: Model, data: [u8], many: bool) -> (Vec<u32>, Vec<u32>, Vec<u32>) needs { std.tasks.Tasks } {
+    let c = Cache.new(m.config, 2, 64)
+    let w = Workspace.new()
+    let out: Vec<f32> = []
+    let seen: Vec<u32> = []
+    // `forward` only takes the single-token path when there are threads to share it.
+    assert (std.tasks.Tasks.width() > 1) == many
+    let tokens = long_tokens()
+    for i in 0..tokens.len() {
+        m.forward(data, mut c, mut w, [step(tokens[i], i, 1, true)], mut out)
+        for v in out { seen.push(v.to_bits()) }
+    }
+    (move seen, bits(c.keys), bits(c.vals))
+}
+
+test "one token on many threads has the bits it has on one" {
+    for name in ["qwen2", "qwen3", "llama", "llama_freqs", "llama_linear"] {
+        let data = tiny(name, "")
+        let m = Model.load(bie.gguf.parse(data)?)?
+        let one = provide { std.tasks.Tasks.Deterministic } { token_by_token(m, data, false) }
+        let many = provide { std.tasks.PoolTasks } { token_by_token(m, data, true) }
+        assert one == many
+    }
+}

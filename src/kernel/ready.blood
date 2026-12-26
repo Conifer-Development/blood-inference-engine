@@ -1,0 +1,38 @@
+/// The matrix product for one input in two steps, for a caller that splits the rows itself.
+namespace bie.kernel
+
+/// The kernel one input of format `t` runs on.
+priv fn single_unit(t: DType, u: Unit) -> Unit {
+    // K packing only understands the original two layouts.
+    if u is .Sdot && !(t is .Q4_0 || t is .Q8_0) { .Madd } else { u }
+}
+
+/// Bytes `ready` fills for an input of `cols` floats.
+pub fn ready_bytes(t: DType, u: Unit, cols: u64) -> u64 {
+    match t {
+        .F32 | .F16 => 0
+        _ => quantized_bytes(single_unit(t, u), cols)
+    }
+}
+
+/// Rounds one input to the 8-bit form that `ready_rows` multiplies with weights of format `t`.
+pub fn ready(t: DType, unit: Unit, x: [f32], mut out: [u8]) requires out.len() == ready_bytes(t, unit, x.len()) {
+    let u = single_unit(t, unit)
+    match t {
+        .F32 | .F16 => {}
+        .Q4_0 | .Q8_0 => quantize_row(u, weight_offset(u, t is .Q4_0), x, mut out)
+        .Q5_0 | .Q4_K | .Q5_K | .Q6_K => input_k(t, u, x, mut out)
+    }
+}
+
+/// `y[i] = dot(w.row(first + i), x)`, with the bits `matmul` gives for a single input. `bytes` is `x` after `ready`.
+pub fn ready_rows(t: DType, unit: Unit, w: [u8], first: u64, x: [f32], bytes: [u8], mut y: [f32])
+    requires w.len() >= (first + y.len()) * t.row_bytes(x.len()) && bytes.len() == ready_bytes(t, unit, x.len()) {
+    let u = single_unit(t, unit)
+    let row = t.row_bytes(x.len())
+    match t {
+        .F32 | .F16 => float_rows(t is .F16, w, row, first, x, mut y)
+        .Q4_0 | .Q8_0 => rows_direct(u, t is .Q4_0, w, row, first, bytes, x.len() / BLOCK, mut y)
+        .Q5_0 | .Q4_K | .Q5_K | .Q6_K => rows_k(t, u, w, row, first, bytes, if t is .Q5_0 { x.len() / 32 } else { x.len() / 16 }, mut y)
+    }
+}

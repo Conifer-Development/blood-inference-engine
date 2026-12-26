@@ -17,17 +17,15 @@ It is young software. Read [Limits](#limits) before you depend on it.
 ```console
 $ ./bie generate qwen2.5-0.5b-instruct-q8_0.gguf "Name three primary colors."
 Three primary colors are red, blue, and yellow.
-34 prompt tokens, 12 generated, first text after 100.6 ms, 0.3 s in all
+34 prompt tokens, 12 generated at 39.6 tokens/s, first text after 51.9 ms, 0.3 s in all
 $ ./bie generate qwen2.5-0.5b-instruct-q8_0.gguf "The capital of France is" --raw -n 6
  Paris. It is the largest
-5 prompt tokens, 6 generated, first text after 40.0 ms, 0.1 s in all
-$ ./bie bench qwen2.5-0.5b-instruct-q8_0.gguf --repeat 3 -n 64
-4 threads
-prompt of 512: 709.1 tokens/s (707.6 to 782.3, 3 runs)
-64 tokens for 1 at once: 70.3 tokens/s (67.5 to 76.5, 3 runs)
+The answer was cut off by -n 6.
+5 prompt tokens, 6 generated at 35.5 tokens/s, first text after 49.8 ms, 0.2 s in all
 ```
 
-This is real output from a virtual machine with 4 vCPUs (AMD EPYC with AVX-512). Your times will differ.
+This is real output from a virtual machine with 8 vCPUs (AMD Ryzen 9 9950X). Your times will differ.
+[Benchmarks](#benchmarks) has measurements over many runs.
 
 ## Install
 

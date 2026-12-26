@@ -1,43 +1,40 @@
 # Benchmarks
 
-The results are in the [README](../README.md#benchmarks). This page is how we get them.
-
-## Method
-
-1. **Same everything.** Same machine, GGUF file, thread count, prompt length and number of generated tokens for
-   both engines.
-2. **Both at their best.** `bie` is built with `BLOOD_CPU=native` and `--lto full`. llama.cpp is a current release
-   build with its default CPU optimizations. The portable `bie` build gets its own column, because that is what a
-   prebuilt binary gives you.
-3. **Alternating runs.** The engines take turns, so that a slow minute on a shared machine hits both.
-4. **Medians,** over all rounds.
-5. **Stolen time is checked.** On a virtual machine, other guests can take CPU time. It is field 9 of the first
-   line of `/proc/stat`, in ticks of 10 ms. If it grows by more than a few hundred ticks a minute, we discard the
-   run and use another machine.
-6. **Losses are listed.** Every row we measure goes in, whoever wins.
-7. **Enough to repeat it.** Each table names the CPU, vCPU count, `bie` commit, llama.cpp version, model file and
-   command.
+The results are in the [README](../README.md#benchmarks). [bench/README.md](../bench/README.md) says what each
+number means, what keeps the comparison fair, and what still favours one side.
 
 ## Run it
 
 ```bash
-BLOOD_CPU=native blood build --release --lto full -o /tmp/bie
-scripts/bench.sh /tmp/bie LLAMA_BIN_DIR ~/models/qwen2.5-0.5b-instruct-q8_0.gguf
+scripts/bench.sh ~/models/qwen2.5-0.5b-instruct-q8_0.gguf --out /tmp/q8
 ```
 
-`LLAMA_BIN_DIR` is the folder with llama.cpp's `llama-bench`. The script needs `jq`. `THREADS=1` sets the thread
-count, and the default is every CPU. It runs each engine twice in turn, 3 measurements each time, with a prompt
-of 512 tokens and 128 generated tokens. For `bie` it prints the median of the 3 and for llama.cpp the mean, since
-that is what `llama-bench` reports.
+This builds `bie` and a llama.cpp release for the CPU it runs on. It then sends the same requests to both servers
+from 1, 4, 16 and 32 clients at once, and also times each engine without a server. It writes every run to
+`/tmp/q8.json` and the table to `/tmp/q8.md`. Use a machine with nothing else running.
 
-`bie bench` alone measures one build:
+`bie bench` alone measures one build. It times forward passes over made-up tokens, without sampling, tokenizing or
+HTTP:
 
 ```bash
-/tmp/bie bench ~/models/qwen2.5-0.5b-instruct-q8_0.gguf --prompt 512 -n 128 --repeat 5
+./bie bench ~/models/qwen2.5-0.5b-instruct-q8_0.gguf --prompt 512 -n 128 --repeat 5
 ```
 
-It times forward passes over made-up tokens. Sampling, tokenizing and HTTP are not included. A first round
-warms the caches and isn't counted. `--parallel N` generates N sequences at once.
+## One reply at a time is limited by memory
+
+Generating one token reads every weight once, so a few cores already use all the memory bandwidth there is. More
+threads, or faster kernels, don't help after that. Median tokens per second with Qwen2.5-0.5B Q8_0 on 8 vCPUs of an
+AMD Ryzen 9 9950X, commit `1ba78d5` and llama.cpp v1.2.0, `--prompt 256 -n 48`, 2 alternating rounds:
+
+| Threads | bie prompt | llama.cpp prompt | bie generation | llama.cpp generation |
+|---|---|---|---|---|
+| 1 | 563 | 220 | 61 | 62 |
+| 2 | 1029 | 442 | 70 | 71 |
+| 4 | 1620 | 855 | 62 | 73 |
+| 8 | 2133 | 1220 | 62 | 69 |
+
+Both engines stop near 70 tokens/s at 2 threads. A prompt, or several replies at once, uses each weight many times
+per read, and there the kernels decide.
 
 ## Build flags
 

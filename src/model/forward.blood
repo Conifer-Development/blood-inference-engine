@@ -31,12 +31,14 @@ pub struct Workspace {
     priv vector: Vec<f32>
     priv cos: Vec<f32>
     priv sin: Vec<f32>
+    priv solo: Solo
 }
 
 pub fn Workspace.new() -> Workspace {
     Workspace {
         kernel: bie.kernel.Scratch.new()
         live: [], x: [], normed: [], q: [], k: [], v: [], work: [], mixed: [], gate: [], up: [], vector: [], cos: [], sin: []
+        solo: Solo.new()
     }
 }
 
@@ -130,6 +132,12 @@ pub fn Model.forward(m: Model, data: [u8], mut c: Cache, mut w: Workspace, batch
     for i in 0..n {
         let at = m.embd.at + batch[i].token.to_u64() * row
         bie.kernel.dequantize(m.embd.t, data[at..at + row], mut w.x.slice_mut(i * d, (i + 1) * d))
+    }
+    if n == 1 && wanted == 1 && std.tasks.Tasks.width() > 1 {
+        m.solo(data, mut c, batch[0], w.cos, w.sin, w.kernel.unit(), mut w.x, mut w.solo)
+        normalize(m.norm, data, cfg.rms_eps, w.x, 1, mut w.normed.slice_mut(0, d), mut w.vector)
+        project(m.output, .None, data, w.normed[0..d], 1, mut out.view_of_mut(), mut w.vector, mut w.kernel)
+        return
     }
     for l in 0..cfg.layers {
         let layer = m.layers[l]
