@@ -1,0 +1,113 @@
+/// `bie inspect`: what is in a model file.
+namespace bie.app
+
+/// Tensors of one type.
+priv struct Kind { name: str, tensors: u64, weights: u64, bytes: u64 }
+
+/// `DType.Q8_0` as `Q8_0`.
+priv fn type_name(t: bie.kernel.DType) -> str { "$t".replace("DType.", "") }
+
+priv fn weights_in(t: bie.gguf.TensorInfo) -> u64 {
+    let n: u64 = 1
+    for d in t.dims { n *= d }
+    n
+}
+
+/// Totals for each type, most bytes first.
+priv fn kinds_of(tensors: [bie.gguf.TensorInfo]) -> Vec<Kind> {
+    let kinds: Vec<Kind> = []
+    for t in tensors {
+        let name = type_name(t.dtype)
+        let k = kinds.find_index({ k => k.name == name }) ?? kinds.len()
+        if k == kinds.len() { kinds.push(Kind { name, tensors: 0, weights: 0, bytes: 0 }) }
+        kinds[k].tensors += 1
+        kinds[k].weights += weights_in(t)
+        kinds[k].bytes += t.bytes
+    }
+    std.slice.sort_unstable_by(mut kinds.view_of_mut()) { a, b => b.bytes.cmp(a.bytes) }
+    kinds
+}
+
+/// Rows of cells as lines: the first column flush left, the others flush right.
+priv fn table(rows: [Vec<str>]) -> str {
+    let widths: Vec<u64> = []
+    for row in rows {
+        for i in 0..row.len() {
+            if i == widths.len() { widths.push(0) }
+            widths[i] = std.num.max(widths[i], row[i].len())
+        }
+    }
+    let out = ""
+    for row in rows {
+        for i in 0..row.len() {
+            if i == 0 { std.text.push_pad_end(mut out, row[i], widths[i], std.text.Char(32)) } else { std.text.push_pad_start(mut out, row[i], widths[i] + 3, std.text.Char(32)) }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn line(mut out: str, name: str, value: str) {
+    std.text.push_pad_end(mut out, name, 15, std.text.Char(32))
+    out.push("${one_line(value)}\n")
+}
+
+/// A line for the metadata key `key`, if the file has it.
+priv fn named(mut out: str, f: bie.gguf.File, name: str, key: str) {
+    if f.describe(key) is .Some(value) { line(mut out, name, value) }
+}
+
+/// One screen about the file. Works for models this engine can't run, and says why it can't.
+fn summary(path: str, bytes: u64, f: bie.gguf.File) -> str {
+    let arch = (f.get_str("general.architecture") ?? "").to_owned()
+    let out = "$path: ${size_text(bytes)}, GGUF version ${f.version}\n\n"
+    named(mut out, f, "name", "general.name")
+    line(mut out, "architecture", if arch == "" { "not given" } else { arch })
+    named(mut out, f, "license", "general.license")
+    named(mut out, f, "context", "$arch.context_length")
+    named(mut out, f, "layers", "$arch.block_count")
+    named(mut out, f, "width", "$arch.embedding_length")
+    named(mut out, f, "heads", "$arch.attention.head_count")
+    named(mut out, f, "kv heads", "$arch.attention.head_count_kv")
+    if f.get_strs("tokenizer.ggml.tokens") is .Some(tokens) { line(mut out, "vocabulary", many(tokens.len(), "token")) }
+    line(mut out, "chat template", if f.get_str("tokenizer.chat_template").is_some() { "yes" } else { "no" })
+    line(mut out, "runs here", verdict(f))
+
+    let rows: Vec<Vec<str>> = [["type", "tensors", "weights", "size"]]
+    let all = Kind { name: "total", tensors: 0, weights: 0, bytes: 0 }
+    for k in kinds_of(f.tensors()) {
+        rows.push([k.name.clone(), "${k.tensors}", count_text(k.weights), size_text(k.bytes)])
+        all.tensors += k.tensors
+        all.weights += k.weights
+        all.bytes += k.bytes
+    }
+    rows.push([all.name.clone(), "${all.tensors}", count_text(all.weights), size_text(all.bytes)])
+    out.push("\n${table(rows)}")
+    out
+}
+
+/// "yes", or what stands in the way.
+priv fn verdict(f: bie.gguf.File) -> str {
+    try {
+        let _ = bie.model.Model.load(f)?
+        let _ = bie.tok.Tokenizer.from_gguf(f)?
+        "yes"
+    } catch {
+        bie.tok.Error { message } => "no: $message"
+        e => "no: ${model_error(e)}"
+    }
+}
+
+/// Every key and every tensor, one to a line.
+fn listing(f: bie.gguf.File) -> str {
+    let out = "\n"
+    for key in f.metadata_keys() { out.push("${one_line(key)} = ${one_line(f.describe(key) ?? "")}\n") }
+    out.push("\n")
+    let rows: Vec<Vec<str>> = []
+    for t in f.tensors() {
+        let dims: Vec<str> = ["$d" for d in t.dims]
+        rows.push([one_line(t.name), type_name(t.dtype), std.text.join(dims, " x "), size_text(t.bytes)])
+    }
+    out.push(table(rows))
+    out
+}

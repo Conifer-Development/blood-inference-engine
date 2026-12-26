@@ -1,0 +1,67 @@
+/// Where a command's bytes come from: the model file, and the text of the prompt.
+namespace bie.app
+
+/// A request that can't be carried out, in words for the user. The command line itself was fine.
+@derive(Eq, Show)
+pub struct Failure { pub message: str }
+
+/// Maps the model file, after ruling out the usual mistakes by name.
+fn open_model(path: str) -> std.ReadMap needs { std.sys.Fs } fails { Failure } {
+    let os = std.path.OsPath.from_str(path)
+    let st = std.sys.Fs.stat_follow_os(os) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail Failure { message: "there is no file $path" }
+        std.sys.IoError { kind, .. } => fail Failure { message: "can't open $path: ${kind.message()}" }
+    }
+    match st.kind {
+        .Dir => fail Failure { message: "$path is a directory, not a GGUF file" }
+        .File => {}
+        // Opening a pipe would wait for a writer.
+        _ => fail Failure { message: "$path is not a regular file" }
+    }
+    if st.len == 0 { fail Failure { message: "$path is empty" } }
+    std.sys.Fs.mmap_ro_os(os) catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "can't open $path: ${kind.message()}" }
+    }
+}
+
+/// Reads the tables of the model file `path`, whose bytes are `data`.
+fn read_tables(path: str, data: [u8]) -> bie.gguf.File fails { Failure } {
+    let magic: [u8] = "GGUF"
+    if data.len() < 4 || data[..4] != magic { fail Failure { message: "$path is not a GGUF file" } }
+    bie.gguf.parse(data) catch {
+        bie.gguf.Error { message, at } => fail Failure { message: "can't use $path: $message (at byte $at)" }
+    }
+}
+
+/// `bytes` as text without the line break that `echo` and editors add.
+priv fn text_of(bytes: [u8], name: str) -> str fails { Failure } {
+    let end = bytes.len()
+    if end > 0 && bytes[end - 1] == '\n' { end -= 1 }
+    if end < bytes.len() && end > 0 && bytes[end - 1] == '\r' { end -= 1 }
+    std.text.from_utf8_slice(bytes[..end]) catch {
+        std.Malformed { at } => fail Failure { message: "$name is not UTF-8 text (at byte $at)" }
+    }
+}
+
+/// The text to work on: the words of the command line, then standard input if a word is `-` or nothing else
+/// was given, then `--file`, with a blank line between them.
+fn read_prompt(o: Options) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Failure, Usage, std.sys.IoError } {
+    let parts: Vec<str> = []
+    let words: Vec<str> = [w.clone() for w in o.text if w != "-"]
+    if !words.is_empty() { parts.push(std.text.join(words, " ")) }
+    let asked = words.len() < o.text.len()
+    if asked || (words.is_empty() && o.file == "") {
+        if !asked && std.sys.Stdio.is_tty(0) {
+            fail Usage { message: "${o.command} needs a text: write it after the model, name a --file, or pipe it in" }
+        }
+        parts.push(text_of(std.sys.Stdio.read_all_bytes(std.u64.MAX)?, "standard input")?)
+    }
+    if o.file != "" {
+        let bytes = std.sys.Fs.read(o.file) catch {
+            std.sys.IoError { kind: .NotFound, .. } => fail Failure { message: "there is no file ${o.file}" }
+            std.sys.IoError { kind, .. } => fail Failure { message: "can't read ${o.file}: ${kind.message()}" }
+        }
+        parts.push(text_of(bytes, o.file)?)
+    }
+    std.text.join(parts, "\n\n")
+}

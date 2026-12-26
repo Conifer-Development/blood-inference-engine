@@ -1,0 +1,115 @@
+/// `bie chat`: a conversation in the terminal, or one message per line from a pipe.
+namespace bie.app
+
+/// What the user did at the prompt.
+@derive(Eq, Show)
+priv enum Input { Line(str), Interrupted, End }
+
+/// The first line in `pending`, taken out of it, without its line break.
+priv fn take_line(mut pending: std.bytes.Bytes) -> Option<str> {
+    let bytes = pending.view_of()
+    let end = std.bytes.find_byte(bytes, 0, bytes.len(), '\n')
+    if end == bytes.len() { return .None }
+    let text = std.text.from_utf8_lossy(bytes[..if end > 0 && bytes[end - 1] == '\r' { end - 1 } else { end }])
+    pending.consume(end + 1)
+    .Some(text)
+}
+
+/// Waits until standard input has something to read. False if Ctrl-C came first.
+priv fn wait_for_input(signals: std.sys.SignalWatcher) -> bool needs { std.sys.Poll, std.sys.Signals } fails { std.sys.IoError } {
+    let .Some(fd) = std.sys.Signals.poll_fd(signals) else { return true }
+    let p = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut p) ?? ()
+    let readable = std.sys.Interest.of(.Readable)
+    // A regular file can't be polled, and never makes a reader wait.
+    if (try std.sys.Poll.register(mut p, 0, std.sys.Token { raw: 0 }, readable)).is_err() { return true }
+    std.sys.Poll.register_fd(mut p, fd, std.sys.Token { raw: 1 }, readable)?
+    let events: Vec<std.sys.PollEvent> = []
+    while std.sys.Poll.wait(mut p, mut events, .None)? == 0 {}
+    std.sys.Signals.try_recv(signals)?.is_none()
+}
+
+/// The next message, which goes on over lines that end in a backslash.
+priv fn next_message(mut pending: std.bytes.Bytes, signals: std.sys.SignalWatcher, prompts: bool) -> Input needs {
+    std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Env
+} fails { std.sys.IoError } {
+    let message = ""
+    if prompts { prompt("> ")? }
+    while true {
+        if take_line(mut pending) is .Some(line) {
+            if !line.ends_with("\\") {
+                message.push(line)
+                return .Line(message)
+            }
+            message.push("${line[..line.len() - 1]}\n")
+            if prompts { prompt(". ")? }
+            continue
+        }
+        if !wait_for_input(signals)? { return .Interrupted }
+        if std.sys.Stdio.read_in(mut pending)? == 0 {
+            // The last line of a file may lack its line break.
+            message.push(std.text.from_utf8_lossy(pending))
+            pending.clear()
+            return if message.trim() == "" { .End } else { .Line(message) }
+        }
+    }
+    .End
+}
+
+priv fn prompt(mark: str) needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Stdio.write_err_bytes(if colour_on(2) { "\x1b[1m$mark\x1b[0m" } else { mark.clone() })?
+}
+
+fn chat(f: bie.gguf.File, data: [u8], o: Options) -> u8 needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Poll, std.sys.Signals
+} fails { std.sys.IoError, bie.model.Error, bie.tok.Error, Usage, Failure } {
+    // Before the pool starts: its threads must have the signal blocked, or it would end the process.
+    let signals = std.sys.Signals.open([.Int])?
+    defer signals.close() ?? ()
+    let r = Runner.new(f, o, 1)?
+    let talk = Talk.new(o.system)
+    // Say so now if the model has no chat template, not after the first question.
+    let _ = r.encode_talk([bie.tok.ChatMessage { role: "user", content: "" }])?
+    let prompts = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2)
+    if prompts { note("${file_stem(o.model)}, ${r.ctx} positions. Ctrl-C stops an answer, Ctrl-D leaves, /clear starts over.") }
+    let pending = std.bytes.Bytes.new()
+    while true {
+        let message = match next_message(mut pending, signals, prompts)? {
+            .Line(text) => text
+            left => {
+                // The shell's own prompt should start on a new line.
+                if prompts { std.sys.Stdio.eprintln("") }
+                return if left is .Interrupted && !prompts { 130 } else { 0 }
+            }
+        }
+        match message.trim() {
+            "" => continue
+            "/exit" | "/quit" | "/bye" => return 0
+            "/clear" => {
+                talk.clear()
+                if prompts { note("Starting over.") }
+                continue
+            }
+            _ => {}
+        }
+        talk.add("user", message)
+        let (ids, dropped) = talk.fit<Failure>(r.ctx, o.max_tokens) { m => r.encode_talk(m)? }?
+        if ids.len() >= r.ctx {
+            talk.take_back()
+            note("That message is too long: ${many(ids.len(), "token")}, and the context holds ${r.ctx}. A larger --ctx may help.")
+            continue
+        }
+        if dropped > 0 { note("The conversation is getting long, so the oldest ${many(dropped, "exchange")} no longer count${if dropped == 1 { "s" } else { "" }}.") }
+        let a = r.begin(move ids, o)?
+        while r.engine.has_work() {
+            if std.sys.Signals.try_recv(signals)?.is_some() { r.engine.cancel(0) }
+            a.round(mut r, data, o)?
+        }
+        if a.text == "" { talk.take_back() } else { talk.add("assistant", a.text) }
+        if a.cut != "" { note(a.cut) }
+        if o.stats { note(a.stats) }
+        // Nobody is there to ask the next question of a pipe.
+        if a.finish is .Some(.Cancelled) && !prompts { return 130 }
+    }
+    0
+}

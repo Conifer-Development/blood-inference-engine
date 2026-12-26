@@ -1,0 +1,67 @@
+/// One answer, printed as it comes.
+namespace bie.app
+
+struct Answer {
+    text: str = ""
+    /// Set by the last round.
+    finish: Option<bie.sched.Finish> = .None
+    /// Why the answer is not whole, or nothing.
+    cut: str = ""
+    /// One line on how long it took.
+    stats: str = ""
+    /// Tokens the model had run before this answer.
+    priv before: u64
+    priv start: u64
+    /// Seconds until the first text.
+    priv first: f64 = 0.0
+}
+
+/// Starts the answer to `prompt`. `Answer.round` goes on with it while the engine has work.
+fn Runner.begin(mut r: Runner, move prompt: Vec<u32>, o: Options) -> Answer fails { Failure } {
+    let request = bie.sched.Request {
+        id: 0
+        prompt
+        max_tokens: o.max_tokens
+        params: bie.sample.Params { temperature: o.temperature, top_k: o.top_k, top_p: o.top_p, seed: o.seed }
+        stops: o.stops.clone()
+    }
+    try { r.engine.submit(move request)? } catch { e => fail Failure { message: "${e.text()} (${many(r.ctx, "position")})" } }
+    Answer { before: r.net.ran, start: std.perf.now_ns() }
+}
+
+/// Runs one scheduling round and prints what it gave. The answer always ends in a line break.
+fn Answer.round(mut a: Answer, mut r: Runner, data: [u8], o: Options) needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let tty = std.sys.Stdio.is_tty(1)
+    let events: Vec<bie.sched.Event> = []
+    r.step(data, mut events)
+    for e in events {
+        match e {
+            .Text { text, .. } => {
+                if a.first == 0.0 { a.first = seconds(a.start) }
+                a.text.push(text)
+                std.sys.Stdio.write_out(if tty { harmless(text) } else { text.clone() })?
+            }
+            .Done { finish, prompt_tokens, completion_tokens, .. } => {
+                a.finish = .Some(finish)
+                a.stats = stats(prompt_tokens, completion_tokens, r.net.ran - a.before, a.first, seconds(a.start))
+                if finish is .Length {
+                    let why = if completion_tokens >= o.max_tokens { "-n ${o.max_tokens}" } else { "the context of ${r.ctx} positions" }
+                    a.cut = "The answer was cut off by $why."
+                }
+                if !a.text.ends_with("\n") { say("")? }
+            }
+        }
+    }
+}
+
+priv fn seconds(from: u64) -> f64 { (std.perf.now_ns() - from).to_f64() / 1.0e9 }
+
+/// How an answer went. `ran` is how many tokens the model processed for it. The last token of an answer is
+/// sampled but never run.
+priv fn stats(prompt: u64, made: u64, ran: u64, first: f64, all: f64) -> str {
+    if made == 0 { return "stopped before the first token, after ${fixed(all)} s" }
+    let reused = prompt + made - 1 - ran
+    let cached = if reused > 0 { " ($reused from the cache)" } else { "" }
+    let rate = if made > 1 && all > first { " at ${fixed((made - 1).to_f64() / (all - first))} tokens/s" } else { "" }
+    "${many(prompt, "prompt token")}$cached, $made generated$rate, first text after ${fixed(first * 1000.0)} ms, ${fixed(all)} s in all"
+}

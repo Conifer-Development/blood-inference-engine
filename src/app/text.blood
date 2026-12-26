@@ -1,0 +1,51 @@
+/// Small pieces of text for people: sizes, counts, colour.
+namespace bie.app
+
+priv fn fixed(x: f64) -> str { std.text.fmt_f64_fixed(x, 1) }
+
+/// `n` in steps of `step`, with the largest unit that leaves at least 1.
+priv fn scaled(n: u64, step: u64, units: [str]) -> str {
+    let unit: u64 = 0
+    let size: u64 = 1
+    while unit + 1 < units.len() && n / size >= step {
+        size *= step
+        unit += 1
+    }
+    if unit == 0 { "$n${units[0]}" } else { "${fixed(n.to_f64() / size.to_f64())}${units[unit]}" }
+}
+
+fn size_text(bytes: u64) -> str { scaled(bytes, 1024, [" bytes", " KiB", " MiB", " GiB", " TiB"]) }
+
+fn count_text(n: u64) -> str { scaled(n, 1000, ["", " thousand", " million", " billion", " trillion"]) }
+
+/// `word`, or its plural, after `n`.
+fn many(n: u64, word: str) -> str { if n == 1 { "1 $word" } else { "$n ${word}s" } }
+
+/// `s` without anything that could steer a terminal. Models and model files can hold any bytes, and an
+/// escape sequence can retitle, recolour or rewrite the user's screen. Line breaks and tabs stay.
+fn harmless(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for c in s.chars() {
+        if c == '\r' { continue }
+        let control = (c < 32 && c != '\n' && c != '\t') || (c >= 127 && c < 160)
+        std.text.push_scalar(mut out, if control { 0xfffd } else { c })
+    }
+    out
+}
+
+/// `s` on one line, harmless.
+fn one_line(s: str) -> str { harmless(s).replace("\n", "\\n") }
+
+/// Whether to colour what goes to descriptor `fd`.
+fn colour_on(fd: i32) -> bool needs { std.sys.Stdio, std.sys.Env } {
+    let term = std.sys.Env.var("TERM") ?? ""
+    std.sys.Stdio.is_tty(fd) && term != "" && term != "dumb" && (std.sys.Env.var("NO_COLOR") ?? "") == ""
+}
+
+/// A remark beside the answer, on standard error, so that it never mixes with a piped answer.
+fn note(line: str) needs { std.sys.Stdio, std.sys.Env } {
+    let clean = harmless(line)
+    std.sys.Stdio.eprintln(if colour_on(2) { "\x1b[2m$clean\x1b[0m" } else { clean })
+}
+
+fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
