@@ -1,0 +1,202 @@
+/// The threaded matrix product and the buffers it reuses.
+namespace bie.kernel
+
+/// Jobs below this many multiply-adds run on the calling thread. A parallel region costs 1.3 us on the
+/// 4-core machine we measured, and one core does this much in 2 to 5 us.
+priv const INLINE_WORK: u64 = 200_000
+
+/// Quantizing or copying fewer floats than this stays on the calling thread.
+priv const COPY_WORK: u64 = 32_768
+
+/// With fewer inputs than this, reading rows where they lie beats packing them first.
+priv const PACK_MIN: u64 = 2
+
+/// Inputs per pass, so that a pass's quantized rows stay in the L2 cache.
+priv const PASS_BYTES: u64 = 393_216
+/// Results held per pass before they are copied to `y`.
+priv const PASS_RESULTS: u64 = 131_072
+
+/// One work item's private buffers: a packed tile, and results in `[input][row]` order.
+priv struct Lane {
+    priv weights: Vec<u8>
+    priv scales: Vec<f32>
+    priv out: Vec<f32>
+}
+
+/// Reusable buffers for `matmul` (quantized activations, partial results).
+pub struct Scratch {
+    priv unit: Unit
+    priv inputs: Vec<u8>
+    priv lanes: Vec<Lane>
+}
+
+/// Empty buffers. This also times both integer kernels for a few microseconds and keeps the faster one,
+/// because Blood 0.0.23 can't tell a program which CPU features it was built for. Both give the same bits.
+pub fn Scratch.new() -> Scratch { scratch_for(fastest_unit()) }
+
+priv fn scratch_for(u: Unit) -> Scratch { Scratch { unit: u, inputs: [], lanes: [] } }
+
+/// The multiply-add the matrix products use.
+pub fn Scratch.unit(s: Scratch) -> Unit { s.unit }
+
+priv fn fastest_unit() -> Unit {
+    let weights: Vec<u8> = Vec.filled(4 * TILE_BLOCK, 1)
+    let scales: Vec<f32> = Vec.filled(4 * 16, 1.0)
+    let x: Vec<u8> = Vec.filled(4 * quantized_bytes(.Madd, 128), 0)
+    let out: Vec<f32> = Vec.filled(4 * 16, 0.0)
+    let best: [u64; 2] = [std.u64.MAX, std.u64.MAX]
+    for _round in 0..8 {
+        for k in 0..2 {
+            let u: Unit = if k == 0 { .Dot } else { .Madd }
+            let t0 = std.perf.now_ns()
+            for _i in 0..8 { tile_run(u, weights, scales, x, quantized_bytes(u, 128), 4, 4, mut out, 16) }
+            let took = (std.perf.now_ns() - t0) / u.tile()
+            best[k] = std.num.min(best[k], took)
+        }
+    }
+    if best[0] < best[1] { .Dot } else { .Madd }
+}
+
+priv fn grow<T: std.Copy>(mut v: Vec<T>, n: u64, fill: T) {
+    if v.len() >= n { return }
+    v.reserve(n - v.len())
+    while v.len() < n { v.push(fill.clone()) }
+}
+
+/// `y[i * rows + r] = dot(w.row(r), x.row(i))` for `n` input rows of `cols` floats.
+/// `w` is `rows` rows of `cols` weights in format `t`. Splits work across `Tasks`.
+///
+/// The result is the same for any thread count, and each input's result is the same whatever `n` is.
+/// Allocates only while `s` is smaller than the job needs.
+pub fn matmul(t: DType, w: [u8], rows: u64, cols: u64, x: [f32], n: u64, mut y: [f32], mut s: Scratch)
+    needs { std.tasks.Tasks }
+    requires cols % t.block_len() == 0 && w.len() == rows * t.row_bytes(cols) && x.len() == n * cols && y.len() == n * rows {
+    if rows == 0 || n == 0 { return }
+    if cols == 0 {
+        for v in mut y { v = 0.0 }
+        return
+    }
+    let threads = if rows * cols * n < INLINE_WORK { 1 } else { std.tasks.Tasks.width() }
+    match t {
+        .F32 | .F16 => matmul_float(t is .F16, w, rows, cols, x, n, mut y, threads)
+        .Q4_0 | .Q8_0 => matmul_quant(t is .Q4_0, w, rows, cols, x, n, mut y, mut s, threads)
+    }
+}
+
+priv fn matmul_float(half: bool, w: [u8], rows: u64, cols: u64, x: [f32], n: u64, mut y: [f32], threads: u64) needs { std.tasks.Tasks } {
+    let row = cols * (if half { 2 } else { 4 })
+    // Whole inputs when there are enough to go round, else rows of one input at a time.
+    if threads <= 1 || n >= threads {
+        let each = chunk_items(n, threads, 2)
+        std.tasks.par_for_chunks_mut(mut y, each * rows) { c, mut out =>
+            for k in 0..out.len() / rows {
+                let i = c * each + k
+                float_rows(half, w, row, 0, x[i * cols..(i + 1) * cols], mut out[k * rows..(k + 1) * rows])
+            }
+        }
+        return
+    }
+    let step = chunk_items(rows, threads, 4)
+    for i in 0..n {
+        let xi = x[i * cols..(i + 1) * cols]
+        std.tasks.par_for_chunks_mut(mut y[i * rows..(i + 1) * rows], step) { c, mut out =>
+            float_rows(half, w, row, c * step, xi, mut out)
+        }
+    }
+}
+
+/// Items in each parallel chunk. One chunk, which `par_for_chunks_mut` runs on this thread without a
+/// fork, unless there is work for several threads.
+priv fn chunk_items(n: u64, threads: u64, per_thread: u64) -> u64 {
+    if threads <= 1 { n } else { (n + threads * per_thread - 1) / (threads * per_thread) }
+}
+
+priv fn matmul_quant(q4: bool, w: [u8], rows: u64, cols: u64, x: [f32], n: u64, mut y: [f32], mut s: Scratch, threads: u64) needs { std.tasks.Tasks } {
+    let u = s.unit
+    let offset: i32 = if q4 { 8 } else if u is .Dot { 128 } else { 0 }
+    let row = w.len() / rows
+    let blocks = cols / BLOCK
+    let stride = quantized_bytes(u, cols)
+    grow(mut s.inputs, n * stride, 0)
+    let each = chunk_items(n, if n * cols < COPY_WORK { 1 } else { threads }, 2)
+    std.tasks.par_for_chunks_mut(mut s.inputs[0..n * stride], each * stride) { c, mut out =>
+        for k in 0..out.len() / stride {
+            let i = c * each + k
+            quantize_row(u, offset, x[i * cols..(i + 1) * cols], mut out[k * stride..(k + 1) * stride])
+        }
+    }
+    if n < PACK_MIN {
+        let inputs = s.inputs[0..stride]
+        let step = chunk_items(rows, threads, 8)
+        std.tasks.par_for_chunks_mut(mut y, step) { c, mut out =>
+            rows_direct(u, q4, w, row, c * step, inputs, blocks, mut out)
+        }
+        return
+    }
+    let tile = u.tile()
+    let pass_n = std.num.max(PASS_BYTES / stride / 4 * 4, 4)
+    let at: u64 = 0
+    while at < n {
+        let m = std.num.min(n - at, pass_n)
+        let pass_rows = std.num.max(PASS_RESULTS / m / tile, threads) * tile
+        let first: u64 = 0
+        while first < rows {
+            let count = std.num.min(rows - first, pass_rows)
+            packed_pass(q4, w, row, rows, first, count, blocks, at, m, mut y, mut s, threads)
+            first += count
+        }
+        at += m
+    }
+}
+
+/// Rows `first .. first + count` for inputs `at .. at + m`. Work items cover a run of rows each and keep
+/// their results, then a second step copies those to `y`, whose rows interleave.
+priv fn packed_pass(q4: bool, w: [u8], row: u64, rows: u64, first: u64, count: u64, blocks: u64, at: u64, m: u64, mut y: [f32], mut s: Scratch, threads: u64)
+    needs { std.tasks.Tasks } {
+    let u = s.unit
+    let tile = u.tile()
+    let stride = quantized_bytes(u, blocks * BLOCK)
+    let tiles = (count + tile - 1) / tile
+    let step = chunk_items(tiles, threads, 4) * tile
+    let used = (count + step - 1) / step
+    while s.lanes.len() < used { s.lanes.push(Lane { weights: [], scales: [], out: [] }) }
+    for k in 0..used {
+        grow(mut s.lanes[k].weights, blocks * TILE_BLOCK, 0)
+        grow(mut s.lanes[k].scales, blocks * tile, 0.0)
+        grow(mut s.lanes[k].out, m * step, 0.0)
+    }
+    let inputs = s.inputs[at * stride..(at + m) * stride]
+    std.tasks.par_for_chunks_mut(mut s.lanes[0..used], 1) { k, mut lane =>
+        let from = first + k * step
+        lane_rows(u, q4, w, row, from, std.num.min(first + count - from, step), inputs, stride, m, blocks, mut lane[0], step)
+    }
+    let lanes = s.lanes.view_of()
+    let each = chunk_items(m, if m * count < COPY_WORK { 1 } else { threads }, 2)
+    std.tasks.par_for_chunks_mut(mut y[at * rows..(at + m) * rows], each * rows) { c, mut out =>
+        for j in 0..out.len() / rows {
+            let i = c * each + j
+            for k in 0..used {
+                let from = k * step
+                let len = std.num.min(count - from, step)
+                let to = j * rows + first + from
+                let _ = std.slice.copy_from(mut out[to..to + len], lanes[k].out[i * step..i * step + len])
+            }
+        }
+    }
+}
+
+/// One work item: whole tiles are packed and run on all inputs, and leftover rows are read in place.
+priv fn lane_rows(u: Unit, q4: bool, w: [u8], row: u64, first: u64, count: u64, inputs: [u8], stride: u64, m: u64, blocks: u64, mut lane: Lane, step: u64) {
+    let tile = u.tile()
+    let r: u64 = 0
+    while r + tile <= count {
+        pack_tile(u, q4, w[(first + r) * row..(first + r + tile) * row], row, blocks, mut lane.weights, mut lane.scales)
+        tile_run(u, lane.weights, lane.scales, inputs, stride, m, blocks, mut lane.out[r..], step)
+        r += tile
+    }
+    if r < count {
+        for i in 0..m {
+            rows_direct(u, q4, w, row, first + r, inputs[i * stride..(i + 1) * stride], blocks, mut lane.out[i * step + r..i * step + count])
+        }
+    }
+}

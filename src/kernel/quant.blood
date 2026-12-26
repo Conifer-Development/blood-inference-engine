@@ -1,0 +1,107 @@
+/// Turning floats into the 8-bit activation rows the integer kernels read, and weights into floats.
+namespace bie.kernel
+
+/// `1.5 * 2^23`. Adding it rounds a small float to the nearest integer (ties to even) in the low bits.
+priv const ROUND: f32 = 12582912.0
+priv const ROUND_BITS: i32 = 0x4B400000
+
+/// Spare bytes after a quantized row, so a 16-byte load can start at its last four values.
+priv const ROW_PAD: u64 = 12
+
+/// Bytes in a quantized row of `cols` floats, padding included.
+priv fn quantized_bytes(u: Unit, cols: u64) -> u64 {
+    cols / BLOCK * 8 + (if u is .Dot { cols } else { cols * 2 }) + ROW_PAD
+}
+
+/// Quantizes a row of floats in blocks of 32 to `-127..=127`. `out` holds, in order, one `f32` scale per
+/// block, one `i32` correction per block, then the values (`i8` for `.Dot`, `i16` for `.Madd`).
+///
+/// The correction is `-offset * sum(values)`, which cancels the offset the kernel leaves in its weights.
+@overflow(wrap)
+priv fn quantize_row(u: Unit, offset: i32, x: [f32], mut out: [u8]) {
+    let blocks = x.len() / BLOCK
+    let q = blocks * 8
+    let round = std.simd.f32x8.splat(ROUND)
+    for b in 0..blocks {
+        let at = b * BLOCK
+        let x0 = std.simd.f32x8.load_slice(x, at)
+        let x1 = std.simd.f32x8.load_slice(x, at + 8)
+        let x2 = std.simd.f32x8.load_slice(x, at + 16)
+        let x3 = std.simd.f32x8.load_slice(x, at + 24)
+        let top = std.simd.f32x8.max(
+            std.simd.f32x8.max(x0.abs(), x1.abs()),
+            std.simd.f32x8.max(x2.abs(), x3.abs()),
+        ).reduce_max()
+        let id = std.simd.f32x8.splat(if top > 0.0 { 127.0 / top } else { 0.0 })
+        let r0 = bits_of(x0 * id + round)
+        let r1 = bits_of(x1 * id + round)
+        let r2 = bits_of(x2 * id + round)
+        let r3 = bits_of(x3 * id + round)
+        let sum = (r0 + r1 + r2 + r3).reduce_add() - ROUND_BITS * 32
+        put_word(mut out, b * 4, (top / 127.0).to_bits())
+        put_word(mut out, blocks * 4 + b * 4, (-offset * sum).to_u32())
+        let a = r0.to_array()
+        let c = r1.to_array()
+        let d = r2.to_array()
+        let e = r3.to_array()
+        if u is .Dot {
+            std.simd.i8x32.store(std.simd.i8x32.from_array([
+                a[0].to_i8(), a[1].to_i8(), a[2].to_i8(), a[3].to_i8(), a[4].to_i8(), a[5].to_i8(), a[6].to_i8(), a[7].to_i8(),
+                c[0].to_i8(), c[1].to_i8(), c[2].to_i8(), c[3].to_i8(), c[4].to_i8(), c[5].to_i8(), c[6].to_i8(), c[7].to_i8(),
+                d[0].to_i8(), d[1].to_i8(), d[2].to_i8(), d[3].to_i8(), d[4].to_i8(), d[5].to_i8(), d[6].to_i8(), d[7].to_i8(),
+                e[0].to_i8(), e[1].to_i8(), e[2].to_i8(), e[3].to_i8(), e[4].to_i8(), e[5].to_i8(), e[6].to_i8(), e[7].to_i8(),
+            ]), mut out, q + at)
+        } else {
+            std.simd.i16x16.store(low_halves(a, c), mut out, q + at * 2)
+            std.simd.i16x16.store(low_halves(d, e), mut out, q + at * 2 + 32)
+        }
+    }
+}
+
+@inline(always)
+priv fn bits_of(v: simd<f32, 8>) -> simd<i32, 8> {
+    let a = v.to_array()
+    std.simd.i32x8.from_array([
+        a[0].to_bits().to_i32(), a[1].to_bits().to_i32(), a[2].to_bits().to_i32(), a[3].to_bits().to_i32(),
+        a[4].to_bits().to_i32(), a[5].to_bits().to_i32(), a[6].to_bits().to_i32(), a[7].to_bits().to_i32(),
+    ])
+}
+
+@inline(always)
+priv fn low_halves(a: [i32; 8], b: [i32; 8]) -> simd<i16, 16> {
+    std.simd.i16x16.from_array([
+        a[0].to_i16(), a[1].to_i16(), a[2].to_i16(), a[3].to_i16(), a[4].to_i16(), a[5].to_i16(), a[6].to_i16(), a[7].to_i16(),
+        b[0].to_i16(), b[1].to_i16(), b[2].to_i16(), b[3].to_i16(), b[4].to_i16(), b[5].to_i16(), b[6].to_i16(), b[7].to_i16(),
+    ])
+}
+
+@inline(always)
+priv fn put_word(mut out: [u8], at: u64, v: u32) {
+    out[at] = v.to_u8()
+    out[at + 1] = (v >> 8).to_u8()
+    out[at + 2] = (v >> 16).to_u8()
+    out[at + 3] = (v >> 24).to_u8()
+}
+
+/// Writes `out.len()` weights from `src` as floats. `src` is that many weights in format `t`.
+pub fn dequantize(t: DType, src: [u8], mut out: [f32]) requires src.len() == t.row_bytes(out.len()) {
+    let n = out.len()
+    match t {
+        .F32 => for i in 0..n { out[i] = std.f32.from_bits(word_at(src, i * 4)) }
+        .F16 => for i in 0..n { out[i] = half_at(src, i * 2).to_f32() }
+        .Q4_0 => for b in 0..n / BLOCK {
+            let at = b * 18
+            let s = half_at(src, at).to_f32()
+            for j in 0..16 {
+                let v = src[at + 2 + j]
+                out[b * BLOCK + j] = s * ((v & 15).to_i32() - 8).to_f32()
+                out[b * BLOCK + 16 + j] = s * ((v >> 4).to_i32() - 8).to_f32()
+            }
+        }
+        .Q8_0 => for b in 0..n / BLOCK {
+            let at = b * 34
+            let s = half_at(src, at).to_f32()
+            for j in 0..BLOCK { out[b * BLOCK + j] = s * src[at + 2 + j].to_i8().to_f32() }
+        }
+    }
+}

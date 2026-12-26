@@ -1,0 +1,350 @@
+/// Integer kernels and `matmul` against scalar twins written from the definition in `unit.blood`.
+namespace bie.kernel
+
+const UNITS: [Unit; 2] = [.Dot, .Madd]
+
+// Scalar twins: one value at a time, with no code shared with the kernels.
+
+fn twin_half(w: [u8], at: u64) -> f32 { std.f16.from_bits(w[at].to_u16() + w[at + 1].to_u16() * 256).to_f32() }
+
+fn twin_weight(t: DType, w: [u8], block: u64, j: u64) -> i32 {
+    let at = block * t.block_bytes() + 2
+    if t is .Q8_0 { return w[at + j].to_i8().to_i32() }
+    if j < 16 { (w[at + j] % 16).to_i32() - 8 } else { (w[at + j - 16] / 16).to_i32() - 8 }
+}
+
+/// Rounds to the nearest integer, ties to even.
+fn twin_round(v: f32) -> i32 {
+    let down = v.to_f64().floor()
+    let rest = v.to_f64() - down
+    let base = down.to_i32()
+    if rest > 0.5 || (rest == 0.5 && base % 2 != 0) { base + 1 } else { base }
+}
+
+fn twin_scale(x: [f32]) -> f32 {
+    let top: f32 = 0.0
+    for v in x { if v.abs() > top { top = v.abs() } }
+    top
+}
+
+fn twin_dot(t: DType, w: [u8], x: [f32]) -> f32 {
+    let lanes: [f32; 2] = [0.0, 0.0]
+    for b in 0..x.len() / 32 {
+        let xb = x[b * 32..b * 32 + 32]
+        let top = twin_scale(xb)
+        let inv: f32 = if top > 0.0 { 127.0 / top } else { 0.0 }
+        let sum: i64 = 0
+        for j in 0..32 { sum += twin_weight(t, w, b, j).to_i64() * twin_round(xb[j] * inv).to_i64() }
+        let scale = twin_half(w, b * t.block_bytes()) * (top / 127.0)
+        lanes[b % 2] = scale.fma(sum.to_f32(), lanes[b % 2])
+    }
+    lanes[0] + lanes[1]
+}
+
+fn random_weights(mut r: std.rand.Rng, t: DType, rows: u64, cols: u64) -> Vec<u8> {
+    let w: Vec<u8> = Vec.filled(rows * t.row_bytes(cols), 0)
+    for i in 0..w.len() { w[i] = r.below(256).to_u8() }
+    for b in 0..rows * cols / 32 {
+        // Scales of either sign from 2^-9 to 2^-1, as real files have.
+        let bits = (r.below(8) + 6 << 10) + r.below(1024) + (r.below(2) << 15)
+        w[b * t.block_bytes()] = bits.to_u8()
+        w[b * t.block_bytes() + 1] = (bits >> 8).to_u8()
+    }
+    w
+}
+
+fn random_floats(mut r: std.rand.Rng, n: u64) -> Vec<f32> {
+    let x: Vec<f32> = Vec.with_capacity(n)
+    for _i in 0..n { x.push(r.normal_f32()) }
+    x
+}
+
+fn same_bits(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].to_bits() != b[i].to_bits() { return false } }
+    true
+}
+
+fn twin_matmul(t: DType, w: [u8], rows: u64, cols: u64, x: [f32], n: u64) -> Vec<f32> {
+    let row = t.row_bytes(cols)
+    let y: Vec<f32> = Vec.with_capacity(rows * n)
+    for i in 0..n {
+        for r in 0..rows { y.push(twin_dot(t, w[r * row..(r + 1) * row], x[i * cols..(i + 1) * cols])) }
+    }
+    y
+}
+
+/// Every unit and several thread counts against the twin.
+fn matches_twin(t: DType, w: [u8], rows: u64, cols: u64, x: [f32], n: u64) -> bool needs { std.tasks.Tasks } {
+    let want = twin_matmul(t, w, rows, cols, x, n)
+    for u in UNITS {
+        let s = scratch_for(u)
+        for threads in [1u64, 2, 4, 7] {
+            let y: Vec<f32> = Vec.filled(rows * n, 7.0)
+            matmul_quant(t is .Q4_0, w, rows, cols, x, n, mut y, mut s, threads)
+            if !same_bits(y, want) { return false }
+        }
+    }
+    true
+}
+
+test "quantized matmul equals the scalar twin for odd shapes, both units and any thread count" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        for t in [DType.Q8_0, DType.Q4_0] {
+            for shape in [(1u64, 32u64, 1u64), (3, 64, 2), (7, 96, 1), (8, 128, 3), (9, 160, 4), (17, 224, 5), (33, 288, 1), (35, 96, 9)] {
+                let (rows, cols, n) = shape
+                let w = random_weights(mut r, t, rows, cols)
+                let x = random_floats(mut r, n * cols)
+                assert matches_twin(t, w, rows, cols, x, n)
+            }
+        }
+    }
+}
+
+test "extreme weights and inputs don't overflow or saturate" {
+    provide { std.tasks.PoolTasks } {
+        // 0x80 is -128 in Q8_0. In Q4_0 a zero byte is -8 twice, and 0xFF is 7 twice.
+        for t in [DType.Q8_0, DType.Q4_0] {
+            for fill in [0x80u8, 0x7F, 0x00, 0xFF, 0x81] {
+                for sign in [1.0f32, -1.0] {
+                    let (rows, cols, n) = (19u64, 160u64, 5u64)
+                    let w: Vec<u8> = Vec.filled(rows * t.row_bytes(cols), fill)
+                    for b in 0..rows * cols / 32 {
+                        w[b * t.block_bytes()] = 0
+                        w[b * t.block_bytes() + 1] = 0x3C
+                    }
+                    let x: Vec<f32> = Vec.filled(n * cols, sign * 3.0)
+                    assert matches_twin(t, w, rows, cols, x, n)
+                }
+            }
+        }
+    }
+}
+
+test "a full-scale Q8_0 block sums to exactly 32 * 128 * 127" {
+    provide { std.tasks.PoolTasks } {
+        let w: Vec<u8> = Vec.filled(34, 0x80)
+        w[0] = 0
+        w[1] = 0x3C
+        let x: Vec<f32> = Vec.filled(32, -127.0)
+        let y: Vec<f32> = [0.0]
+        let s = Scratch.new()
+        matmul(.Q8_0, w, 1, 32, x, 1, mut y, mut s)
+        assert y[0] == 520192.0
+    }
+}
+
+test "zero blocks in weights and inputs give the twin's zeros" {
+    provide { std.tasks.PoolTasks } {
+        let r = std.rand.seeded(3)
+        for t in [DType.Q8_0, DType.Q4_0] {
+            let (rows, cols, n) = (18u64, 128u64, 6u64)
+            let w = random_weights(mut r, t, rows, cols)
+            let x = random_floats(mut r, n * cols)
+            for i in 0..n { for j in 32..96 { x[i * cols + j] = 0.0 } }
+            for j in 0..cols { x[j] = 0.0 }
+            for j in 0..t.row_bytes(cols) { w[j] = 0 }
+            assert matches_twin(t, w, rows, cols, x, n)
+            let y: Vec<f32> = Vec.filled(rows * n, 1.0)
+            let s = Scratch.new()
+            matmul(t, w, rows, cols, x, n, mut y, mut s)
+            for k in 0..rows { assert y[k] == 0.0 }
+        }
+    }
+}
+
+test "inputs that aren't finite don't trap" {
+    provide { std.tasks.PoolTasks } {
+        let r = std.rand.seeded(4)
+        for bad in [std.f32.INFINITY, -std.f32.INFINITY, std.f32.NAN, 1.0e-45f32, std.f32.MAX] {
+            for t in [DType.Q8_0, DType.Q4_0, DType.F32, DType.F16] {
+                let w = random_weights_any(mut r, t, 17, 64)
+                let x = random_floats(mut r, 3 * 64)
+                x[70] = bad
+                let y: Vec<f32> = Vec.filled(3 * 17, 0.0)
+                let s = Scratch.new()
+                matmul(t, w, 17, 64, x, 3, mut y, mut s)
+                assert y[0].is_finite()
+            }
+        }
+    }
+}
+
+fn random_weights_any(mut r: std.rand.Rng, t: DType, rows: u64, cols: u64) -> Vec<u8> {
+    if t is .Q8_0 | .Q4_0 { return random_weights(mut r, t, rows, cols) }
+    let w: Vec<u8> = []
+    for _i in 0..rows * cols {
+        let v = r.normal_f32()
+        if t is .F32 { w.push_u32_le(v.to_bits()) } else { w.push_u16_le(v.to_f16().to_bits()) }
+    }
+    w
+}
+
+test "large jobs give the same bits on one thread, on the pool, and one input at a time" {
+    let r = std.rand.seeded(5)
+    for t in [DType.Q8_0, DType.Q4_0, DType.F16, DType.F32] {
+        let (rows, cols, n) = (131u64, 256u64, 37u64)
+        let w = random_weights_any(mut r, t, rows, cols)
+        let x = random_floats(mut r, n * cols)
+        let pool: Vec<f32> = Vec.filled(rows * n, 0.0)
+        let one: Vec<f32> = Vec.filled(rows * n, 0.0)
+        let single: Vec<f32> = Vec.filled(rows * n, 0.0)
+        provide { std.tasks.PoolTasks } {
+            let s = Scratch.new()
+            matmul(t, w, rows, cols, x, n, mut pool, mut s)
+            for i in 0..n { matmul(t, w, rows, cols, x[i * cols..(i + 1) * cols], 1, mut single[i * rows..(i + 1) * rows], mut s) }
+        }
+        provide { std.tasks.Tasks.Deterministic } {
+            let s = Scratch.new()
+            matmul(t, w, rows, cols, x, n, mut one, mut s)
+        }
+        assert same_bits(pool, one)
+        assert same_bits(pool, single)
+    }
+}
+
+test "several passes over inputs and rows meet without gaps" {
+    provide { std.tasks.PoolTasks } {
+        // Wide rows shrink a pass to a few inputs, so this takes more than one.
+        let r = std.rand.seeded(6)
+        let (rows, cols) = (21u64, 4864u64)
+        let n = PASS_BYTES / quantized_bytes(.Madd, cols) + 7
+        let w = random_weights(mut r, .Q4_0, rows, cols)
+        let x = random_floats(mut r, n * cols)
+        let y: Vec<f32> = Vec.filled(rows * n, 0.0)
+        for u in UNITS {
+            let s = scratch_for(u)
+            matmul(.Q4_0, w, rows, cols, x, n, mut y, mut s)
+            for i in [0u64, n / 2, n - 1] {
+                let got = y[i * rows + rows - 1]
+                assert got.to_bits() == twin_dot(.Q4_0, w[(rows - 1) * w.len() / rows..], x[i * cols..(i + 1) * cols]).to_bits()
+            }
+        }
+    }
+}
+
+test "float matmul equals plain dot products of the dequantized rows" {
+    provide { std.tasks.PoolTasks } {
+        let r = std.rand.seeded(7)
+        for t in [DType.F32, DType.F16] {
+            for cols in [1u64, 7, 8, 31, 32, 45, 100] {
+                let (rows, n) = (5u64, 3u64)
+                let w = random_weights_any(mut r, t, rows, cols)
+                let x = random_floats(mut r, n * cols)
+                let y: Vec<f32> = Vec.filled(rows * n, 0.0)
+                let s = Scratch.new()
+                matmul(t, w, rows, cols, x, n, mut y, mut s)
+                let plain: Vec<f32> = Vec.filled(rows * cols, 0.0)
+                dequantize(t, w, mut plain)
+                for i in 0..n {
+                    for k in 0..rows {
+                        assert y[i * rows + k].to_bits() == dot(plain[k * cols..(k + 1) * cols], x[i * cols..(i + 1) * cols]).to_bits()
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "quantized products are close to the float product" {
+    provide { std.tasks.PoolTasks } {
+        let r = std.rand.seeded(8)
+        for t in [DType.Q8_0, DType.Q4_0] {
+            let (rows, cols) = (16u64, 896u64)
+            let w = random_weights(mut r, t, rows, cols)
+            let x = random_floats(mut r, cols)
+            let plain: Vec<f32> = Vec.filled(rows * cols, 0.0)
+            dequantize(t, w, mut plain)
+            let y: Vec<f32> = Vec.filled(rows, 0.0)
+            let s = Scratch.new()
+            matmul(t, w, rows, cols, x, 1, mut y, mut s)
+            for k in 0..rows {
+                let row = plain[k * cols..(k + 1) * cols]
+                let size = (dot(row, row) * dot(x, x)).sqrt()
+                assert (y[k] - dot(row, x)).abs() < size * 0.002
+            }
+        }
+    }
+}
+
+test "quantized rows equal the scalar twin" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for u in UNITS {
+        for blocks in [1u64, 2, 5] {
+            let x = random_floats(mut r, blocks * 32)
+            if seed == 1 { for j in 0..32 { x[j] = 0.0 } }
+            if seed == 2 { x[3] = -1000.0 }
+            // Exact halves after scaling, to check ties.
+            if seed == 3 { for j in 0..32 { x[j] = if j == 0 { 127.0 } else { j.to_f32() - 15.5 } } }
+            let out: Vec<u8> = Vec.filled(quantized_bytes(u, x.len()), 0)
+            quantize_row(u, 8, x, mut out)
+            for b in 0..blocks {
+                let xb = x[b * 32..b * 32 + 32]
+                let top = twin_scale(xb)
+                let inv: f32 = if top > 0.0 { 127.0 / top } else { 0.0 }
+                let sum: i32 = 0
+                for j in 0..32 {
+                    let want = twin_round(xb[j] * inv)
+                    sum += want
+                    let at = blocks * 8 + (b * 32 + j) * (if u is .Dot { 1 } else { 2 })
+                    let got = if u is .Dot { out[at].to_i8().to_i32() } else { (out[at].to_u16() + out[at + 1].to_u16() * 256).to_i16().to_i32() }
+                    assert got == want
+                }
+                assert word_at(out, b * 4) == (top / 127.0).to_bits()
+                assert word_at(out, blocks * 4 + b * 4).to_i32() == -8 * sum
+            }
+        }
+    }
+}
+
+test "dequantize follows the block layouts" {
+    let r = std.rand.seeded(9)
+    for t in [DType.Q8_0, DType.Q4_0] {
+        let w = random_weights(mut r, t, 1, 96)
+        let out: Vec<f32> = Vec.filled(96, 0.0)
+        dequantize(t, w, mut out)
+        for j in 0..96 {
+            assert out[j] == twin_half(w, j / 32 * t.block_bytes()) * twin_weight(t, w, j / 32, j % 32).to_f32()
+        }
+    }
+    let f: [f32; 2] = [0.0, 0.0]
+    dequantize(.F16, [0x00, 0x3C, 0x01, 0x80], mut f)
+    assert f[0] == 1.0 && f[1] == -0.000000059604645
+    dequantize(.F32, [0, 0, 0x80, 0x3F, 0, 0, 0x20, 0xC1], mut f)
+    assert f[0] == 1.0 && f[1] == -10.0
+}
+
+test "empty products" {
+    provide { std.tasks.PoolTasks } {
+        let s = Scratch.new()
+        let none: Vec<f32> = []
+        matmul(.Q8_0, [], 0, 32, [], 0, mut none, mut s)
+        let y: Vec<f32> = [5.0, 5.0]
+        matmul(.F32, [], 2, 0, [], 1, mut y, mut s)
+        assert y[0] == 0.0 && y[1] == 0.0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_calls(w: [u8], x: [f32], mut y: [f32], mut s: Scratch) needs { std.tasks.Tasks } {
+    matmul(.Q8_0, w, 64, 256, x, 24, mut y, mut s)
+    matmul(.Q8_0, w, 64, 256, x[0..256], 1, mut y[0..64], mut s)
+    matmul(.Q8_0, w, 64, 256, x[0..768], 3, mut y[0..192], mut s)
+}
+
+test "a warm scratch allocates nothing" {
+    provide { std.tasks.PoolTasks } {
+        let r = std.rand.seeded(10)
+        let w = random_weights(mut r, .Q8_0, 64, 256)
+        let x = random_floats(mut r, 24 * 256)
+        let y: Vec<f32> = Vec.filled(24 * 64, 0.0)
+        for u in UNITS {
+            let s = scratch_for(u)
+            matmul(.Q8_0, w, 64, 256, x, 24, mut y, mut s)
+            let before = std.perf.heap_allocs()
+            warm_calls(w, x, mut y, mut s)
+            assert std.perf.heap_allocs() == before
+        }
+    }
+}

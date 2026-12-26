@@ -1,0 +1,297 @@
+/// Packed tiles: 16 or 8 weight rows interleaved so that one vector holds the same few columns of every
+/// row. A tile is packed once and used for many inputs, which pays for prompts and for batched decode.
+///
+/// `weights` holds [[TILE_BLOCK]] bytes for each block of 32 columns, and `scales` one `f32` per row for
+/// each block.
+namespace bie.kernel
+
+/// Writes the transpose of four rows of four 32-bit groups, one column every `step` bytes.
+@inline(always)
+priv fn put_rows4(a: simd<u32, 4>, b: simd<u32, 4>, c: simd<u32, 4>, d: simd<u32, 4>, mut out: [u8], at: u64, step: u64) {
+    let p = a.to_array()
+    let q = b.to_array()
+    let r = c.to_array()
+    let s = d.to_array()
+    let ab0 = std.simd.u32x4.from_array([p[0], q[0], p[1], q[1]]).to_array()
+    let ab1 = std.simd.u32x4.from_array([p[2], q[2], p[3], q[3]]).to_array()
+    let cd0 = std.simd.u32x4.from_array([r[0], s[0], r[1], s[1]]).to_array()
+    let cd1 = std.simd.u32x4.from_array([r[2], s[2], r[3], s[3]]).to_array()
+    std.simd.u32x4.store(std.simd.u32x4.from_array([ab0[0], ab0[1], cd0[0], cd0[1]]), mut out, at)
+    std.simd.u32x4.store(std.simd.u32x4.from_array([ab0[2], ab0[3], cd0[2], cd0[3]]), mut out, at + step)
+    std.simd.u32x4.store(std.simd.u32x4.from_array([ab1[0], ab1[1], cd1[0], cd1[1]]), mut out, at + 2 * step)
+    std.simd.u32x4.store(std.simd.u32x4.from_array([ab1[2], ab1[3], cd1[2], cd1[3]]), mut out, at + 3 * step)
+}
+
+/// Two `i16` columns of four rows at a time, the same transpose as [[put_rows4]] on wider values.
+@inline(always)
+priv fn put_pairs4(a: simd<i16, 16>, b: simd<i16, 16>, c: simd<i16, 16>, d: simd<i16, 16>, mut out: [u8], at: u64) {
+    let p = a.to_array()
+    let q = b.to_array()
+    let r = c.to_array()
+    let s = d.to_array()
+    std.simd.i16x8.store(std.simd.i16x8.from_array([p[0], p[1], q[0], q[1], r[0], r[1], s[0], s[1]]), mut out, at)
+    std.simd.i16x8.store(std.simd.i16x8.from_array([p[2], p[3], q[2], q[3], r[2], r[3], s[2], s[3]]), mut out, at + 32)
+    std.simd.i16x8.store(std.simd.i16x8.from_array([p[4], p[5], q[4], q[5], r[4], r[5], s[4], s[5]]), mut out, at + 64)
+    std.simd.i16x8.store(std.simd.i16x8.from_array([p[6], p[7], q[6], q[7], r[6], r[7], s[6], s[7]]), mut out, at + 96)
+    std.simd.i16x8.store(std.simd.i16x8.from_array([p[8], p[9], q[8], q[9], r[8], r[9], s[8], s[9]]), mut out, at + 128)
+    std.simd.i16x8.store(std.simd.i16x8.from_array([p[10], p[11], q[10], q[11], r[10], r[11], s[10], s[11]]), mut out, at + 160)
+    std.simd.i16x8.store(std.simd.i16x8.from_array([p[12], p[13], q[12], q[13], r[12], r[13], s[12], s[13]]), mut out, at + 192)
+    std.simd.i16x8.store(std.simd.i16x8.from_array([p[14], p[15], q[14], q[15], r[14], r[15], s[14], s[15]]), mut out, at + 224)
+}
+
+/// Columns `half * 16 ..` of the block at `at`, as the `i16` the `.Madd` kernel multiplies.
+@inline(always)
+priv fn half_i16(q4: bool, w: [u8], at: u64, half: u64) -> simd<i16, 16> {
+    if q4 {
+        let v = std.simd.u8x16.load(w, at + 2)
+        let mask = std.simd.u8x16.splat(15)
+        std.simd.i16x16.widen_u8(if half == 0 { v & mask } else { (v >> std.simd.u8x16.splat(4)) & mask })
+    } else {
+        std.simd.i16x16.widen_i8(std.simd.i8x16.load(w, at + 2 + half * 16))
+    }
+}
+
+/// Columns `half * 16 ..` of the block at `at`, as the offset `u8` the `.Dot` kernel multiplies.
+@inline(always)
+priv fn half_u8(q4: bool, w: [u8], at: u64, half: u64) -> simd<u32, 4> {
+    if q4 {
+        let v = std.simd.u32x4.load(w, at + 2)
+        let mask = std.simd.u32x4.splat(0x0F0F0F0F)
+        if half == 0 { v & mask } else { (v >> std.simd.u32x4.splat(4)) & mask }
+    } else {
+        std.simd.u32x4.load(w, at + 2 + half * 16) ^ std.simd.u32x4.splat(0x80808080)
+    }
+}
+
+/// Packs one block of four rows. `out` is the block's [[TILE_BLOCK]] bytes.
+@inline(always)
+priv fn pack_quad(u: Unit, q4: bool, w0: [u8], w1: [u8], w2: [u8], w3: [u8], mut out: [u8], quad: u64) {
+    for half in 0..2 {
+        let at = half * 256 + quad * 16
+        if u is .Dot {
+            put_rows4(half_u8(q4, w0, 0, half), half_u8(q4, w1, 0, half), half_u8(q4, w2, 0, half), half_u8(q4, w3, 0, half),
+                mut out, at, 64)
+        } else {
+            put_pairs4(half_i16(q4, w0, 0, half), half_i16(q4, w1, 0, half), half_i16(q4, w2, 0, half), half_i16(q4, w3, 0, half),
+                mut out, at)
+        }
+    }
+}
+
+/// Packs `unit.tile()` rows. `w` is exactly those rows in their GGUF layout.
+@inline(always)
+priv fn pack_as(u: Unit, q4: bool, w: [u8], row: u64, blocks: u64, mut weights: [u8], mut scales: [f32]) {
+    let size: u64 = if q4 { 18 } else { 34 }
+    let tile = u.tile()
+    for b in 0..blocks {
+        for quad in 0..tile / 4 {
+            let r = quad * 4 * row + b * size
+            let w0 = w[r..r + size]
+            let w1 = w[r + row..r + row + size]
+            let w2 = w[r + 2 * row..r + 2 * row + size]
+            let w3 = w[r + 3 * row..r + 3 * row + size]
+            pack_quad(u, q4, w0, w1, w2, w3, mut weights[b * TILE_BLOCK..b * TILE_BLOCK + TILE_BLOCK], quad)
+            let s = std.simd.f32x4.from_array([
+                half_at(w0, 0).to_f32(), half_at(w1, 0).to_f32(), half_at(w2, 0).to_f32(), half_at(w3, 0).to_f32(),
+            ])
+            std.simd.f32x4.store_slice(s, mut scales, b * tile + quad * 4)
+        }
+    }
+}
+
+@inline(never)
+priv fn pack_tile(u: Unit, q4: bool, w: [u8], row: u64, blocks: u64, mut weights: [u8], mut scales: [f32]) {
+    match u {
+        .Dot => if q4 { pack_as(.Dot, true, w, row, blocks, mut weights, mut scales) } else { pack_as(.Dot, false, w, row, blocks, mut weights, mut scales) }
+        .Madd => if q4 { pack_as(.Madd, true, w, row, blocks, mut weights, mut scales) } else { pack_as(.Madd, false, w, row, blocks, mut weights, mut scales) }
+    }
+}
+
+/// One input's running lanes for the low and high eight rows of a tile.
+@derive(Copy)
+priv struct Lanes16 { a0: simd<f32, 8>, a1: simd<f32, 8>, b0: simd<f32, 8>, b1: simd<f32, 8> }
+
+@inline(always)
+priv fn Lanes16.zero() -> Lanes16 {
+    let z = std.simd.f32x8.splat(0.0)
+    Lanes16 { a0: z, a1: z, b0: z, b1: z }
+}
+
+/// Adds one block and swaps the two lanes, so the next block goes to the other one.
+@inline(always)
+priv fn Lanes16.add(l: Lanes16, sum: simd<i32, 16>, sw0: simd<f32, 8>, sw1: simd<f32, 8>, sx: simd<f32, 8>) -> Lanes16 {
+    let v = sum.to_array()
+    let lo = std.simd.i32x8.from_array([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]]).to_f32()
+    let hi = std.simd.i32x8.from_array([v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]]).to_f32()
+    Lanes16 { a0: l.a1, a1: std.simd.f32x8.fma(sw0 * sx, lo, l.a0), b0: l.b1, b1: std.simd.f32x8.fma(sw1 * sx, hi, l.b0) }
+}
+
+@inline(always)
+priv fn Lanes16.put(l: Lanes16, mut out: [f32], at: u64) {
+    std.simd.f32x8.store_slice(l.a0 + l.a1, mut out, at)
+    std.simd.f32x8.store_slice(l.b0 + l.b1, mut out, at + 8)
+}
+
+@inline(always)
+priv fn spread_f32(x: [u8], at: u64) -> simd<f32, 8> { std.simd.f32x8.splat(std.simd.f32x4.load(x, at).to_array()[0]) }
+
+/// 16 rows by 4 inputs. Input `k` is `x[k * stride ..]` and its results go to `out[k * step ..]`.
+@inline(never)
+priv fn tile4_dot(weights: [u8], scales: [f32], x: [u8], stride: u64, blocks: u64, mut out: [f32], step: u64) {
+    let fix = blocks * 4
+    let q = blocks * 8
+    let x0 = x[0..stride]
+    let x1 = x[stride..2 * stride]
+    let x2 = x[2 * stride..3 * stride]
+    let x3 = x[3 * stride..4 * stride]
+    let l0 = Lanes16.zero()
+    let l1 = Lanes16.zero()
+    let l2 = Lanes16.zero()
+    let l3 = Lanes16.zero()
+    for b in 0..blocks {
+        let wb = weights[b * TILE_BLOCK..b * TILE_BLOCK + TILE_BLOCK]
+        let s0 = std.simd.i32x16.splat(std.simd.i32x4.load(x0, fix + b * 4).to_array()[0])
+        let s1 = std.simd.i32x16.splat(std.simd.i32x4.load(x1, fix + b * 4).to_array()[0])
+        let s2 = std.simd.i32x16.splat(std.simd.i32x4.load(x2, fix + b * 4).to_array()[0])
+        let s3 = std.simd.i32x16.splat(std.simd.i32x4.load(x3, fix + b * 4).to_array()[0])
+        for g in 0..8 {
+            let v = std.simd.u8x64.load(wb, g * 64)
+            let at = q + b * 32 + g * 4
+            s0 = std.simd.u8x64.usdot(s0, v, spread_word(x0, at))
+            s1 = std.simd.u8x64.usdot(s1, v, spread_word(x1, at))
+            s2 = std.simd.u8x64.usdot(s2, v, spread_word(x2, at))
+            s3 = std.simd.u8x64.usdot(s3, v, spread_word(x3, at))
+        }
+        let sw0 = std.simd.f32x8.load_slice(scales, b * 16)
+        let sw1 = std.simd.f32x8.load_slice(scales, b * 16 + 8)
+        l0 = l0.add(s0, sw0, sw1, spread_f32(x0, b * 4))
+        l1 = l1.add(s1, sw0, sw1, spread_f32(x1, b * 4))
+        l2 = l2.add(s2, sw0, sw1, spread_f32(x2, b * 4))
+        l3 = l3.add(s3, sw0, sw1, spread_f32(x3, b * 4))
+    }
+    l0.put(mut out, 0)
+    l1.put(mut out, step)
+    l2.put(mut out, 2 * step)
+    l3.put(mut out, 3 * step)
+}
+
+/// Four `i8` inputs repeated across the vector (`vpdpbusd` with a broadcast operand). Reads 16 bytes,
+/// which [[ROW_PAD]] keeps inside the row.
+@inline(always)
+priv fn spread_word(x: [u8], at: u64) -> simd<i8, 64> {
+    let v = std.simd.i8x16.load(x, at).to_array()
+    let (a, b, c, d) = (v[0], v[1], v[2], v[3])
+    std.simd.i8x64.from_array([
+        a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d,
+        a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d,
+    ])
+}
+
+/// 16 rows by 1 input.
+@inline(never)
+priv fn tile1_dot(weights: [u8], scales: [f32], x: [u8], blocks: u64, mut out: [f32]) {
+    let l = Lanes16.zero()
+    for b in 0..blocks {
+        let wb = weights[b * TILE_BLOCK..b * TILE_BLOCK + TILE_BLOCK]
+        let s = std.simd.i32x16.splat(std.simd.i32x4.load(x, blocks * 4 + b * 4).to_array()[0])
+        for g in 0..8 {
+            s = std.simd.u8x64.usdot(s, std.simd.u8x64.load(wb, g * 64), spread_word(x, blocks * 8 + b * 32 + g * 4))
+        }
+        l = l.add(s, std.simd.f32x8.load_slice(scales, b * 16), std.simd.f32x8.load_slice(scales, b * 16 + 8), spread_f32(x, b * 4))
+    }
+    l.put(mut out, 0)
+}
+
+/// Two `i16` inputs repeated across the vector. Reads 16 bytes like [[spread_word]].
+@inline(always)
+priv fn spread_pair(x: [u8], at: u64) -> simd<i16, 16> {
+    let v = std.simd.i16x8.load(x, at).to_array()
+    let (a, b) = (v[0], v[1])
+    std.simd.i16x16.from_array([a, b, a, b, a, b, a, b, a, b, a, b, a, b, a, b])
+}
+
+/// 8 rows by 4 inputs, otherwise like [[tile4_dot]].
+@inline(never)
+@overflow(wrap)
+priv fn tile4_madd(weights: [u8], scales: [f32], x: [u8], stride: u64, blocks: u64, mut out: [f32], step: u64) {
+    let fix = blocks * 4
+    let q = blocks * 8
+    let x0 = x[0..stride]
+    let x1 = x[stride..2 * stride]
+    let x2 = x[2 * stride..3 * stride]
+    let x3 = x[3 * stride..4 * stride]
+    let z = std.simd.f32x8.splat(0.0)
+    let (a0, a1, a2, a3) = (z, z, z, z)
+    let (b0, b1, b2, b3) = (z, z, z, z)
+    for b in 0..blocks {
+        let wb = weights[b * TILE_BLOCK..b * TILE_BLOCK + TILE_BLOCK]
+        let s0 = std.simd.i32x8.splat(std.simd.i32x4.load(x0, fix + b * 4).to_array()[0])
+        let s1 = std.simd.i32x8.splat(std.simd.i32x4.load(x1, fix + b * 4).to_array()[0])
+        let s2 = std.simd.i32x8.splat(std.simd.i32x4.load(x2, fix + b * 4).to_array()[0])
+        let s3 = std.simd.i32x8.splat(std.simd.i32x4.load(x3, fix + b * 4).to_array()[0])
+        for g in 0..16 {
+            let v = std.simd.i16x16.load(wb, g * 32)
+            let at = q + b * 64 + g * 4
+            s0 = s0 + std.simd.i16x16.madd(v, spread_pair(x0, at))
+            s1 = s1 + std.simd.i16x16.madd(v, spread_pair(x1, at))
+            s2 = s2 + std.simd.i16x16.madd(v, spread_pair(x2, at))
+            s3 = s3 + std.simd.i16x16.madd(v, spread_pair(x3, at))
+        }
+        let sw = std.simd.f32x8.load_slice(scales, b * 8)
+        let n0 = std.simd.f32x8.fma(sw * spread_f32(x0, b * 4), s0.to_f32(), a0)
+        let n1 = std.simd.f32x8.fma(sw * spread_f32(x1, b * 4), s1.to_f32(), a1)
+        let n2 = std.simd.f32x8.fma(sw * spread_f32(x2, b * 4), s2.to_f32(), a2)
+        let n3 = std.simd.f32x8.fma(sw * spread_f32(x3, b * 4), s3.to_f32(), a3)
+        a0 = b0
+        a1 = b1
+        a2 = b2
+        a3 = b3
+        b0 = n0
+        b1 = n1
+        b2 = n2
+        b3 = n3
+    }
+    std.simd.f32x8.store_slice(a0 + b0, mut out, 0)
+    std.simd.f32x8.store_slice(a1 + b1, mut out, step)
+    std.simd.f32x8.store_slice(a2 + b2, mut out, 2 * step)
+    std.simd.f32x8.store_slice(a3 + b3, mut out, 3 * step)
+}
+
+/// 8 rows by 1 input.
+@inline(never)
+@overflow(wrap)
+priv fn tile1_madd(weights: [u8], scales: [f32], x: [u8], blocks: u64, mut out: [f32]) {
+    let (a, c) = (std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(0.0))
+    for b in 0..blocks {
+        let wb = weights[b * TILE_BLOCK..b * TILE_BLOCK + TILE_BLOCK]
+        let s = std.simd.i32x8.splat(std.simd.i32x4.load(x, blocks * 4 + b * 4).to_array()[0])
+        for g in 0..16 {
+            s = s + std.simd.i16x16.madd(std.simd.i16x16.load(wb, g * 32), spread_pair(x, blocks * 8 + b * 64 + g * 4))
+        }
+        let next = std.simd.f32x8.fma(std.simd.f32x8.load_slice(scales, b * 8) * spread_f32(x, b * 4), s.to_f32(), a)
+        a = c
+        c = next
+    }
+    std.simd.f32x8.store_slice(a + c, mut out, 0)
+}
+
+/// Runs a packed tile on `n` inputs. Results for input `k` go to `out[k * step .. k * step + tile]`.
+priv fn tile_run(u: Unit, weights: [u8], scales: [f32], x: [u8], stride: u64, n: u64, blocks: u64, mut out: [f32], step: u64) {
+    let k: u64 = 0
+    while k + 4 <= n {
+        let xs = x[k * stride..(k + 4) * stride]
+        match u {
+            .Dot => tile4_dot(weights, scales, xs, stride, blocks, mut out[k * step..], step)
+            .Madd => tile4_madd(weights, scales, xs, stride, blocks, mut out[k * step..], step)
+        }
+        k += 4
+    }
+    while k < n {
+        let xs = x[k * stride..(k + 1) * stride]
+        match u {
+            .Dot => tile1_dot(weights, scales, xs, blocks, mut out[k * step..])
+            .Madd => tile1_madd(weights, scales, xs, blocks, mut out[k * step..])
+        }
+        k += 1
+    }
+}

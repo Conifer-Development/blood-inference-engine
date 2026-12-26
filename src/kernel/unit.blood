@@ -1,0 +1,156 @@
+/// The integer kernels behind [[matmul]]: one weight row at a time, or packed tiles of rows.
+///
+/// Every path computes the same number, bit for bit. For block `b` of a row, let `sum(b)` be the exact
+/// integer dot product of its 32 weights and 32 quantized activations. The result is
+/// `lane(0) + lane(1)`, where `lane(k)` starts at zero and takes
+/// `fma(weight_scale(b) * input_scale(b), sum(b), lane)` for each `b` with `b % 2 == k`, in order.
+/// So the token stream doesn't depend on the batch shape, the thread count or the CPU.
+///
+/// The largest `|sum(b)|` is `32 * 128 * 127 = 520192`, which `i32` and `f32` both hold exactly.
+namespace bie.kernel
+
+/// Which multiply-add a kernel uses. Both are exact, and they differ only in speed.
+@derive(Copy, Eq, Show)
+pub enum Unit {
+    /// `u8 * i8` summed in fours (`vpdpbusd`). Fastest where the build has AVX-512 VNNI.
+    Dot
+    /// `i16 * i16` summed in pairs (`vpmaddwd`). Fastest elsewhere.
+    Madd
+}
+
+/// Weight rows in one packed tile.
+pub fn Unit.tile(u: Unit) -> u64 {
+    match u {
+        .Dot => 16
+        .Madd => 8
+    }
+}
+
+/// Packed weight bytes in one block of a tile, 32 columns by [[Unit.tile]] rows.
+pub const TILE_BLOCK: u64 = 512
+
+/// Four horizontal sums, one for each vector.
+@inline(always)
+@overflow(wrap)
+priv fn sum4(a: simd<i32, 8>, b: simd<i32, 8>, c: simd<i32, 8>, d: simd<i32, 8>) -> simd<i32, 4> {
+    let s = pair_sums(pair_sums(a, b), pair_sums(c, d)).to_array()
+    std.simd.i32x4.from_array([s[0], s[1], s[2], s[3]]) + std.simd.i32x4.from_array([s[4], s[5], s[6], s[7]])
+}
+
+/// Sums of neighbours within each 128-bit half, which is what `vphaddd` computes.
+@inline(always)
+@overflow(wrap)
+priv fn pair_sums(x: simd<i32, 8>, y: simd<i32, 8>) -> simd<i32, 8> {
+    let a = x.to_array()
+    let b = y.to_array()
+    std.simd.i32x8.from_array([a[0], a[2], b[0], b[2], a[4], a[6], b[4], b[6]])
+        + std.simd.i32x8.from_array([a[1], a[3], b[1], b[3], a[5], a[7], b[5], b[7]])
+}
+
+@inline(always)
+priv fn half_at(w: [u8], at: u64) -> f16 {
+    std.f16.from_bits(w[at].to_u16() | w[at + 1].to_u16() << 8)
+}
+
+@inline(always)
+priv fn low_pair(v: [f32; 4]) -> simd<f32, 2> { std.simd.f32x2.from_array([v[0], v[1]]) }
+
+@inline(always)
+priv fn high_pair(v: [f32; 4]) -> simd<f32, 2> { std.simd.f32x2.from_array([v[2], v[3]]) }
+
+/// The 32 weights of the Q4_0 block at `at`, still offset by 8.
+@inline(always)
+priv fn nibbles(w: [u8], at: u64) -> simd<u8, 32> {
+    let v = std.simd.u8x16.load(w, at + 2)
+    let mask = std.simd.u8x16.splat(15)
+    let l = (v & mask).to_array()
+    let h = ((v >> std.simd.u8x16.splat(4)) & mask).to_array()
+    std.simd.u8x32.from_array([
+        l[0], l[1], l[2], l[3], l[4], l[5], l[6], l[7], l[8], l[9], l[10], l[11], l[12], l[13], l[14], l[15],
+        h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15],
+    ])
+}
+
+/// One block's products in eight partial sums, before the input's offset correction.
+@inline(always)
+@overflow(wrap)
+priv fn block_sum(u: Unit, q4: bool, w: [u8], at: u64, x: [u8], xat: u64) -> simd<i32, 8> {
+    match u {
+        .Dot => {
+            let a = if q4 { nibbles(w, at) } else { std.simd.u8x32.load(w, at + 2) ^ std.simd.u8x32.splat(128) }
+            std.simd.u8x32.usdot(std.simd.i32x8.splat(0), a, std.simd.i8x32.load(x, xat))
+        }
+        .Madd => {
+            let x0 = std.simd.i16x16.load(x, xat)
+            let x1 = std.simd.i16x16.load(x, xat + 32)
+            if q4 {
+                let v = std.simd.u8x16.load(w, at + 2)
+                let mask = std.simd.u8x16.splat(15)
+                std.simd.i16x16.madd(std.simd.i16x16.widen_u8(v & mask), x0)
+                    + std.simd.i16x16.madd(std.simd.i16x16.widen_u8((v >> std.simd.u8x16.splat(4)) & mask), x1)
+            } else {
+                std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load(w, at + 2)), x0)
+                    + std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load(w, at + 18)), x1)
+            }
+        }
+    }
+}
+
+/// `dot(w, x)` for one weight row still in its GGUF layout and one row from [[quantize_row]].
+@inline(always)
+@overflow(wrap)
+priv fn row_dot(u: Unit, q4: bool, w: [u8], x: [u8], blocks: u64) -> f32 {
+    let size: u64 = if q4 { 18 } else { 34 }
+    let step: u64 = if u is .Dot { 32 } else { 64 }
+    let fix = blocks * 4
+    let q = blocks * 8
+    let acc = std.simd.f32x2.splat(0.0)
+    let b: u64 = 0
+    while b + 4 <= blocks {
+        // Slices of a known length: one check each here, none per load.
+        let wb = w[b * size..b * size + 4 * size]
+        let xb = x[q + b * step..q + b * step + 4 * step]
+        let sums = sum4(
+            block_sum(u, q4, wb, 0, xb, 0),
+            block_sum(u, q4, wb, size, xb, step),
+            block_sum(u, q4, wb, 2 * size, xb, 2 * step),
+            block_sum(u, q4, wb, 3 * size, xb, 3 * step),
+        ) + std.simd.i32x4.load(x, fix + b * 4)
+        let sw = std.simd.f32x4.from_array([
+            half_at(wb, 0).to_f32(), half_at(wb, size).to_f32(),
+            half_at(wb, 2 * size).to_f32(), half_at(wb, 3 * size).to_f32(),
+        ])
+        let s = (sw * std.simd.f32x4.load(x, b * 4)).to_array()
+        let v = sums.to_f32().to_array()
+        acc = std.simd.f32x2.fma(low_pair(s), low_pair(v), acc)
+        acc = std.simd.f32x2.fma(high_pair(s), high_pair(v), acc)
+        b += 4
+    }
+    let lanes = acc.to_array()
+    while b < blocks {
+        let at = b * size
+        let sum = block_sum(u, q4, w, at, x, q + b * step).reduce_add() + std.simd.i32x4.load(x, fix + b * 4).to_array()[0]
+        let s = half_at(w, at).to_f32() * std.simd.f32x4.load(x, b * 4).to_array()[0]
+        lanes[b % 2] = s.fma(sum.to_f32(), lanes[b % 2])
+        b += 1
+    }
+    lanes[0] + lanes[1]
+}
+
+@inline(always)
+priv fn word_at(x: [u8], at: u64) -> u32 {
+    x[at].to_u32() | x[at + 1].to_u32() << 8 | x[at + 2].to_u32() << 16 | x[at + 3].to_u32() << 24
+}
+
+/// Fills `y` with `dot(w.row(first + r), x)`, reading the weights where they lie.
+@inline(never)
+priv fn rows_direct(u: Unit, q4: bool, w: [u8], row: u64, first: u64, x: [u8], blocks: u64, mut y: [f32]) {
+    for r in 0..y.len() {
+        let at = (first + r) * row
+        let wr = w[at..at + row]
+        y[r] = match u {
+            .Dot => if q4 { row_dot(.Dot, true, wr, x, blocks) } else { row_dot(.Dot, false, wr, x, blocks) }
+            .Madd => if q4 { row_dot(.Madd, true, wr, x, blocks) } else { row_dot(.Madd, false, wr, x, blocks) }
+        }
+    }
+}
