@@ -6,7 +6,7 @@ from native.Bool use eqb, leb, ltb
 from native.List use length
 from std.Bool use Bool, cond, ◌&&◌
 from std.List use List, [], ◌∷◌
-from std.Logic use ⊤
+from RattleGenerated.Prelude use ⊤
 from std.Option use Option, none, some
 
 abbrev pub product : List ℕ → ℕ
@@ -27,7 +27,7 @@ size id dims =
           (cond (eqb id 8) (blocks_size 32 34 dims) 0)))
 
 abbrev pub if_so : Bool → ℕ → Option ℕ
-if_so yes n = cond yes (some n) none
+if_so holds n = cond holds (some n) none
 
 -- The first multiple of `align` from `at` on.
 abbrev pub aligned : (at align : ℕ) → ℕ
