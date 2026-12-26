@@ -80,7 +80,7 @@ test "SmolLM2 ids and chats match Hugging Face" {
         assert t.bos().is_none()
         let missing: Vec<u64> = [b for b in 0..256 if t.byte_ids[b] == NO_TOKEN]
         assert missing.len() == 21
-        assert missing.contains(127) == false
+        for b in missing { assert b < 32 || b > 126 }
     }
 }
 
@@ -194,7 +194,9 @@ priv fn put_strs(mut b: std.bytes.Bytes, key: str, items: Vec<str>) {
     for s in items { put(mut b, s) }
 }
 
-priv fn file_of(v: Vocab) -> bie.gguf.File fails { bie.gguf.Error } {
+priv fn file_of(v: Vocab) -> bie.gguf.File fails { bie.gguf.Error } { bie.gguf.parse(bytes_of(v))? }
+
+priv fn bytes_of(v: Vocab) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     b.push_str("GGUF")
     b.push_u32_le(3)
@@ -217,7 +219,7 @@ priv fn file_of(v: Vocab) -> bie.gguf.File fails { bie.gguf.Error } {
         b.push_u32_le(4)
         b.push_u32_le(id)
     }
-    bie.gguf.parse(b)?
+    b.into_vec()
 }
 
 /// a, b, c, ab, bc, abc, aa, aaaa, a control, a longer control and a user-defined token.
@@ -297,4 +299,29 @@ test "default system messages come from the template" {
     assert default_system("<|im_start|>system\n{{ x }}<|im_end|>").is_none()
     let t = Tokenizer.from_gguf(file_of(small())?)?
     assert (try t.encode_chat([ChatMessage { role: "user", content: "a" }])).is_err()
+}
+
+test "mutated vocabularies never trap" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let template = "<|im_start|>system\nBe kind.<|im_end|>"
+    let extra: Vec<(str, u32)> = [("tokenizer.ggml.eos_token_id", 8u32), ("tokenizer.ggml.bos_token_id", 1u32)]
+    let original = bytes_of(Vocab { template: move template, extra: move extra, ..small() })
+    let text = "aabbc<x>y <u>\n12 é\0"
+    let loaded: u64 = 0
+    for _round in 0..400 {
+        let bytes = original.clone()
+        for _k in 0..1 + rng.below(4) {
+            let at = rng.below(bytes.len())
+            bytes[at] = if rng.below(2) == 0 { rng.next().to_u8() } else { bytes[at] ^ (1u8 << rng.below(8).to_u8()) }
+        }
+        let .Some(f) = (try bie.gguf.parse(bytes)).ok() else { continue }
+        let .Some(t) = (try Tokenizer.from_gguf(f)).ok() else { continue }
+        loaded += 1
+        for id in t.encode(text, true) {
+            assert id < t.vocab_size()
+            let _ = t.piece(id)
+        }
+        let _ = try t.encode_chat([ChatMessage { role: "user", content: text.clone() }])
+    }
+    assert loaded > 20
 }

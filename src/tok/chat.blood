@@ -87,8 +87,8 @@ priv fn default_system(template: str) -> Option<str> {
         let rest: view str = template[from..]
         let skip: u64 = if rest.starts_with("\\n") { 2 } else if rest.starts_with("\n") { 1 } else { 0 }
         if skip == 0 { continue }
-        let .Some(end) = (try rest.find("<|im_end|>")).ok() else { return .None }
-        if end - skip > SYSTEM_MAX { continue }
+        let near: view str = rest[..rest.floor_char_boundary(std.num.min(rest.len(), SYSTEM_MAX))]
+        let .Some(end) = (try near.find("<|im_end|>")).ok() else { continue }
         let text: view str = rest[skip..end]
         let literal = true
         let raw: [u8] = text

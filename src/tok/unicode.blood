@@ -130,7 +130,7 @@ priv fn decompose(c: u32, mut out: Vec<u64>) {
     // The first part can decompose again, the second never does.
     let first = c
     let tail: Vec<u32> = []
-    while find_triple(DECOMPOSE, first, 0) is .Some(i) {
+    while find_triple(DECOMPOSE, first, .None) is .Some(i) {
         first = DECOMPOSE[i + 1]
         if DECOMPOSE[i + 2] != 0 { tail.push(DECOMPOSE[i + 2]) }
     }
@@ -151,14 +151,14 @@ priv fn combining_class(c: u32) -> u64 {
     if 3 * lo < COMBINING.len() && COMBINING[3 * lo] <= c { COMBINING[3 * lo + 2].to_u64() } else { 0 }
 }
 
-/// The start of the triple whose first entry is `a`, and whose second is `b` unless `b` is 0.
-priv fn find_triple(table: [u32], a: u32, b: u32) -> Option<u64> {
-    let want = (a.to_u64() << 32) | b.to_u64()
+/// The start of the triple whose first entry is `a`, and whose second is `b` if one is given.
+priv fn find_triple(table: [u32], a: u32, b: Option<u32>) -> Option<u64> {
+    let want = (a.to_u64() << 32) | (b ?? 0).to_u64()
     let lo: u64 = 0
     let hi = table.len() / 3
     while lo < hi {
         let mid = (lo + hi) / 2
-        let second = if b == 0 { 0 } else { table[3 * mid + 1].to_u64() }
+        let second = if b.is_none() { 0 } else { table[3 * mid + 1].to_u64() }
         let key = (table[3 * mid].to_u64() << 32) | second
         if key == want { return .Some(3 * mid) }
         if key < want { lo = mid + 1 } else { hi = mid }
@@ -223,7 +223,7 @@ priv fn pair_of(a: u32, b: u32) -> Option<u32> {
     if a >= HANGUL && a < HANGUL_END && (a - HANGUL) % 28 == 0 && b > JAMO_T && b < JAMO_T + 28 {
         return .Some(a + (b - JAMO_T))
     }
-    let .Some(i) = find_triple(COMPOSE, a, b) else { return .None }
+    let .Some(i) = find_triple(COMPOSE, a, .Some(b)) else { return .None }
     .Some(COMPOSE[i + 2])
 }
 

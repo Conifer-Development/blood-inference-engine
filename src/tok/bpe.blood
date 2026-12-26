@@ -155,8 +155,9 @@ pub fn Tokenizer.from_gguf(f: bie.gguf.File) -> Tokenizer fails { Error } {
 /// Without it, that text is encoded as ordinary bytes. User-defined tokens such as `<tool_call>` match
 /// either way, as they do in the reference tokenizers. Never adds BOS.
 ///
-/// Bytes that have no token are dropped, also as in the reference. SmolLM2 has 21 such bytes, none of
-/// them printable ASCII. Qwen2 text is normalized to NFC first.
+/// Bytes that have no token are dropped, also as in the reference. In SmolLM2 that is six ASCII control
+/// codes and the lead bytes of planes 4 to 11, which hold no assigned characters. Qwen2 text is normalized
+/// to NFC first.
 pub fn Tokenizer.encode(t: Tokenizer, text: str, parse_special: bool) -> Vec<u32> {
     let out: Vec<u32> = Vec.with_capacity(text.len() / 3 + 8)
     let w = new_work()
@@ -235,7 +236,7 @@ priv fn add_token(mut table: Vec<u64>, bytes: [u8], ends: [u64], text: [u8], id:
     let h = hash_bytes(text)
     let mask = table.len() - 1
     for probe in 0..MAX_PROBE {
-        let i = (h + probe) & mask
+        let i = ((h & mask) + probe) & mask
         let e = table[i]
         if e == 0 {
             table[i] = (h >> 32 << 32) | (id.to_u64() + 1)
@@ -254,16 +255,15 @@ priv fn find_token(t: Tokenizer, text: [u8]) -> Option<u32> {
     let h = hash_bytes(text)
     let table: [u64] = t.vocab
     let mask = table.len() - 1
-    let i = h & mask
-    loop {
-        let e = table[i]
-        if e == 0 { return .None }
+    for probe in 0..MAX_PROBE {
+        let e = table[((h & mask) + probe) & mask]
+        if e == 0 { break }
         if e >> 32 == h >> 32 {
             let id = ((e & 0xffffffff) - 1).to_u32()
             if std.bytes.eq(token_bytes(t, id), text) { return .Some(id) }
         }
-        i = (i + 1) & mask
     }
+    .None
 }
 
 @inline
@@ -279,12 +279,13 @@ priv fn find_pair(pairs: [u64], left: u32, right: u32) -> u64 {
     let key = (left.to_u64() << 32) | right.to_u64()
     let mask = pairs.len() / 2 - 1
     let i = pair_slot(key, mask)
-    loop {
+    for _probe in 0..MAX_PROBE {
         let k = pairs[2 * i]
         if k == key { return pairs[2 * i + 1] }
-        if k == NO_PAIR { return NO_PAIR }
+        if k == NO_PAIR { break }
         i = (i + 1) & mask
     }
+    NO_PAIR
 }
 
 priv fn add_merges(mut t: Tokenizer, f: bie.gguf.File, decode: [u16]) fails { Error } {
