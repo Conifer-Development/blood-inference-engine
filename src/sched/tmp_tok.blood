@@ -1,0 +1,39 @@
+/// Stand-in for `bie.tok` until the real one lands. Delete at integration.
+namespace bie.tok
+
+pub struct Tokenizer { pieces: Vec<Vec<u8>>, eog: u32 }
+
+pub fn Tokenizer.piece(t: Tokenizer, id: u32) -> [u8] { t.pieces[id] }
+
+pub fn Tokenizer.is_eog(t: Tokenizer, id: u32) -> bool { id == t.eog }
+
+/// Holds back an incomplete UTF-8 sequence until its last byte arrives.
+pub struct StreamDecoder { tail: Vec<u8> }
+
+pub fn StreamDecoder.new() -> StreamDecoder { StreamDecoder { tail: [] } }
+
+pub fn StreamDecoder.push(mut d: StreamDecoder, bytes: [u8]) -> str {
+    for b in bytes { d.tail.push(b) }
+    // Look for a lead byte in the last three whose sequence is still short.
+    let n = d.tail.len()
+    let cut = n
+    for back in 1..=std.num.min(3, n) {
+        let b = d.tail[n - back]
+        if b < 128 { break }
+        if b >= 192 {
+            let need: u64 = if b >= 240 { 4 } else if b >= 224 { 3 } else { 2 }
+            if need > back { cut = n - back }
+            break
+        }
+    }
+    let text = std.text.from_utf8_lossy(d.tail[..cut])
+    d.tail = d.tail.slice(cut, n)
+    text
+}
+
+/// U+FFFD for a truncated tail.
+pub fn StreamDecoder.finish(mut d: StreamDecoder) -> str {
+    let cut = !d.tail.is_empty()
+    d.tail.clear()
+    if cut { "\u{FFFD}" } else { "" }
+}

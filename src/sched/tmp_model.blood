@@ -1,0 +1,6 @@
+/// Stand-in for `bie.model` until the real one lands. Delete at integration.
+namespace bie.model
+
+/// One token to run at `pos` of `slot`.
+@derive(Copy)
+pub struct Step { pub token: u32, pub pos: u32, pub slot: u32, pub logits: bool }

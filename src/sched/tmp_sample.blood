@@ -1,0 +1,26 @@
+/// Stand-in for `bie.sample` until the real one lands. Delete at integration. It ignores `top_k` and `top_p`.
+namespace bie.sample
+
+@derive(Copy)
+pub struct Params { pub temperature: f32 = 0.0, pub top_k: u32 = 0, pub top_p: f32 = 1.0, pub seed: u64 = 0 }
+
+pub struct Sampler { priv params: Params, priv rng: std.rand.Rng }
+
+pub fn Sampler.new(p: Params) -> Sampler { Sampler { params: p, rng: std.rand.seeded(p.seed) } }
+
+pub fn Sampler.pick(mut s: Sampler, logits: [f32]) -> u32 {
+    let best: u64 = 0
+    for i in 1..logits.len() {
+        if logits[i] > logits[best] { best = i }
+    }
+    if s.params.temperature <= 0.0 { return best.to_u32() }
+    let weights = [((x - logits[best]) / s.params.temperature).exp() for x in logits]
+    let total: f32 = 0.0
+    for w in weights { total += w }
+    let at = s.rng.unit_f32() * total
+    for i in 0..weights.len() {
+        at -= weights[i]
+        if at < 0.0 { return i.to_u32() }
+    }
+    best.to_u32()
+}

@@ -1,0 +1,320 @@
+/// Continuous batching over KV cache slots.
+///
+/// The engine is pure: no threads, clocks or I/O. Each `Engine.step` is one round. It admits waiting
+/// requests in arrival order, then fills one batch: a decode step for every sequence past its prompt,
+/// then prompt chunks, oldest first, in whatever room is left.
+///
+/// At most `min(slots, max_batch)` sequences are active at once. So every decoder gets a step in every
+/// round, and the oldest prompt always gets at least one token further.
+namespace bie.sched
+
+/// One completion to run.
+pub struct Request {
+    /// The caller's name for this request, unique among the ones whose `Done` is still to come.
+    pub id: u64
+    pub prompt: Vec<u32>
+    pub max_tokens: u64
+    pub params: bie.sample.Params
+    /// Text that ends the completion. The stop itself is never emitted. Empty strings are ignored.
+    pub stops: Vec<str>
+}
+
+/// Why a completion ended.
+@derive(Copy, Eq, Show)
+pub enum Finish {
+    /// An end-of-generation token or a stop string.
+    Stop
+    /// `max_tokens` reached, or prompt and completion fill the slot's context.
+    Length
+    Cancelled
+}
+
+/// What a round produced. A request's `Text` events join up to its whole completion, and its one `Done`
+/// comes last.
+@derive(Eq, Show)
+pub enum Event {
+    Text { id: u64, text: str }
+    /// `completion_tokens` counts every sampled token, including one that ended the completion.
+    Done { id: u64, finish: Finish, prompt_tokens: u64, completion_tokens: u64 }
+}
+
+/// Why `Engine.submit` turned a request away. A refused request gets no events.
+@derive(Copy, Eq, Show)
+pub enum Refused {
+    EmptyPrompt
+    /// The prompt leaves no room in the context for a single new token.
+    PromptTooLong
+    /// A prompt token is outside the model's vocabulary.
+    BadToken
+    /// A request with this id is still in flight.
+    DuplicateId
+}
+
+/// A sentence for the client.
+pub fn Refused.text(r: Refused) -> str {
+    match r {
+        .EmptyPrompt => "the prompt is empty"
+        .PromptTooLong => "the prompt does not fit the context"
+        .BadToken => "the prompt has a token outside the vocabulary"
+        .DuplicateId => "a request with this id is still running"
+    }
+}
+
+/// What the engine asks of a tokenizer. Tests drive the engine with a small made-up vocabulary.
+priv trait Vocab {
+    fn piece(t: Self, id: u32) -> [u8];
+    fn is_eog(t: Self, id: u32) -> bool;
+}
+
+impl Vocab for bie.tok.Tokenizer {
+    fn piece(t: Self, id: u32) -> [u8] { bie.tok.Tokenizer.piece(t, id) }
+    fn is_eog(t: Self, id: u32) -> bool { bie.tok.Tokenizer.is_eog(t, id) }
+}
+
+/// An accepted request and how far its completion has come.
+priv struct Job {
+    id: u64
+    prompt: Vec<u32>
+    max_tokens: u64
+    stops: Vec<str>
+    sampler: bie.sample.Sampler
+    decoder: bie.tok.StreamDecoder
+    /// Decoded text not emitted yet, because a stop string may have started in it.
+    held: str = ""
+    /// The newest sampled token. It isn't in the cache until the next round runs it.
+    last: u32 = 0
+    /// Tokens sampled so far.
+    made: u64 = 0
+}
+
+/// A job that holds a slot.
+priv struct Active { slot: u64, job: Job }
+
+/// One sequence of the KV cache.
+priv struct Slot {
+    /// The token whose keys and values sit at each position. It outlives its job, so a later prompt with
+    /// the same start can skip that part.
+    cache: Vec<u32>
+    busy: bool = false
+    /// When the last job left, on the engine's own count. 0 for a slot never used.
+    freed: u64 = 0
+}
+
+pub struct Engine {
+    priv ctx: u64
+    priv max_batch: u64
+    priv vocab: u64
+    priv slots: Vec<Slot>
+    /// Oldest first, both of them.
+    priv waiting: Vec<Job>
+    priv active: Vec<Active>
+    /// `Done` events that `submit` and `cancel` owe, for the next round to hand out.
+    priv owed: Vec<Event>
+    priv releases: u64
+    priv batch: Vec<bie.model.Step>
+    priv logits: Vec<f32>
+}
+
+/// An idle engine for a cache of `slots` sequences of `ctx` positions. No batch exceeds `max_batch` steps.
+pub fn Engine.new(slots: u64, ctx: u64, max_batch: u64, vocab: u64) -> Engine
+    requires slots > 0 && max_batch > 0
+{
+    Engine {
+        ctx
+        max_batch
+        vocab
+        slots: [Slot { cache: [] } for _ in 0..slots]
+        waiting: []
+        active: []
+        owed: []
+        releases: 0
+        batch: []
+        logits: []
+    }
+}
+
+/// Queues `r`. Every accepted request ends in exactly one `Done`.
+pub fn Engine.submit(mut e: Engine, move r: Request) fails { Refused } {
+    if r.prompt.is_empty() { fail .EmptyPrompt }
+    if r.prompt.len() >= e.ctx { fail .PromptTooLong }
+    for token in r.prompt {
+        if token >= e.vocab { fail .BadToken }
+    }
+    if e.in_flight(r.id) { fail .DuplicateId }
+    if r.max_tokens == 0 {
+        e.owed.push(.Done { id: r.id, finish: .Length, prompt_tokens: r.prompt.len(), completion_tokens: 0 })
+        return
+    }
+    let sampler = bie.sample.Sampler.new(r.params)
+    let Request { id, prompt, max_tokens, stops, .. } = move r
+    stops.retain { s => !s.is_empty() }
+    e.waiting.push(Job { id, prompt, max_tokens, stops, sampler, decoder: bie.tok.StreamDecoder.new() })
+}
+
+/// Ends a request, waiting or running, and frees its slot at once. Its `Done` comes with the next round.
+/// Text still held back for a stop string is dropped. An id that isn't in flight is ignored.
+pub fn Engine.cancel(mut e: Engine, id: u64) {
+    if e.waiting.find_index({ j => j.id == id }) is .Some(i) {
+        e.owed.push(e.waiting[i].done(.Cancelled))
+        e.waiting.retain { j => j.id != id }
+    }
+    if e.active.find_index({ a => a.job.id == id }) is .Some(k) {
+        e.owed.push(e.active[k].job.done(.Cancelled))
+        e.release(k)
+    }
+}
+
+/// Whether another `Engine.step` has anything to do.
+pub fn Engine.has_work(e: Engine) -> bool {
+    !e.waiting.is_empty() || !e.active.is_empty() || !e.owed.is_empty()
+}
+
+/// One scheduling round: admit waiting requests to free slots, build one batch that mixes prompt chunks
+/// with one decode step per running sequence, run it, sample, and append events. `forward` isn't called
+/// when there is nothing to run.
+pub fn Engine.step(mut e: Engine, t: bie.tok.Tokenizer, mut events: Vec<Event>, forward: ([bie.model.Step], mut Vec<f32>) -> ()) {
+    e.round(t, mut events, forward)
+}
+
+/// `Engine.step` over any `Vocab`.
+priv fn Engine.round<V: Vocab>(mut e: Engine, t: V, mut events: Vec<Event>, forward: ([bie.model.Step], mut Vec<f32>) -> ()) {
+    events.append_move(std.mem.take(mut e.owed))
+    e.admit()
+    e.fill_batch()
+    if e.batch.is_empty() { return }
+    forward(e.batch, mut e.logits)
+    let row: u64 = 0
+    for i in 0..e.batch.len() {
+        let ran = e.batch[i]
+        if !ran.logits { continue }
+        let k = e.active_in(ran.slot.to_u64())
+        let token = e.active[k].job.sampler.pick(e.logits[row * e.vocab..(row + 1) * e.vocab])
+        row += 1
+        if e.active[k].job.accept(t, token, e.ctx, mut events) is .Some(finish) {
+            events.push(e.active[k].job.done(finish))
+            e.release(k)
+        }
+    }
+}
+
+/// Moves waiting jobs into free slots, first come first served.
+priv fn Engine.admit(mut e: Engine) {
+    let room = std.num.min(e.slots.len(), e.max_batch) - e.active.len()
+    if room == 0 || e.waiting.is_empty() { return }
+    let later: Vec<Job> = []
+    for job in move std.mem.take(mut e.waiting) {
+        if room == 0 {
+            later.push(job)
+            continue
+        }
+        room -= 1
+        let slot = pick_slot(e.slots, job.prompt)
+        // The last prompt token always runs, since sampling needs its logits.
+        let keep = std.num.min(common_prefix(e.slots[slot].cache, job.prompt), job.prompt.len() - 1)
+        e.slots[slot].cache.truncate(keep)
+        e.slots[slot].busy = true
+        e.active.push(Active { slot, job })
+    }
+    e.waiting = later
+}
+
+/// Builds the round's batch and records its tokens in the slot caches.
+priv fn Engine.fill_batch(mut e: Engine) {
+    e.batch.clear()
+    for a in e.active {
+        if e.slots[a.slot].cache.len() >= a.job.prompt.len() {
+            e.batch.push(e.slots[a.slot].append(a.slot, a.job.last, true))
+        }
+    }
+    for a in e.active {
+        let from = e.slots[a.slot].cache.len()
+        let end = a.job.prompt.len()
+        for at in from..std.num.min(end, from + (e.max_batch - e.batch.len())) {
+            e.batch.push(e.slots[a.slot].append(a.slot, a.job.prompt[at], at + 1 == end))
+        }
+    }
+}
+
+/// Frees the slot of active job `k`. Its cache stays for a later prompt to reuse.
+priv fn Engine.release(mut e: Engine, k: u64) {
+    let slot = e.active[k].slot
+    e.releases += 1
+    e.slots[slot].busy = false
+    e.slots[slot].freed = e.releases
+    e.active.retain { a => a.slot != slot }
+}
+
+/// Which active job holds `slot`.
+priv fn Engine.active_in(e: Engine, slot: u64) -> u64 {
+    let k: u64 = 0
+    while e.active[k].slot != slot { k += 1 }
+    k
+}
+
+/// Whether a request called `id` still has its `Done` to come.
+priv fn Engine.in_flight(e: Engine, id: u64) -> bool {
+    e.waiting.any({ j => j.id == id })
+        || e.active.any({ a => a.job.id == id })
+        || e.owed.any({ d => d is .Done { id: owed, .. } && owed == id })
+}
+
+/// The step that puts `token` at the next position of this slot, `slot`.
+priv fn Slot.append(mut s: Slot, slot: u64, token: u32, logits: bool) -> bie.model.Step {
+    let pos = s.cache.len()
+    s.cache.push(token)
+    bie.model.Step { token, pos: pos.to_u32(), slot: slot.to_u32(), logits }
+}
+
+/// The free slot for `prompt`. That's the one sharing the longest prefix, as long as reusing it keeps at
+/// least as much cache as it throws away. Otherwise a few shared tokens (every chat opens with the same
+/// ones) would evict a long conversation while a stale slot sits idle, so it's the one unused longest.
+priv fn pick_slot(slots: [Slot], prompt: [u32]) -> u64 {
+    let oldest: Option<u64> = .None
+    let best: Option<u64> = .None
+    let best_shared: u64 = 0
+    for i in 0..slots.len() {
+        if slots[i].busy { continue }
+        if oldest is .Some(o) && slots[o].freed <= slots[i].freed {} else { oldest = .Some(i) }
+        let shared = common_prefix(slots[i].cache, prompt)
+        if shared > best_shared && shared >= slots[i].cache.len() - shared {
+            best = .Some(i)
+            best_shared = shared
+        }
+    }
+    // `admit` only asks when a slot is free.
+    best ?? oldest ?? 0
+}
+
+/// How many leading tokens `a` and `b` have in common.
+priv fn common_prefix(a: [u32], b: [u32]) -> u64 {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] != b[i] { return i }
+    }
+    n
+}
+
+/// The event that ends this job.
+priv fn Job.done(j: Job, finish: Finish) -> Event {
+    .Done { id: j.id, finish, prompt_tokens: j.prompt.len(), completion_tokens: j.made }
+}
+
+/// Takes in the next sampled token and emits the text it settles. Answers how the job ended, if it did.
+priv fn Job.accept<V: Vocab>(mut j: Job, t: V, token: u32, ctx: u64, mut events: Vec<Event>) -> Option<Finish> {
+    j.last = token
+    j.made += 1
+    let eog = t.is_eog(token)
+    let full = j.made >= j.max_tokens || j.prompt.len() + j.made >= ctx
+    if !eog { j.held.push(j.decoder.push(t.piece(token))) }
+    if eog || full { j.held.push(j.decoder.finish()) }
+
+    let stop = find_stop(j.held, j.stops)
+    let finish: Option<Finish> = if stop is .Some(_) || eog { .Some(.Stop) } else if full { .Some(.Length) } else { .None }
+    let settled = stop ?? (if finish is .None { j.held.len() - stop_overlap(j.held, j.stops) } else { j.held.len() })
+    if settled > 0 {
+        let rest = j.held[settled..].clone()
+        events.push(.Text { id: j.id, text: j.held[..settled].clone() })
+        j.held = rest
+    }
+    finish
+}
