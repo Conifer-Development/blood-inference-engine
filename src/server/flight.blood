@@ -1,0 +1,126 @@
+/// A request with a client waiting for it, and the JSON and SSE it is answered with.
+namespace bie.server
+
+struct Flight {
+    conn: http.ConnId
+    chat: bool
+    stream: bool
+    /// Send a last chunk with token counts.
+    usage: bool
+    /// `chatcmpl-..` or `cmpl-..`
+    name: str
+    /// Unix seconds.
+    created: i64
+    model: str
+    /// The whole reply so far, when not streaming.
+    text: str = ""
+    /// SSE bytes the reactor hasn't taken yet.
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The `200` head of a stream is out, so an error can't have its own status any more.
+    started: bool = false
+    done: bool = false
+}
+
+@derive(Copy)
+struct Counts { prompt: u64, completion: u64 }
+
+priv fn finish_name(f: Finish) -> str {
+    match f { .Stop => "stop", .Length => "length" }
+}
+
+fn Counts.push(c: Counts, mut out: std.bytes.Bytes) {
+    out.push_str("{\"prompt_tokens\":")
+    out.push_u64(c.prompt)
+    out.push_str(",\"completion_tokens\":")
+    out.push_u64(c.completion)
+    out.push_str(",\"total_tokens\":")
+    out.push_u64(std.u64.saturating_add(c.prompt, c.completion))
+    out.push_str("}")
+}
+
+/// Everything before the contents of `choices`.
+fn Flight.push_head(f: Flight, mut out: std.bytes.Bytes) {
+    out.push_str("{\"id\":")
+    std.json.push_str(mut out, f.name)
+    out.push_str(",\"object\":\"")
+    out.push_str(if !f.chat { "text_completion" } else if f.stream { "chat.completion.chunk" } else { "chat.completion" })
+    out.push_str("\",\"created\":")
+    out.push_i64(f.created)
+    out.push_str(",\"model\":")
+    std.json.push_str(mut out, f.model)
+    out.push_str(",\"choices\":[")
+}
+
+priv fn push_finish(mut out: std.bytes.Bytes, finish: Option<Finish>) {
+    out.push_str(",\"logprobs\":null,\"finish_reason\":")
+    push_or_null(mut out, if finish is .Some(x) { finish_name(x) } else { "" })
+    out.push_str("}")
+}
+
+/// Appends one stream chunk. `role` opens a chat, `text` continues the reply, `finish` ends it.
+fn Flight.push_chunk(mut f: Flight, role: bool, text: str, finish: Option<Finish>) {
+    let out = std.mem.take(mut f.out)
+    out.push_str("data: ")
+    f.push_head(mut out)
+    out.push_str("{\"index\":0,")
+    if f.chat {
+        out.push_str("\"delta\":{")
+        if role { out.push_str("\"role\":\"assistant\",") }
+        if finish is .None {
+            out.push_str("\"content\":")
+            std.json.push_str(mut out, text)
+        }
+        out.push_str("}")
+    } else {
+        out.push_str("\"text\":")
+        std.json.push_str(mut out, text)
+    }
+    push_finish(mut out, finish)
+    out.push_str("]")
+    if f.usage { out.push_str(",\"usage\":null") }
+    out.push_str("}\n\n")
+    f.out = move out
+}
+
+fn Flight.push_end(mut f: Flight, finish: Finish, counts: Counts) {
+    f.push_chunk(false, "", .Some(finish))
+    let out = std.mem.take(mut f.out)
+    if f.usage {
+        out.push_str("data: ")
+        f.push_head(mut out)
+        out.push_str("],\"usage\":")
+        counts.push(mut out)
+        out.push_str("}\n\n")
+    }
+    out.push_str("data: [DONE]\n\n")
+    f.out = move out
+    f.done = true
+}
+
+/// Ends a stream that already started with an error event, which OpenAI's clients raise.
+fn Flight.push_error(mut f: Flight, e: ApiError) {
+    f.out.push_str("data: ")
+    e.push(mut f.out)
+    f.out.push_str("\n\n")
+    f.done = true
+}
+
+/// The whole reply, when not streaming.
+fn Flight.body(f: Flight, finish: Finish, counts: Counts) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    f.push_head(mut out)
+    out.push_str("{\"index\":0,")
+    if f.chat {
+        out.push_str("\"message\":{\"role\":\"assistant\",\"content\":")
+        std.json.push_str(mut out, f.text)
+        out.push_str(",\"refusal\":null}")
+    } else {
+        out.push_str("\"text\":")
+        std.json.push_str(mut out, f.text)
+    }
+    push_finish(mut out, .Some(finish))
+    out.push_str("],\"usage\":")
+    counts.push(mut out)
+    out.push_str("}")
+    out
+}

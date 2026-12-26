@@ -1,0 +1,88 @@
+/// OpenAI-compatible HTTP server. One thread owns the engine and one runs the HTTP reactor. They
+/// share two channels, and the engine rings the reactor's waker, so neither waits for the other.
+///
+/// The server knows nothing about tokens or models. [[serve]] calls one closure, once per
+/// scheduling round, with a [[Turn]]: what clients asked for since the last round, and a place to
+/// put what the engine produced.
+namespace bie.server
+
+/// How to run [[serve]].
+pub struct Options {
+    /// An IPv4 address, or `localhost`. `0.0.0.0` listens on every interface.
+    pub host: str = "127.0.0.1"
+    /// `0` picks a free port, which [[serve]] prints.
+    pub port: u16 = 8080
+    pub slots: u64 = 4
+    /// Also the most tokens one request may generate.
+    pub ctx: u64 = 2048
+    pub model_id: str
+    /// Requests that may wait for a slot. One more is answered `429`.
+    pub max_queue: u64 = 64
+    /// How long open requests may keep running after `SIGINT` or `SIGTERM`.
+    pub drain_ms: u64 = 30_000
+}
+
+@derive(Eq, Show)
+pub struct Message {
+    /// `system`, `user` or `assistant`.
+    pub role: str
+    pub content: str
+}
+
+@derive(Eq, Show)
+pub enum Input {
+    Chat(Vec<Message>)
+    /// A raw prompt, for `/v1/completions`.
+    Text(str)
+}
+
+/// One request for the engine, checked: every number is finite and in range.
+@derive(Eq, Show)
+pub struct Job {
+    pub id: u64
+    pub input: Input
+    /// From 1 to `Options.ctx`.
+    pub max_tokens: u64
+    pub temperature: f32
+    pub top_p: f32
+    /// `0` keeps every token.
+    pub top_k: u32
+    /// What the client sent, or a random one.
+    pub seed: u64
+    /// At most 4, none empty.
+    pub stops: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Finish { Stop, Length }
+
+/// Why a job can't run. The client gets a `400`, or a `500` for `Failed`.
+@derive(Eq, Show)
+pub enum Refusal {
+    EmptyPrompt
+    PromptTooLong { tokens: u64, ctx: u64 }
+    Failed(str)
+}
+
+/// What the engine says about a job.
+@derive(Eq, Show)
+pub enum Reply {
+    Text { id: u64, text: str }
+    Done { id: u64, finish: Finish, prompt_tokens: u64, completion_tokens: u64 }
+    /// Refuse a job in the round that brings it, and a stream still gets its own status. Later on the
+    /// client has a `200` already, so it gets an error event instead.
+    Refused { id: u64, why: Refusal }
+}
+
+/// One round between the server and the engine. The closure given to [[serve]] should cancel
+/// `cancels`, submit `jobs`, run at most one batch, and append what came out to `replies`.
+pub struct Turn {
+    /// Jobs whose clients are gone. Replies for them are ignored from now on.
+    pub cancels: Vec<u64> = []
+    pub jobs: Vec<Job> = []
+    /// Every job ends with one `Done` or `Refused`, unless it was cancelled.
+    pub replies: Vec<Reply> = []
+    /// Set it while the engine has work. The next round then starts at once, instead of when a
+    /// client asks for something.
+    pub busy: bool = false
+}

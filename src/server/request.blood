@@ -1,0 +1,221 @@
+/// Reads and checks a request body. The body is hostile: every path ends in an [[Ask]] or an
+/// [[ApiError]], never a trap.
+namespace bie.server
+
+/// A checked request, with what the reply needs to know.
+priv struct Ask {
+    job: Job
+    stream: bool
+    /// `stream_options.include_usage`
+    usage: bool
+}
+
+/// `max_tokens` for `/v1/completions` when the client doesn't say, as in OpenAI's API.
+priv const TEXT_MAX_TOKENS: u64 = 16
+
+priv const MAX_STOPS: u64 = 4
+
+priv fn want_bool(v: std.json.DocNode, name: str) -> bool fails { ApiError } {
+    v.as_bool() ?? fail bad(name, "'$name' must be true or false.")
+}
+
+priv fn want_str(v: std.json.DocNode, name: str) -> str fails { ApiError } {
+    v.as_str() ?? fail bad(name, "'$name' must be a string.")
+}
+
+priv fn want_uint(v: std.json.DocNode, name: str, lo: u64, hi: u64) -> u64 fails { ApiError } {
+    if v.as_u64() is .Some(n) && n >= lo && n <= hi { return n }
+    let range = if hi == std.u64.MAX { "at least $lo" } else { "from $lo to $hi" }
+    fail bad(name, "'$name' must be an integer $range.")
+}
+
+priv fn want_real(v: std.json.DocNode, name: str, hi: f64) -> f32 fails { ApiError } {
+    // NaN and infinity fail both comparisons or the upper one.
+    if v.as_f64() is .Some(x) && x >= 0.0 && x <= hi { return x.to_f32() }
+    fail bad(name, "'$name' must be a number from 0 to ${hi.to_u64()}.")
+}
+
+/// Any 64-bit integer. A negative one keeps its bits.
+priv fn want_seed(v: std.json.DocNode) -> u64 fails { ApiError } {
+    if v.as_u64() is .Some(n) { return n }
+    if v.as_i64() is .Some(n) { return n.to_u64() }
+    fail bad("seed", "'seed' must be a 64-bit integer.")
+}
+
+priv fn read_stops(v: std.json.DocNode) -> Vec<str> fails { ApiError } {
+    let stops: Vec<str> = []
+    if v.is_array() {
+        if v.len() > MAX_STOPS { fail bad("stop", "'stop' takes at most $MAX_STOPS strings.") }
+        let it = v.elems()
+        while it.next(v) is .Some(e) { stops.push(want_str(e, "stop")?) }
+    } else {
+        stops.push(v.as_str() ?? fail bad("stop", "'stop' must be a string or an array of strings."))
+    }
+    for s in stops {
+        if s.is_empty() { fail bad("stop", "'stop' can't contain an empty string.") }
+    }
+    stops
+}
+
+priv fn read_content(v: std.json.DocNode, at: str) -> str fails { ApiError } {
+    if v.as_str() is .Some(s) { return s }
+    let param = "$at.content"
+    if !v.is_array() { fail bad(param, "'$param' must be a string or an array of text parts.") }
+    let text = ""
+    let it = v.elems()
+    while it.next(v) is .Some(part) {
+        let is_text = part.get("type") is .Some(t) && (t.as_str() ?? "") == "text"
+        if !is_text { fail bad(param, "'$param' has a part that isn't text. This server only reads text.") }
+        let body = part.get("text") ?? fail bad(param, "'$param' has a text part without 'text'.")
+        text.push(want_str(body, "$param.text")?)
+    }
+    text
+}
+
+priv fn read_message(v: std.json.DocNode, at: str) -> Message fails { ApiError } {
+    if !v.is_object() { fail bad(at, "'$at' must be an object.") }
+    let role: Option<str> = .None
+    let content: Option<str> = .None
+    let it = v.fields()
+    while it.next(v) is .Some(f) {
+        let key = f.key_str()
+        if key == "role" {
+            let name = want_str(f.value, "$at.role")?
+            role = .Some(match name {
+                "system" | "developer" => "system"
+                "user" | "assistant" => name
+                _ => fail bad("$at.role", "'$at.role' must be system, developer, user or assistant.")
+            })
+        } else if key == "content" {
+            content = .Some(read_content(f.value, at)?)
+        } else if !(f.value.is_null() || (f.value.is_array() && f.value.len() == 0)) {
+            // Clients send replies back with fields such as `refusal: null` and `tool_calls: []`.
+            fail unsupported("$at.$key")
+        }
+    }
+    Message {
+        role: role ?? fail bad("$at.role", "'$at.role' is missing.")
+        content: content ?? fail bad("$at.content", "'$at.content' is missing.")
+    }
+}
+
+priv fn read_messages(v: std.json.DocNode) -> Vec<Message> fails { ApiError } {
+    if !v.is_array() || v.len() == 0 {
+        fail bad("messages", "'messages' must be an array with at least one message.")
+    }
+    let out: Vec<Message> = []
+    let it = v.elems()
+    while it.next(v) is .Some(m) {
+        let i = out.len()
+        out.push(read_message(m, "messages[$i]")?)
+    }
+    out
+}
+
+/// A string, or an array holding just one, which some clients send.
+priv fn read_prompt(v: std.json.DocNode) -> str fails { ApiError } {
+    if v.as_str() is .Some(s) { return s }
+    if v.is_array() && v.len() == 1 && v.at(0) is .Some(only) && only.as_str() is .Some(s) { return s }
+    fail bad("prompt", "'prompt' must be one string. Token ids and batches aren't supported.")
+}
+
+priv fn unsupported(name: str) -> ApiError {
+    ApiError {
+        message: "'$name' isn't supported by this server."
+        param: name.clone()
+        code: "unsupported_parameter"
+    }
+}
+
+/// Accepts a field this server doesn't implement only when its value asks for nothing.
+priv fn check_neutral(key: str, v: std.json.DocNode) fails { ApiError } {
+    let ok = match key {
+        // Labels that don't change the reply.
+        "user" | "metadata" | "store" | "service_tier" | "safety_identifier" | "prompt_cache_key" => true
+        "logprobs" | "echo" => (v.as_bool() ?? true) == false
+        "presence_penalty" | "frequency_penalty" => (v.as_f64() ?? 1.0) == 0.0
+        "best_of" => (v.as_u64() ?? 0) == 1
+        "suffix" => (v.as_str() ?? "x").is_empty()
+        "logit_bias" => v.is_object() && v.len() == 0
+        "tools" | "functions" => v.is_array() && v.len() == 0
+        "tool_choice" | "function_call" => (v.as_str() ?? "") == "none"
+        "parallel_tool_calls" => v.is_bool()
+        "response_format" => v.get("type") is .Some(t) && (t.as_str() ?? "") == "text"
+        "modalities" => v.len() == 1 && v.at(0) is .Some(m) && (m.as_str() ?? "") == "text"
+        _ => false
+    }
+    if !ok { fail unsupported(key) }
+}
+
+/// Reads `include_usage` out of `stream_options`.
+priv fn read_stream_options(v: std.json.DocNode) -> bool fails { ApiError } {
+    if !v.is_object() { fail bad("stream_options", "'stream_options' must be an object.") }
+    let usage = false
+    let it = v.fields()
+    while it.next(v) is .Some(f) {
+        let key = f.key_str()
+        if f.value.is_null() { continue }
+        if key != "include_usage" { fail unsupported("stream_options.$key") }
+        usage = want_bool(f.value, "stream_options.include_usage")?
+    }
+    usage
+}
+
+priv fn parse_body(body: [u8]) -> std.json.Doc fails { ApiError } {
+    try { std.json.Doc.parse_bytes(body)? } catch {
+        e => fail ApiError { message: "The body isn't valid JSON: ${e.format()}", code: "invalid_json" }
+    }
+}
+
+/// Reads the body of a chat completion (`chat`) or a completion. `seed` is used when the client
+/// sends none.
+priv fn read_ask(chat: bool, id: u64, body: [u8], o: Options, seed: u64) -> Ask fails { ApiError } {
+    let doc = parse_body(body)?
+    let root = doc.root()
+    if !root.is_object() { fail ApiError { message: "The body must be a JSON object." } }
+    let input: Option<Input> = .None
+    let limit: Option<u64> = .None
+    let job = Job { id, input: .Text(""), max_tokens: 0, temperature: 1.0, top_p: 1.0, top_k: 0, seed, stops: [] }
+    let stream = false
+    let usage: Option<bool> = .None
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        let v = f.value
+        let key = f.key_str()
+        // `null` means the default, for every field that has one.
+        if v.is_null() && key != "messages" && key != "prompt" { continue }
+        match key {
+            "messages" if chat => input = .Some(.Chat(read_messages(v)?))
+            "prompt" if !chat => input = .Some(.Text(read_prompt(v)?))
+            "model" => {
+                let name = want_str(v, "model")?
+                if name != o.model_id {
+                    fail ApiError {
+                        message: "The model '$name' does not exist. This server has '${o.model_id}'."
+                        param: "model"
+                        code: "model_not_found"
+                    }
+                }
+            }
+            "max_tokens" => if limit is .None { limit = .Some(want_uint(v, key, 1, std.u64.MAX)?) } else { let _ = want_uint(v, key, 1, std.u64.MAX)? }
+            // The newer name wins when both are there.
+            "max_completion_tokens" if chat => limit = .Some(want_uint(v, key, 1, std.u64.MAX)?)
+            "temperature" => job.temperature = want_real(v, key, 2.0)?
+            "top_p" => job.top_p = want_real(v, key, 1.0)?
+            "top_k" => job.top_k = want_uint(v, key, 0, std.u32.MAX.to_u64())?.to_u32()
+            "seed" => job.seed = want_seed(v)?
+            "stop" => job.stops = read_stops(v)?
+            "stream" => stream = want_bool(v, key)?
+            "stream_options" => usage = .Some(read_stream_options(v)?)
+            "n" => if v.as_u64() != .Some(1) { fail bad("n", "'n' must be 1.") }
+            _ => check_neutral(key, v)?
+        }
+    }
+    if usage is .Some(_) && !stream {
+        fail bad("stream_options", "'stream_options' needs 'stream' to be true.")
+    }
+    let missing = if chat { "messages" } else { "prompt" }
+    job.input = input ?? fail ApiError { message: "'$missing' is missing.", param: missing, code: "missing_required_parameter" }
+    job.max_tokens = std.num.min(limit ?? (if chat { o.ctx } else { TEXT_MAX_TOKENS }), o.ctx)
+    Ask { job, stream, usage: usage ?? false }
+}

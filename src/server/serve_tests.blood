@@ -1,0 +1,81 @@
+namespace bie.server
+
+priv fn flight(chat: bool, stream: bool) -> Flight {
+    Flight { conn: http.ConnId { slot: 0, gen: 1 }, chat, stream, usage: true, name: "id-1", created: 5, model: "m\"" }
+}
+
+test "a stream is a role, text, a finish reason, the usage and DONE" {
+    let f = flight(true, true)
+    f.push_chunk(true, "", .None)
+    f.push_chunk(false, "a\n", .None)
+    f.push_end(.Length, Counts { prompt: 2, completion: 1 })
+    let lines = f.out.to_str()?.split("\n\n")
+    let head = r#"data: {"id":"id-1","object":"chat.completion.chunk","created":5,"model":"m\"","choices":["#
+    assert lines[0] == "$head${r#"{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}],"usage":null}"#}"
+    assert lines[1] == "$head${r#"{"index":0,"delta":{"content":"a\n"},"logprobs":null,"finish_reason":null}],"usage":null}"#}"
+    assert lines[2] == "$head${r#"{"index":0,"delta":{},"logprobs":null,"finish_reason":"length"}],"usage":null}"#}"
+    assert lines[3] == "$head${r#"],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}"#}"
+    assert lines[4] == "data: [DONE]"
+}
+
+test "a completion's body is valid JSON with its text" {
+    let f = flight(false, false)
+    f.text = "say \"hi\""
+    let body = f.body(.Stop, Counts { prompt: 1, completion: 2 }).to_str()?
+    let root = std.json.Cursor.new(body)
+    let choice = root.field("choices")?.index(0)?
+    assert choice.field("text")?.as_str()? == "say \"hi\""
+    assert choice.field("finish_reason")?.as_str()? == "stop"
+    assert root.field("usage")?.field("total_tokens")?.as_u64()? == 3
+}
+
+test "a long backlog reaches the reactor in pieces" {
+    let d = Desk {}
+    let f = flight(true, true)
+    for _ in 0..PULL_BYTES + 10 { f.out.push_byte('x') }
+    f.done = true
+    d.flights.insert(1, move f)
+    let (step, piece) = d.pull(1)
+    assert step == .More && piece.len() == PULL_BYTES
+    let (last, rest) = d.pull(1)
+    assert last == .Done && rest.len() == 10
+    assert d.pull(1).0 == .Abort
+}
+
+/// Sends one request and reads until the server closes.
+priv fn exchange(port: u16, path: str, body: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let method = if body.is_empty() { "GET" } else { "POST" }
+    std.sys.Net.send(fd, "$method $path HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv(fd, mut got)? > 0 {}
+    std.text.from_utf8_lossy(got)
+}
+
+test "the server answers over a socket until a signal arrives" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.Signals.Test
+    } {
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+        defer handle.release()
+        let port = handle.port()
+        let chat = r#"{"messages":[{"role":"user","content":"one two"}],"stream":true}"#
+        let got = scope {
+            let client = fork {
+                defer std.sys.Signals.Test.inject(.Int)
+                "${exchange(port, "/health", "")?}${exchange(port, "/v1/chat/completions", chat)?}${exchange(port, "/v1/completions", "{")?}"
+            }
+            let f = bie.server.fake.Fake { slots: 2, ctx: 100, delay_ms: 1 }
+            let served = try run(Options { model_id: "m" }, move server, handle, { mut t => f.round(mut t) })
+            let got = std.tasks.Task.join(move client)?
+            assert served is .Ok(_)
+            got
+        }
+        assert got.contains(r#"{"status":"ok"}"#)
+        assert got.contains(r#""delta":{"content":"one"}"#) && got.contains(r#""delta":{"content":" two"}"#)
+        assert got.contains("data: [DONE]")
+        assert got.contains("HTTP/1.1 400 Bad Request") && got.contains("invalid_json")
+    }
+}
