@@ -11,7 +11,9 @@ priv fn single_unit(t: DType, u: Unit) -> Unit {
 pub fn ready_bytes(t: DType, u: Unit, cols: u64) -> u64 {
     match t {
         .F32 | .F16 => 0
-        _ => quantized_bytes(single_unit(t, u), cols)
+        // `input_k` writes two logical blocks for every 32 floats.
+        .Q4_K | .Q5_K | .Q6_K => quantized_bytes(single_unit(t, u), 2 * cols)
+        .Q4_0 | .Q8_0 | .Q5_0 => quantized_bytes(single_unit(t, u), cols)
     }
 }
 

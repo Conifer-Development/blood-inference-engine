@@ -85,7 +85,7 @@ priv fn places(c: Config) -> Places {
     Places { mixed, o, gate, down, kept, end: kept + 2 * c.kv_heads * c.head_dim }
 }
 
-priv fn Seat.fit(mut s: Seat, c: Config, positions: u64) {
+priv fn Seat.fit(mut s: Seat, c: Config, positions: u64, unit: bie.kernel.Unit) {
     let q = c.heads * c.head_dim
     let widest = std.num.max(std.num.max(q + 2 * c.kv_heads * c.head_dim, c.ffn_dim), c.dim)
     grow(mut s.x, c.dim)
@@ -97,6 +97,9 @@ priv fn Seat.fit(mut s: Seat, c: Config, positions: u64) {
     grow(mut s.work, c.head_dim + positions)
     grow(mut s.tail, 8 * c.head_dim)
     grow(mut s.vector, widest)
+    // Q6_K inputs are the largest, and its blocks have 256 weights.
+    let bytes = bie.kernel.ready_bytes(.Q6_K, unit, (widest + 255) / 256 * 256)
+    if s.bytes.len() < bytes { s.bytes = Vec.filled(bytes, 0) }
 }
 
 /// Waits until `count` chunks are done. The sleeps only matter when there are more busy threads than CPUs.
@@ -104,7 +107,8 @@ priv fn wait_for(done: std.sync.Atomic<u64>, count: u64) needs { std.tasks.Tasks
     let looks: u64 = 0
     while done.load(.Acquire) < count {
         looks += 1
-        if looks > PATIENCE { try { std.tasks.sleep(std.time.nanos(50_000))? } catch { _ => {} } }
+        // A cancelled scope refuses to sleep. The phase still has to end, so keep looking.
+        if looks > PATIENCE { try { std.tasks.sleep(std.time.nanos(50_000))? } catch { std.tasks.Cancelled => { looks = 0 } } }
     }
 }
 
@@ -130,7 +134,7 @@ fn Model.solo(m: Model, data: [u8], mut c: Cache, step: Step, cos: [f32], sin: [
     let layout = places(cfg)
     s.board.fit(cfg.layers * layout.end + cfg.dim)
     while s.seats.len() < threads { s.seats.push(Seat.new()) }
-    for i in 0..threads { s.seats[i].fit(cfg, std.num.min(c.ctx, step.pos.to_u64() / 256 * 256 + 256)) }
+    for i in 0..threads { s.seats[i].fit(cfg, c.ctx, unit) }
 
     let claimed = s.claimed.view_of()
     let done = s.done.view_of()
@@ -165,7 +169,6 @@ fn Model.solo(m: Model, data: [u8], mut c: Cache, step: Step, cos: [f32], sin: [
 priv fn prime(t: bie.kernel.DType, unit: bie.kernel.Unit, x: [f32], mut bytes: Vec<u8>, mut have: Option<bie.kernel.DType>) {
     if have is .Some(h) { if h == t { return } }
     let n = bie.kernel.ready_bytes(t, unit, x.len())
-    while bytes.len() < n { bytes.push(0) }
     bie.kernel.ready(t, unit, x, mut bytes.slice_mut(0, n))
     have = .Some(t)
 }

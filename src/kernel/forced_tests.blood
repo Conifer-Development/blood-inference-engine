@@ -1,0 +1,4 @@
+namespace bie.kernel
+
+/// Buffers that use the multiply-add `u`, whichever is faster here.
+pub fn scratch_with(u: Unit) -> Scratch { scratch_for(u) }
