@@ -1,8 +1,8 @@
 # Architecture
 
 One package, `bie`, pinned to Blood 0.0.23. The engine is all Blood: no C, no FFI, no ML library. The
-only dependency is Blood's own `http` package, for the server. Proofs in [Rattle](#the-rattle-track) sit
-beside it and are never needed to build or run it.
+only dependency is Blood's own `http` package, for the server. A second version of a few
+functions in [Rattle](#the-rattle-track) sits beside it and is never needed to build or run it.
 
 | Module | Namespace | Files | Job |
 |---|---|---|---|
@@ -215,17 +215,13 @@ This is a goal, not a result. The README claims a win only for a row we measured
 ## The Rattle track
 
 [Rattle](https://github.com/anthropics/rattle) is a Rust-like language whose contracts are proved. It's a
-research preview for x86-64 Linux, so the engine doesn't depend on it. It lives in `rattle/` and covers
-code where a bug is silent or a hostile file could reach it:
+research preview for x86-64 Linux, so the engine never depends on it. `rattle/` has a second version of the code
+where a bug is silent or a hostile file could reach it: the Q8_0 and Q4_0 integer dot products, and the ranges of
+GGUF tensors.
 
-| Piece | Contract |
-|---|---|
-| Q8_0 and Q4_0 integer dot products | The vector code equals the exact integer sum, and no lane overflows for any input |
-| GGUF tensor ranges | Every accepted range lies inside the file, for any bytes, with no overflow |
-| KV slot allocator | A position belongs to at most one sequence, and freed slots are reusable |
-
-- **First use: an oracle.** The proved code runs on the same inputs as the Blood code, and any difference fails.
-  A proof of the Rattle version is not a proof of the Blood version, and the docs say so.
-- **Second use: linked in, optional.** Only if it links into a Blood binary cleanly and isn't slower than the
-  Blood kernel. Rattle's theorem doesn't cover an executable that foreign code calls into, so a linked build
-  can't be called verified end to end.
+- **Used now: a second implementation.** The Rattle code ran over 1,042 blocks and 600 GGUF files, 400 of them
+  damaged. The Blood tests compare with its output.
+- **Not proved.** 62 supporting lemmas are checked. The contracts on the code itself are not, since the Rattle
+  compiler takes hours to build and hasn't run on them. [rattle/README.md](../rattle/README.md) lists each one.
+- **What a proof would mean.** It would be about the Rattle version. It would not prove the Blood code, and Rattle's
+  theorem doesn't cover an executable that foreign code calls into.
