@@ -1,0 +1,9 @@
+.blood/
+/bie
+/build/
+/dist/
+/models/
+*.gguf
+*.o
+*.obj
+*.exe
