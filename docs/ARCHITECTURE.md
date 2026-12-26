@@ -158,6 +158,20 @@ without `"stream": true`. Errors use OpenAI's `{"error": {"message", "type", "pa
 One thread owns the engine. The HTTP reactor hands it requests over a channel and never blocks on it.
 A client that disconnects cancels its request and frees the slot.
 
+## Platforms
+
+Linux comes first. No module may depend on macOS, Metal or a GPU.
+
+| Target | Level |
+|---|---|
+| Linux x86-64 with AVX2 (`linux-x64`) | Built, tested and benchmarked |
+| Linux x86-64 with AVX-512 VNNI or AVX-VNNI | Same source, `BLOOD_CPU=native`, benchmarked |
+| Linux x86-64 without AVX2 (`BLOOD_CPU=generic`) | Must build and give the same tokens |
+| Linux arm64 (`linux-arm64`) | Must build and give the same tokens |
+| macOS arm64 | Should build, since Blood supports it. Not a release target yet |
+
+SIMD goes through `std.simd`, which has a portable form on every target.
+
 ## Performance target
 
 Beat llama.cpp on the same CPU, GGUF file, thread count and prompt. We compare against a current release
