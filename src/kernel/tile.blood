@@ -138,7 +138,6 @@ priv fn pack_tile(u: Unit, q4: bool, w: [u8], row: u64, blocks: u64, mut weights
 }
 
 /// One input's running lanes for the low and high eight rows of a tile.
-@derive(Copy)
 priv struct Lanes16 { a0: simd<f32, 8>, a1: simd<f32, 8>, b0: simd<f32, 8>, b1: simd<f32, 8> }
 
 @inline(always)
@@ -171,6 +170,7 @@ priv fn high_half(v: simd<i32, 16>) -> simd<i32, 8> {
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn Lanes16.put(l: Lanes16, mut out: [f32], at: u64) {
     std.simd.f32x8.store_slice(l.a0 + l.a1, mut out, at)
     std.simd.f32x8.store_slice(l.b0 + l.b1, mut out, at + 8)

@@ -111,9 +111,12 @@ priv fn chunk_items(n: u64, threads: u64, per_thread: u64) -> u64 {
     if threads <= 1 { n } else { (n + threads * per_thread - 1) / (threads * per_thread) }
 }
 
+/// What a kernel's weights have added to them: Q4_0 stores values plus 8, and `u8` needs signed weights plus 128.
+priv fn weight_offset(u: Unit, q4: bool) -> i32 { if q4 { 8 } else if u is .Dot { 128 } else { 0 } }
+
 priv fn matmul_quant(q4: bool, w: [u8], rows: u64, cols: u64, x: [f32], n: u64, mut y: [f32], mut s: Scratch, threads: u64) needs { std.tasks.Tasks } {
     let u = s.unit
-    let offset: i32 = if q4 { 8 } else if u is .Dot { 128 } else { 0 }
+    let offset = weight_offset(u, q4)
     let row = w.len() / rows
     let blocks = cols / BLOCK
     let stride = quantized_bytes(u, cols)
@@ -157,7 +160,11 @@ priv fn packed_pass(q4: bool, w: [u8], row: u64, rows: u64, first: u64, count: u
     let tiles = (count + TILE - 1) / TILE
     let step = chunk_items(tiles, threads, 4) * TILE
     let used = (count + step - 1) / step
-    while s.lanes.len() < used { s.lanes.push(Lane { weights: [], scales: [], out: [] }) }
+    if s.lanes.len() < used {
+        let missing = used - s.lanes.len()
+        s.lanes.reserve(missing)
+        for _k in 0..missing { s.lanes.push(Lane { weights: [], scales: [], out: [] }) }
+    }
     for k in 0..used {
         grow(mut s.lanes[k].weights, blocks * tile_block(u), 0)
         grow(mut s.lanes[k].scales, blocks * TILE, 0.0)

@@ -55,6 +55,7 @@ priv fn high_pair(v: [f32; 4]) -> simd<f32, 2> { std.simd.f32x2.from_array([v[2]
 
 /// The 32 weights of the Q4_0 block at `at`, still offset by 8.
 @inline(always)
+@overflow(wrap)
 priv fn nibbles(w: [u8], at: u64) -> simd<u8, 32> {
     let v = std.simd.u8x16.load(w, at + 2)
     let mask = std.simd.u8x16.splat(15)
