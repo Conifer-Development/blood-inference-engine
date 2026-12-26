@@ -100,7 +100,12 @@ priv struct Slot {
     freed: u64 = 0
 }
 
+/// Run in order before the batch, while source positions still hold last round's KV.
+@derive(Copy)
+pub struct CacheCopy { pub src: u64, pub dst: u64, pub start: u64, pub end: u64 }
+
 pub struct Engine {
+    priv copies: Vec<CacheCopy>
     priv ctx: u64
     priv max_batch: u64
     priv vocab: u64
@@ -128,6 +133,7 @@ pub fn Engine.new(slots: u64, ctx: u64, max_batch: u64, vocab: u64) -> Engine
         active: []
         owed: []
         releases: 0
+        copies: []
         batch: []
         logits: []
     }
@@ -172,17 +178,24 @@ pub fn Engine.has_work(e: Engine) -> bool {
 /// One scheduling round: admit waiting requests to free slots, build one batch that mixes prompt chunks
 /// with one decode step per running sequence, run it, sample, and append events. `forward` isn't called
 /// when there is nothing to run.
-pub fn Engine.step(mut e: Engine, t: bie.tok.Tokenizer, mut events: Vec<Event>, forward: ([bie.model.Step], mut Vec<f32>) -> ()) {
+pub fn Engine.step(mut e: Engine, t: bie.tok.Tokenizer, mut events: Vec<Event>, forward: ([CacheCopy], [bie.model.Step], mut Vec<f32>) -> ()) {
     round(mut e, t, mut events, forward)
 }
 
 /// `Engine.step` over any `Vocab`.
-priv fn round<V: Vocab>(mut e: Engine, t: V, mut events: Vec<Event>, forward: ([bie.model.Step], mut Vec<f32>) -> ()) {
+priv fn round<V: Vocab>(mut e: Engine, t: V, mut events: Vec<Event>, forward: ([CacheCopy], [bie.model.Step], mut Vec<f32>) -> ()) {
     events.append_move(std.mem.take(mut e.owed))
+    e.copies.clear()
+    // Claim last round's shared chunks before admission can recycle their slots.
+    for a in e.active {
+        if a.job.made == 0 {
+            reuse(mut e.slots, mut e.copies, a.slot, a.job.prompt)
+        }
+    }
     e.admit()
     e.fill_batch()
     if e.batch.is_empty() { return }
-    forward(e.batch, mut e.logits)
+    forward(e.copies, e.batch, mut e.logits)
     let row: u64 = 0
     for i in 0..e.batch.len() {
         let ran = e.batch[i]
@@ -212,10 +225,32 @@ priv fn Engine.admit(mut e: Engine) {
         // The last prompt token always runs, since sampling needs its logits.
         let keep = std.num.min(common_prefix(e.slots[slot].cache, job.prompt), job.prompt.len() - 1)
         e.slots[slot].cache.truncate(keep)
+        reuse(mut e.slots, mut e.copies, slot, job.prompt)
         e.slots[slot].busy = true
         e.active.push(Active { slot, job })
     }
     e.waiting = later
+}
+
+// A few boilerplate tokens aren't worth delaying a prompt for another forward pass.
+priv const SHARE: u64 = 8
+
+priv fn reuse(mut slots: Vec<Slot>, mut copies: Vec<CacheCopy>, dst: u64, prompt: [u32]) {
+    let start = slots[dst].cache.len()
+    let end = start
+    let src = dst
+    for i in 0..slots.len() {
+        if i == dst || slots[i].cache.len() <= end || end >= prompt.len() - 1 { continue }
+        let n = std.num.min(common_prefix(slots[i].cache, prompt), prompt.len() - 1)
+        if n > end {
+            src = i
+            end = n
+        }
+    }
+    if end > start && end >= SHARE {
+        copies.push(CacheCopy { src, dst, start, end })
+        for i in start..end { slots[dst].cache.push(prompt[i]) }
+    }
 }
 
 /// Builds the round's batch and records its tokens in the slot caches.
@@ -226,9 +261,21 @@ priv fn Engine.fill_batch(mut e: Engine) {
             e.batch.push(e.slots[a.slot].append(a.slot, a.job.last, true))
         }
     }
-    for a in e.active {
+    for k in 0..e.active.len() {
+        if e.batch.len() == e.max_batch { break }
+        let a = e.active[k]
+        if a.job.made > 0 { continue }
         let from = e.slots[a.slot].cache.len()
         let end = a.job.prompt.len()
+        // Earlier prompts already include this batch in their token logs, but their KV
+        // won't be readable until next round. Never wait on a younger job.
+        let defer_chunk = for i in 0..k {
+            let older = e.active[i]
+            if older.job.made > 0 { continue }
+            let shared = std.num.min(common_prefix(e.slots[older.slot].cache, a.job.prompt), end - 1)
+            if shared >= SHARE && shared > from { break true }
+        } else { false }
+        if defer_chunk { continue }
         for at in from..std.num.min(end, from + (e.max_batch - e.batch.len())) {
             e.batch.push(e.slots[a.slot].append(a.slot, a.job.prompt[at], at + 1 == end))
         }

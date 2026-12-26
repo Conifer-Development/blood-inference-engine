@@ -48,8 +48,13 @@ priv fn fake(slots: u64, ctx: u64, max_batch: u64) -> Fake {
     Fake { kv: [[] for _ in 0..slots], ctx, max_batch }
 }
 
-priv fn fake_forward(mut f: Fake, batch: [bie.model.Step], mut out: Vec<f32>) {
+priv fn fake_forward(mut f: Fake, copies: [CacheCopy], batch: [bie.model.Step], mut out: Vec<f32>) {
     out.clear()
+    for c in copies {
+        let tokens = f.kv[c.src].slice(c.start, c.end)
+        f.kv[c.dst].truncate(c.start)
+        f.kv[c.dst].append_copy(tokens)
+    }
     if batch.is_empty() { f.fault = "an empty batch" }
     if batch.len() > f.max_batch { f.fault = "a batch of ${batch.len()} over max_batch ${f.max_batch}" }
     let ran: Vec<bool> = [false for _ in f.kv]

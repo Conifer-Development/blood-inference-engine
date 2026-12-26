@@ -1,0 +1,17 @@
+namespace bie.model
+
+/// Copy already rotated keys and values at the same positions in another slot.
+pub fn Cache.copy_range(mut c: Cache, src: u64, dst: u64, start: u64, end: u64)
+    requires src < c.slots && dst < c.slots && start <= end && end <= c.ctx
+{
+    let hd = c.shape.head_dim
+    let count = (end - start) * hd
+    for layer in 0..c.shape.layers {
+        for h in 0..c.shape.kv_heads {
+            let from = c.head_at(layer, src, h) + start * hd
+            let to = c.head_at(layer, dst, h) + start * hd
+            c.keys.copy_within(to, from, count)
+            c.vals.copy_within(to, from, count)
+        }
+    }
+}
