@@ -1,0 +1,42 @@
+#!/bin/sh
+# Starts the build of bie made for this CPU. BIE_BUILD picks one by name, such as x64-avx2.
+set -eu
+
+die() { echo "bie: $*" >&2; exit 1; }
+
+# Every flag named is one the CPU has. The kernel hides those it can't run.
+has() {
+  for flag; do
+    case " $flags " in *" $flag "*) ;; *) return 1 ;; esac
+  done
+}
+
+self=$(readlink -f "$0")
+dir=${self%/*}
+build=${BIE_BUILD:-}
+if [ -z "$build" ]; then
+  [ "$(uname -s)" = Linux ] || die "these builds are for Linux"
+  [ -r /proc/cpuinfo ] || die "can't read /proc/cpuinfo: set BIE_BUILD to one of the bie-* files in $dir, without bie-"
+  flags=$(sed -n -e '/^flags[[:space:]]*:/{s/^[^:]*://p;q;}' -e '/^Features[[:space:]]*:/{s/^[^:]*://p;q;}' /proc/cpuinfo)
+  case $(uname -m) in
+    x86_64)
+      # The lists are what Clang may use for icelake-server and x86-64-v3.
+      if has avx512f avx512bw avx512cd avx512dq avx512vl avx512_vnni avx512ifma avx512vbmi avx512_vbmi2 \
+        avx512_bitalg avx512_vpopcntdq gfni vaes vpclmulqdq sha_ni aes pclmulqdq adx rdpid \
+        avx2 bmi1 bmi2 f16c fma abm movbe; then
+        build=x64-avx512vnni
+      elif has avx2 bmi1 bmi2 f16c fma abm movbe; then
+        build=x64-avx2
+      else
+        die "this CPU has no AVX2. Build from source with BLOOD_CPU=generic"
+      fi
+      ;;
+    aarch64)
+      has asimddp atomics || die "this CPU is older than Armv8.2 with dot product. Build from source with BLOOD_CPU=generic"
+      build=arm64
+      ;;
+    *) die "no build for $(uname -m)" ;;
+  esac
+fi
+[ -x "$dir/bie-$build" ] || die "there is no $dir/bie-$build"
+exec "$dir/bie-$build" "$@"
