@@ -1,7 +1,7 @@
 /// Tests on tiny random models built in memory, so they need no model file.
 namespace bie.model
 
-struct TinyFile { meta: std.bytes.Bytes, keys: u64, table: std.bytes.Bytes, tensors: u64, data: std.bytes.Bytes, seed: u64, omit: str }
+struct TinyFile { meta: std.bytes.Bytes, keys: u64, table: std.bytes.Bytes, tensors: u64, data: std.bytes.Bytes, seed: u64, omit: str, swap: (str, u64) }
 
 fn put_text(mut b: std.bytes.Bytes, s: str) {
     b.push_u64_le(s.len())
@@ -12,7 +12,7 @@ fn TinyFile.int(mut f: TinyFile, key: str, v: u64) {
     if key == f.omit { return }
     put_text(mut f.meta, key)
     f.meta.push_u32_le(4)
-    f.meta.push_u32_le(v.to_u32())
+    f.meta.push_u32_le((if key == f.swap.0 { f.swap.1 } else { v }).to_u32())
     f.keys += 1
 }
 
@@ -47,12 +47,15 @@ fn TinyFile.tensor(mut f: TinyFile, name: str, dims: [u64], lo: f64, hi: f64, ha
 }
 
 /// The GGUF bytes of one of oracle/gen_tiny.py's models, less the key or tensor called `omit`.
-fn tiny(name: str, omit: str) -> Vec<u8> {
+fn tiny(name: str, omit: str) -> Vec<u8> { tiny_with(name, omit, ("", 0)) }
+
+/// `tiny`, with another value for the integer key `swap.0`.
+fn tiny_with(name: str, omit: str, move swap: (str, u64)) -> Vec<u8> {
     let arch = if name == "qwen2" { "qwen2" } else { "llama" }
     let hd: u64 = if name == "llama" { 24 } else { 16 }
     let f = TinyFile {
         meta: std.bytes.Bytes.new(), keys: 0, table: std.bytes.Bytes.new(), tensors: 0, data: std.bytes.Bytes.new()
-        seed: 0, omit: omit.clone()
+        seed: 0, omit: omit.clone(), swap: move swap
     }
     put_text(mut f.meta, "general.architecture")
     f.meta.push_u32_le(8)
@@ -69,6 +72,13 @@ fn tiny(name: str, omit: str) -> Vec<u8> {
     f.int("$arch.rope.dimension_count", hd)
     f.real("$arch.rope.freq_base", 10000.0)
     f.real("$arch.attention.layer_norm_rms_epsilon", 0.00001)
+    if name == "llama_linear" {
+        put_text(mut f.meta, "llama.rope.scaling.type")
+        f.meta.push_u32_le(8)
+        put_text(mut f.meta, "linear")
+        f.keys += 1
+        f.real("llama.rope.scaling.factor", 2.5)
+    }
 
     f.tensor("token_embd.weight", [64, 64], -0.5, 0.5, true)
     f.tensor("output_norm.weight", [64], 0.5, 1.5, false)
@@ -133,7 +143,7 @@ const SAME: f32 = 0.0005
 
 test "tiny models give llama.cpp's logits" {
     provide { std.tasks.PoolTasks } {
-        for name in ["qwen2", "llama", "llama_freqs"] {
+        for name in ["qwen2", "llama", "llama_freqs", "llama_linear"] {
             let data = tiny(name, "")
             let m = Model.load(bie.gguf.parse(data)?)?
             let got = all_logits(m, data, TINY_TOKENS)
@@ -251,4 +261,15 @@ test "a file that lacks something is refused by name" {
     assert load_error(tiny("llama", "llama.attention.key_length"))? == .Some(.Unsupported { what: "value_length different from key_length" })
     // Without head_count_kv every head has its own keys, and the K weight is too narrow.
     assert load_error(tiny("llama", "llama.attention.head_count_kv"))? == .Some(.BadTensor { name: "blk.0.attn_k.weight" })
+}
+
+test "hostile sizes are refused before anything is computed from them" {
+    let bad: Vec<(str, u64)> = [
+        ("llama.block_count", 0), ("llama.block_count", 4_294_967_295), ("llama.block_count", 16_000_000)
+        ("llama.embedding_length", 0), ("llama.embedding_length", 16_777_216), ("llama.attention.head_count", 0)
+        ("llama.attention.head_count", 16_777_216), ("llama.attention.head_count_kv", 3), ("llama.attention.head_count_kv", 0)
+        ("llama.attention.key_length", 16_777_216), ("llama.attention.key_length", 23), ("llama.rope.dimension_count", 8)
+        ("llama.feed_forward_length", 95), ("llama.feed_forward_length", 0), ("llama.context_length", 0)
+    ]
+    for c in bad { assert load_error(tiny_with("llama", "", c.clone()))?.is_some() }
 }

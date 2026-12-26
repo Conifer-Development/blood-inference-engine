@@ -5,6 +5,7 @@ namespace bie.gguf
 
 pub struct TensorInfo { pub name: str, pub dims: Vec<u64>, pub dtype: bie.kernel.DType, pub offset: u64, pub bytes: u64 }
 
+@derive(Copy)
 priv enum Value { Int { v: u64 }, Real { v: f32 }, Flag { v: bool } }
 
 pub struct File { priv keys: Map<str, Value>, priv texts: Map<str, str>, priv list: Vec<TensorInfo> }

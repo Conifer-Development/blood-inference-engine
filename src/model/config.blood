@@ -11,7 +11,7 @@ pub enum Arch {
     Llama
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct Config {
     pub arch: Arch
     pub vocab: u64
@@ -46,7 +46,6 @@ pub enum Error {
 @derive(Copy)
 priv struct Weight { t: bie.kernel.DType, at: u64, bytes: u64, rows: u64, cols: u64 }
 
-@derive(Copy)
 priv struct Layer {
     attn_norm: Weight
     q: Weight
@@ -171,9 +170,6 @@ pub fn Model.load(f: bie.gguf.File) -> Model fails { Error } {
     let c = read_config(f)?
     let arch: str = if c.arch == .Qwen2 { "qwen2" } else { "llama" }
     let stretch = rope_stretch(f, arch)?
-    let half = c.head_dim / 2
-    let step = -2.0 / c.head_dim.to_f64()
-    let freqs = [std.f64.pow(c.rope_base.to_f64(), step * i.to_f64()) / stretch for i in 0..half]
     let qdim = c.heads * c.head_dim
     let kvdim = c.kv_heads * c.head_dim
     let layers: Vec<Layer> = []
@@ -198,11 +194,14 @@ pub fn Model.load(f: bie.gguf.File) -> Model fails { Error } {
         if c.arch == .Qwen2 && (layer.q_bias.is_none() || layer.k_bias.is_none() || layer.v_bias.is_none()) {
             fail .MissingTensor { name: "$b.attn_{q,k,v}.bias" }
         }
-        layers.push(layer)
+        layers.push(move layer)
     }
     let embd = weight(f, "token_embd.weight", c.dim, c.vocab)?
+    let half = c.head_dim / 2
+    let step = -2.0 / c.head_dim.to_f64()
+    let freqs = [std.f64.pow(c.rope_base.to_f64(), step * i.to_f64()) / stretch for i in 0..half]
     Model {
-        config: c
+        config: move c
         embd
         norm: weight(f, "output_norm.weight", c.dim, 1)?
         output: find(f, "output.weight", c.dim, c.vocab)? ?? embd

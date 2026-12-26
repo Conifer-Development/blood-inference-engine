@@ -16,7 +16,7 @@ pub struct Cache {
 /// never sees a position above its own.
 pub fn Cache.new(c: Config, slots: u64, ctx: u64) -> Cache {
     let n = c.layers * slots * c.kv_heads * ctx * c.head_dim
-    Cache { slots, ctx, shape: c, keys: Vec.filled(n, 0.0), vals: Vec.filled(n, 0.0) }
+    Cache { slots, ctx, shape: c.clone(), keys: Vec.filled(n, 0.0), vals: Vec.filled(n, 0.0) }
 }
 
 /// Offset of position 0 of one head.
@@ -37,6 +37,8 @@ pub struct Step {
 /// Buffers `forward` reuses. They grow to the largest batch seen.
 pub struct Workspace {
     priv kernel: bie.kernel.Scratch
+    /// The steps still being computed: the batch, and in the last layer only those that want logits.
+    priv live: Vec<Step>
     /// The residual stream, `dim` floats a step.
     priv x: Vec<f32>
     priv normed: Vec<f32>
@@ -57,7 +59,7 @@ pub struct Workspace {
 pub fn Workspace.new() -> Workspace {
     Workspace {
         kernel: bie.kernel.Scratch.new()
-        x: [], normed: [], q: [], k: [], v: [], work: [], mixed: [], gate: [], up: [], vector: [], cos: [], sin: []
+        live: [], x: [], normed: [], q: [], k: [], v: [], work: [], mixed: [], gate: [], up: [], vector: [], cos: [], sin: []
     }
 }
 
@@ -89,6 +91,16 @@ priv fn normalize(w: Weight, data: [u8], eps: f32, x: [f32], n: u64, mut out: [f
     let d = w.cols
     bie.kernel.dequantize(w.t, span(w, data), mut vector.slice_mut(0, d))
     for i in 0..n { bie.kernel.rms_norm(x[i * d..(i + 1) * d], vector[0..d], eps, mut out[i * d..(i + 1) * d]) }
+}
+
+/// `gate = silu(gate) * up` for `n` rows of `width`, split across threads by rows.
+priv fn activate(mut gate: [f32], up: [f32], n: u64, width: u64) needs { std.tasks.Tasks } {
+    let rows = std.num.max(n / (std.tasks.Tasks.width() * 4), 1)
+    std.tasks.par_for_chunks_mut(mut gate, rows * width) { i, mut part =>
+        let at = i * rows * width
+        let len = part.len()
+        bie.kernel.silu_mul(mut part, up[at..at + len])
+    }
 }
 
 /// Rotates one head's vector by the angles of its position.
@@ -147,26 +159,6 @@ priv fn Cache.store(mut c: Cache, layer: u64, batch: [Step], mut k: [f32], v: [f
     }
 }
 
-/// Attention for one query head: rotates `work[at..at + hd]`, the query, and replaces it with the weighted
-/// sum of the values at positions `0..=pos`. Scores go to `work[scores..]`.
-priv fn attend_one(c: Cache, layer: u64, s: Step, head: u64, mut work: [f32], at: u64, scores: u64, cos: [f32], sin: [f32]) {
-    let hd = c.shape.head_dim
-    let base = c.head_at(layer, s.slot.to_u64(), head * c.shape.kv_heads / c.shape.heads)
-    let seen = s.pos.to_u64() + 1
-    rotate(c.shape.arch, mut work[at..at + hd], cos, sin)
-    let scale = 1.0 / std.f32.sqrt(hd.to_f32())
-    for p in 0..seen {
-        let key = c.keys[base + p * hd..base + (p + 1) * hd]
-        work[scores + p] = bie.kernel.dot(work[at..at + hd], key) * scale
-    }
-    bie.kernel.softmax(mut work[scores..scores + seen])
-    std.slice.fill(mut work[at..at + hd], 0.0)
-    for p in 0..seen {
-        let k = work[scores + p]
-        bie.kernel.axpy(k, c.vals[base + p * hd..base + (p + 1) * hd], mut work[at..at + hd])
-    }
-}
-
 /// Attention for every head of every step: reads queries from `q` and leaves results in `mixed`, both
 /// `[step][head][head_dim]`. The cache already holds the batch's own keys and values.
 priv fn attend(c: Cache, layer: u64, batch: [Step], q: [f32], cos: [f32], sin: [f32], mut work: Vec<f32>, mut mixed: Vec<f32>)
@@ -194,7 +186,11 @@ priv fn attend(c: Cache, layer: u64, batch: [Step], q: [f32], cos: [f32], sin: [
             let step = u / heads
             let at = (u - first) * hd
             let _ = std.slice.copy_from(mut chunk[at..at + hd], q[u * hd..(u + 1) * hd])
-            attend_one(c, layer, batch[step], u % heads, mut chunk, at, group * hd, cos[step * half..(step + 1) * half], sin[step * half..(step + 1) * half])
+            rotate(c.shape.arch, mut chunk[at..at + hd], cos[step * half..(step + 1) * half], sin[step * half..(step + 1) * half])
+            let s = batch[step]
+            let base = c.head_at(layer, s.slot.to_u64(), u % heads * c.shape.kv_heads / heads)
+            let end = base + (s.pos.to_u64() + 1) * hd
+            attend_one(mut chunk, at, group * hd, c.keys[base..end], c.vals[base..end], hd)
         }
     }
     for i in 0..chunks {
@@ -204,15 +200,14 @@ priv fn attend(c: Cache, layer: u64, batch: [Step], q: [f32], cos: [f32], sin: [
     }
 }
 
-/// Keeps only the rows of steps that want logits, in order. Returns how many there are.
-priv fn keep_logit_rows(batch: [Step], mut rows: Vec<f32>, width: u64) -> u64 {
+/// Keeps only the rows of steps that want logits, in order.
+priv fn keep_wanted(batch: [Step], mut rows: Vec<f32>, width: u64) {
     let kept: u64 = 0
     for i in 0..batch.len() {
         if !batch[i].logits { continue }
         if kept != i { std.slice.copy_within(mut rows.view_of_mut(), kept * width, i * width, width) }
         kept += 1
     }
-    kept
 }
 
 /// Runs every step, writing each key and value to `(slot, pos)`. A step sees positions `0..=pos` of its own
@@ -236,6 +231,8 @@ pub fn Model.forward(m: Model, data: [u8], mut c: Cache, mut w: Workspace, batch
     out.truncate(wanted * cfg.vocab)
     grow(mut out, wanted * cfg.vocab)
     if n == 0 { return }
+    w.live.clear()
+    for s in batch { w.live.push(s) }
 
     let d = cfg.dim
     let qdim = cfg.heads * cfg.head_dim
@@ -263,20 +260,28 @@ pub fn Model.forward(m: Model, data: [u8], mut c: Cache, mut w: Workspace, batch
         project(layer.k, layer.k_bias, data, w.normed[0..n * d], n, mut w.k.slice_mut(0, n * kvdim), mut w.vector, mut w.kernel)
         project(layer.v, layer.v_bias, data, w.normed[0..n * d], n, mut w.v.slice_mut(0, n * kvdim), mut w.vector, mut w.kernel)
         c.store(l, batch, mut w.k.slice_mut(0, n * kvdim), w.v, w.cos, w.sin)
+        if l + 1 == cfg.layers && wanted < n {
+            // Nothing after the cache reads the other steps' rows.
+            keep_wanted(batch, mut w.x, d)
+            keep_wanted(batch, mut w.normed, d)
+            keep_wanted(batch, mut w.cos, cfg.head_dim / 2)
+            keep_wanted(batch, mut w.sin, cfg.head_dim / 2)
+            w.live.retain { s => s.logits }
+            n = wanted
+            if n == 0 { return }
+        }
         project(layer.q, layer.q_bias, data, w.normed[0..n * d], n, mut w.q.slice_mut(0, n * qdim), mut w.vector, mut w.kernel)
-        attend(c, l, batch, w.q, w.cos, w.sin, mut w.work, mut w.mixed)
+        attend(c, l, w.live, w.q, w.cos, w.sin, mut w.work, mut w.mixed)
         project(layer.o, layer.o_bias, data, w.mixed[0..n * qdim], n, mut w.normed.slice_mut(0, n * d), mut w.vector, mut w.kernel)
         bie.kernel.axpy(1.0, w.normed[0..n * d], mut w.x.slice_mut(0, n * d))
 
         normalize(layer.ffn_norm, data, cfg.rms_eps, w.x, n, mut w.normed.slice_mut(0, n * d), mut w.vector)
         project(layer.gate, .None, data, w.normed[0..n * d], n, mut w.gate.slice_mut(0, n * ffn), mut w.vector, mut w.kernel)
         project(layer.up, .None, data, w.normed[0..n * d], n, mut w.up.slice_mut(0, n * ffn), mut w.vector, mut w.kernel)
-        bie.kernel.silu_mul(mut w.gate.slice_mut(0, n * ffn), w.up[0..n * ffn])
+        activate(mut w.gate.slice_mut(0, n * ffn), w.up[0..n * ffn], n, ffn)
         project(layer.down, .None, data, w.gate[0..n * ffn], n, mut w.normed.slice_mut(0, n * d), mut w.vector, mut w.kernel)
         bie.kernel.axpy(1.0, w.normed[0..n * d], mut w.x.slice_mut(0, n * d))
     }
-    if wanted == 0 { return }
-    let _ = keep_logit_rows(batch, mut w.x, d)
-    normalize(m.norm, data, cfg.rms_eps, w.x, wanted, mut w.normed.slice_mut(0, wanted * d), mut w.vector)
-    project(m.output, .None, data, w.normed[0..wanted * d], wanted, mut out.view_of_mut(), mut w.vector, mut w.kernel)
+    normalize(m.norm, data, cfg.rms_eps, w.x, n, mut w.normed.slice_mut(0, n * d), mut w.vector)
+    project(m.output, .None, data, w.normed[0..n * d], n, mut out.view_of_mut(), mut w.vector, mut w.kernel)
 }

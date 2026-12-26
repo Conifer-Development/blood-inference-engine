@@ -8,7 +8,7 @@ import os
 import tempfile
 
 import numpy as np
-from gguf import GGMLQuantizationType, GGUFWriter
+from gguf import GGUFWriter, RopeScalingType
 from llama_cpp import Llama, __version__
 
 M = (1 << 64) - 1
@@ -16,10 +16,11 @@ TOKENS = [3, 41, 7, 7, 60, 12, 0, 33, 25, 58, 1, 19]
 # Keep in step with `tiny` in tiny_tests.blood.
 DIM, LAYERS, HEADS, KV, FFN, VOCAB = 64, 3, 4, 2, 96, 64
 CASES = {
-    # name: (arch, head_dim, separate output, rope_freqs.weight)
-    "qwen2": ("qwen2", 16, True, False),
-    "llama": ("llama", 24, False, False),
-    "llama_freqs": ("llama", 16, True, True),
+    # name: (arch, head_dim, separate output, rope_freqs.weight, linear RoPE scaling factor)
+    "qwen2": ("qwen2", 16, True, False, None),
+    "llama": ("llama", 24, False, False, None),
+    "llama_freqs": ("llama", 16, True, True, None),
+    "llama_linear": ("llama", 16, True, False, 2.5),
 }
 
 
@@ -35,12 +36,14 @@ def values(seed, n, lo, hi):
     return (lo + unit * (hi - lo)).astype(np.float32)
 
 
-def write(path, arch, hd, separate, freqs):
+def write(path, arch, hd, separate, freqs, factor):
     w = GGUFWriter(path, arch)
     w.add_block_count(LAYERS), w.add_embedding_length(DIM), w.add_head_count(HEADS), w.add_head_count_kv(KV)
     w.add_feed_forward_length(FFN), w.add_context_length(128), w.add_rope_freq_base(10000.0)
     w.add_layer_norm_rms_eps(1e-5), w.add_vocab_size(VOCAB)
     w.add_key_length(hd), w.add_value_length(hd), w.add_rope_dimension_count(hd)
+    if factor:
+        w.add_rope_scaling_type(RopeScalingType.LINEAR), w.add_rope_scaling_factor(factor)
     w.add_tokenizer_model("none")
     seed = 0
 

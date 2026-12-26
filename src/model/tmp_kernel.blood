@@ -66,8 +66,8 @@ pub fn matmul(t: DType, w: [u8], rows: u64, cols: u64, x: [f32], n: u64, mut y: 
     let blocks = cols / BLOCK
     let whole = t == .Q8_0 || t == .Q4_0
     if whole {
-        while s.q.len() < n * cols { s.q.push(0) }
-        while s.scale.len() < n * blocks { s.scale.push(0.0) }
+        if s.q.len() < n * cols { s.q = Vec.filled(n * cols, 0) }
+        if s.scale.len() < n * blocks { s.scale = Vec.filled(n * blocks, 0.0) }
         for i in 0..n {
             quantize(x[i * cols..(i + 1) * cols], mut s.q.slice_mut(i * cols, (i + 1) * cols), mut s.scale.slice_mut(i * blocks, (i + 1) * blocks))
         }
@@ -142,12 +142,12 @@ pub fn softmax(mut x: [f32]) {
     let top = std.f32.NEG_INFINITY
     for v in x { top = std.f32.max(top, v) }
     let sum: f64 = 0.0
-    for i in 0..x.len() {
-        x[i] = std.f32.exp(x[i] - top)
-        sum += x[i].to_f64()
+    for v in mut x {
+        v = std.f32.exp(v - top)
+        sum += v.to_f64()
     }
     let inv = (1.0 / sum).to_f32()
-    for i in 0..x.len() { x[i] *= inv }
+    for v in mut x { v *= inv }
 }
 
 /// `out = x / sqrt(mean(x^2) + eps) * weight`

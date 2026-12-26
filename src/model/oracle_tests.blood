@@ -1,17 +1,26 @@
 /// Compares the forward pass with llama.cpp on the real model files (`expected_tests.blood`).
-/// A test passes without checking anything when its file isn't in `$BIE_MODELS` or `~/models`.
+///
+/// Unoptimized builds are slow, so a plain `blood test` checks one prompt and 8 tokens of each model. This runs
+/// every prompt and all 64 tokens:
+///
+///     BIE_ORACLE=full blood test --release src/model/oracle_tests.blood --show-output
+///
+/// A test says so and checks nothing when its file isn't in `$BIE_MODELS` or `~/models`.
 namespace bie.model
 
-fn open_model(file: str) -> Option<std.ReadMap> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+fn open_model(file: str) -> Option<std.ReadMap> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let home = std.sys.Env.var("HOME") ?? ""
     let dir = std.sys.Env.var("BIE_MODELS") ?? "$home/models"
     let path = "$dir/$file"
-    if !std.sys.Fs.exists(path)? { return .None }
+    if !std.sys.Fs.exists(path)? {
+        std.sys.Stdio.eprintln("skipped: no $path")
+        return .None
+    }
     .Some(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?)
 }
 
-fn close_quiet(move map: std.ReadMap) {
-    try { map.close()? } catch { std.os.Errno { .. } => {} }
+fn close_map(move map: std.ReadMap) needs { std.sys.Stdio } {
+    try { map.close()? } catch { e => std.sys.Stdio.eprintln("munmap: $e") }
 }
 
 fn argmax(xs: [f32]) -> u64 {
@@ -22,20 +31,42 @@ fn argmax(xs: [f32]) -> u64 {
     best
 }
 
-/// Prefills each of the model's prompts and then feeds llama.cpp's own continuation, a token at a time.
+/// How far a logit may be from the oracles'. Rounding activations to 8 bits moves llama.cpp's own logits by up to
+/// 0.44 from the unrounded ones here, and which way depends on the last bit of every sum.
+const ROUNDING: f32 = 0.6
+
+fn prompt_steps(tokens: [u32], slot: u32, all: bool) -> Vec<Step> {
+    [Step { token: tokens[i], pos: i.to_u32(), slot, logits: all || i + 1 == tokens.len() } for i in 0..tokens.len()]
+}
+
+/// How many of `ids` are among the `ids.len()` highest of `xs`.
+fn shared_top(xs: [f32], ids: [u32]) -> u64 {
+    let shared: u64 = 0
+    for id in ids {
+        let above: u64 = 0
+        for x in xs {
+            if x > xs[id.to_u64()] { above += 1 }
+        }
+        if above < ids.len() { shared += 1 }
+    }
+    shared
+}
+
+/// Prefills each of the model's prompts, then feeds llama.cpp's own continuation a token at a time, so one near
+/// tie that falls the other way doesn't hide what follows.
 fn compare(file: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, bie.gguf.Error, Error } {
     let .Some(map) = open_model(file)? else { return }
-    defer close_quiet(move map)
+    defer close_map(move map)
     let data = map.view_of()
     let m = Model.load(bie.gguf.parse(data)?)?
-    let c = Cache.new(m.config, 1, 256)
+    let c = Cache.new(m.config, 1, 128)
     let w = Workspace.new()
     let out: Vec<f32> = []
+    let full = std.sys.Env.var("BIE_ORACLE") == .Some("full")
     for e in expected() {
-        if e.model != file { continue }
-        let last = e.prompt.len() - 1
-        let batch = [Step { token: e.prompt[i], pos: i.to_u32(), slot: 0, logits: i == last } for i in 0..e.prompt.len()]
-        m.forward(data, mut c, mut w, batch, mut out)
+        if e.model != file || (!full && e.name != "capital") { continue }
+        let n = e.prompt.len()
+        m.forward(data, mut c, mut w, prompt_steps(e.prompt, 0, false), mut out)
         let gap: f32 = 0.0
         let exact_gap: f32 = 0.0
         for i in 0..10 {
@@ -43,27 +74,82 @@ fn compare(file: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.
             gap = std.f32.max(gap, std.f32.abs(got - e.top_logits[i]))
             exact_gap = std.f32.max(exact_gap, std.f32.abs(got - e.exact_logits[i]))
         }
+        let shared = shared_top(out, e.top_ids)
         let same: u64 = 0
-        let near: f32 = 0.0
-        for i in 0..e.greedy.len() {
+        let prefix: u64 = 0
+        let fed = if full { e.greedy.len() } else { 8 }
+        for i in 0..fed {
             let want = e.greedy[i].to_u64()
             let got = argmax(out)
-            if got == want { same += 1 } else { near = std.f32.max(near, out[got] - out[want]) }
-            let next = Step { token: e.greedy[i], pos: (last + 1 + i).to_u32(), slot: 0, logits: true }
+            if got == want {
+                if same == i { prefix += 1 }
+                same += 1
+            } else {
+                // Only a near tie may fall the other way, in both engines' eyes.
+                assert out[got] - out[want] < ROUNDING
+                assert e.margins[i] < ROUNDING
+            }
+            let next = Step { token: e.greedy[i], pos: (n + i).to_u32(), slot: 0, logits: true }
             m.forward(data, mut c, mut w, [next], mut out)
         }
-        std.sys.Stdio.eprintln("$file ${e.name}: top-10 logits within $gap of llama.cpp, $exact_gap of exact; greedy $same/${e.greedy.len()}, worst miss $near")
+        std.sys.Stdio.eprintln("${e.name}: $shared/10 of the top 10, logits within $gap of llama.cpp and $exact_gap of exact; greedy $same/$fed, the first $prefix in a row")
+        assert gap < ROUNDING
+        assert exact_gap < ROUNDING
+        assert shared >= 8
+        assert same + 6 >= fed
     }
 }
 
+@timeout(ms: 120000)
 test "Qwen2.5 Q8_0 matches llama.cpp" {
     provide { std.sys.Host, std.tasks.PoolTasks } { compare("qwen2.5-0.5b-instruct-q8_0.gguf")? }
 }
 
+@timeout(ms: 120000)
 test "Qwen2.5 Q4_0 matches llama.cpp" {
     provide { std.sys.Host, std.tasks.PoolTasks } { compare("qwen2.5-0.5b-instruct-q4_0.gguf")? }
 }
 
+@timeout(ms: 120000)
 test "SmolLM2 Q8_0 matches llama.cpp" {
     provide { std.sys.Host, std.tasks.PoolTasks } { compare("SmolLM2-135M-Instruct-Q8_0.gguf")? }
+}
+
+test "on a real model, interleaved single steps equal separate prefills" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let file = "SmolLM2-135M-Instruct-Q8_0.gguf"
+        let .Some(map) = open_model(file)? else { return }
+        defer close_map(move map)
+        let data = map.view_of()
+        let m = Model.load(bie.gguf.parse(data)?)?
+        let vocab = m.config.vocab
+        let prompts = [e.prompt.clone() for e in expected() if e.model == file]
+        let c = Cache.new(m.config, 3, 64)
+        let w = Workspace.new()
+        let alone: Vec<Vec<f32>> = []
+        for p in prompts[1..3] {
+            let out: Vec<f32> = []
+            m.forward(data, mut c, mut w, prompt_steps(p, 0, true), mut out)
+            alone.push(move out)
+        }
+        // Prompt 2 starts three positions after prompt 1, each step a batch of both.
+        let worst: f32 = 0.0
+        let out: Vec<f32> = []
+        let first = prompts[1].len()
+        let second = prompts[2].len()
+        for t in 0..std.num.max(first, second + 3) {
+            let batch: Vec<Step> = []
+            if t < first { batch.push(Step { token: prompts[1][t], pos: t.to_u32(), slot: 2, logits: true }) }
+            if t >= 3 && t - 3 < second { batch.push(Step { token: prompts[2][t - 3], pos: (t - 3).to_u32(), slot: 1, logits: true }) }
+            m.forward(data, mut c, mut w, batch, mut out)
+            let at: u64 = 0
+            for s in batch {
+                let from = s.pos.to_u64() * vocab
+                worst = std.f32.max(worst, gap(out[at..at + vocab], alone[2 - s.slot.to_u64()][from..from + vocab]))
+                at += vocab
+            }
+        }
+        std.sys.Stdio.eprintln("interleaved steps are within $worst of separate prefills")
+        assert worst < ROUNDING
+    }
 }
