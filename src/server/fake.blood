@@ -1,0 +1,130 @@
+/// A stand-in for the real engine, so the server can be tested without a model: one word is one
+/// token, and every running job gets one per round.
+///
+///     blood run bie.server.fake.main -- PORT [DELAY_MS] [SLOTS] [MAX_QUEUE]
+namespace bie.server.fake
+
+priv struct Run {
+    job: bie.server.Job
+    words: Vec<str>
+    prompt_tokens: u64
+    said: str = ""
+    made: u64 = 0
+}
+
+pub struct Fake {
+    slots: u64
+    ctx: u64
+    delay_ms: u64
+    waiting: Vec<bie.server.Job> = []
+    running: Vec<Run> = []
+}
+
+/// The words a job answers with. `!count N` counts, `!job` shows the job, `!fail` breaks after
+/// two words, and anything else is repeated back.
+priv fn script(job: bie.server.Job) -> (Vec<str>, u64) {
+    let last = match job.input {
+        .Chat(ms) => ms[ms.len() - 1].content.clone()
+        .Text(s) => s.clone()
+    }
+    let all = match job.input {
+        .Chat(ms) => {
+            let n: u64 = 0
+            for m in ms { n += words(m.content).len() }
+            n
+        }
+        .Text(s) => words(s).len()
+    }
+    if last.starts_with("!count ") {
+        let n = std.num.parse_u64(last[7..]) catch { _ => 0 }
+        return (["$i" for i in 0..n], all)
+    }
+    if last == "!job" { return (words("$job"), all) }
+    (words(last), all)
+}
+
+priv fn words(s: str) -> Vec<str> {
+    s.split(" ").filter { w => !w.is_empty() }
+}
+
+/// One scheduling round, as the real engine's closure does it.
+pub fn Fake.round(mut f: Fake, mut t: bie.server.Turn) needs { std.sys.Clock } {
+    for id in t.cancels {
+        f.waiting.retain { j => j.id != id }
+        f.running.retain { r => r.job.id != id }
+    }
+    let jobs = std.mem.take(mut t.jobs)
+    for job in move jobs { f.waiting.push(move job) }
+    while f.running.len() < f.slots && !f.waiting.is_empty() {
+        let job = f.waiting.remove(0) ?? return
+        let id = job.id
+        let (said, prompt_tokens) = script(job)
+        if prompt_tokens == 0 {
+            t.replies.push(.Refused { id, why: .EmptyPrompt })
+        } else if prompt_tokens >= f.ctx {
+            t.replies.push(.Refused { id, why: .PromptTooLong { tokens: prompt_tokens, ctx: f.ctx } })
+        } else {
+            f.running.push(Run { job, words: said, prompt_tokens })
+        }
+    }
+    if !f.running.is_empty() && f.delay_ms > 0 { std.time.sleep(std.time.millis(f.delay_ms.to_i64())) }
+    let still: Vec<Run> = []
+    let running = std.mem.take(mut f.running)
+    for r in move running {
+        if f.step(mut t, mut r) { still.push(move r) }
+    }
+    f.running = move still
+    t.busy = !f.running.is_empty() || !f.waiting.is_empty()
+}
+
+/// Gives `r` its next word. Answers whether it goes on.
+fn Fake.step(f: Fake, mut t: bie.server.Turn, mut r: Run) -> bool {
+    let id = r.job.id
+    if r.words.len() > 0 && r.words[0] == "!fail" && r.made == 2 {
+        t.replies.push(.Refused { id, why: .Failed("The fake engine broke.") })
+        return false
+    }
+    let finish: Option<bie.server.Finish> = .None
+    if r.made >= r.words.len() {
+        finish = .Some(.Stop)
+    } else {
+        let word = if r.made == 0 { r.words[0].clone() } else { " ${r.words[r.made]}" }
+        r.made += 1
+        r.said.push(word)
+        if r.job.stops.any({ s => r.said.contains(s) }) {
+            finish = .Some(.Stop)
+        } else {
+            t.replies.push(.Text { id, text: word })
+            if r.made >= r.job.max_tokens || r.prompt_tokens + r.made >= f.ctx { finish = .Some(.Length) }
+        }
+    }
+    let .Some(why) = finish else { return true }
+    t.replies.push(.Done { id, finish: why, prompt_tokens: r.prompt_tokens, completion_tokens: r.made })
+    false
+}
+
+priv fn arg(args: Vec<str>, i: u64, fallback: u64) -> u64 {
+    if i < args.len() { std.num.parse_u64(args[i]) catch { _ => fallback } } else { fallback }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let o = bie.server.Options {
+            port: arg(args, 0, 8080).to_u16()
+            slots: arg(args, 2, 4)
+            max_queue: arg(args, 3, 64)
+            model_id: "fake"
+        }
+        let f = Fake { slots: o.slots, ctx: o.ctx, delay_ms: arg(args, 1, 5) }
+        try {
+            bie.server.serve(o, { mut t => f.round(mut t) })?
+            0
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("fake: $e")
+                1
+            }
+        }
+    }
+}

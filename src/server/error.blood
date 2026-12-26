@@ -1,0 +1,69 @@
+/// Errors in the shape OpenAI's clients expect.
+namespace bie.server
+
+struct ApiError {
+    status: u16 = 400
+    message: str
+    param: str = ""
+    code: str = ""
+    kind: str = "invalid_request_error"
+}
+
+priv fn bad(param: str, message: str) -> ApiError {
+    ApiError { message: message.clone(), param: param.clone(), code: "invalid_value" }
+}
+
+fn ApiError.busy() -> ApiError {
+    ApiError {
+        status: 429
+        message: "The server is at capacity. Try again shortly."
+        code: "rate_limit_exceeded"
+        kind: "rate_limit_error"
+    }
+}
+
+fn ApiError.refused(why: Refusal, chat: bool) -> ApiError {
+    let param = if chat { "messages" } else { "prompt" }
+    match why {
+        .EmptyPrompt => bad(param, "The prompt is empty.")
+        .PromptTooLong { tokens, ctx } => ApiError {
+            message: "This model's context is $ctx tokens and the prompt has $tokens, which leaves no room for a reply."
+            param: param.clone()
+            code: "context_length_exceeded"
+        }
+        .Failed(message) => ApiError { status: 500, message: message.clone(), kind: "server_error" }
+    }
+}
+
+priv fn push_or_null(mut out: std.bytes.Bytes, s: str) {
+    if s.is_empty() { out.push_str("null") } else { std.json.push_str(mut out, s) }
+}
+
+/// `{"error":{..}}`
+fn ApiError.push(e: ApiError, mut out: std.bytes.Bytes) {
+    out.push_str("{\"error\":{\"message\":")
+    std.json.push_str(mut out, e.message)
+    out.push_str(",\"type\":")
+    std.json.push_str(mut out, e.kind)
+    out.push_str(",\"param\":")
+    push_or_null(mut out, e.param)
+    out.push_str(",\"code\":")
+    push_or_null(mut out, e.code)
+    out.push_str("}}")
+}
+
+priv fn json_response(status: u16, move body: std.bytes.Bytes) -> http.Response {
+    http.Response {
+        status
+        content_type: "application/json"
+        headers: ""
+        body: .Bytes(std.bytes.Bytes.into_vec(move body))
+    }
+}
+
+fn ApiError.response(e: ApiError) -> http.Response {
+    let out = std.bytes.Bytes.new()
+    e.push(mut out)
+    let r = json_response(e.status, move out)
+    if e.status == 429 { r.with_header("Retry-After", "1") } else { r }
+}
