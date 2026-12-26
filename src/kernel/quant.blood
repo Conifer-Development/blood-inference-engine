@@ -10,11 +10,15 @@ priv const ROW_PAD: u64 = 12
 
 /// Bytes in a quantized row of `cols` floats, padding included.
 priv fn quantized_bytes(u: Unit, cols: u64) -> u64 {
-    cols / BLOCK * 8 + (if u is .Dot { cols } else { cols * 2 }) + ROW_PAD
+    let bytes: u64 = match u { .Dot => 1, .Madd => 2, .Pairs => 9 }
+    cols / BLOCK * 8 + cols * bytes + ROW_PAD
 }
 
 /// Quantizes a row of floats in blocks of 32 to `-127..=127`. `out` holds, in order, one `f32` scale per
-/// block, one `i32` correction per block, then the values (`i8` for `.Dot`, `i16` for `.Madd`).
+/// block, one `i32` correction per block, then the values (`i8` for `.Dot` and `.Pairs`, `i16` for `.Madd`).
+///
+/// `.Pairs` appends eight copies of each four-byte group. Broadcasting inside the tile loop
+/// lets LLVM fold away the even/odd shuffles required to select vpmaddubsw.
 ///
 /// The correction is `-offset * sum(values)`, which cancels the offset the kernel leaves in its weights.
 @overflow(wrap)
@@ -44,18 +48,31 @@ priv fn quantize_row(u: Unit, offset: i32, x: [f32], mut out: [u8]) {
         let c = r1.to_array()
         let d = r2.to_array()
         let e = r3.to_array()
-        if u is .Dot {
+        if !(u is .Madd) {
             std.simd.i8x32.store(std.simd.i8x32.from_array([
                 a[0].to_i8(), a[1].to_i8(), a[2].to_i8(), a[3].to_i8(), a[4].to_i8(), a[5].to_i8(), a[6].to_i8(), a[7].to_i8(),
                 c[0].to_i8(), c[1].to_i8(), c[2].to_i8(), c[3].to_i8(), c[4].to_i8(), c[5].to_i8(), c[6].to_i8(), c[7].to_i8(),
                 d[0].to_i8(), d[1].to_i8(), d[2].to_i8(), d[3].to_i8(), d[4].to_i8(), d[5].to_i8(), d[6].to_i8(), d[7].to_i8(),
                 e[0].to_i8(), e[1].to_i8(), e[2].to_i8(), e[3].to_i8(), e[4].to_i8(), e[5].to_i8(), e[6].to_i8(), e[7].to_i8(),
             ]), mut out, q + at)
+            if u is .Pairs {
+                for g in 0..8 {
+                    let v = spread_four(out, q + at + g * 4)
+                    std.simd.i8x32.store(v, mut out, q + x.len() + at * 8 + g * 32)
+                }
+            }
         } else {
             std.simd.i16x16.store(low_halves(a, c), mut out, q + at * 2)
             std.simd.i16x16.store(low_halves(d, e), mut out, q + at * 2 + 32)
         }
     }
+}
+
+@inline(always)
+priv fn spread_four(x: [u8], at: u64) -> simd<i8, 32> {
+    let v = std.simd.i8x16.load(x, at).to_array()
+    let (a, b, c, d) = (v[0], v[1], v[2], v[3])
+    std.simd.i8x32.from_array([a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d])
 }
 
 @inline(always)
