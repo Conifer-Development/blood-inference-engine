@@ -19,15 +19,10 @@ pub enum Unit {
 }
 
 /// Weight rows in one packed tile.
-pub fn Unit.tile(u: Unit) -> u64 {
-    match u {
-        .Dot => 16
-        .Madd => 8
-    }
-}
+pub const TILE: u64 = 16
 
-/// Packed weight bytes in one block of a tile, 32 columns by [[Unit.tile]] rows.
-pub const TILE_BLOCK: u64 = 512
+/// Packed weight bytes in one block of a tile, 32 columns by [[TILE]] rows.
+priv fn tile_block(u: Unit) -> u64 { if u is .Dot { 512 } else { 1024 } }
 
 /// Four horizontal sums, one for each vector.
 @inline(always)

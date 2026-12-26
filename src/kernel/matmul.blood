@@ -40,7 +40,7 @@ priv fn scratch_for(u: Unit) -> Scratch { Scratch { unit: u, inputs: [], lanes: 
 pub fn Scratch.unit(s: Scratch) -> Unit { s.unit }
 
 priv fn fastest_unit() -> Unit {
-    let weights: Vec<u8> = Vec.filled(4 * TILE_BLOCK, 1)
+    let weights: Vec<u8> = Vec.filled(4 * tile_block(.Madd), 1)
     let scales: Vec<f32> = Vec.filled(4 * 16, 1.0)
     let x: Vec<u8> = Vec.filled(4 * quantized_bytes(.Madd, 128), 0)
     let out: Vec<f32> = Vec.filled(4 * 16, 0.0)
@@ -50,7 +50,7 @@ priv fn fastest_unit() -> Unit {
             let u: Unit = if k == 0 { .Dot } else { .Madd }
             let t0 = std.perf.now_ns()
             for _i in 0..8 { tile_run(u, weights, scales, x, quantized_bytes(u, 128), 4, 4, mut out, 16) }
-            let took = (std.perf.now_ns() - t0) / u.tile()
+            let took = std.perf.now_ns() - t0
             best[k] = std.num.min(best[k], took)
         }
     }
@@ -133,12 +133,11 @@ priv fn matmul_quant(q4: bool, w: [u8], rows: u64, cols: u64, x: [f32], n: u64, 
         }
         return
     }
-    let tile = u.tile()
     let pass_n = std.num.max(PASS_BYTES / stride / 4 * 4, 4)
     let at: u64 = 0
     while at < n {
         let m = std.num.min(n - at, pass_n)
-        let pass_rows = std.num.max(PASS_RESULTS / m / tile, threads) * tile
+        let pass_rows = std.num.max(PASS_RESULTS / m / TILE, threads) * TILE
         let first: u64 = 0
         while first < rows {
             let count = std.num.min(rows - first, pass_rows)
@@ -154,15 +153,14 @@ priv fn matmul_quant(q4: bool, w: [u8], rows: u64, cols: u64, x: [f32], n: u64, 
 priv fn packed_pass(q4: bool, w: [u8], row: u64, rows: u64, first: u64, count: u64, blocks: u64, at: u64, m: u64, mut y: [f32], mut s: Scratch, threads: u64)
     needs { std.tasks.Tasks } {
     let u = s.unit
-    let tile = u.tile()
     let stride = quantized_bytes(u, blocks * BLOCK)
-    let tiles = (count + tile - 1) / tile
-    let step = chunk_items(tiles, threads, 4) * tile
+    let tiles = (count + TILE - 1) / TILE
+    let step = chunk_items(tiles, threads, 4) * TILE
     let used = (count + step - 1) / step
     while s.lanes.len() < used { s.lanes.push(Lane { weights: [], scales: [], out: [] }) }
     for k in 0..used {
-        grow(mut s.lanes[k].weights, blocks * TILE_BLOCK, 0)
-        grow(mut s.lanes[k].scales, blocks * tile, 0.0)
+        grow(mut s.lanes[k].weights, blocks * tile_block(u), 0)
+        grow(mut s.lanes[k].scales, blocks * TILE, 0.0)
         grow(mut s.lanes[k].out, m * step, 0.0)
     }
     let inputs = s.inputs[at * stride..(at + m) * stride]
@@ -187,12 +185,11 @@ priv fn packed_pass(q4: bool, w: [u8], row: u64, rows: u64, first: u64, count: u
 
 /// One work item: whole tiles are packed and run on all inputs, and leftover rows are read in place.
 priv fn lane_rows(u: Unit, q4: bool, w: [u8], row: u64, first: u64, count: u64, inputs: [u8], stride: u64, m: u64, blocks: u64, mut lane: Lane, step: u64) {
-    let tile = u.tile()
     let r: u64 = 0
-    while r + tile <= count {
-        pack_tile(u, q4, w[(first + r) * row..(first + r + tile) * row], row, blocks, mut lane.weights, mut lane.scales)
+    while r + TILE <= count {
+        pack_tile(u, q4, w[(first + r) * row..(first + r + TILE) * row], row, blocks, mut lane.weights, mut lane.scales)
         tile_run(u, lane.weights, lane.scales, inputs, stride, m, blocks, mut lane.out[r..], step)
-        r += tile
+        r += TILE
     }
     if r < count {
         for i in 0..m {
