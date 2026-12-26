@@ -9,7 +9,7 @@ beside it and are never needed to build or run it.
 | Kernels | `bie.kernel` | `src/kernel/` | Block formats, SIMD dot products, threaded matmul, norms, softmax |
 | GGUF | `bie.gguf` | `src/gguf/` | Parse metadata and tensor tables from a mapped file |
 | Tokenizer | `bie.tok` | `src/tok/` | Byte-level and SentencePiece BPE, special tokens, streaming UTF-8, chat templates |
-| Model | `bie.model` | `src/model/` | Qwen2 and Llama forward pass: GQA, RoPE, KV cache |
+| Model | `bie.model` | `src/model/` | Qwen2, Qwen3 and Llama forward pass: GQA, RoPE, KV cache |
 | Sampling | `bie.sample` | `src/sample/` | Greedy, temperature, top-k, top-p, seeded |
 | Scheduler | `bie.sched` | `src/sched/` | Continuous batching over KV cache slots |
 | Server | `bie.server` | `src/server/` | OpenAI-compatible HTTP API |

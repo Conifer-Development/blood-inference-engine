@@ -2,14 +2,14 @@
 
 # blood-inference-engine
 
-`bie` runs Qwen2 and Llama-style language models from GGUF files on a CPU. It has a command line and an
-OpenAI-compatible HTTP server. It is written in [Blood](https://blood-lang.org), from the matrix kernels to
+`bie` runs Qwen2.5, Qwen3, Llama 3.2 and SmolLM2 language models from GGUF files on a CPU. You can chat with it in a terminal or
+through an OpenAI-compatible HTTP server. It is written in [Blood](https://blood-lang.org), from the matrix kernels to
 the server, and uses no C, no PyTorch, no llama.cpp and no other ML library.
 
-- Reads GGUF files with Q8_0, Q4_0, F16 and F32 weights.
+- Reads GGUF files with Q8_0, Q4_0, Q5_0, Q4_K, Q5_K, Q6_K, F16 and F32 weights.
 - Runs several requests in one batch, and lets new ones join while others are running.
 - Streams replies, and works with the `openai` Python package.
-- Reuses the start of an earlier prompt that is still in the cache.
+- Reuses the start of an earlier prompt that is still in the cache, also between requests that run together.
 - With temperature 0 or a fixed seed, gives the same text for any thread count or batch.
 
 It is young software. Read [Limits](#limits) before you depend on it.
@@ -80,10 +80,10 @@ A file must match one entry in each row:
 
 | | Supported |
 |---|---|
-| Architecture (`general.architecture`) | `qwen2`, `llama` |
-| Tokenizer (`tokenizer.ggml.pre`) | `qwen2`, `smollm` |
-| Weights | `Q8_0`, `Q4_0`, `F16`, `F32`, mixed in any way |
-| Chat template | ChatML (`<\|im_start\|>`). Without one, use `--raw` or `/v1/completions` |
+| Architecture (`general.architecture`) | `qwen2`, `qwen3`, `llama` |
+| Tokenizer | `gpt2` with the rules `qwen2`, `smollm`, `llama-bpe` or `smaug-bpe`, and SentencePiece `llama` |
+| Weights | `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q5_K`, `Q6_K`, `F16`, `F32`, mixed in any way |
+| Chat template | ChatML, Qwen3, Llama 3, Mistral `[INST]`, SmolLM3 and Zephyr. With any other, use `--raw` or `/v1/completions` |
 | Container | GGUF version 2 or 3, little-endian, one file |
 
 These files are tested against llama.cpp. The scores for the next token (logits) are close to llama.cpp's but not
@@ -92,11 +92,14 @@ identical, so a long reply can take a different turn:
 | Model | File |
 |---|---|
 | [Qwen2.5-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF) | `qwen2.5-0.5b-instruct-q8_0.gguf`, `qwen2.5-0.5b-instruct-q4_0.gguf` |
-| [SmolLM2-135M-Instruct](https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF) | `SmolLM2-135M-Instruct-Q8_0.gguf` |
+| [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B-GGUF) | `Qwen3-0.6B-Q8_0.gguf` |
+| [Llama-3.2-1B-Instruct](https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF) | `Llama-3.2-1B-Instruct-Q8_0.gguf` |
+| [Qwen2.5-Coder-0.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF) | `qwen2.5-coder-0.5b-instruct-q8_0.gguf` |
+| [SmolLM2-135M-Instruct](https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF), [360M](https://huggingface.co/bartowski/SmolLM2-360M-Instruct-GGUF) | `SmolLM2-135M-Instruct-Q8_0.gguf`, `SmolLM2-360M-Instruct-Q8_0.gguf` |
 
-Other Qwen2, Qwen2.5 and SmolLM2 sizes in these formats should load, but we have not tested them. Meta's Llama
-files don't load yet, because their tokenizer isn't supported. Neither do `Q4_K_M` and the other K-quants.
-A file that can't run stops with a message that says why.
+`qwen2.5-0.5b-instruct-q4_k_m.gguf` runs too, and its first answers match llama.cpp's, but the full comparison doesn't
+cover it. Larger models of these families should load, and we have not tested them. Some `Q4_0` files hold a few
+`Q4_1` tensors, which aren't supported. `bie inspect FILE` says whether a file can run, and why not.
 
 ## Server
 
@@ -163,8 +166,9 @@ print()
 The model's name is the file's name without `.gguf`, unless you set `--id`. [docs/api.md](docs/api.md) lists
 every endpoint, field and error.
 
-The server has no TLS and no API keys. It listens on `127.0.0.1` unless you pass `--host`. Put a reverse proxy
-in front of it before you open it to a network.
+The server listens on `127.0.0.1` unless you pass `--host`. `--api-key-file` makes clients send a key, but there is
+no TLS and no limit per client. Put a reverse proxy in front of it before you open it to a network, and read
+[docs/SECURITY.md](docs/SECURITY.md).
 
 ## Commands and options
 
@@ -172,42 +176,64 @@ in front of it before you open it to a network.
 usage: bie <command> MODEL.gguf [text] [options]
 
 commands
-  inspect    print the file's metadata and tensors
-  tokenize   print the token ids of the text
-  generate   answer the text as a chat message
-  bench      measure prompt processing and generation
+  chat       talk with the model
+  generate   answer one text and exit
   serve      run an OpenAI-compatible HTTP server
+  bench      measure prompt processing and generation
+  inspect    say what is in the file
+  tokenize   print the token ids of a text
+  help       print this
 
-generate
-  -n N              most tokens to generate (256)
+the text of generate and tokenize
+  Words after the model. Without any, or where a word is -, standard input.
+  --file PATH       read it from a file, after any words
+
+chat and generate
+  -n N              most tokens in an answer (generate 256, chat no limit)
+  --system TEXT     the system message (the model's own)
+  --stop TEXT       end the answer before this text; may be repeated
   --temperature X   0 always takes the likeliest token (0)
   --top-k N         sample among the N likeliest tokens, 0 for all (0)
   --top-p X         sample among the likeliest tokens that add up to X (1)
-  --seed N          (0)
-  --raw             continue the text instead of answering it
+  --seed N          the same seed gives the same answer (0)
+  --no-think        answer at once, for models that can also think first
+  --raw             generate: continue the text instead of answering it
+  --stats           chat: report the speed of each answer
 
 bench
   --prompt N        tokens in the prompt (512)
   -n N              tokens to generate (256)
   --parallel N      sequences generated at once (1)
   --repeat N        measurements of each (5)
+  --seed N          picks the made-up tokens (0)
+  --json            print one JSON object
 
 serve
   --host ADDRESS    (127.0.0.1)
   --port N          0 picks a free one (8080)
   --slots N         requests that run at once (4)
   --queue N         requests that may wait (64)
+  --isolate         don't reuse cached prompts between requests, so response times give nothing away
   --id NAME         the model's name in the API (the file's name)
+  --api-key-file F  clients must send the key in this file (no key)
+  --cors ORIGIN     let web pages of this origin use the API, * for all (none)
+  --max-body N      largest request in MiB (1)
 
-all
+inspect
+  --all             list every key and tensor too
+
+every command that runs the model
   --ctx N           positions per sequence (4096, or the model's own limit if lower)
   --batch N         most tokens in one forward pass (512)
+  --threads N       CPU threads (one per CPU)
+  --lookup          guess ahead from repeated text when one sequence runs alone
 
-One thread runs per CPU the process may use. `taskset` lowers that.
+In a chat, Ctrl-C stops the answer, and at the prompt it leaves. So does Ctrl-D, or /exit.
+/clear starts over. End a line with \ to go on with the next.
 ```
 
 - The command line defaults to temperature 0. The API defaults to 1, as OpenAI's does.
-- To use fewer CPUs, run `taskset -c 0-3 ./bie ...`.
+- `--threads` sets the number of threads, and `taskset -c 0-3 ./bie ...` also picks the CPUs.
 - `--ctx` and `--slots` set the size of the KV cache. Each position of each slot takes
   `layers × kv_heads × head_dim × 8` bytes. For Qwen2.5-0.5B that is 24 KiB, so a full slot of 4096 positions
   takes 96 MiB. Memory is only used once a position is.
@@ -254,16 +280,17 @@ table includes the rows we lose. [docs/benchmarks.md](docs/benchmarks.md) has th
 ## Limits
 
 - **CPU only.** There is no GPU support.
-- **Linux only, for now.** x86-64 is what we develop on. CI is set up to test arm64 as well. macOS is untested.
+- **Linux only, for now.** We develop on x86-64. CI runs every test on arm64 as well, but its kernels aren't
+  tuned and don't use the dot-product instructions yet. macOS is untested.
 - **Few models.** See [Models](#models). There is no mixture of experts, and no RoPE scaling except linear and
   the factors stored in the file.
 - **One model per process,** loaded from a local file. `bie` doesn't download models.
-- **Text only.** No tools, JSON mode, log probabilities, embeddings, images, penalties, or `n` above 1. The
-  server refuses a request that asks for one of these, instead of ignoring it.
-- **No TLS, no API keys, IPv4 only.**
+- **Text only.** No tools, JSON mode, log probabilities, embeddings or images. The server refuses a
+  request that asks for one of these, instead of ignoring it.
+- **No TLS, IPv4 only.**
 - **Context defaults to 4096 positions** per request, prompt and reply together. Raise it with `--ctx`, up to
   the model's own limit. A prompt that doesn't fit is refused, not cut.
-- **Small test models.** The models we test have 0.5 billion parameters or fewer. They often get facts wrong.
+- **Small test models.** The models we test have 1.2 billion parameters or fewer. They often get facts wrong.
 
 ## Contributing
 
