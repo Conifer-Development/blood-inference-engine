@@ -32,9 +32,11 @@ pub fn Runner.new(f: bie.gguf.File, o: Options, slots: u64) -> Runner fails { Us
     if slots * ctx > MAX_CACHE_BYTES / position { fail Usage { message: "$slots sequences of $ctx positions need too much memory" } }
     let vocab = c.vocab
     let cache = bie.model.Cache.new(c, slots, ctx)
+    let engine = bie.sched.Engine.new(slots, ctx, std.num.max(o.batch, slots), vocab)
+    engine.lookup = o.lookup
     Runner {
         tok
-        engine: bie.sched.Engine.new(slots, ctx, std.num.max(o.batch, slots), vocab)
+        engine
         net: Net { model, cache, work: bie.model.Workspace.new() }
         ctx
     }

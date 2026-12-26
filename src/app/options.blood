@@ -15,6 +15,7 @@ pub struct Options {
     pub seed: u64 = 0
     /// Continue the text as it is, without the chat template.
     pub raw: bool = false
+    pub lookup: bool = false
     /// Positions per sequence. 0 is 4096, or what the model was trained for if that is less.
     pub ctx: u64 = 0
     pub slots: u64 = 4
@@ -67,6 +68,7 @@ serve
 all
   --ctx N           positions per sequence (4096, or the model's own limit if lower)
   --batch N         most tokens in one forward pass (512)
+  --lookup          speculate from repeated text for a lone decoder
 
 One thread runs per CPU the process may use. `taskset` lowers that."
 
@@ -106,6 +108,10 @@ pub fn parse_args(args: [str]) -> Options fails { Usage } {
         }
         if name == "--" {
             plain = true
+            continue
+        }
+        if name == "--lookup" {
+            o.lookup = true
             continue
         }
         if name == "--raw" {
