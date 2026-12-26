@@ -5,11 +5,9 @@ namespace bie.kernel
 @inline(always)
 @overflow(wrap)
 priv fn fifth(w: [u8], at: u64) -> simd<u8, 32> {
-    let a = w[at]
-    let b = w[at + 1]
-    let c = w[at + 2]
-    let d = w[at + 3]
-    let v = std.simd.u8x32.from_array([a,a,a,a,a,a,a,a,b,b,b,b,b,b,b,b,c,c,c,c,c,c,c,c,d,d,d,d,d,d,d,d])
+    let bits = std.simd.u8x16.load(w, at)
+    let idx = std.simd.u8x32.from_array([0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,2,2,2,2,2,2,2,2,3,3,3,3,3,3,3,3])
+    let v = std.simd.u8x32.swizzle(join_u8(bits, bits), idx)
     let mask = std.simd.u8x32.from_array([1,2,4,8,16,32,64,128,1,2,4,8,16,32,64,128,1,2,4,8,16,32,64,128,1,2,4,8,16,32,64,128])
     std.simd.u8x32.select((v & mask) == mask, std.simd.u8x32.splat(16), std.simd.u8x32.splat(0))
 }
@@ -121,6 +119,53 @@ priv fn logical_k(t: DType, w: [u8], b: u64) -> (simd<u8, 32>, f32) {
     }
     if b % 2 == 1 { return (std.simd.u8x32.splat(0), m) }
     (unpack_k(t, v, g), d)
+}
+
+/// Keep the same two ordered FMAs per group as logical_k. Q6 needs
+/// separate half sums; subtract the zero point before reducing either.
+/// For Q4/Q5 the second dot is zero, leaving only the input correction.
+@inline(always)
+@overflow(wrap)
+priv fn group_dot(t: DType, w: [u8], x: [u8], scales: [u8], fixes: [u8], g: u64, acc: simd<f32, 2>) -> simd<f32, 2> {
+    let (d, e, m, _) = affine_k(t, w, g)
+    let q = unpack_k(t, w, g)
+    let a = std.simd.i8x32.load(x, g * 64)
+    let p = std.simd.u8x32.usdot(std.simd.i32x8.splat(0), q, a)
+    let sx = std.simd.f32x2.load(scales, g * 8)
+    if t is .Q6_K {
+        let v = (p - std.simd.u8x32.usdot(std.simd.i32x8.splat(0), std.simd.u8x32.splat(32), a)).to_array()
+        let lo = v[0] + v[1] + v[2] + v[3]
+        let hi = v[4] + v[5] + v[6] + v[7]
+        return std.simd.f32x2.fma(std.simd.f32x2.from_array([d, e]) * sx, std.simd.f32x2.from_array([lo.to_f32(), hi.to_f32()]), acc)
+    }
+    let fix = word_at(fixes, g * 8 + 4).to_i32()
+    std.simd.f32x2.fma(std.simd.f32x2.from_array([d, m]) * sx, std.simd.f32x2.from_array([p.reduce_add().to_f32(), fix.to_f32()]), acc)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn super_dot(t: DType, w: [u8], x: [u8], blocks: u64) -> f32 {
+    let acc = std.simd.f32x2.splat(0.0)
+    let size = t.block_bytes()
+    for i in 0..blocks / 16 {
+        let wb = w[i * size..i * size + size]
+        let at = blocks * 8 + i * 512
+        let xb = x[at..at + 512]
+        let scales = x[i * 64..i * 64 + 64]
+        let f = blocks * 4 + i * 64
+        let fixes = x[f..f + 64]
+        // Constant group indices make the bit shifts immediate.
+        acc = group_dot(t, wb, xb, scales, fixes, 0, acc)
+        acc = group_dot(t, wb, xb, scales, fixes, 1, acc)
+        acc = group_dot(t, wb, xb, scales, fixes, 2, acc)
+        acc = group_dot(t, wb, xb, scales, fixes, 3, acc)
+        acc = group_dot(t, wb, xb, scales, fixes, 4, acc)
+        acc = group_dot(t, wb, xb, scales, fixes, 5, acc)
+        acc = group_dot(t, wb, xb, scales, fixes, 6, acc)
+        acc = group_dot(t, wb, xb, scales, fixes, 7, acc)
+    }
+    let lanes = acc.to_array()
+    lanes[0] + lanes[1]
 }
 
 @inline(always)
@@ -249,7 +294,11 @@ priv fn matmul_k(t: DType, w: [u8], rows: u64, cols: u64, x: [f32], n: u64, mut 
             for j in 0..out.len() {
                 let r = tail + c * step + j
                 let v = w[r * row..(r + 1) * row]
-                out[j] = if t is .Q5_0 && u is .Dot { direct_k(.Q5_0, .Dot, v, xs, blocks) } else { direct_k(t, u, v, xs, blocks) }
+                out[j] = if u is .Madd { direct_k(t, .Madd, v, xs, blocks) }
+                    else if t is .Q5_0 { direct_k(.Q5_0, .Dot, v, xs, blocks) }
+                    else if t is .Q6_K { super_dot(.Q6_K, v, xs, blocks) }
+                    else if t is .Q4_K { super_dot(.Q4_K, v, xs, blocks) }
+                    else { super_dot(.Q5_K, v, xs, blocks) }
             }
         }
     }
