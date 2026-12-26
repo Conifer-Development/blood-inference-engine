@@ -5,7 +5,10 @@
 ///
 ///     BIE_ORACLE=full blood test --release src/model/oracle_tests.blood --show-output
 ///
-/// A test says so and checks nothing when its file isn't in `$BIE_MODELS` or `~/models`.
+/// A test says so and checks nothing when its file isn't in `$BIE_MODELS` or `~/models`. `scripts/setup.sh` gets the
+/// first three. The rest are in these Hugging Face repositories: `Qwen/Qwen3-0.6B-GGUF`,
+/// `bartowski/Llama-3.2-1B-Instruct-GGUF`, `Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF` and
+/// `bartowski/SmolLM2-360M-Instruct-GGUF`.
 namespace bie.model
 
 fn open_model(file: str) -> Option<std.ReadMap> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
@@ -59,7 +62,8 @@ fn compare(file: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.
     defer close_map(move map)
     let data = map.view_of()
     let m = Model.load(bie.gguf.parse(data)?)?
-    let c = Cache.new(m.config, 1, 128)
+    // Room for the longest prompt and what follows it.
+    let c = Cache.new(m.config, 1, 768)
     let w = Workspace.new()
     let out: Vec<f32> = []
     let full = std.sys.Env.var("BIE_ORACLE") == .Some("full")
@@ -113,6 +117,26 @@ test "Qwen2.5 Q4_0 matches llama.cpp" {
 @timeout(ms: 120000)
 test "SmolLM2 Q8_0 matches llama.cpp" {
     provide { std.sys.Host, std.tasks.PoolTasks } { compare("SmolLM2-135M-Instruct-Q8_0.gguf")? }
+}
+
+@timeout(ms: 120000)
+test "Qwen3 Q8_0 matches llama.cpp" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { compare("Qwen3-0.6B-Q8_0.gguf")? }
+}
+
+@timeout(ms: 120000)
+test "Llama 3.2 Q8_0 matches llama.cpp" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { compare("Llama-3.2-1B-Instruct-Q8_0.gguf")? }
+}
+
+@timeout(ms: 120000)
+test "Qwen2.5-Coder Q8_0 matches llama.cpp" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { compare("qwen2.5-coder-0.5b-instruct-q8_0.gguf")? }
+}
+
+@timeout(ms: 120000)
+test "SmolLM2-360M Q8_0 matches llama.cpp" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { compare("SmolLM2-360M-Instruct-Q8_0.gguf")? }
 }
 
 test "on a real model, interleaved single steps equal separate prefills" {

@@ -1,0 +1,30 @@
+/// The norm that Qwen3 puts on each query and key head before rotating it.
+namespace bie.model
+
+/// Heads in one parallel piece: about the work that pays for handing it to another thread.
+priv const HEADS_PER_PIECE: u64 = 256
+
+/// Replaces each `w.cols`-wide head of `heads` with its RMS norm times the weights in `w`.
+fn normalize_heads(w: Weight, data: [u8], eps: f32, mut heads: [f32], mut vector: Vec<f32>) needs { std.tasks.Tasks } {
+    let hd = w.cols
+    bie.kernel.dequantize(w.t, span(w, data), mut vector.slice_mut(0, hd))
+    std.tasks.par_for_chunks_mut(mut heads, HEADS_PER_PIECE * hd) { _, mut piece =>
+        for h in 0..piece.len() / hd { rms_scale(mut piece[h * hd..(h + 1) * hd], vector[0..hd], eps) }
+    }
+}
+
+/// `bie.kernel.rms_norm` in place, with the same bits.
+priv fn rms_scale(mut x: [f32], weight: [f32], eps: f32) {
+    let n = x.len()
+    let scale = 1.0 / std.f32.sqrt(bie.kernel.dot(x, x) / n.to_f32() + eps)
+    let k = std.simd.f32x8.splat(scale)
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(x, i) * k * std.simd.f32x8.load_slice(weight, i), mut x, i)
+        i += 8
+    }
+    while i < n {
+        x[i] = x[i] * scale * weight[i]
+        i += 1
+    }
+}

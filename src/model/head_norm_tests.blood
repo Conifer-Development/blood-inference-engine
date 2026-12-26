@@ -1,0 +1,25 @@
+namespace bie.model
+
+test "head norms equal rms_norm for every width, on one thread and on many" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let rng = std.rand.seeded(seed)
+        for hd in [1u64, 2, 7, 8, 24, 46, 128] {
+            for heads in [1u64, 3, HEADS_PER_PIECE, HEADS_PER_PIECE * 2 + 1] {
+                // The weights start eight bytes into the file.
+                let weight = [rng.range_f32(0.5, 1.5) for _ in 0..hd]
+                let file = std.bytes.Bytes.new()
+                file.push_u64_le(0)
+                for v in weight { file.push_u32_le(v.to_bits()) }
+                let x = [rng.range_f32(-3.0, 3.0) for _ in 0..heads * hd]
+                let want: Vec<f32> = Vec.filled(hd, 0.0)
+                let got = x.clone()
+                let vector: Vec<f32> = Vec.filled(hd, 0.0)
+                normalize_heads(Weight { t: .F32, at: 8, bytes: hd * 4, rows: 1, cols: hd }, file, 0.000001, mut got.view_of_mut(), mut vector)
+                for h in 0..heads {
+                    bie.kernel.rms_norm(x[h * hd..(h + 1) * hd], weight, 0.000001, mut want.view_of_mut())
+                    for i in 0..hd { assert got[h * hd + i].to_bits() == want[i].to_bits() }
+                }
+            }
+        }
+    }
+}

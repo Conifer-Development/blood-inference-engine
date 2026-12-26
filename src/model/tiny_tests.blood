@@ -51,8 +51,8 @@ fn tiny(name: str, omit: str) -> Vec<u8> { tiny_with(name, omit, ("", 0)) }
 
 /// `tiny`, with another value for the integer key `swap.0`.
 fn tiny_with(name: str, omit: str, move swap: (str, u64)) -> Vec<u8> {
-    let arch = if name == "qwen2" { "qwen2" } else { "llama" }
-    let hd: u64 = if name == "llama" { 24 } else { 16 }
+    let arch = if name == "qwen2" || name == "qwen3" { name } else { "llama" }
+    let hd: u64 = if name == "llama" || name == "qwen3" { 24 } else { 16 }
     let f = TinyFile {
         meta: std.bytes.Bytes.new(), keys: 0, table: std.bytes.Bytes.new(), tensors: 0, data: std.bytes.Bytes.new()
         seed: 0, omit: omit.clone(), swap: move swap
@@ -82,7 +82,7 @@ fn tiny_with(name: str, omit: str, move swap: (str, u64)) -> Vec<u8> {
 
     f.tensor("token_embd.weight", [64, 64], -0.5, 0.5, true)
     f.tensor("output_norm.weight", [64], 0.5, 1.5, false)
-    if name != "llama" { f.tensor("output.weight", [64, 64], -0.5, 0.5, false) }
+    if name != "llama" && name != "qwen3" { f.tensor("output.weight", [64, 64], -0.5, 0.5, false) }
     if name == "llama_freqs" { f.tensor("rope_freqs.weight", [hd / 2], 1.0, 4.0, false) }
     for i in 0..3 {
         let b = "blk.$i"
@@ -95,6 +95,10 @@ fn tiny_with(name: str, omit: str, move swap: (str, u64)) -> Vec<u8> {
             f.tensor("$b.attn_q.bias", [4 * hd], -0.5, 0.5, false)
             f.tensor("$b.attn_k.bias", [2 * hd], -0.5, 0.5, false)
             f.tensor("$b.attn_v.bias", [2 * hd], -0.5, 0.5, false)
+        }
+        if name == "qwen3" {
+            f.tensor("$b.attn_q_norm.weight", [hd], 0.5, 1.5, false)
+            f.tensor("$b.attn_k_norm.weight", [hd], 0.5, 1.5, false)
         }
         f.tensor("$b.ffn_norm.weight", [64], 0.5, 1.5, false)
         f.tensor("$b.ffn_gate.weight", [64, 96], -0.5, 0.5, false)
@@ -143,7 +147,7 @@ const SAME: f32 = 0.0005
 
 test "tiny models give llama.cpp's logits" {
     provide { std.tasks.PoolTasks } {
-        for name in ["qwen2", "llama", "llama_freqs", "llama_linear"] {
+        for name in ["qwen2", "qwen3", "llama", "llama_freqs", "llama_linear"] {
             let data = tiny(name, "")
             let m = Model.load(bie.gguf.parse(data)?)?
             let got = all_logits(m, data, TINY_TOKENS)
@@ -156,7 +160,7 @@ test "tiny models give llama.cpp's logits" {
 
 test "one token at a time, and prefill in pieces, equal one prefill" {
     provide { std.tasks.PoolTasks } {
-        for name in ["qwen2", "llama"] {
+        for name in ["qwen2", "qwen3", "llama"] {
             let data = tiny(name, "")
             let m = Model.load(bie.gguf.parse(data)?)?
             let tokens = long_tokens()
@@ -221,23 +225,25 @@ test "a context fills to its last position" {
 
 test "a warm forward pass allocates nothing" {
     provide { std.tasks.PoolTasks } {
-        let data = tiny("qwen2", "")
-        let m = Model.load(bie.gguf.parse(data)?)?
-        let c = Cache.new(m.config, 1, 65)
-        let w = Workspace.new()
-        let out: Vec<f32> = []
-        let tokens = long_tokens()
-        let long = [step(tokens[i], i, 0, true) for i in 0..64]
-        let one = [step(9, 64, 0, true)]
-        m.forward(data, mut c, mut w, long, mut out)
-        m.forward(data, mut c, mut w, one, mut out)
-        let before = std.perf.heap_allocs()
-        m.forward(data, mut c, mut w, one, mut out)
-        let single = std.perf.heap_allocs() - before
-        m.forward(data, mut c, mut w, long, mut out)
-        let batch = std.perf.heap_allocs() - before - single
-        assert single == 0
-        assert batch == 0
+        for name in ["qwen2", "qwen3"] {
+            let data = tiny(name, "")
+            let m = Model.load(bie.gguf.parse(data)?)?
+            let c = Cache.new(m.config, 1, 65)
+            let w = Workspace.new()
+            let out: Vec<f32> = []
+            let tokens = long_tokens()
+            let long = [step(tokens[i], i, 0, true) for i in 0..64]
+            let one = [step(9, 64, 0, true)]
+            m.forward(data, mut c, mut w, long, mut out)
+            m.forward(data, mut c, mut w, one, mut out)
+            let before = std.perf.heap_allocs()
+            m.forward(data, mut c, mut w, one, mut out)
+            let single = std.perf.heap_allocs() - before
+            m.forward(data, mut c, mut w, long, mut out)
+            let batch = std.perf.heap_allocs() - before - single
+            assert single == 0
+            assert batch == 0
+        }
     }
 }
 
@@ -256,6 +262,9 @@ test "a file that lacks something is refused by name" {
     assert load_error(tiny("qwen2", "qwen2.block_count"))? == .Some(.MissingKey { key: "qwen2.block_count" })
     assert load_error(tiny("llama", "llama.attention.layer_norm_rms_epsilon"))? == .Some(.MissingKey { key: "llama.attention.layer_norm_rms_epsilon" })
     assert load_error(tiny("llama", "blk.2.ffn_up.weight"))? == .Some(.MissingTensor { name: "blk.2.ffn_up.weight" })
+    assert load_error(tiny("qwen3", ""))? == .None
+    assert load_error(tiny("qwen3", "blk.1.attn_q_norm.weight"))? == .Some(.MissingTensor { name: "blk.1.attn_{q,k}_norm.weight" })
+    assert load_error(tiny("qwen3", "blk.2.attn_k_norm.weight"))? == .Some(.MissingTensor { name: "blk.2.attn_{q,k}_norm.weight" })
     assert load_error(tiny("qwen2", "blk.1.attn_k.bias"))? == .Some(.MissingTensor { name: "blk.1.attn_{q,k,v}.bias" })
     // Without key_length a head is 64 / 4 = 16 wide, and rope.dimension_count says 24.
     assert load_error(tiny("llama", "llama.attention.key_length"))? == .Some(.Unsupported { what: "value_length different from key_length" })

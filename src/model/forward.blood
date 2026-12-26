@@ -135,6 +135,7 @@ pub fn Model.forward(m: Model, data: [u8], mut c: Cache, mut w: Workspace, batch
         let layer = m.layers[l]
         normalize(layer.attn_norm, data, cfg.rms_eps, w.x, n, mut w.normed.slice_mut(0, n * d), mut w.vector)
         project(layer.k, layer.k_bias, data, w.normed[0..n * d], n, mut w.k.slice_mut(0, n * kvdim), mut w.vector, mut w.kernel)
+        if layer.k_norm is .Some(norm) { normalize_heads(norm, data, cfg.rms_eps, mut w.k.slice_mut(0, n * kvdim), mut w.vector) }
         project(layer.v, layer.v_bias, data, w.normed[0..n * d], n, mut w.v.slice_mut(0, n * kvdim), mut w.vector, mut w.kernel)
         c.store(l, batch, mut w.k.slice_mut(0, n * kvdim), w.v, w.cos, w.sin)
         if l + 1 == cfg.layers && wanted < n {
@@ -148,6 +149,7 @@ pub fn Model.forward(m: Model, data: [u8], mut c: Cache, mut w: Workspace, batch
             if n == 0 { return }
         }
         project(layer.q, layer.q_bias, data, w.normed[0..n * d], n, mut w.q.slice_mut(0, n * qdim), mut w.vector, mut w.kernel)
+        if layer.q_norm is .Some(norm) { normalize_heads(norm, data, cfg.rms_eps, mut w.q.slice_mut(0, n * qdim), mut w.vector) }
         attend(c, l, w.live, w.q, w.cos, w.sin, mut w.work, mut w.mixed)
         project(layer.o, layer.o_bias, data, w.mixed[0..n * qdim], n, mut w.normed.slice_mut(0, n * d), mut w.vector, mut w.kernel)
         bie.kernel.axpy(1.0, w.normed[0..n * d], mut w.x.slice_mut(0, n * d))

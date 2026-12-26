@@ -1,14 +1,25 @@
 /// Hyperparameters and tensor locations, read and checked from a GGUF file.
 namespace bie.model
 
-/// The model families this engine runs. They differ in GGUF key prefix, in which biases must exist, and in
-/// which elements of a head rotary embedding pairs up.
+/// The model families this engine runs. They differ in GGUF key prefix, in which biases and head norms must
+/// exist, and in which elements of a head rotary embedding pairs up.
 @derive(Copy, Eq, Show)
 pub enum Arch {
     /// Rotates element `i` with `i + head_dim / 2`. Its Q, K and V projections have biases.
     Qwen2
+    /// Rotates as Qwen2 does. Normalizes each query and key head first, and has no biases.
+    Qwen3
     /// Rotates element `2i` with `2i + 1`: GGUF conversion permutes the Q and K weights to suit.
     Llama
+}
+
+/// The GGUF name of the family, which starts its metadata keys.
+priv fn Arch.key(a: Arch) -> str {
+    match a {
+        .Qwen2 => "qwen2"
+        .Qwen3 => "qwen3"
+        .Llama => "llama"
+    }
 }
 
 @derive(Eq, Show)
@@ -56,6 +67,9 @@ priv struct Layer {
     k_bias: Option<Weight>
     v_bias: Option<Weight>
     o_bias: Option<Weight>
+    /// RMS norm weights shared by every query head and every key head, applied before rotation.
+    q_norm: Option<Weight>
+    k_norm: Option<Weight>
     ffn_norm: Weight
     gate: Weight
     up: Weight
@@ -110,6 +124,8 @@ priv fn read_config(f: bie.gguf.File) -> Config fails { Error } {
     let .Some(name) = f.get_str("general.architecture") else { fail .MissingKey { key: "general.architecture" } }
     let arch: Arch = if name == "qwen2" {
         .Qwen2
+    } else if name == "qwen3" {
+        .Qwen3
     } else if name == "llama" {
         .Llama
     } else {
@@ -168,8 +184,7 @@ priv fn rope_stretch(f: bie.gguf.File, arch: str) -> f64 fails { Error } {
 /// Reads the configuration and finds every tensor, checking its shape.
 pub fn Model.load(f: bie.gguf.File) -> Model fails { Error } {
     let c = read_config(f)?
-    let arch: str = if c.arch == .Qwen2 { "qwen2" } else { "llama" }
-    let stretch = rope_stretch(f, arch)?
+    let stretch = rope_stretch(f, c.arch.key())?
     let qdim = c.heads * c.head_dim
     let kvdim = c.kv_heads * c.head_dim
     let layers: Vec<Layer> = []
@@ -186,6 +201,8 @@ pub fn Model.load(f: bie.gguf.File) -> Model fails { Error } {
             k_bias: find(f, "$b.attn_k.bias", kvdim, 1)?
             v_bias: find(f, "$b.attn_v.bias", kvdim, 1)?
             o_bias: find(f, "$b.attn_output.bias", c.dim, 1)?
+            q_norm: find(f, "$b.attn_q_norm.weight", c.head_dim, 1)?
+            k_norm: find(f, "$b.attn_k_norm.weight", c.head_dim, 1)?
             ffn_norm: weight(f, "$b.ffn_norm.weight", c.dim, 1)?
             gate: weight(f, "$b.ffn_gate.weight", c.dim, c.ffn_dim)?
             up: weight(f, "$b.ffn_up.weight", c.dim, c.ffn_dim)?
@@ -193,6 +210,9 @@ pub fn Model.load(f: bie.gguf.File) -> Model fails { Error } {
         }
         if c.arch == .Qwen2 && (layer.q_bias.is_none() || layer.k_bias.is_none() || layer.v_bias.is_none()) {
             fail .MissingTensor { name: "$b.attn_{q,k,v}.bias" }
+        }
+        if c.arch == .Qwen3 && (layer.q_norm.is_none() || layer.k_norm.is_none()) {
+            fail .MissingTensor { name: "$b.attn_{q,k}_norm.weight" }
         }
         layers.push(move layer)
     }

@@ -18,6 +18,7 @@ DIM, LAYERS, HEADS, KV, FFN, VOCAB = 64, 3, 4, 2, 96, 64
 CASES = {
     # name: (arch, head_dim, separate output, rope_freqs.weight, linear RoPE scaling factor)
     "qwen2": ("qwen2", 16, True, False, None),
+    "qwen3": ("qwen3", 24, False, False, None),
     "llama": ("llama", 24, False, False, None),
     "llama_freqs": ("llama", 16, True, True, None),
     "llama_linear": ("llama", 16, True, False, 2.5),
@@ -71,6 +72,9 @@ def write(path, arch, hd, separate, freqs, factor):
             add(b + "attn_q.bias", HEADS * hd)
             add(b + "attn_k.bias", KV * hd)
             add(b + "attn_v.bias", KV * hd)
+        if arch == "qwen3":
+            add(b + "attn_q_norm.weight", hd, lo=0.5, hi=1.5)
+            add(b + "attn_k_norm.weight", hd, lo=0.5, hi=1.5)
         add(b + "ffn_norm.weight", DIM, lo=0.5, hi=1.5)
         add(b + "ffn_gate.weight", DIM, FFN)
         add(b + "ffn_up.weight", DIM, FFN)

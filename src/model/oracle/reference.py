@@ -12,11 +12,15 @@ class Reference:
         reader = GGUFReader(path)
         self.tensors = {t.name: t for t in reader.tensors}
         arch = reader.fields["general.architecture"].contents()
-        get = lambda key: reader.fields[f"{arch}.{key}"].contents()
+        get = lambda key, *absent: reader.fields[f"{arch}.{key}"].contents() if f"{arch}.{key}" in reader.fields else absent[0]
         self.interleaved = arch == "llama"
         self.layers, self.dim = get("block_count"), get("embedding_length")
         self.heads, self.kv = get("attention.head_count"), get("attention.head_count_kv")
-        self.base, self.eps = get("rope.freq_base"), get("attention.layer_norm_rms_epsilon")
+        self.hd = get("attention.key_length", self.dim // self.heads)
+        self.eps = get("attention.layer_norm_rms_epsilon")
+        self.freqs = get("rope.freq_base") ** (-2 * np.arange(self.hd // 2) / self.hd)
+        if "rope_freqs.weight" in self.tensors:
+            self.freqs = self.freqs / self.weight("rope_freqs.weight")
 
     def weight(self, name, rows=slice(None), dtype=np.float64):
         t = self.tensors[name]
@@ -29,6 +33,9 @@ class Reference:
     def norm(self, name, x):
         return x / np.sqrt((x * x).mean(-1, keepdims=True) + self.eps) * self.weight(name + ".weight")
 
+    def head_norm(self, name, x):
+        return self.norm(name, x) if name + ".weight" in self.tensors else x
+
     def rotate(self, v, cos, sin):
         half = v.shape[-1] // 2
         a, b = (slice(0, None, 2), slice(1, None, 2)) if self.interleaved else (slice(0, half), slice(half, None))
@@ -39,15 +46,16 @@ class Reference:
 
     def logits(self, ids):
         """Logits after the last token."""
-        n, hd = len(ids), self.dim // self.heads
-        angle = np.arange(n)[:, None, None] * self.base ** (-2 * np.arange(hd // 2) / hd)
+        n, hd = len(ids), self.hd
+        angle = np.arange(n)[:, None, None] * self.freqs
         cos, sin = np.cos(angle), np.sin(angle)
         x = self.weight("token_embd.weight", np.array(ids))
         future = np.triu(np.full((n, n), -np.inf), 1)
         for i in range(self.layers):
             h = self.norm(f"blk.{i}.attn_norm", x)
-            q = self.rotate(self.project(f"blk.{i}.attn_q", h).reshape(n, self.heads, hd), cos, sin)
-            k = self.rotate(self.project(f"blk.{i}.attn_k", h).reshape(n, self.kv, hd), cos, sin)
+            q = self.head_norm(f"blk.{i}.attn_q_norm", self.project(f"blk.{i}.attn_q", h).reshape(n, self.heads, hd))
+            k = self.head_norm(f"blk.{i}.attn_k_norm", self.project(f"blk.{i}.attn_k", h).reshape(n, self.kv, hd))
+            q, k = self.rotate(q, cos, sin), self.rotate(k, cos, sin)
             v = self.project(f"blk.{i}.attn_v", h).reshape(n, self.kv, hd)
             k, v = (np.repeat(t, self.heads // self.kv, axis=1) for t in (k, v))
             s = np.einsum("ihd,jhd->hij", q, k) / np.sqrt(hd) + future
