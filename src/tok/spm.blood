@@ -1,0 +1,138 @@
+/// The parts of BPE that only SentencePiece vocabularies have (`tokenizer.ggml.model` = "llama"): Llama 2,
+/// TinyLlama, Mistral.
+///
+/// Their merge order comes from token scores, characters without a token fall back to byte tokens, and a
+/// space is written as U+2581. Here token text is stored with real spaces, and U+2581 in a text becomes a
+/// space, so both sides agree without rewriting every space.
+namespace bie.tok
+
+/// Adds one text or byte token.
+priv fn add_piece(mut t: Tokenizer, text: [u8], kind: i32, id: u32) fails { Error } {
+    if kind == BYTE {
+        let .Some(b) = byte_value(text) else { fail Error { message: "byte token $id is not written as <0x00> to <0xFF>" } }
+        t.bytes.push(b)
+        if t.byte_ids[b.to_u64()] == NO_TOKEN { t.byte_ids[b.to_u64()] = id }
+        return
+    }
+    let out = with_spaces(text, false)
+    t.bytes.push_bytes(out)
+    // A real space in the vocabulary matches no text, since the text's own spaces become U+2581.
+    if out.len() == 0 || std.bytes.find_byte(text, 0, text.len(), ' ') < text.len() { return }
+    add_token(mut t.vocab, t.bytes, t.ends, out, id)?
+}
+
+/// The byte that `<0x41>` stands for.
+priv fn byte_value(text: [u8]) -> Option<u8> {
+    if text.len() != 6 || !text.starts_with("<0x") || text[5] != '>' { return .None }
+    let .Some(hi) = hex(text[3]) else { return .None }
+    let .Some(lo) = hex(text[4]) else { return .None }
+    .Some(hi * 16 + lo)
+}
+
+priv fn hex(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+/// `s` with U+2581 as spaces and, with `prefix`, a space in front unless it has one.
+priv fn with_spaces(s: [u8], prefix: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 1)
+    if prefix && s.len() > 0 && s[0] != ' ' && !s.starts_with("\u{2581}") { out.push_byte(' ') }
+    let from: u64 = 0
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find_byte(s, at, s.len(), 0xe2)
+        if at + 2 >= s.len() { break }
+        if s[at + 1] == 0x96 && s[at + 2] == 0x81 {
+            out.push_bytes(s[from..at])
+            out.push_byte(' ')
+            from = at + 3
+        }
+        at += 1
+    }
+    out.push_bytes(s[from..])
+    out
+}
+
+/// Appends the token of each character of `piece`. One without a token becomes its byte tokens, or if one
+/// of those is missing too, the unknown token, once for a run of such characters.
+priv fn push_characters(t: Tokenizer, piece: [u8], mut out: Vec<u32>) {
+    let at: u64 = 0
+    let lost = false
+    while at < piece.len() {
+        let next = at + scalar(piece, at, piece.len()).len
+        let c = piece[at..next]
+        at = next
+        if find_token(t, c) is .Some(id) {
+            out.push(id)
+            lost = false
+            continue
+        }
+        let bytes = true
+        for b in c { if t.byte_ids[b.to_u64()] == NO_TOKEN { bytes = false } }
+        if bytes {
+            for b in c { out.push(t.byte_ids[b.to_u64()]) }
+            lost = false
+        } else {
+            if !lost && t.unknown != NO_TOKEN { out.push(t.unknown) }
+            lost = true
+        }
+    }
+}
+
+/// Builds the merge table from the scores. Every way to cut a token into two others is a merge. They rank by
+/// the score of the whole, highest first, then by the ids of the halves, as in the reference converter.
+priv fn add_scored_merges(mut t: Tokenizer, f: bie.gguf.File, kinds: [i32]) fails { Error } {
+    let .Some(scores) = f.get_f32s("tokenizer.ggml.scores") else {
+        fail Error { message: "tokenizer.ggml.scores is missing" }
+    }
+    let n = kinds.len()
+    if scores.len() != n { fail Error { message: "tokenizer.ggml.scores has ${scores.len()} entries for $n tokens" } }
+    let order: Vec<u32> = []
+    for i in 0..n {
+        if std.f32.is_nan(scores[i]) { fail Error { message: "the score of token $i is not a number" } }
+        if is_text(kinds[i]) { order.push(i.to_u32()) }
+    }
+    order.sort_by { a, b =>
+        let x = scores[a.to_u64()]
+        let y = scores[b.to_u64()]
+        if x > y { Ordering.Less } else if x < y { Ordering.Greater } else { a.cmp(b) }
+    }
+    let keys: Vec<u64> = []
+    let whole: Vec<u32> = []
+    let cuts: Vec<u64> = []
+    for id in order {
+        let text = token_bytes(t, id)
+        // Only the first of two equal tokens can come out of a merge.
+        if find_token(t, text) != .Some(id) { continue }
+        cuts.clear()
+        for at in 1..text.len() {
+            if text[at] & 0xc0 == 0x80 { continue }
+            let .Some(left) = find_token(t, text[..at]) else { continue }
+            let .Some(right) = find_token(t, text[at..]) else { continue }
+            cuts.push((left.to_u64() << 32) | right.to_u64())
+        }
+        cuts.sort()
+        for key in cuts {
+            keys.push(key)
+            whole.push(id)
+        }
+    }
+    if keys.len() >= 1 << 31 { fail Error { message: "too many merges" } }
+    let pairs: Vec<u64> = Vec.filled(2 * table_size(keys.len()), NO_PAIR)
+    for rank in 0..keys.len() { add_pair(mut pairs, keys[rank], (rank << 32) | whole[rank].to_u64())? }
+    t.pairs = move pairs
+}
+
+/// Whether text can be cut before each space that follows something else: the space is a token, so nothing
+/// carries over the cut, and no token has a space inside a word.
+priv fn splits_at_spaces(t: Tokenizer, kinds: [i32]) -> bool {
+    if find_token(t, " ").is_none() { return false }
+    for i in 0..kinds.len() {
+        if !is_text(kinds[i]) { continue }
+        let text = token_bytes(t, i.to_u32())
+        if text.len() > 0 && word_end(text, 0, text.len()) < text.len() { return false }
+    }
+    true
+}

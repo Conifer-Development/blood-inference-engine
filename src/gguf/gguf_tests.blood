@@ -85,7 +85,8 @@ priv fn sample(version: u32) -> Vec<u8> {
     put_array(mut b, "wide", T_U32, 1)
     b.out.push_u32_le(0xffffffff)
     put_array(mut b, "f32s", T_F32, 2)
-    b.out.push_u64_le(0)
+    b.out.push_u32_le(0xc0200000)
+    b.out.push_u32_le(0x3e800000)
     put_tensor(mut b, "b.weight", [32, 3], 8, 0)
     put_tensor(mut b, "a.weight", [5, 2], 1, 128)
     put_tensor(mut b, "c.weight", [64], 2, 192)
@@ -134,6 +135,7 @@ test "parse reads every metadata type in v2 and v3" {
         assert f.get_i32s("u32s") is .Some(v) && v.len() == 2 && v[1] == 9
         assert f.get_i32s("wide").is_none()
         assert f.describe("f32s") == .Some("[2 values]")
+        assert f.get_f32s("f32s") is .Some(v) && v.len() == 2 && v[0] == -2.5 && v[1] == 0.25
         assert f.get_strs("strs") is .Some(v) && v.len() == 3 && v[1].len() == 0 && v[2][0] == 0xff
         assert f.metadata_keys().len() == 18
     }
@@ -147,6 +149,7 @@ test "a key of another type or an absent key is None" {
     assert f.get_str("strs").is_none()
     assert f.get_strs("i32s").is_none()
     assert f.get_i32s("strs").is_none()
+    assert f.get_f32s("i32s").is_none()
     assert f.get_u64("missing").is_none()
     assert f.tensor("missing").is_none()
 }

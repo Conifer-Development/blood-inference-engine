@@ -42,6 +42,7 @@ priv enum Value {
     Str(str)
     Strs(Vec<Vec<u8>>)
     I32s(Vec<i32>)
+    F32s(Vec<f32>)
     /// An array no module reads. Its bytes were checked and skipped.
     Skipped { elem: u32, len: u64 }
 }
@@ -191,6 +192,15 @@ pub fn File.get_i32s(f: File, key: str) -> Option<view Vec<i32>> {
     }
 }
 
+/// The value of an `f32` array.
+pub fn File.get_f32s(f: File, key: str) -> Option<view Vec<f32>> {
+    let .Some(i) = find_key(f, key) else { return .None }
+    match f.values[i] {
+        .F32s(v) => .Some(v)
+        _ => .None
+    }
+}
+
 pub fn File.tensor(f: File, name: str) -> Option<view TensorInfo> {
     let .Some(i) = search(f.info_order, name, { i => f.infos[i].name }) else { return .None }
     f.infos.get_view(i)
@@ -214,6 +224,7 @@ pub fn File.describe(f: File, key: str) -> Option<str> {
         .Str(v) => v.clone()
         .Strs(v) => "[${v.len()} strings]"
         .I32s(v) => "[${v.len()} integers]"
+        .F32s(v) => "[${v.len()} values]"
         .Skipped { len, .. } => "[$len values]"
     })
 }
@@ -320,7 +331,13 @@ priv fn take_array(bytes: [u8], mut at: u64) -> Value fails { Error } {
     check_count(bytes, at, len, width, "array elements")?
     let from = at
     at += len * width
-    if elem == T_F32 || elem == T_F64 || elem == T_BOOL { return .Skipped { elem, len } }
+    if elem == T_F64 || elem == T_BOOL { return .Skipped { elem, len } }
+    if elem == T_F32 {
+        let floats: Vec<f32> = Vec.with_capacity(len)
+        let q = from
+        for _i in 0..len { floats.push(std.f32.from_bits(take(bytes, mut q, 4, "an array")?.to_u32())) }
+        return .F32s(move floats)
+    }
     let signed = elem == T_I8 || elem == T_I16 || elem == T_I32 || elem == T_I64
     let out: Vec<i32> = []
     if len <= (bytes.len() - from) / width { out.reserve(len) }

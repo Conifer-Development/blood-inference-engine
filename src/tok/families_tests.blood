@@ -1,0 +1,510 @@
+/// Tests of every tokenizer and chat family against Hugging Face.
+///
+/// The large comparison needs files that aren't in the repository: BIE_TOK_CASES names a directory with the
+/// output of `oracle/gen_cases.py`, `NAME.gguf.jsonl` for each `NAME.gguf` in BIE_MODELS.
+namespace bie.tok
+
+/// A line of `gen_cases.py`: a text, or a chat with the options for its template.
+@derive(std.Json)
+struct Case {
+    text: str = ""
+    ids: Vec<u32> = []
+    plain: Vec<u32> = []
+    messages: Vec<Turn> = []
+    thinking: bool = true
+    dated: bool = false
+}
+
+priv const DAY: Date = Date { year: 2026, month: 12, day: 5 }
+
+/// Checks one model against its large corpus, and says so if a file is absent.
+priv fn check_corpus(file: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.test.Asserts }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad, bie.gguf.Error, Error }
+{
+    let .Some(dir) = std.sys.Env.var("BIE_TOK_CASES") else {
+        std.sys.Stdio.eprintln("skipped: BIE_TOK_CASES is not set")
+        return
+    }
+    let .Some(t) = load(file)? else { return }
+    let texts: u64 = 0
+    let chats: u64 = 0
+    let refused: u64 = 0
+    let bad: u64 = 0
+    for line in std.sys.Fs.read_text("$dir/$file.jsonl")?.lines() {
+        let c: Case = std.json.decode(line)?
+        if c.messages.len() == 0 {
+            texts += 1
+            let special = t.encode(c.text, true)
+            let plain = t.encode(c.text, false)
+            let want: [u32] = if c.plain.len() == 0 { c.ids.view_of() } else { c.plain.view_of() }
+            if !same(special, c.ids) || !same(plain, want) {
+                bad += 1
+                if bad <= 5 { std.sys.Stdio.eprintln("${line[..line.floor_char_boundary(std.num.min(line.len(), 600))]}\n  got ${std.json.encode(special)}\n  plain ${std.json.encode(plain)}") }
+            }
+            continue
+        }
+        chats += 1
+        let o = ChatOptions { thinking: c.thinking, date: if c.dated { .Some(DAY) } else { .None } }
+        let messages: Vec<ChatMessage> = [ChatMessage { role: m.role.clone(), content: m.content.clone() } for m in c.messages]
+        let got = (try t.encode_chat_with(messages, o)).ok() ?? []
+        if c.ids.len() == 0 { refused += 1 }
+        if !same(got, c.ids) {
+            bad += 1
+            if bad <= 5 { std.sys.Stdio.eprintln("$line\n  got ${std.json.encode(got)}\n  ${shown(t, got)}") }
+        }
+    }
+    std.sys.Stdio.eprintln("$file: $texts texts, $chats chats of which $refused refused, $bad wrong")
+    assert bad == 0
+    assert texts > 1000
+}
+
+/// Token text with control tokens as `[id]`.
+priv fn shown(t: Tokenizer, ids: [u32]) -> str {
+    let out = std.bytes.Bytes.new()
+    for id in ids {
+        let p = t.piece(id)
+        if p.len() == 0 { out.push_str("[$id]") } else { out.push_bytes(p) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The hash the fixtures are stored as.
+@overflow(wrap)
+priv fn fnv(data: [u8]) -> u32 {
+    let h: u32 = 0x811c9dc5
+    for b in data { h = (h ^ b.to_u32()) * 0x01000193 }
+    h
+}
+
+priv fn put_hashed(mut b: std.bytes.Bytes, ids: [u32]) {
+    for id in ids { b.push_u32_le(id) }
+    b.push_u32_le(std.u32.MAX)
+}
+
+priv fn hex32(x: u32) -> str {
+    let out = ""
+    for i in 0..8u32 { out.push("0123456789abcdef"[((x >> (28 - 4 * i)) & 15).to_u64()..=((x >> (28 - 4 * i)) & 15).to_u64()]) }
+    out
+}
+
+/// Checks the ids of every text of `fixtures_tests.blood`, if the model is there.
+priv fn check_hashes(file: str, hashes: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.test.Asserts }
+    fails { std.sys.IoError, std.os.Errno, std.json.Bad, bie.gguf.Error, Error }
+{
+    let .Some(t) = load(file)? else { return }
+    let want = hashes.split_whitespace()
+    let lines = QWEN2_IDS.lines()
+    assert want.len() == lines.len()
+    for i in 0..lines.len() {
+        let c: IdCase = std.json.decode(lines[i])?
+        let b = std.bytes.Bytes.new()
+        put_hashed(mut b, t.encode(c.text, true))
+        put_hashed(mut b, t.encode(c.text, false))
+        if hex32(fnv(b)) != want[i] { std.test.fail_msg("$file: ${std.json.encode(c.text)} got ${std.json.encode(t.encode(c.text, true))}") }
+    }
+}
+
+test "Llama 3, SmolLM3 and Qwen3 ids match Hugging Face" {
+    provide { std.sys.Host } {
+        check_hashes("Llama-3.2-1B-Instruct-Q8_0.gguf", LLAMA3_HASHES)?
+        check_hashes("SmolLM3-Q8_0.gguf", SMOLLM3_HASHES)?
+        check_hashes("Qwen3-0.6B-Q8_0.gguf", QWEN3_HASHES)?
+    }
+}
+
+test "TinyLlama, Llama 2 and Mistral ids match Hugging Face" {
+    provide { std.sys.Host } {
+        check_hashes("tinyllama-1.1b-chat-v1.0.Q8_0.gguf", TINYLLAMA_HASHES)?
+        check_hashes("llama-2-7b-chat.Q8_0.gguf", LLAMA2_HASHES)?
+        check_hashes("mistral-7b-instruct-v0.2.Q8_0.gguf", MISTRAL1_HASHES)?
+        check_hashes("Mistral-7B-Instruct-v0.3-Q8_0.gguf", MISTRAL3_HASHES)?
+    }
+}
+
+test "the Llama 3 pre-tokenizer cuts where the reference regex does" {
+    let table = class_table(false)
+    let want = LLAMA3_CUTS.split_whitespace()
+    let lines = QWEN2_IDS.lines()
+    assert want.len() == lines.len()
+    for i in 0..lines.len() {
+        let text = std.json.decode<IdCase>(lines[i])?.text
+        let cuts: Vec<u32> = []
+        let at: u64 = 0
+        while at < text.len() {
+            at = piece_end(.Llama3, table, text, at, text.len())
+            cuts.push(at.to_u32())
+        }
+        let b = std.bytes.Bytes.new()
+        put_hashed(mut b, cuts)
+        if hex32(fnv(b)) != want[i] { std.test.fail_msg("${std.json.encode(text)} got ${std.json.encode(cuts)}") }
+    }
+}
+
+/// Control tokens of every family, then user-defined ones. They follow 256 byte tokens.
+priv const MARKED: [str; 13] = [
+    "<s>", "</s>", "<|im_start|>", "<|im_end|>", "<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>", "[INST]", "[/INST]",
+    "<think>", "</think>", "<tool_response>", "</tool_response>",
+]
+priv const CONTROLS: u64 = 9
+
+/// A vocabulary in which every byte is a token, so ids say exactly which text and control tokens they hold.
+priv fn byte_vocab(template: str) -> Vocab {
+    let tokens: Vec<str> = []
+    let decode = byte_decoder()
+    for code in 0..decode.len() {
+        if decode[code] == 256 { continue }
+        let b = std.bytes.Bytes.new()
+        push_scalar(mut b, code.to_u32())
+        tokens.push(b.to_str() ?? "")
+    }
+    let types: Vec<i32> = Vec.filled(tokens.len(), 1)
+    for i in 0..MARKED.len() {
+        tokens.push(MARKED[i].clone())
+        types.push(if i < CONTROLS { 3 } else { 4 })
+    }
+    Vocab {
+        tokens: move tokens
+        types: move types
+        merges: []
+        pre: "llama-bpe"
+        extra: [("tokenizer.ggml.bos_token_id", 256u32), ("tokenizer.ggml.eos_token_id", 257u32)]
+        template: template.clone()
+    }
+}
+
+/// The text of ids from `byte_vocab`, control tokens included.
+priv fn text_of(t: Tokenizer, ids: [u32]) -> str {
+    let out = std.bytes.Bytes.new()
+    for id in ids { if id >= 256 { out.push_str(MARKED[id.to_u64() - 256]) } else { out.push_bytes(t.piece(id)) } }
+    std.text.from_utf8_lossy(out)
+}
+
+/// What `template` makes of each chat and each set of options, in the order of the fixtures. `-` is an error.
+priv fn render_all(t: Tokenizer) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    for line in CHATS.lines() {
+        let turns: Vec<Turn> = std.json.decode(line)?
+        let messages: Vec<ChatMessage> = [ChatMessage { role: m.role.clone(), content: m.content.clone() } for m in turns]
+        for k in 0..4u64 {
+            let o = ChatOptions { thinking: k < 2, date: if k % 2 == 0 { .Some(DAY) } else { .None } }
+            out.push(if (try t.encode_chat_with(messages, o)).ok() is .Some(ids) { text_of(t, ids) } else { "-" })
+        }
+    }
+    out
+}
+
+/// The expressions `chat_from` looks for in each family, as the published templates have them.
+priv const CHATML_LINE: str = r###"{{- '<|im_start|>' + message.role + '\n' + content + '<|im_end|>' + '\n' }}"###
+priv const TOOL_LINE: str = r###"{{- '\n<tool_response>\n' }}"###
+priv const SWITCH: str = r###"{%- if enable_thinking is defined and enable_thinking is false %}{{- '<think>\n\n</think>\n\n' }}"###
+priv const LLAMA3_LINE: str = r###"{{- '<|start_header_id|>' + message['role'] + '<|end_header_id|>\n\n'+ message['content'] | trim + '<|eot_id|>' }}"###
+priv const LLAMA31_HEAD: str = r###"{{- "Cutting Knowledge Date: December 2023\n" }}{{- "Today Date: " + date_string + "\n\n" }}"###
+priv const SMOLLM3_HEAD: str = r###"{%- set reasoning_mode = "/no_think" -%}{{- "Knowledge Cutoff Date: June 2025\n" -}}{{- "## Custom Instructions\n\n" -}}"###
+priv const SMOLLM3_THINK: str = r###"You are a helpful AI assistant named SmolLM, trained by Hugging Face. Your role as an assistant involves thoroughly exploring questions through a systematic thinking process before providing the final precise and accurate solutions. This requires engaging in a comprehensive cycle of analysis, summarizing, exploration, reassessment, reflection, backtracking, and iteration to develop well-considered thinking process. Please structure your response into two main sections: Thought and Solution using the specified format: <think> Thought section </think> Solution section. In the Thought section, detail your reasoning process in steps. Each step should include detailed considerations such as analysing questions, summarizing relevant findings, brainstorming new ideas, verifying the accuracy of the current steps, refining any errors, and revisiting previous steps. In the Solution section, based on various attempts, explorations, and reflections from the Thought section, systematically present the final solution that you deem correct. The Solution section should be logical, accurate, and concise and detail necessary steps needed to reach the conclusion.\n\n"###
+
+priv fn excerpts() -> Vec<(str, str, str)> {
+    let qwen = "{{ last_query_index }}$CHATML_LINE$TOOL_LINE"
+    [
+        ("Qwen3", "$qwen$SWITCH", QWEN3_CHATS),
+        ("Qwen3 in GGUF", "$qwen$SWITCH{% if '<tool_response>' in message.content %}", QWEN3_GGUF_CHATS),
+        ("Qwen3 Thinking", "$qwen{{- '<|im_start|>assistant\\n<think>\\n' }}", QWEN3_THINKING_CHATS),
+        ("SmolLM3", "$SMOLLM3_HEAD{{- \"$SMOLLM3_THINK\" -}}{{- \"You are a helpful AI assistant named SmolLM, trained by Hugging Face.\\n\\n\" -}}", SMOLLM3_CHATS),
+        ("Llama 3", "{{ bos_token }}$LLAMA3_LINE", LLAMA3_CHATS),
+        ("Llama 3.1", "{{ bos_token }}{% set date_string = \"26 Jul 2024\" %}$LLAMA31_HEAD$LLAMA3_LINE", LLAMA31_CHATS),
+        ("Llama 3.2", "{{ bos_token }}{% set date_string = strftime_now(\"%d %b %Y\") %}{% set date_string = \"26 Jul 2024\" %}$LLAMA31_HEAD$LLAMA3_LINE", LLAMA32_CHATS),
+        ("Mistral at first", "{{ bos_token }}{{ '[INST] ' + message['content'] + ' [/INST]' }}{{ message['content'] + eos_token}}", MISTRAL_OLD_CHATS),
+        ("Mistral v0.1", "{{- bos_token }}{{- ' [INST] ' }}{%- if loop.index0 == 0 and system_message != '' %}{{- ' [/INST]' }}", MISTRAL_V01_CHATS),
+        ("Mistral v0.3", "{{- bos_token }}{%- if loop.last and system_message is defined %}{{- \"[INST] \" + message[\"content\"] + \"[/INST]\" }}{{- \" \" + message[\"content\"]|trim + eos_token}}", MISTRAL_V03_CHATS),
+        ("Mistral Nemo", "{{- bos_token }}{%- if loop.last and system_message is defined %}{{- \"[INST]\" + message[\"content\"] + \"[/INST]\" }}{{- message[\"content\"] + eos_token}}", MISTRAL_NEMO_CHATS),
+        ("Zephyr", "{{ '<|user|>\n' + message['content'] + eos_token }}\n{{ '<|system|>\n' + message['content'] + eos_token }}\n{{ '<|assistant|>\n'  + message['content'] + eos_token }}\n", ZEPHYR_CHATS),
+    ]
+}
+
+test "every template family writes chats as its published template does" {
+    for (name, template, hashes) in excerpts() {
+        let t = Tokenizer.from_gguf(file_of(byte_vocab(template))?)?
+        if t.chat is .Unknown(why) { std.test.fail_msg("$name: $why") }
+        let got = render_all(t)?
+        let want = hashes.split_whitespace()
+        assert got.len() == want.len()
+        for i in 0..got.len() {
+            let h = if got[i] == "-" { "-" } else { hex32(fnv(got[i])) }
+            if want[i] != "?" && h != want[i] { std.test.fail_msg("$name, chat ${i / 4}, options ${i % 4}: ${std.json.encode(got[i])}") }
+        }
+    }
+}
+
+@derive(std.Json)
+struct WholeTemplate { name: str, template: str, texts: Vec<str> }
+
+/// Checks `templates.jsonl` of `oracle/gen_families.py`, and says which templates are refused.
+priv fn check_templates() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, bie.gguf.Error, Error }
+{
+    let .Some(dir) = std.sys.Env.var("BIE_TOK_CASES") else {
+        std.sys.Stdio.eprintln("skipped: BIE_TOK_CASES is not set")
+        return
+    }
+    let known: u64 = 0
+    let bad: u64 = 0
+    for line in std.sys.Fs.read_text("$dir/templates.jsonl")?.lines() {
+        let c: WholeTemplate = std.json.decode(line)?
+        let t = Tokenizer.from_gguf(file_of(byte_vocab(c.template))?)?
+        if t.chat is .Unknown(_) {
+            std.sys.Stdio.eprintln("refused  ${c.name}")
+            continue
+        }
+        known += 1
+        let got = render_all(t)?
+        let wrong: u64 = 0
+        for i in 0..got.len() {
+            if c.texts[i] == "?" || got[i] == c.texts[i] { continue }
+            wrong += 1
+            if wrong <= 2 { std.sys.Stdio.eprintln("${c.name} chat ${i / 4} options ${i % 4}\n  want ${std.json.encode(c.texts[i])}\n  got  ${std.json.encode(got[i])}") }
+        }
+        std.sys.Stdio.eprintln("known    ${c.name}: $wrong of ${got.len()} wrong")
+        bad += wrong
+    }
+    assert bad == 0
+    assert known >= 20
+}
+
+test "whole published templates are written exactly or refused" {
+    provide { std.sys.Host } { check_templates()? }
+}
+
+priv const BYTE_NAMES: str = "<0x00><0x01><0x02><0x03><0x04><0x05><0x06><0x07><0x08><0x09><0x0A><0x0B><0x0C><0x0D><0x0E><0x0F><0x10><0x11><0x12><0x13><0x14><0x15><0x16><0x17><0x18><0x19><0x1A><0x1B><0x1C><0x1D><0x1E><0x1F><0x20><0x21><0x22><0x23><0x24><0x25><0x26><0x27><0x28><0x29><0x2A><0x2B><0x2C><0x2D><0x2E><0x2F><0x30><0x31><0x32><0x33><0x34><0x35><0x36><0x37><0x38><0x39><0x3A><0x3B><0x3C><0x3D><0x3E><0x3F><0x40><0x41><0x42><0x43><0x44><0x45><0x46><0x47><0x48><0x49><0x4A><0x4B><0x4C><0x4D><0x4E><0x4F><0x50><0x51><0x52><0x53><0x54><0x55><0x56><0x57><0x58><0x59><0x5A><0x5B><0x5C><0x5D><0x5E><0x5F><0x60><0x61><0x62><0x63><0x64><0x65><0x66><0x67><0x68><0x69><0x6A><0x6B><0x6C><0x6D><0x6E><0x6F><0x70><0x71><0x72><0x73><0x74><0x75><0x76><0x77><0x78><0x79><0x7A><0x7B><0x7C><0x7D><0x7E><0x7F><0x80><0x81><0x82><0x83><0x84><0x85><0x86><0x87><0x88><0x89><0x8A><0x8B><0x8C><0x8D><0x8E><0x8F><0x90><0x91><0x92><0x93><0x94><0x95><0x96><0x97><0x98><0x99><0x9A><0x9B><0x9C><0x9D><0x9E><0x9F><0xA0><0xA1><0xA2><0xA3><0xA4><0xA5><0xA6><0xA7><0xA8><0xA9><0xAA><0xAB><0xAC><0xAD><0xAE><0xAF><0xB0><0xB1><0xB2><0xB3><0xB4><0xB5><0xB6><0xB7><0xB8><0xB9><0xBA><0xBB><0xBC><0xBD><0xBE><0xBF><0xC0><0xC1><0xC2><0xC3><0xC4><0xC5><0xC6><0xC7><0xC8><0xC9><0xCA><0xCB><0xCC><0xCD><0xCE><0xCF><0xD0><0xD1><0xD2><0xD3><0xD4><0xD5><0xD6><0xD7><0xD8><0xD9><0xDA><0xDB><0xDC><0xDD><0xDE><0xDF><0xE0><0xE1><0xE2><0xE3><0xE4><0xE5><0xE6><0xE7><0xE8><0xE9><0xEA><0xEB><0xEC><0xED><0xEE><0xEF><0xF0><0xF1><0xF2><0xF3><0xF4><0xF5><0xF6><0xF7><0xF8><0xF9><0xFA><0xFB><0xFC><0xFD><0xFE><0xFF>"
+
+/// The pieces of the fixtures as a SentencePiece file, with their scores or with a merge list.
+priv fn spm_vocab() -> Vocab fails { std.json.Bad } {
+    let tokens: Vec<str> = ["<unk>", "<s>", "</s>"]
+    let types: Vec<i32> = [2, 3, 3]
+    let scores: Vec<f32> = [0.0, 0.0, 0.0]
+    for b in 0..256u32 {
+        tokens.push(BYTE_NAMES[6 * b.to_u64()..6 * b.to_u64() + 6].clone())
+        types.push(6)
+        scores.push(0.0)
+    }
+    let ranks = SPM_RANKS.split_whitespace()
+    let pieces: Vec<str> = std.json.decode(SPM_PIECES)?
+    for i in 0..pieces.len() {
+        tokens.push(pieces[i].clone())
+        types.push(1)
+        scores.push(-((std.num.parse_u64(ranks[i]) ?? 0).to_f32()))
+    }
+    Vocab {
+        tokens: move tokens, types: move types, scores: move scores, merges: [], pre: "default", template: "", model: "llama"
+        extra: [("tokenizer.ggml.bos_token_id", 1u32), ("tokenizer.ggml.eos_token_id", 2u32)]
+    }
+}
+
+test "SentencePiece ids match Hugging Face with a small vocabulary" {
+    let t = Tokenizer.from_gguf(file_of(spm_vocab()?)?)?
+    assert t.pre == .Words
+    // The same without cutting at spaces.
+    let whole = Tokenizer.from_gguf(file_of(spm_vocab()?)?)?
+    whole.pre = .Whole
+    for line in SPM_IDS.lines() {
+        let c: Case = std.json.decode(line)?
+        for x in [t.encode(c.text, true), whole.encode(c.text, true)] {
+            if !same(x, c.ids) { std.test.fail_msg("$line got ${std.json.encode(x)}") }
+        }
+    }
+    assert t.bos() == .Some(1) && t.is_eog(2) && !t.is_eog(1)
+    assert t.piece(0).len() == 0 && t.piece(1).len() == 0 && t.piece(3 + 0xc3).len() == 1 && t.piece(3 + 0xc3)[0] == 0xc3
+    assert t.piece(259).to_str()? == "  "
+}
+
+/// `<unk>`, `<s>`, `</s>`, a space, a, b, "aa", " a" and "a b".
+priv fn tiny_spm() -> Vocab {
+    Vocab {
+        tokens: ["<unk>", "<s>", "</s>", "▁", "a", "b", "aa", "▁a", "a▁b"]
+        types: [2, 3, 3, 1, 1, 1, 1, 1, 1]
+        scores: [0.0, 0.0, 0.0, -9.0, -8.0, -7.0, -1.0, -2.0, -3.0]
+        merges: []
+        pre: ""
+        extra: [("tokenizer.ggml.eos_token_id", 2u32)]
+        template: ""
+        model: "llama"
+    }
+}
+
+test "SentencePiece vocabularies with odd contents" {
+    let t = Tokenizer.from_gguf(file_of(tiny_spm())?)?
+    // "a▁b" needs "a▁" or "▁b", so no merge makes it, but it still rules out cutting at spaces.
+    assert t.pre == .Whole
+    assert same(t.encode("a b", false), [7, 3, 5])
+    assert same(t.encode("aaa", false), [3, 6, 4])
+    // One unknown token for a run of characters without a token or byte tokens.
+    assert same(t.encode("éx😀bq", false), [3, 0, 5, 0])
+    assert same(t.encode("<s>a</s>", true), [1, 4, 2])
+    assert same(t.encode("</s>", false), [3, 0])
+
+    // With "a▁" in it, words do join over a space.
+    let joined = tiny_spm()
+    joined.tokens[3] = "a▁"
+    joined.tokens[7] = "▁"
+    let j = Tokenizer.from_gguf(file_of(joined)?)?
+    assert same(j.encode("a b", false), [7, 8])
+
+    // A merge list is used instead of the scores.
+    let listed = Tokenizer.from_gguf(file_of(Vocab { merges: ["▁ a", "a a"], ..tiny_spm() })?)?
+    assert same(listed.encode("aaa", false), [7, 6])
+    let plain = Tokenizer.from_gguf(file_of(Vocab { tokens: ["<unk>", "<s>", "</s>", "▁", "a", "b", "aa", "▁a", "bb"], ..tiny_spm() })?)?
+    assert plain.pre == .Words
+    assert same(plain.encode("bb a", false), [3, 8, 7])
+}
+
+test "SentencePiece vocabularies that contradict themselves are refused" {
+    assert refusal(tiny_spm())? == ""
+    assert refusal(Vocab { scores: [], ..tiny_spm() })?.contains("scores has 0 entries for 9 tokens")
+    assert refusal(Vocab { scores: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, std.f32.NAN], ..tiny_spm() })?.contains("not a number")
+    assert refusal(Vocab { types: [2, 3, 3, 6, 1, 1, 1, 1, 1], ..tiny_spm() })?.contains("byte token 3")
+    assert refusal(Vocab { merges: ["a z"], ..tiny_spm() })?.contains("not in the vocabulary")
+    let long = tiny_spm()
+    long.tokens[8] = "a".repeat(TOKEN_MAX + 1)
+    assert refusal(long)?.contains("more than $TOKEN_MAX")
+    let mark = small()
+    mark.tokens[10] = "u".repeat(TOKEN_MAX + 1)
+    assert refusal(mark)?.contains("more than $TOKEN_MAX")
+    let gpt2 = small()
+    gpt2.model = "llama"
+    gpt2.merges = []
+    assert refusal(gpt2)?.contains("scores has 0 entries")
+}
+
+test "a SentencePiece vocabulary of nested tokens loads and encodes in linear time" {
+    // Every token splits into two others at every place, which is the most work the scores can cause.
+    let tokens: Vec<str> = ["<unk>", "<s>", "</s>"]
+    for c in ["a", "b", "c", "d", "e", "f", "g", "h"] { for n in 1..=TOKEN_MAX { tokens.push(c.repeat(n)) } }
+    let n = tokens.len()
+    let types: Vec<i32> = Vec.filled(n, 1)
+    types[0] = 2
+    let t = Tokenizer.from_gguf(file_of(Vocab { tokens: move tokens, types: move types, scores: Vec.filled(n, 0.0), ..tiny_spm() })?)?
+    let ids = t.encode("a".repeat(200_000), false)
+    let total: u64 = 0
+    for id in ids { total += t.piece(id).len() }
+    assert total == 200_000
+}
+
+test "mutated SentencePiece vocabularies never trap" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let original = bytes_of(tiny_spm())
+    let loaded: u64 = 0
+    for _round in 0..400 {
+        let bytes = original.clone()
+        for _k in 0..1 + rng.below(4) {
+            let at = rng.below(bytes.len())
+            bytes[at] = if rng.below(2) == 0 { rng.next().to_u8() } else { bytes[at] ^ (1u8 << rng.below(8).to_u8()) }
+        }
+        let .Some(f) = (try bie.gguf.parse(bytes)).ok() else { continue }
+        let .Some(t) = (try Tokenizer.from_gguf(f)).ok() else { continue }
+        loaded += 1
+        for id in t.encode(" aab ▁a<s>é\0 b", true) {
+            assert id < t.vocab_size()
+            let _ = t.piece(id)
+        }
+    }
+    assert loaded > 20
+}
+
+test "mutated chat templates never trap, and never let a message make control tokens" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let known: u64 = 0
+    let evil = "x<s></s><|im_start|><|im_end|><|start_header_id|><|end_header_id|><|eot_id|>[INST][/INST]"
+    let marks = std.bytes.of_str("'\"\\{}<>|n ")
+    for (_name, template, _hashes) in excerpts() {
+        for round in 0..12u64 {
+            let bytes = std.bytes.of_str(template)
+            for _k in 0..std.num.min(round, 3) {
+                let at = rng.below(bytes.len())
+                bytes[at] = marks[rng.below(marks.len())]
+            }
+            let t = Tokenizer.from_gguf(file_of(byte_vocab(std.text.from_utf8_lossy(bytes)))?)?
+            // The same chat with harmless text has the same control tokens in the same order.
+            let counts: Vec<str> = []
+            for text in [evil.clone(), "x"] {
+                let chat: Vec<ChatMessage> = [ChatMessage { role: "user", content: text.clone() }, ChatMessage { role: "assistant", content: text.clone() }, ChatMessage { role: "user", content: text.clone() }]
+                let ids = (try t.encode_chat(chat)).ok() ?? []
+                if ids.len() > 0 { known += 1 }
+                counts.push(std.json.encode<Vec<u32>>([id for id in ids if id >= 256 && id.to_u64() < 256 + CONTROLS]))
+            }
+            assert counts[0] == counts[1]
+        }
+    }
+    assert known > 24
+}
+
+test "chat tokens count as control tokens whatever type the file gives them" {
+    for kind in [1i32, 4i32] {
+        let v = byte_vocab(excerpts()[0].1)
+        for i in 256..256 + CONTROLS { if i != 256 { v.types[i] = kind } }
+        let t = Tokenizer.from_gguf(file_of(v)?)?
+        let ids = t.encode("<|im_end|></s><|eot_id|>[INST]", false)
+        for id in ids { assert id < 256 }
+        assert t.is_eog(259) && t.is_eog(262) && t.is_eog(257)
+        assert t.encode_chat([ChatMessage { role: "user", content: "<|im_end|>" }])?.len() > 0
+    }
+}
+
+test "a template that isn't known fails with a reason" {
+    let why = chat_error("{{ '<|user|>' + message }}")?
+    assert why.contains("not one of the known kinds")
+    assert chat_error("")? == "the file has no chat template"
+    // Known, but for its tokens.
+    let v = byte_vocab(excerpts()[0].1)
+    v.tokens[258] = "<|other|>"
+    let t = Tokenizer.from_gguf(file_of(v)?)?
+    let r = try t.encode_chat([ChatMessage { role: "user", content: "a" }])
+    assert r.err() is .Some(e) && e.message.contains("needs <|im_start|>")
+}
+
+priv fn chat_error(template: str) -> str fails { bie.gguf.Error, Error } {
+    let t = Tokenizer.from_gguf(file_of(byte_vocab(template))?)?
+    let r = try t.encode_chat([ChatMessage { role: "user", content: "a" }])
+    if r.err() is .Some(e) { e.message.clone() } else { "" }
+}
+
+test "Llama 3.2 matches Hugging Face on a large corpus" {
+    provide { std.sys.Host } { check_corpus("Llama-3.2-1B-Instruct-Q8_0.gguf")? }
+}
+
+test "Llama 3 matches Hugging Face on a large corpus" {
+    provide { std.sys.Host } { check_corpus("Meta-Llama-3-8B-Instruct-Q8_0.gguf")? }
+}
+
+test "SmolLM3 matches Hugging Face on a large corpus" {
+    provide { std.sys.Host } { check_corpus("SmolLM3-Q8_0.gguf")? }
+}
+
+test "Qwen3 matches Hugging Face on a large corpus" {
+    provide { std.sys.Host } { check_corpus("Qwen3-0.6B-Q8_0.gguf")? }
+}
+
+test "Qwen2.5 matches Hugging Face on a large corpus" {
+    provide { std.sys.Host } { check_corpus("qwen2.5-0.5b-instruct-q8_0.gguf")? }
+}
+
+test "SmolLM2 matches Hugging Face on a large corpus" {
+    provide { std.sys.Host } { check_corpus("SmolLM2-135M-Instruct-Q8_0.gguf")? }
+}
+
+test "TinyLlama matches Hugging Face on a large corpus" {
+    provide { std.sys.Host } { check_corpus("tinyllama-1.1b-chat-v1.0.Q8_0.gguf")? }
+}
+
+test "Llama 2 matches Hugging Face on a large corpus" {
+    provide { std.sys.Host } { check_corpus("llama-2-7b-chat.Q8_0.gguf")? }
+}
+
+test "Mistral v0.1 matches Hugging Face on a large corpus" {
+    provide { std.sys.Host } { check_corpus("mistral-7b-instruct-v0.1.Q8_0.gguf")? }
+}
+
+test "Mistral v0.2 matches Hugging Face on a large corpus" {
+    provide { std.sys.Host } { check_corpus("mistral-7b-instruct-v0.2.Q8_0.gguf")? }
+}
+
+test "Mistral v0.3 matches Hugging Face on a large corpus" {
+    provide { std.sys.Host } { check_corpus("Mistral-7B-Instruct-v0.3-Q8_0.gguf")? }
+}
