@@ -7,6 +7,7 @@ priv const CHAT: u32 = 3
 priv const TEXT: u32 = 4
 priv const MODEL: u32 = 5
 priv const METRICS: u32 = 6
+priv const MODEL_PATH: u32 = 7
 
 /// Prompt text one engine round takes in, unless a single prompt has more. Tokenizing holds up every
 /// running reply, so a burst of long prompts is spread over rounds.
@@ -57,7 +58,7 @@ priv fn has_key(req: http.Request, key: [u8; 32]) -> bool {
 priv fn route_name(route: u32) -> str {
     match route {
         HEALTH => "/health"
-        MODELS | MODEL => "/v1/models"
+        MODELS | MODEL | MODEL_PATH => "/v1/models"
         CHAT => "/v1/chat/completions"
         TEXT => "/v1/completions"
         METRICS => "/metrics"
@@ -81,8 +82,9 @@ priv layer Site(o: view Options, desk: view std.sync.Mutex<Desk>, link: view Lin
         b.add(.Get, "/health", HEALTH)?
         b.add(.Get, "/metrics", METRICS)?
         b.add(.Get, "/v1/models", MODELS)?
-        // The rest of the path, since a model's name may have a slash.
-        b.add(.Get, "/v1/models/*name", MODEL)?
+        // A model's name may have a slash. Some clients escape it and some don't.
+        b.add(.Get, "/v1/models/{name}", MODEL, http.RoutePolicy { encoding: .Encoded })?
+        b.add(.Get, "/v1/models/*name", MODEL_PATH)?
         b.add_with_plan(.Post, "/v1/chat/completions", CHAT, .Worker {})?
         b.add_with_plan(.Post, "/v1/completions", TEXT, .Worker {})?
     }
@@ -99,7 +101,7 @@ priv layer Site(o: view Options, desk: view std.sync.Mutex<Desk>, link: view Lin
         .Reply(match req.route_id {
             HEALTH => json_response(200, std.bytes.Bytes.from_vec(b"{\"status\":\"ok\"}"))
             MODELS => models_response(o, created)
-            MODEL => model_response(o, created, req.param(0) ?? "")
+            MODEL | MODEL_PATH => model_response(o, created, req.param(0) ?? "")
             METRICS => {
                 let text = std.sync.Mutex.with(desk) { mut d =>
                     d.catch_up(link)

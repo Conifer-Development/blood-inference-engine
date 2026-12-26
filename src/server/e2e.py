@@ -79,13 +79,13 @@ def basics():
     s = Server()
     assert [m.id for m in s.ai.models.list()] == ["fake"]
     assert s.ai.models.retrieve("fake").id == "fake"
-    for call in (lambda: s.ai.models.retrieve("a b"), lambda: s.ai.completions.create(model="a b", prompt="x"),
-                 lambda: s.ai.chat.completions.create(model="a b", messages=[{"role": "user", "content": "x"}], stream=True)):
+    for call in (lambda: s.ai.models.retrieve("a/b c"), lambda: s.ai.completions.create(model="a/b c", prompt="x"),
+                 lambda: s.ai.chat.completions.create(model="a/b c", messages=[{"role": "user", "content": "x"}], stream=True)):
         try:
             call()
             raise SystemExit("a model that isn't there answered")
         except openai.NotFoundError as e:
-            assert e.code == "model_not_found" and "'a b'" in e.message, e
+            assert e.code == "model_not_found" and "'a/b c'" in e.message, e
     r = s.chat("one two three")
     assert r.choices[0].message.content == "one two three" and r.choices[0].finish_reason == "stop"
     assert (r.usage.prompt_tokens, r.usage.completion_tokens, r.usage.total_tokens) == (3, 3, 6)
@@ -129,6 +129,8 @@ def basics():
         raise SystemExit("a broken job succeeded")
     except openai.InternalServerError as e:
         assert "broke" in e.message
+    status, _, body = s.curl("/v1/models/a/b")
+    assert status == 404 and "'a/b'" in json.loads(body)["error"]["message"]
     s.stop()
 
 
