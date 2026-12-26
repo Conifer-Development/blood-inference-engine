@@ -87,15 +87,15 @@ pub fn main() -> u8 {
         std.sys.Stdio.eprintln("multiply-add: ${bie.kernel.Scratch.new().unit()}")
         for t in [bie.kernel.DType.Q8_0, bie.kernel.DType.Q4_0] {
             let memory = bie.kernel.bench_weights(t, MEMORY_BYTES / t.block_bytes() * t.block_bytes())
-            for cols in [896u64, 4864] {
-                let one = 896 * t.row_bytes(cols)
-                for (n, place) in [(1u64, "memory"), (1, "cache"), (4, "memory"), (512, "cache")] {
+            for (rows, cols) in [(896u64, 896u64), (4864, 896), (896, 4864)] {
+                let one = rows * t.row_bytes(cols)
+                for (n, place) in [(1u64, "memory"), (1, "cache"), (2, "memory"), (4, "memory"), (8, "memory"), (16, "memory"), (32, "memory"), (512, "cache")] {
                     let w = if place == "memory" { memory[0..] } else { memory[0..one] }
                     let x = bie.kernel.bench_floats(n * cols)
-                    let label = "896x$cols $t n=$n from $place,"
-                    let alone = provide { std.tasks.Tasks.Deterministic } { time_matmul(t, w, 896, cols, x, n) }
-                    report("$label 1 thread:", one, 896 * cols * n, alone)
-                    report("$label $threads threads:", one, 896 * cols * n, time_matmul(t, w, 896, cols, x, n))
+                    let label = "${rows}x$cols $t n=$n from $place,"
+                    let alone = provide { std.tasks.Tasks.Deterministic } { time_matmul(t, w, rows, cols, x, n) }
+                    report("$label 1 thread:", one, rows * cols * n, alone)
+                    report("$label $threads threads:", one, rows * cols * n, time_matmul(t, w, rows, cols, x, n))
                 }
             }
         }
