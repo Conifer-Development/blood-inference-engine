@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 470" role="img" aria-labelledby="t d">
+  <title id="t">How a request moves through bie</title>
+  <desc id="d">HTTP clients talk to a server thread. It sends requests to the engine thread, which repeats one round: admit, build a batch, run the forward pass, sample, decode text. The text goes back to the server thread. The forward pass uses the memory-mapped GGUF file, the KV cache and the worker threads.</desc>
+  <style>
+    text { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13px; fill: #57606a; }
+    .b { font-size: 15px; font-weight: 600; fill: #1f2328; }
+    .panel { fill: #ffffff; stroke: #d0d7de; }
+    .group { fill: #f6f8fa; stroke: #d0d7de; }
+    .box { fill: #ffffff; stroke: #8c959f; }
+    .hot { fill: #dcfce7; stroke: #059669; stroke-width: 2; }
+    .line { fill: none; stroke: #57606a; stroke-width: 1.5; }
+    .tip { fill: #57606a; }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #9da7b3; }
+      .b { fill: #f0f6fc; }
+      .panel { fill: #0d1117; stroke: #30363d; }
+      .group { fill: #161b22; stroke: #30363d; }
+      .box { fill: #0d1117; stroke: #6e7681; }
+      .hot { fill: #06392b; stroke: #34d399; }
+      .line { stroke: #9da7b3; }
+      .tip { fill: #9da7b3; }
+    }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path class="tip" d="M0 0 8 4 0 8z"/>
+    </marker>
+  </defs>
+  <rect class="panel" x=".5" y=".5" width="879" height="469" rx="10"/>
+
+  <g text-anchor="middle">
+    <rect class="box" x="33" y="18" width="814" height="36" rx="6"/>
+    <text x="440" y="41"><tspan class="b">HTTP clients</tspan><tspan dx="10">curl, the openai package, your program</tspan></text>
+
+    <rect class="box" x="33" y="84" width="814" height="36" rx="6"/>
+    <text x="440" y="107"><tspan class="b">Server thread</tspan><tspan dx="10">checks each request, streams the reply</tspan></text>
+
+    <rect class="group" x="20" y="164" width="840" height="166" rx="8"/>
+    <text x="440" y="190"><tspan class="b">Engine thread</tspan><tspan dx="10">repeats this round while any request is open</tspan></text>
+
+    <rect class="box" x="33" y="206" width="150" height="76" rx="6"/>
+    <text class="b" x="108" y="230">1. Admit</text>
+    <text x="108" y="250">new requests</text>
+    <text x="108" y="268">get a free slot</text>
+
+    <rect class="box" x="199" y="206" width="150" height="76" rx="6"/>
+    <text class="b" x="274" y="230">2. Batch</text>
+    <text x="274" y="250">one token per reply,</text>
+    <text x="274" y="268">then prompt chunks</text>
+
+    <rect class="hot" x="365" y="206" width="150" height="76" rx="6"/>
+    <text class="b" x="440" y="230">3. Forward pass</text>
+    <text x="440" y="250">run the whole</text>
+    <text x="440" y="268">batch at once</text>
+
+    <rect class="box" x="531" y="206" width="150" height="76" rx="6"/>
+    <text class="b" x="606" y="230">4. Sample</text>
+    <text x="606" y="250">pick the next token</text>
+    <text x="606" y="268">of each reply</text>
+
+    <rect class="box" x="697" y="206" width="150" height="76" rx="6"/>
+    <text class="b" x="772" y="230">5. Text</text>
+    <text x="772" y="250">decode UTF-8,</text>
+    <text x="772" y="268">check stop strings</text>
+
+    <rect class="box" x="33" y="374" width="262" height="76" rx="6"/>
+    <text class="b" x="164" y="398">GGUF file</text>
+    <text x="164" y="418">memory-mapped, read-only</text>
+    <text x="164" y="436">no copy at load</text>
+
+    <rect class="box" x="309" y="374" width="262" height="76" rx="6"/>
+    <text class="b" x="440" y="398">KV cache</text>
+    <text x="440" y="418">one slot per sequence</text>
+    <text x="440" y="436">a shared prompt start is reused</text>
+
+    <rect class="box" x="585" y="374" width="262" height="76" rx="6"/>
+    <text class="b" x="716" y="398">Worker threads</text>
+    <text x="716" y="418">one per CPU</text>
+    <text x="716" y="436">split each matrix product</text>
+  </g>
+
+  <g class="line">
+    <path d="M440 55V82" marker-start="url(#a)" marker-end="url(#a)"/>
+    <path d="M108 121V204" marker-end="url(#a)"/>
+    <path d="M772 205V122" marker-end="url(#a)"/>
+    <path d="M183 244H197" marker-end="url(#a)"/>
+    <path d="M349 244H363" marker-end="url(#a)"/>
+    <path d="M515 244H529" marker-end="url(#a)"/>
+    <path d="M681 244H695" marker-end="url(#a)"/>
+    <path d="M440 373V284" marker-start="url(#a)" marker-end="url(#a)"/>
+    <path d="M164 373V308H405V284" marker-end="url(#a)"/>
+    <path d="M716 373V308H475V284" marker-start="url(#a)" marker-end="url(#a)"/>
+  </g>
+  <text x="118" y="147">requests, over a channel</text>
+  <text x="762" y="147" text-anchor="end">text, over a channel</text>
+</svg>
