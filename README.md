@@ -48,7 +48,7 @@ Add the last line to your `~/.profile` to keep it.
 **2. Get the source and build it.** Replace `OWNER` with this repository's owner.
 
 ```bash
-git clone https://github.com/OWNER/blood-inference-engine
+git clone https://github.com/Conifer-Development/blood-inference-engine
 cd blood-inference-engine
 blood pkg fetch
 BLOOD_CPU=native blood build --release --lto full -o bie
