@@ -1,0 +1,191 @@
+//! UNCHECKED: the code that this runs isn't proved yet. See `rattle/README.md`.
+//!
+//! Runs the kernels and the GGUF ranges, and prints each input with its answer, for the Blood tests to compare with.
+//!
+//!     q8 WEIGHTS INPUTS SCALAR MADD OFFSET      32 bytes of weights
+//!     q4 WEIGHTS INPUTS SCALAR OFFSET           16 bytes of weights
+//!     file BYTES none
+//!     file BYTES START+SIZE ..                  one range for each tensor
+//!     damaged BYTES ..                          the same, for a file that was changed or cut off
+//!
+//! Bytes are in hex. The run is the same each time.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use dot::{q4_all, q8_all};
+use ranges::tensors;
+
+/// SplitMix64.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        if n == 0 { 0 } else { self.next() % n }
+    }
+
+    fn byte(&mut self) -> u8 {
+        (self.next() % 256) as u8
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let digits = b"0123456789abcdef";
+    let mut out = String::new();
+    for &b in bytes {
+        out.push(digits[(b / 16) as usize] as char);
+        out.push(digits[(b % 16) as usize] as char);
+    }
+    out
+}
+
+fn show_q8(w: &[u8; 32], x: &[u8; 32]) {
+    let (scalar, madd, offset) = q8_all(w, &signed(x));
+    println!("q8 {} {} {} {} {}", hex(w), hex(x), scalar, madd, offset);
+}
+
+fn show_q4(w: &[u8; 16], x: &[u8; 32]) {
+    let (scalar, offset) = q4_all(w, &signed(x));
+    println!("q4 {} {} {} {}", hex(w), hex(x), scalar, offset);
+}
+
+fn signed(x: &[u8; 32]) -> [i8; 32] {
+    let mut out = [0i8; 32];
+    for i in 0..32 {
+        out[i] = x[i].cast_signed();
+    }
+    out
+}
+
+fn show_file(kind: &str, bytes: &[u8]) {
+    print!("{} {}", kind, hex(bytes));
+    match tensors(bytes) {
+        None => print!(" none"),
+        Some(found) => {
+            for t in &found {
+                print!(" {}+{}", t.start, t.bytes);
+            }
+        }
+    }
+    println!();
+}
+
+fn put(out: &mut Vec<u8>, value: u64, width: usize) {
+    for i in 0..width {
+        out.push(((value >> (8 * i)) % 256) as u8);
+    }
+}
+
+fn put_name(out: &mut Vec<u8>, name: &[u8]) {
+    put(out, name.len() as u64, 8);
+    out.extend_from_slice(name);
+}
+
+/// A small file that is right, but for now and then a wrong size, offset or type.
+fn random_file(r: &mut Random) -> Vec<u8> {
+    let mut out = Vec::new();
+    let count = r.below(4);
+    let has_align = r.below(2) == 1;
+    let align = if has_align { 1 << r.below(7) } else { 32 };
+    put(&mut out, 0x4655_4747, 4);
+    put(&mut out, 2 + r.below(2), 4);
+    put(&mut out, count, 8);
+    put(&mut out, if has_align { 3 } else { 2 }, 8);
+
+    put_name(&mut out, b"words");
+    put(&mut out, 9, 4);
+    put(&mut out, 8, 4);
+    put(&mut out, 2, 8);
+    put_name(&mut out, b"a");
+    put_name(&mut out, b"");
+    if has_align {
+        put_name(&mut out, b"general.alignment");
+        put(&mut out, 4, 4);
+        put(&mut out, align, 4);
+    }
+    put_name(&mut out, b"numbers");
+    put(&mut out, 9, 4);
+    put(&mut out, 3, 4);
+    let numbers = r.below(5);
+    put(&mut out, numbers, 8);
+    put(&mut out, r.next(), 2 * numbers as usize);
+
+    let mut end = 0;
+    for i in 0..count {
+        let id = match r.below(5) { 0 => 0, 1 => 1, 2 => 2, 3 => 8, _ => if r.below(4) == 0 { 3 } else { 8 } };
+        let (len, bytes) = match id { 0 => (1, 4), 1 => (1, 2), 2 => (32, 18), _ => (32, 34) };
+        let (cols, rows) = (len * (1 + r.below(3)), 1 + r.below(3));
+        put_name(&mut out, &[b't', b'0' + i as u8]);
+        put(&mut out, 2, 4);
+        put(&mut out, if r.below(12) == 0 { cols + 1 } else { cols }, 8);
+        // 2^59 rows of 32 bytes come to 0 in 64 bits.
+        put(&mut out, match r.below(16) { 0 => 1 << 59, 1 => 0, 2 => u64::MAX, _ => rows }, 8);
+        put(&mut out, id, 4);
+        put(&mut out, match r.below(16) { 0 => end + 1, 1 => u64::MAX / align * align, _ => end }, 8);
+        end = (end + cols / len * bytes * rows).div_ceil(align) * align;
+    }
+    let data = (out.len() as u64).div_ceil(align) * align;
+    let size = if r.below(6) == 0 { (data + end).saturating_sub(1 + r.below(40)) } else { data + end };
+    while (out.len() as u64) < size {
+        out.push(0);
+    }
+    out
+}
+
+fn main() -> u8 {
+    let mut r = Random(1);
+
+    // Every pair of the bytes at the ends of a range, which is where a lane would overflow.
+    let ends = [0x80, 0x81, 0x7F, 0x00, 0xFF, 0x01, 0x0F, 0xF0, 0x08, 0x77, 0x88];
+    for &a in &ends {
+        for &b in &ends {
+            show_q8(&[a; 32], &[b; 32]);
+            show_q4(&[a; 16], &[b; 32]);
+        }
+    }
+    for _ in 0..200 {
+        let (mut w, mut x) = ([0u8; 32], [0u8; 32]);
+        for i in 0..32 {
+            w[i] = r.byte();
+            x[i] = r.byte();
+        }
+        show_q8(&w, &x);
+        // Only extremes, in random places.
+        for i in 0..32 {
+            w[i] = ends[r.below(11) as usize];
+            x[i] = ends[r.below(3) as usize];
+        }
+        show_q8(&w, &x);
+        let mut n = [0u8; 16];
+        for i in 0..16 {
+            n[i] = r.byte();
+        }
+        show_q4(&n, &x);
+        for i in 0..32 {
+            x[i] = r.byte();
+        }
+        show_q4(&n, &x);
+    }
+
+    for _ in 0..200 {
+        let mut file = random_file(&mut r);
+        show_file("file", &file);
+        // The same file with a few bytes changed or its end cut off.
+        for _ in 0..1 + r.below(3) {
+            let at = r.below(file.len() as u64) as usize;
+            file[at] = r.byte();
+        }
+        show_file("damaged", &file);
+        file.truncate(r.below(file.len() as u64) as usize);
+        show_file("damaged", &file);
+    }
+    0
+}

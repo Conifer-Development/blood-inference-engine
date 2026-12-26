@@ -1,0 +1,72 @@
+-- Facts about sizes and ranges. None of them mentions a function of `src/`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ranges.specs use AllInside, NoneEmpty, aligned, if_so
+from Rattle.ranges.types use Tensor
+from native.Bool use ltb
+from native.Nat use div-add-mod', mod-lt, mul-le-mul
+from std.Bool use ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+-- ---- A size that fits 64 bits, or none
+
+pub a_size : (s : ℕ) → 0 < s → s < 2 ^ 64 → if_so (ltb 0 s && ltb s (2 ^ 64)) s ≡ some s
+a_size s positive fits = grind_qf
+
+pub no_size : (s : ℕ) → (s ≡ 0) ⊎ (2 ^ 64 ≤ s) → if_so (ltb 0 s && ltb s (2 ^ 64)) s ≡ none
+no_size s bad = elim bad [ inl empty ↦ grind_qf | inr large ↦ grind_qf ]
+
+-- `n * d` passes 64 bits if `n` is more than the greatest number over `d`.
+pub passes : (n d : ℕ) → 0 < d → (2 ^ 64 - 1) / d < n → 2 ^ 64 ≤ n * d
+passes n d positive more =
+    let whole = div-add-mod' (2 ^ 64 - 1) d in
+    let rest = mod-lt (2 ^ 64 - 1) positive in
+    let same : d ≤ d = omega in
+    let least : suc ((2 ^ 64 - 1) / d) * d ≤ n * d = mul-le-mul more same in
+    omega
+
+pub fits : (n d : ℕ) → n ≤ (2 ^ 64 - 1) / d → n * d < 2 ^ 64
+fits n d less =
+    let whole = div-add-mod' (2 ^ 64 - 1) d in
+    let same : d ≤ d = omega in
+    let most : n * d ≤ (2 ^ 64 - 1) / d * d = mul-le-mul less same in
+    omega
+
+-- What is left to multiply can't bring a size that is too large back into range, unless it is 0.
+pub stays_large : (n d rest : ℕ)
+    → 2 ^ 64 ≤ n * d
+    → (n * (d * rest) ≡ 0) ⊎ (2 ^ 64 ≤ n * (d * rest))
+stays_large n d zero _ = inl omega
+stays_large n d (suc rest) large = inr omega
+
+-- ---- Alignment
+
+pub aligned_after : (at align : ℕ) → 0 < align → at ≤ aligned at align
+aligned_after at align positive =
+    let whole = div-add-mod' (at + align - 1) align in
+    let rest = mod-lt (at + align - 1) positive in
+    omega
+
+pub aligned_most : (at align : ℕ) → aligned at align ≤ at + align - 1
+aligned_most at align = let whole = div-add-mod' (at + align - 1) align in omega
+
+-- ---- Lists of tensors
+
+pub inside_more : (size : ℕ) (found : List Tensor) (t : Tensor)
+    → AllInside size found
+    → 0 < t.bytes
+    → t.start + t.bytes ≤ size
+    → AllInside size (found ++ [ t ])
+inside_more _ [] _ _ positive within = (positive, within, tt)
+inside_more size (_ ∷ rest) t all positive within =
+    (all.0, all.1, inside_more size rest t all.2 positive within)
+
+pub none_empty_more : (listed : List Tensor) (t : Tensor)
+    → NoneEmpty listed
+    → 0 < t.bytes
+    → NoneEmpty (listed ++ [ t ])
+none_empty_more [] _ _ positive = (positive, tt)
+none_empty_more (_ ∷ rest) t all positive = (all.0, none_empty_more rest t all.1 positive)

@@ -1,0 +1,40 @@
+/// The kernels against the answers of a separate version in Rattle, on the blocks in `rattle/vectors.txt`. That
+/// version isn't proved yet (`rattle/README.md`), and a proof of it would say nothing of the code here.
+namespace bie.kernel
+
+/// `x` as [[quantize_row]] lays out one block's values.
+fn unit_input(u: Unit, x: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in x {
+        out.push(v)
+        if u is .Madd { out.push(if v >= 128 { 255 } else { 0 }) }
+    }
+    out
+}
+
+fn sum_of(u: Unit, q4: bool, weights: [u8], x: [u8]) -> i32 {
+    let block: Vec<u8> = [0, 0x3C]
+    for v in weights { block.push(v) }
+    let sum: i32 = 0
+    for v in x { sum += v.to_i8().to_i32() }
+    block_sum(u, q4, block, 0, unit_input(u, x), 0).reduce_add() - weight_offset(u, q4) * sum
+}
+
+test "every unit gives the sums that the Rattle kernels give" {
+    provide { std.sys.Host } {
+        let seen: [u64; 2] = [0, 0]
+        for line in std.sys.Fs.read_text("rattle/vectors.txt")?.lines() {
+            let word = line.split(" ")
+            let q4 = word[0] == "q4"
+            if !q4 && word[0] != "q8" { continue }
+            let w = std.text.from_hex(word[1])?
+            let x = std.text.from_hex(word[2])?
+            assert w.len() == (if q4 { 16 } else { 32 }) && x.len() == 32
+            for want in word[3..] {
+                for u in UNITS { assert sum_of(u, q4, w, x).to_i64() == want.parse_i64()? }
+            }
+            seen[if q4 { 1 } else { 0 }] += 1
+        }
+        assert seen[0] >= 500 && seen[1] >= 500
+    }
+}

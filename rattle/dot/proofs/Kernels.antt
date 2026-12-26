@@ -1,0 +1,73 @@
+-- UNCHECKED: this needs the Rattle compiler, which hasn't run on it. See `rattle/README.md`.
+--
+-- A draft of the answers for the pieces of the vector code. The names of goals and facts follow the compiler's
+-- documented rules, but it hasn't printed them. The loops and the kernels themselves have no answers yet.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Kernels {𝓁} ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, bit_xor, ℕ, ◌%◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.core.specs.Numbers.Int use signed
+use Rattle.dot.crate.needs {𝓁} as needs
+from Rattle.dot.crate.proofs.Vectors use
+    high_lanes, input_lanes, low_lanes, offset_lanes, product_lanes, signed_lanes
+from Rattle.dot.specs use Lanes
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Syntax use IntTy
+from native.List use get_or, take
+from std.List use List, map, zip_with
+from std.Path use ap, ◌∙◌, ◌≡◌
+
+same_lanes : {a b : List ℤ} {value : ℕ → ℤ} → a ≡ b → Lanes 16 b value → Lanes 16 a value
+same_lanes is lanes i below = ap (λ list. get_or list i (pos 0)) is ∙ lanes i below
+
+-- ---- The pieces of the vector code
+
+pub signed_weights-returns : needs.signed_weights-returns-goal
+signed_weights-returns known =
+    same_lanes
+      (known.cast.ensures.value
+        ∙ ap (map (wrap IntTy.i16)) (known.cast_signed.ensures.lanes
+          ∙ ap (map (signed 8)) (known.from_slice.ensures.value ∙ ap (take 16) known.index.ensures.value)))
+      (signed_lanes known.args.w.now known.args.at known.requires known.ranges.w-items)
+
+pub offset_weights-returns : needs.offset_weights-returns-goal
+offset_weights-returns known =
+    same_lanes
+      (known.cast.ensures.value
+        ∙ ap (map (λ x. wrap IntTy.i16 (pos x))) (known.bitxor.ensures.value
+          ∙ λ j. zip_with bit_xor
+            ((known.from_slice.ensures.value ∙ ap (take 16) known.index.ensures.value) j)
+            (known.splat.ensures.value j)))
+      (offset_lanes known.args.w.now known.args.at known.requires known.ranges.w-items)
+
+pub low_halves-returns : needs.low_halves-returns-goal
+low_halves-returns known =
+    same_lanes
+      (known.cast.ensures.value
+        ∙ ap (map (λ x. wrap IntTy.i16 (pos x))) (known.bitand.ensures.value
+          ∙ ap (zip_with bit_and known.args.bytes) known.splat.ensures.value))
+      (low_lanes known.args.bytes known.ranges.bytes-length known.ranges.bytes-items)
+
+pub high_halves-returns : needs.high_halves-returns-goal
+high_halves-returns known =
+    same_lanes
+      (known.cast.ensures.value
+        ∙ ap (map (λ x. wrap IntTy.i16 (pos x))) (known.shr.ensures.value
+          ∙ ap (zip_with (λ x y. x / 2 ^ (y % 8)) known.args.bytes) known.splat.ensures.value))
+      (high_lanes known.args.bytes known.ranges.bytes-length known.ranges.bytes-items)
+
+pub inputs-returns : needs.inputs-returns-goal
+inputs-returns known =
+    same_lanes
+      (known.cast.ensures.value
+        ∙ ap (map (wrap IntTy.i16)) (known.from_slice.ensures.value ∙ ap (take 16) known.index.ensures.value))
+      (input_lanes known.args.x.now known.args.at known.requires known.ranges.x-items)
+
+pub multiply-returns : needs.multiply-returns-goal
+multiply-returns known =
+    same_lanes
+      (known.cast.ensures.value ∙ ap (map (wrap IntTy.i32)) known.unchecked_mul.ensures.value)
+      (product_lanes known.args.w known.args.x known.ranges.w-length known.ranges.x-length
+        known.requires.weights known.requires.inputs)

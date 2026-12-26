@@ -1,0 +1,9 @@
+-- UNCHECKED: this needs the Rattle compiler, which hasn't run on it. See `rattle/README.md`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Sizes
+from Rattle.core.specs.Lemmas.Auto use auto
+
+pub ruleset default_tactic = (auto)

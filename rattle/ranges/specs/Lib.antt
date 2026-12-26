@@ -1,0 +1,43 @@
+-- Where a GGUF file keeps a tensor, over the unbounded natural numbers.
+
+from Prim.Native.Nat use zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ranges.types use Tensor
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, ◌&&◌
+from std.List use List, [], ◌∷◌
+from RattleGenerated.Prelude use ⊤
+from std.Option use Option, none, some
+
+abbrev pub product : List ℕ → ℕ
+product [] = 1
+product (d ∷ rest) = d * product rest
+
+-- A row is whole blocks of `len` weights, and each block takes `bytes` bytes.
+abbrev pub blocks_size : (len bytes : ℕ) → List ℕ → ℕ
+blocks_size _ _ [] = 0
+blocks_size len bytes (cols ∷ rest) = cond (eqb (cols % len) 0) (cols / len * bytes * product rest) 0
+
+-- The bytes of a tensor of a GGUF type, or 0 if it has none: F32, F16, Q4_0 and Q8_0.
+abbrev pub size : (id : ℕ) → List ℕ → ℕ
+size id dims =
+    cond (eqb id 0) (blocks_size 1 4 dims)
+      (cond (eqb id 1) (blocks_size 1 2 dims)
+        (cond (eqb id 2) (blocks_size 32 18 dims)
+          (cond (eqb id 8) (blocks_size 32 34 dims) 0)))
+
+abbrev pub if_so : Bool → ℕ → Option ℕ
+if_so holds n = cond holds (some n) none
+
+-- The first multiple of `align` from `at` on.
+abbrev pub aligned : (at align : ℕ) → ℕ
+aligned at align = (at + align - 1) / align * align
+
+-- Each tensor lies inside a file of `size` bytes, and isn't empty.
+abbrev pub AllInside : (size : ℕ) → List Tensor → Type 0
+AllInside _ [] = ⊤
+AllInside size (t ∷ rest) = (0 < t.bytes) × (t.start + t.bytes ≤ size) × AllInside size rest
+
+abbrev pub NoneEmpty : List Tensor → Type 0
+NoneEmpty [] = ⊤
+NoneEmpty (t ∷ rest) = (0 < t.bytes) × NoneEmpty rest
