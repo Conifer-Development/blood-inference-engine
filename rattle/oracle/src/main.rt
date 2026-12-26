@@ -151,11 +151,11 @@ fn main() {
     for _ in 0..200 {
         let (mut w, mut x) = ([0u8; 32], [0u8; 32]);
         for i in 0..32 {
-            // Half of the blocks have only extremes, in random places.
             w[i] = r.byte();
             x[i] = r.byte();
         }
         show_q8(&w, &x);
+        // Only extremes, in random places.
         for i in 0..32 {
             w[i] = ends[r.below(11) as usize];
             x[i] = ends[r.below(3) as usize];

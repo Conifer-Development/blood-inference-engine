@@ -174,17 +174,17 @@ fn metadata(bytes: &[u8], at: usize, count: u64) -> Option<(u64, usize)>
         → (0 < align) × (align ≤ 2 ^ 31) × (end ≤ length bytes.now)
     }
 {
-    let (mut align, mut at, mut i) = (32, at, 0);
+    let (mut align, mut next, mut i) = (32, at, 0);
     while i < count {
-        let (from, end) = text(bytes, at)?;
+        let (from, end) = text(bytes, next)?;
         let (kind, start) = number(bytes, end, 4)?;
         if is_alignment(&bytes[from..end]) {
             align = alignment(bytes, start, kind)?;
         }
-        at = skip_value(bytes, start, kind)?;
+        next = skip_value(bytes, start, kind)?;
         i += 1;
     }
-    Some((align, at))
+    Some((align, next))
 }
 
 fn is_alignment(key: &[u8]) -> bool {
@@ -254,13 +254,13 @@ fn skip_texts(bytes: &[u8], at: usize, count: u64) -> Option<usize>
     requires { at ≤ length bytes.now }
     ensures { (end : ℕ) → result ≡ Some end → end ≤ length bytes.now }
 {
-    let (mut at, mut i) = (at, 0);
+    let (mut next, mut i) = (at, 0);
     while i < count {
-        let (_, end) = text(bytes, at)?;
-        at = end;
+        let (_, end) = text(bytes, next)?;
+        next = end;
         i += 1;
     }
-    Some(at)
+    Some(next)
 }
 
 /// The tensor table. Each `start` still counts from the start of the data.
@@ -272,14 +272,14 @@ fn table(bytes: &[u8], at: usize, count: u64) -> Option<(Vec<Tensor>, usize)>
         → specs.NoneEmpty listed × (end ≤ length bytes.now)
     }
 {
-    let (mut listed, mut at, mut i) = (Vec::new(), at, 0);
+    let (mut listed, mut next, mut i) = (Vec::new(), at, 0);
     while i < count {
-        let (tensor, end) = entry(bytes, at)?;
+        let (tensor, end) = entry(bytes, next)?;
         listed.push(tensor);
-        at = end;
+        next = end;
         i += 1;
     }
-    Some((listed, at))
+    Some((listed, next))
 }
 
 fn entry(bytes: &[u8], at: usize) -> Option<(Tensor, usize)>
@@ -295,14 +295,14 @@ fn entry(bytes: &[u8], at: usize) -> Option<(Tensor, usize)>
     if rank == 0 || rank > 4 {
         return None;
     }
-    let (mut dims, mut at, mut i) = ([1u64; 4], at, 0);
+    let (mut dims, mut next, mut i) = ([1u64; 4], at, 0);
     while i < rank as usize {
-        let (dim, end) = number(bytes, at, 8)?;
+        let (dim, end) = number(bytes, next, 8)?;
         dims[i] = dim;
-        at = end;
+        next = end;
         i += 1;
     }
-    let (id, at) = number(bytes, at, 4)?;
+    let (id, at) = number(bytes, next, 4)?;
     let (start, at) = number(bytes, at, 8)?;
     let size = tensor_bytes(id, &dims)?;
     Some((Tensor { start, bytes: size }, at))

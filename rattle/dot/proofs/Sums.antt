@@ -1,0 +1,78 @@
+-- Facts about sums of integers. None of them mentions a function of `src/`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌
+from Rattle.core.specs.Lemmas.Numbers.Integers.Ring use *ℤ-+ℤ, *ℤ-zero, +ℤ-*ℤ, +ℤ-zero, +ℤ_assoc
+from Rattle.dot.specs use Between, correction, dot, input
+from Rattle.dot.specs use sum_to
+from RattleIntegers.Integer use neg_ℤ, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌
+from RattleIntegers.Proofs.Integer use integers
+from native.Nat use add-suc
+from std.List use List
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub same_sum : (f g : ℕ → ℤ) (n : ℕ)
+    → ((i : ℕ) → i < n → f i ≡ g i)
+    → sum_to f n ≡ sum_to g n
+unfolding sum_to
+same_sum _ _ zero _ = refl
+same_sum f g (suc n) each =
+    λ j. same_sum f g n (λ i below. each i (omega only below)) j +ℤ each n omega j
+
+pub sum_split : (f : ℕ → ℤ) (n m : ℕ)
+    → sum_to f (n + m) ≡ sum_to f n +ℤ sum_to (λ i. f (n + i)) m
+unfolding sum_to
+sum_split f n zero = ap (sum_to f) omega ∙ sym (+ℤ-zero (sum_to f n))
+sum_split f n (suc m) =
+    ap (sum_to f) (add-suc n m)
+    ∙ ap (λ it. it +ℤ f (n + m)) (sum_split f n m)
+    ∙ +ℤ_assoc (sum_to f n) (sum_to (λ i. f (n + i)) m) (f (n + m))
+
+pub sum_add : (f g : ℕ → ℤ) (n : ℕ)
+    → sum_to (λ i. f i +ℤ g i) n ≡ sum_to f n +ℤ sum_to g n
+unfolding sum_to
+sum_add _ _ zero = refl
+sum_add f g (suc n) = grind (integers, sum_add f g n)
+
+pub sum_scale : (k : ℤ) (f : ℕ → ℤ) (n : ℕ) → sum_to (λ i. k *ℤ f i) n ≡ k *ℤ sum_to f n
+unfolding sum_to
+sum_scale k _ zero = sym (*ℤ-zero k)
+sum_scale k f (suc n) =
+    ap (λ it. it +ℤ k *ℤ f n) (sum_scale k f n) ∙ sym (*ℤ-+ℤ k (sum_to f n) (f n))
+
+pub sum_between : (f : ℕ → ℤ) (low high n : ℕ)
+    → ((i : ℕ) → i < n → Between low high (f i))
+    → Between (low * n) (high * n) (sum_to f n)
+unfolding sum_to
+sum_between _ _ _ zero _ = (omega integers, omega integers)
+sum_between f low high (suc n) each =
+    let before = sum_between f low high n λ i below. each i (omega only below) in
+    let last = each n omega in
+    (omega (integers, before, last), omega (integers, before, last))
+
+-- ---- A block in two halves of 16
+
+pub two_halves : (weight : ℕ → ℤ) (x : List ℤ) (low high : ℕ → ℤ)
+    → ((i : ℕ) → i < 16 → low i ≡ weight i *ℤ input x i)
+    → ((i : ℕ) → i < 16 → high i ≡ weight (16 + i) *ℤ input x (16 + i))
+    → sum_to low 16 +ℤ sum_to high 16 ≡ dot weight x
+two_halves weight x low high is_low is_high =
+    let f : ℕ → ℤ = λ i. weight i *ℤ input x i in
+    (λ j. same_sum low f 16 is_low j +ℤ same_sum high (λ i. f (16 + i)) 16 is_high j)
+    ∙ sym (sum_split f 16 16)
+
+-- The offset adds `offset * sum(x)`, which the correction takes away.
+pub corrected : (weight : ℕ → ℤ) (offset : ℕ) (x : List ℤ)
+    → dot (λ j. weight j +ℤ pos offset) x +ℤ correction offset x ≡ dot weight x
+corrected weight offset x =
+    let all = sum_to (input x) 32 in
+    let spread =
+      same_sum (λ j. (weight j +ℤ pos offset) *ℤ input x j)
+        (λ j. weight j *ℤ input x j +ℤ pos offset *ℤ input x j) 32
+        λ i _. +ℤ-*ℤ (weight i) (pos offset) (input x i)
+    in
+    let split = sum_add (λ j. weight j *ℤ input x j) (λ j. pos offset *ℤ input x j) 32 in
+    let scaled = sum_scale (pos offset) (input x) 32 in
+    let taken : dot weight x +ℤ pos offset *ℤ all +ℤ neg_ℤ (pos offset *ℤ all) ≡ dot weight x =
+      omega integers in
+    ap (λ it. it +ℤ correction offset x) (spread ∙ split ∙ ap (λ it. dot weight x +ℤ it) scaled)
+    ∙ taken
