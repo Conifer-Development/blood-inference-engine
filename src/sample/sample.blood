@@ -32,18 +32,29 @@ pub fn Sampler.new(p: Params) -> Sampler {
 
 /// The highest logit's index, and the lowest such index in a tie. 0 when every logit is NaN.
 priv fn argmax(logits: [f32]) -> u32 {
-    let best: u64 = 0
-    let top = std.f32.NEG_INFINITY
-    let found = false
-    for i in 0..logits.len() {
-        let x = logits[i]
-        if x > top || (!found && !std.f32.is_nan(x)) {
-            best = i
-            top = x
-            found = true
-        }
+    // Put the running maximum second: an unordered comparison keeps it.
+    let a = std.simd.f32x8.splat(std.f32.NEG_INFINITY)
+    let b = a
+    let i: u64 = 0
+    while i + 16 <= logits.len() {
+        a = std.simd.f32x8.max(std.simd.f32x8.load_slice(logits, i), a)
+        b = std.simd.f32x8.max(std.simd.f32x8.load_slice(logits, i + 8), b)
+        i += 16
     }
-    best.to_u32()
+    let top = std.simd.f32x8.max(a, b).reduce_max()
+    for j in i..logits.len() {
+        if logits[j] > top { top = logits[j] }
+    }
+    let peak = std.simd.f32x8.splat(top)
+    i = 0
+    while i + 8 <= logits.len() {
+        if std.simd.boolx8.any(std.simd.f32x8.load_slice(logits, i) == peak) { break }
+        i += 8
+    }
+    for j in i..logits.len() {
+        if logits[j] == top { return j.to_u32() }
+    }
+    0
 }
 
 /// Whether `a` ranks before `b`: more likely, or as likely with a lower id.
@@ -63,26 +74,51 @@ priv fn sift_down(mut h: [Candidate], at: u64) {
 
 /// Scales `logits` into `probs`, a distribution at temperature `t`. NaN gets no probability.
 priv fn distribution(logits: [f32], top: f32, t: f32, mut probs: Vec<f32>) {
-    probs.clear()
-    probs.reserve(logits.len())
-    for x in logits {
-        // Below -200 `exp` is 0 in f32. The bound keeps infinities out of the kernel.
-        let scaled = if x == top { 0.0 } else { (x - top) / t }
-        probs.push(if scaled > -200.0 { scaled } else { -200.0 })
+    probs.truncate(std.num.min(probs.len(), logits.len()))
+    while probs.len() < logits.len() { probs.push(0.0) }
+    scale(logits, top, t, mut probs.view_of_mut())
+}
+
+priv fn scale(logits: [f32], top: f32, t: f32, mut probs: [f32]) {
+    let shift = std.simd.f32x8.splat(top)
+    let temp = std.simd.f32x8.splat(t)
+    let low = std.simd.f32x8.splat(-200.0)
+    let i: u64 = 0
+    while i + 8 <= logits.len() {
+        let x = (std.simd.f32x8.load_slice(logits, i) - shift) / temp
+        std.simd.f32x8.store_slice(std.simd.f32x8.max(x, low), mut probs, i)
+        i += 8
     }
-    bie.kernel.softmax(mut probs.view_of_mut())
+    for j in i..logits.len() {
+        let x = (logits[j] - top) / t
+        probs[j] = if x > -200.0 { x } else { -200.0 }
+    }
+    bie.kernel.softmax(mut probs)
 }
 
 /// Fills `best` with the `k` likeliest tokens, likeliest first.
-priv fn take_top_k(probs: [f32], k: u64, mut best: Vec<Candidate>) {
+priv fn take_top_k(xs: [f32], k: u64, mut best: Vec<Candidate>) {
     best.clear()
-    for i in 0..k { best.push(Candidate { p: probs[i], id: i.to_u32() }) }
+    for i in 0..k {
+        let x = if std.f32.is_nan(xs[i]) { std.f32.NEG_INFINITY } else { xs[i] }
+        best.push(Candidate { p: x, id: i.to_u32() })
+    }
     for i in 0..k / 2 { sift_down(mut best.view_of_mut(), k / 2 - 1 - i) }
-    for i in k..probs.len() {
-        // Ids rise, so an equal probability ranks behind the root.
-        if probs[i] > best[0].p {
-            best[0] = Candidate { p: probs[i], id: i.to_u32() }
-            sift_down(mut best.view_of_mut(), 0)
+    // The heap floor only rises. Later equal logits lose ties.
+    let i = k
+    while i < xs.len() {
+        let floor = std.simd.f32x8.splat(best[0].p)
+        while i + 8 <= xs.len() {
+            if std.simd.boolx8.any(std.simd.f32x8.load_slice(xs, i) > floor) { break }
+            i += 8
+        }
+        let end = std.num.min(i + 8, xs.len())
+        while i < end {
+            if xs[i] > best[0].p {
+                best[0] = Candidate { p: xs[i], id: i.to_u32() }
+                sift_down(mut best.view_of_mut(), 0)
+            }
+            i += 1
         }
     }
     rank(mut best)
@@ -101,11 +137,19 @@ priv fn take_mass(probs: [f32], need: f32, mut best: Vec<Candidate>) {
     while true {
         best.clear()
         let sum: f64 = 0.0
-        for i in 0..probs.len() {
+        let limit = std.simd.f32x8.splat(floor)
+        let i: u64 = 0
+        while i < probs.len() {
+            while i + 8 <= probs.len() {
+                if std.simd.boolx8.any(std.simd.f32x8.load_slice(probs, i) >= limit) { break }
+                i += 8
+            }
+            if i == probs.len() { break }
             if probs[i] >= floor {
                 best.push(Candidate { p: probs[i], id: i.to_u32() })
                 sum += probs[i].to_f64()
             }
+            i += 1
         }
         if sum >= need.to_f64() || floor == 0.0 { break }
         floor = if floor > 0.000_000_001 { floor / 32.0 } else { 0.0 }
@@ -123,22 +167,31 @@ pub fn Sampler.pick(mut s: Sampler, logits: [f32]) -> u32 requires logits.len() 
     let top = logits[best.to_u64()]
     // An infinite logit takes all the probability. With only NaN or -infinity there is nothing to weigh.
     if !std.f32.is_finite(top) { return best }
-    distribution(logits, top, p.temperature, mut s.probs)
     let n = logits.len()
     let nucleus = p.top_p < 1.0
     if p.top_k > 0 && p.top_k.to_u64() < n {
-        take_top_k(s.probs, p.top_k.to_u64(), mut s.best)
-    } else if nucleus {
-        take_mass(s.probs, p.top_p, mut s.best)
-    } else {
-        let sum: f64 = 0.0
-        for x in s.probs { sum += x.to_f64() }
-        let left = u * sum
-        for i in 0..n {
-            left -= s.probs[i].to_f64()
-            if left < 0.0 && !std.f32.is_nan(logits[i]) { return i.to_u32() }
+        take_top_k(logits, p.top_k.to_u64(), mut s.best)
+        s.probs.clear()
+        for c in s.best {
+            let x = (c.p - top) / p.temperature
+            s.probs.push(if x > -200.0 { x } else { -200.0 })
         }
-        return best
+        bie.kernel.softmax(mut s.probs.view_of_mut())
+        for i in 0..s.best.len() { s.best[i].p = s.probs[i] }
+    } else {
+        distribution(logits, top, p.temperature, mut s.probs)
+        if nucleus {
+            take_mass(s.probs, p.top_p, mut s.best)
+        } else {
+            let sum: f64 = 0.0
+            for x in s.probs { sum += x.to_f64() }
+            let left = u * sum
+            for i in 0..n {
+                left -= s.probs[i].to_f64()
+                if left < 0.0 { return i.to_u32() }
+            }
+            return best
+        }
     }
     if nucleus {
         // `top_p` is a share of what `top_k` left, or of everything (a sum of 1) without it.
