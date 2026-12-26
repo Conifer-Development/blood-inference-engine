@@ -15,19 +15,74 @@ test "options may stand anywhere, and the rest is the model and its text" {
 }
 
 test "text after -- may look like an option" {
-    let o = parse_args(["tokenize", "m.gguf", "--", "-n", "--raw"])?
-    assert o.text == ["-n", "--raw"]
+    let o = parse_args(["tokenize", "m.gguf", "--", "-n", "--raw", "--help"])?
+    assert o.text == ["-n", "--raw", "--help"]
     assert !o.raw
+}
+
+test "a value may follow an equals sign, and may hold one" {
+    let o = parse_args(["chat", "m", "--ctx=100", "--system=a=b", "--stop", "x=y", "--stop=\n"])?
+    assert o.ctx == 100 && o.system == "a=b"
+    assert o.stops == ["x=y", "\n"]
+}
+
+test "a value may look like an option" {
+    assert parse_args(["chat", "m", "--stop", "--stop"])?.stops == ["--stop"]
+}
+
+test "only a chat answers without a limit" {
+    assert parse_args(["chat", "m"])?.max_tokens == MAX_COUNT
+    assert parse_args(["chat", "m", "-n", "3"])?.max_tokens == 3
+    assert parse_args(["generate", "m"])?.max_tokens == 256
+}
+
+test "help wins over everything before --" {
+    assert parse_args(["help"])?.command == "help"
+    assert parse_args(["-h"])?.command == "help"
+    assert parse_args(["serve", "--port", "--help"])?.command == "help"
 }
 
 test "bad command lines say what is wrong" {
     assert refused([]) == "no command"
     assert refused(["fly", "m.gguf"]) == "unknown command \"fly\""
+    assert refused(["serv", "m.gguf"]) == "unknown command \"serv\", did you mean serve?"
     assert refused(["serve"]) == "serve needs a model file"
     assert refused(["serve", "m", "--wings", "2"]) == "unknown option --wings"
-    assert refused(["serve", "m", "--port"]).contains("--port")
+    assert refused(["chat", "m", "--sytem", "x"]) == "unknown option --sytem, did you mean --system?"
+    assert refused(["serve", "m", "--port"]) == "--port needs a value"
+    assert refused(["serve", "m", "--port="]).contains("not \"\"")
     assert refused(["serve", "m", "--port", "65536"]).contains("65535")
     assert refused(["serve", "m", "--slots", "0"]).contains("from 1")
     assert refused(["generate", "m", "--top-p", "NaN"]).contains("from 0 to 1")
     assert refused(["generate", "m", "--seed", "x"]).contains("--seed")
+    assert refused(["generate", "m", "--threads", "0"]).contains("from 1")
+    assert refused(["generate", "m", "--raw=yes"]) == "--raw takes no value"
+    assert refused(["generate", "m", "--stop", ""]) == "--stop needs some text"
+    assert refused(["generate", "m", "--raw", "--system", "x"]).contains("--raw turns off")
+}
+
+test "a command refuses options and words it would ignore" {
+    assert refused(["chat", "m", "--port", "1"]) == "chat has no option --port, only serve"
+    assert refused(["inspect", "m", "--json"]) == "inspect has no option --json, only bench"
+    assert refused(["bench", "m", "hello"]) == "bench takes a model file and options, not \"hello\""
+    assert refused(["chat", "m", "hello"]).contains("not \"hello\"")
+}
+
+test "the help names every option and every command" {
+    for (option, _) in TAKERS { assert HELP.contains("\n  $option ") }
+    for command in COMMANDS { assert HELP.contains("\n  $command ") }
+}
+
+test "every option in the table is one the parser reads" {
+    // `check_taken` lets these through, so a name the `match` lacks would land in its last arm, `--repeat`.
+    for (option, takers) in TAKERS {
+        if option == "--repeat" || option == "-n" { continue }
+        let o = parse_args([takers.split(" ")[0].clone(), "m", if option == "--top-p" { "$option=1" } else { "$option=7" }]) catch {
+            Usage { message } => {
+                assert message == "$option takes no value"
+                continue
+            }
+        }
+        assert o.repeat == 5
+    }
 }

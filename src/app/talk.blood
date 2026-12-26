@@ -1,0 +1,51 @@
+/// The history of a conversation, kept short enough for the model.
+namespace bie.app
+
+/// Messages in turn. After an optional system message, users and the assistant alternate.
+struct Talk { system: bool, messages: Vec<bie.tok.ChatMessage> }
+
+fn Talk.new(system: str) -> Talk {
+    let t = Talk { system: system != "", messages: [] }
+    if t.system { t.add("system", system) }
+    t
+}
+
+fn Talk.add(mut t: Talk, role: str, content: str) {
+    t.messages.push(bie.tok.ChatMessage { role: role.clone(), content: content.clone() })
+}
+
+/// Forgets everything but the system message.
+fn Talk.clear(mut t: Talk) { t.messages.truncate(if t.system { 1 } else { 0 }) }
+
+/// Drops the last message, a question that got no answer.
+fn Talk.take_back(mut t: Talk) { t.messages.truncate(t.messages.len() - 1) }
+
+/// Forgets the oldest question and its answer. False if only the newest question is left.
+priv fn Talk.forget_oldest(mut t: Talk) -> bool {
+    let first: u64 = if t.system { 1 } else { 0 }
+    if t.messages.len() < first + 3 { return false }
+    let i: u64 = 0
+    t.messages.retain { _m =>
+        let keep = i < first || i >= first + 2
+        i += 1
+        keep
+    }
+    true
+}
+
+/// Encodes the conversation with `encode`, leaving room for an answer of `answer` tokens in a context of
+/// `ctx`, or for a quarter of the context if that is less. Answers the tokens and how many exchanges it had to
+/// forget. The tokens may still be too many when the last question alone is too long.
+///
+/// Once the conversation is too long it shrinks to half the context, because every cut costs the whole
+/// cache. Cutting only what is needed would do that on every turn.
+fn Talk.fit<E>(mut t: Talk, ctx: u64, answer: u64, encode: ([bie.tok.ChatMessage]) -> Vec<u32> fails E) -> (Vec<u32>, u64) fails E {
+    let ids = encode(t.messages)?
+    let dropped: u64 = 0
+    if ids.len() + std.num.min(answer, ctx / 4) <= ctx { return (ids, dropped) }
+    while ids.len() > ctx / 2 && t.forget_oldest() {
+        dropped += 1
+        ids = encode(t.messages)?
+    }
+    (ids, dropped)
+}

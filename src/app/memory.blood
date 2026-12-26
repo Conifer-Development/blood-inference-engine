@@ -1,0 +1,51 @@
+/// How much memory is left, so that a cache that can't fit is refused with a sentence. Without this the
+/// kernel would kill the process, or the allocation would trap, halfway through filling it.
+namespace bie.app
+
+/// What the engine needs besides the cache: thread stacks, activations, logits.
+priv const SPARE_BYTES: u64 = 64 << 20
+
+/// The first number after `name` in the text of a `/proc` file.
+priv fn number_after(text: str, name: str) -> Option<u64> {
+    let .Some(at) = (try text.find(name)).ok() else { return .None }
+    let rest = std.text.trim_start_view(text[at + name.len()..])
+    let end = std.text.skip_bytes(rest, 0) { b => b >= '0' && b <= '9' }
+    (try std.num.parse_u64(rest[..end])).ok()
+}
+
+/// The texts of the system files that limit memory. Empty where there is no such file.
+struct Limits {
+    /// `/proc/meminfo`
+    meminfo: str = ""
+    /// The container's `memory.max`
+    cgroup: str = ""
+    /// `/proc/self/limits`, for `ulimit -v`
+    limits: str = ""
+    /// `/proc/self/status`
+    status: str = ""
+}
+
+/// Bytes left under the tightest limit. `.None` when no text names one.
+fn Limits.free(l: Limits) -> Option<u64> {
+    let least = std.u64.MAX
+    if number_after(l.meminfo, "MemAvailable:") is .Some(kib) { least = std.num.min(least, std.num.min(kib, 1 << 50) * 1024) }
+    if (try std.num.parse_u64(l.cgroup.trim())).ok() is .Some(bytes) { least = std.num.min(least, bytes) }
+    if number_after(l.limits, "Max address space") is .Some(bytes) {
+        let used = std.num.min(number_after(l.status, "VmSize:") ?? 0, 1 << 50) * 1024
+        least = std.num.min(least, if bytes > used { bytes - used } else { 0 })
+    }
+    if least == std.u64.MAX { .None } else { .Some(least) }
+}
+
+/// Bytes this process may still fill. `.None` where the system doesn't say, such as macOS.
+fn free_bytes() -> Option<u64> needs { std.sys.Fs } {
+    Limits {
+        meminfo: std.sys.Fs.read_text("/proc/meminfo") ?? ""
+        cgroup: std.sys.Fs.read_text("/sys/fs/cgroup/memory.max") ?? ""
+        limits: std.sys.Fs.read_text("/proc/self/limits") ?? ""
+        status: std.sys.Fs.read_text("/proc/self/status") ?? ""
+    }.free()
+}
+
+/// Whether a cache of `bytes` fits in `free`.
+priv fn fits(bytes: u64, free: u64) -> bool { free >= SPARE_BYTES && bytes <= free - SPARE_BYTES }

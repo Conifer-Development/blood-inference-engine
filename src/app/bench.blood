@@ -1,0 +1,78 @@
+/// `bie bench`: how fast the forward pass is.
+namespace bie.app
+
+/// Rates of one kind of work, in tokens per second.
+@derive(std.Json, Eq, Show)
+priv struct Rates { tokens: u64, median: f64, min: f64, max: f64, runs: Vec<f64> }
+
+/// What `--json` prints.
+@derive(std.Json, Eq, Show)
+priv struct Report { model: str, threads: u64, ctx: u64, batch: u64, parallel: u64, prompt: Rates, generate: Rates }
+
+/// Sums up `runs`, which stay in the order they ran in.
+priv fn rates(tokens: u64, move runs: Vec<f64>) -> Rates requires runs.len() > 0 {
+    let sorted = runs.clone()
+    std.slice.sort_unstable_by(mut sorted.view_of_mut()) { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let n = sorted.len()
+    Rates { tokens, median: (sorted[(n - 1) / 2] + sorted[n / 2]) / 2.0, min: sorted[0], max: sorted[n - 1], runs }
+}
+
+priv fn Rates.line(r: Rates) -> str {
+    "${fixed(r.median)} tokens/s (${fixed(r.min)} to ${fixed(r.max)}, ${many(r.runs.len(), "run")})"
+}
+
+/// Times forward passes alone, over made-up tokens: a prompt that wants one row of logits, then
+/// `parallel` sequences that each grow a token at a time from an empty cache.
+fn bench(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails {
+    std.sys.IoError, bie.model.Error, bie.tok.Error, Usage, Failure
+} {
+    let r = Runner.new(f, o, o.parallel)?
+    if o.prompt_tokens > r.ctx || o.max_tokens > r.ctx { fail Usage { message: "--prompt and -n must fit --ctx ${r.ctx}" } }
+    let vocab = r.net.model.config.vocab
+    let rng = std.rand.seeded(o.seed)
+    let logits: Vec<f32> = []
+    let batch: Vec<bie.model.Step> = []
+    let prompt: Vec<f64> = []
+    let decode: Vec<f64> = []
+    // The first round only warms the caches and grows the buffers.
+    for round in 0..o.repeat + 1 {
+        let start = std.perf.now_ns()
+        let at: u64 = 0
+        while at < o.prompt_tokens {
+            batch.clear()
+            for pos in at..std.num.min(at + o.batch, o.prompt_tokens) {
+                let token = rng.below(vocab).to_u32()
+                batch.push(bie.model.Step { token, pos: pos.to_u32(), slot: 0, logits: pos + 1 == o.prompt_tokens })
+            }
+            at += batch.len()
+            r.net.forward(data, batch, mut logits)
+        }
+        if round > 0 { prompt.push(o.prompt_tokens.to_f64() / seconds(start)) }
+        start = std.perf.now_ns()
+        for pos in 0..o.max_tokens {
+            batch.clear()
+            for slot in 0..o.parallel {
+                let token = rng.below(vocab).to_u32()
+                batch.push(bie.model.Step { token, pos: pos.to_u32(), slot: slot.to_u32(), logits: true })
+            }
+            r.net.forward(data, batch, mut logits)
+        }
+        if round > 0 { decode.push((o.max_tokens * o.parallel).to_f64() / seconds(start)) }
+    }
+    let report = Report {
+        model: file_stem(o.model)
+        threads: std.tasks.Tasks.width()
+        ctx: r.ctx
+        batch: o.batch
+        parallel: o.parallel
+        prompt: rates(o.prompt_tokens, move prompt)
+        generate: rates(o.max_tokens, move decode)
+    }
+    if o.json {
+        say(std.json.encode(report))?
+        return
+    }
+    say(many(report.threads, "thread"))?
+    say("prompt of ${o.prompt_tokens}: ${report.prompt.line()}")?
+    say("${o.max_tokens} tokens for ${o.parallel} at once: ${report.generate.line()}")?
+}

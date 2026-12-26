@@ -13,6 +13,14 @@ pub struct Net {
     pub model: bie.model.Model
     priv cache: bie.model.Cache
     priv work: bie.model.Workspace
+    /// Tokens run so far. What the cache already held isn't in it.
+    pub ran: u64
+}
+
+/// The caller's `Tasks` with at most `most` threads at work.
+pub layer Threads(most: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { std.num.min(most, std.tasks.Tasks.width()) }
+    ..
 }
 
 priv const DEFAULT_CTX: u64 = 4096
@@ -20,8 +28,13 @@ priv const DEFAULT_CTX: u64 = 4096
 /// Memory one KV cache may take. A larger one is a mistyped option.
 priv const MAX_CACHE_BYTES: u64 = 1 << 40
 
-/// Sets up `slots` sequences for the model in `f`.
-pub fn Runner.new(f: bie.gguf.File, o: Options, slots: u64) -> Runner fails { Usage, bie.model.Error, bie.tok.Error } {
+/// Sets up `slots` sequences for the model in `f`. Fails if the cache can't fit in memory.
+pub fn Runner.new(f: bie.gguf.File, o: Options, slots: u64) -> Runner needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails {
+    Usage, Failure, bie.model.Error, bie.tok.Error
+} {
+    // Under `Threads` the width is at most `o.threads`, and less when the CPUs run out.
+    let width = std.tasks.Tasks.width()
+    if width < o.threads { fail Usage { message: "--threads ${o.threads} is more than the ${many(width, "CPU")} here" } }
     let model = bie.model.Model.load(f)?
     let tok = bie.tok.Tokenizer.from_gguf(f)?
     let c = model.config
@@ -29,7 +42,23 @@ pub fn Runner.new(f: bie.gguf.File, o: Options, slots: u64) -> Runner fails { Us
     if ctx > c.ctx_train { fail Usage { message: "--ctx $ctx is more than the ${c.ctx_train} positions the model was trained for" } }
     // `ctx`, `slots` and the width are at most 2^24 each, and the layers all exist in the file.
     let position = c.layers * c.kv_heads * c.head_dim * 8
-    if slots * ctx > MAX_CACHE_BYTES / position { fail Usage { message: "$slots sequences of $ctx positions need too much memory" } }
+    let lower = if o.command == "serve" { "--ctx or --slots" } else if o.command == "bench" { "--ctx or --parallel" } else { "--ctx" }
+    if slots * ctx > MAX_CACHE_BYTES / position {
+        fail Failure { message: "too little memory: ${many(slots, "sequence")} of $ctx positions would need over 1 TiB. Lower $lower." }
+    }
+    let bytes = slots * ctx * position
+    if free_bytes() is .Some(free) {
+        if !fits(bytes, free) {
+            fail Failure {
+                message: "too little memory: ${many(slots, "sequence")} of $ctx positions need ${size_text(bytes)}, and ${size_text(free)} is free. Lower $lower."
+            }
+        }
+        let weights: u64 = 0
+        for t in f.tensors() { weights += t.bytes }
+        if !fits(bytes + weights, free) {
+            note("The model and its cache need ${size_text(bytes + weights)}, and ${size_text(free)} is free. Reading the model from disk again and again will be slow.")
+        }
+    }
     let vocab = c.vocab
     let cache = bie.model.Cache.new(c, slots, ctx)
     let engine = bie.sched.Engine.new(slots, ctx, std.num.max(o.batch, slots), vocab)
@@ -37,7 +66,7 @@ pub fn Runner.new(f: bie.gguf.File, o: Options, slots: u64) -> Runner fails { Us
     Runner {
         tok
         engine
-        net: Net { model, cache, work: bie.model.Workspace.new() }
+        net: Net { model, cache, work: bie.model.Workspace.new(), ran: 0 }
         ctx
     }
 }
@@ -58,7 +87,15 @@ priv fn round(mut e: bie.sched.Engine, tok: bie.tok.Tokenizer, mut net: Net, dat
 }
 
 pub fn Net.forward(mut n: Net, data: [u8], batch: [bie.model.Step], mut logits: Vec<f32>) needs { std.tasks.Tasks } {
+    n.ran += batch.len()
     n.model.forward(data, mut n.cache, mut n.work, batch, mut logits)
+}
+
+/// The tokens of a conversation, up to where the answer starts.
+fn Runner.encode_talk(r: Runner, messages: [bie.tok.ChatMessage]) -> Vec<u32> fails { Failure } {
+    r.tok.encode_chat(messages) catch {
+        bie.tok.Error { message } => fail Failure { message: "$message. `bie generate --raw` continues a text without one." }
+    }
 }
 
 /// The tokens of a raw prompt, after BOS if the model wants one.

@@ -1,26 +1,39 @@
 /// The command line: what to run, on which file, and how.
 namespace bie.app
 
-/// Every option of every command. A command ignores the ones it has no use for.
+/// Every option of every command. `parse_args` refuses the ones a command has no use for.
 @derive(Eq, Show)
 pub struct Options {
     pub command: str
     pub model: str
     /// What follows the model file: a prompt, or text to tokenize.
     pub text: Vec<str> = []
+    /// A file that holds the text, or more of it. Empty is none.
+    pub file: str = ""
+    /// `inspect`: list every key and tensor.
+    pub all: bool = false
     pub max_tokens: u64 = 256
     pub temperature: f32 = 0.0
     pub top_k: u32 = 0
     pub top_p: f32 = 1.0
     pub seed: u64 = 0
+    /// The system message. Empty is the model's own.
+    pub system: str = ""
+    /// Texts that end an answer.
+    pub stops: Vec<str> = []
     /// Continue the text as it is, without the chat template.
     pub raw: bool = false
+    /// Guess the next tokens from repeated text when one sequence runs alone.
     pub lookup: bool = false
+    /// `chat`: report the speed of each answer.
+    pub stats: bool = false
     /// Positions per sequence. 0 is 4096, or what the model was trained for if that is less.
     pub ctx: u64 = 0
     pub slots: u64 = 4
     /// The most tokens one forward pass takes.
     pub batch: u64 = 512
+    /// 0 is one per CPU.
+    pub threads: u64 = 0
     pub host: str = "127.0.0.1"
     pub port: u16 = 8080
     /// The name clients ask for. Empty is the file's name.
@@ -30,33 +43,46 @@ pub struct Options {
     pub prompt_tokens: u64 = 512
     pub parallel: u64 = 1
     pub repeat: u64 = 5
+    pub json: bool = false
 }
 
+/// A command line that makes no sense, and what is wrong with it.
 @derive(Eq, Show)
 pub struct Usage { pub message: str }
 
 pub const HELP: str = "usage: bie <command> MODEL.gguf [text] [options]
 
 commands
-  inspect    print the file's metadata and tensors
-  tokenize   print the token ids of the text
-  generate   answer the text as a chat message
-  bench      measure prompt processing and generation
+  chat       talk with the model
+  generate   answer one text and exit
   serve      run an OpenAI-compatible HTTP server
+  bench      measure prompt processing and generation
+  inspect    say what is in the file
+  tokenize   print the token ids of a text
+  help       print this
 
-generate
-  -n N              most tokens to generate (256)
+the text of generate and tokenize
+  Words after the model. Without any, or where a word is -, standard input.
+  --file PATH       read it from a file, after any words
+
+chat and generate
+  -n N              most tokens in an answer (generate 256, chat no limit)
+  --system TEXT     the system message (the model's own)
+  --stop TEXT       end the answer before this text; may be repeated
   --temperature X   0 always takes the likeliest token (0)
   --top-k N         sample among the N likeliest tokens, 0 for all (0)
   --top-p X         sample among the likeliest tokens that add up to X (1)
-  --seed N          (0)
-  --raw             continue the text instead of answering it
+  --seed N          the same seed gives the same answer (0)
+  --raw             generate: continue the text instead of answering it
+  --stats           chat: report the speed of each answer
 
 bench
   --prompt N        tokens in the prompt (512)
   -n N              tokens to generate (256)
   --parallel N      sequences generated at once (1)
   --repeat N        measurements of each (5)
+  --seed N          picks the made-up tokens (0)
+  --json            print one JSON object
 
 serve
   --host ADDRESS    (127.0.0.1)
@@ -65,12 +91,47 @@ serve
   --queue N         requests that may wait (64)
   --id NAME         the model's name in the API (the file's name)
 
-all
+inspect
+  --all             list every key and tensor too
+
+every command that runs the model
   --ctx N           positions per sequence (4096, or the model's own limit if lower)
   --batch N         most tokens in one forward pass (512)
-  --lookup          speculate from repeated text for a lone decoder
+  --threads N       CPU threads (one per CPU)
+  --lookup          guess ahead from repeated text when one sequence runs alone
 
-One thread runs per CPU the process may use. `taskset` lowers that."
+In a chat, Ctrl-C stops the answer, and at the prompt it leaves. So does Ctrl-D, or /exit.
+/clear starts over. End a line with \\ to go on with the next."
+
+priv const COMMANDS: [str; 6] = ["chat", "generate", "serve", "bench", "inspect", "tokenize"]
+
+/// Each option, and the commands that take it.
+priv const TAKERS: [(str, str); 24] = [
+    ("--file", "generate tokenize")
+    ("-n", "chat generate bench")
+    ("--system", "chat generate")
+    ("--stop", "chat generate")
+    ("--temperature", "chat generate")
+    ("--top-k", "chat generate")
+    ("--top-p", "chat generate")
+    ("--seed", "chat generate bench")
+    ("--raw", "generate")
+    ("--stats", "chat")
+    ("--prompt", "bench")
+    ("--parallel", "bench")
+    ("--repeat", "bench")
+    ("--json", "bench")
+    ("--host", "serve")
+    ("--port", "serve")
+    ("--slots", "serve")
+    ("--queue", "serve")
+    ("--id", "serve")
+    ("--all", "inspect")
+    ("--ctx", "chat generate serve bench")
+    ("--batch", "chat generate serve bench")
+    ("--threads", "chat generate serve bench")
+    ("--lookup", "chat generate serve bench")
+]
 
 /// The largest count any option takes. Buffer sizes are products of a few of them.
 priv const MAX_COUNT: u64 = 1 << 20
@@ -87,42 +148,82 @@ priv fn real(name: str, value: str, most: f32) -> f32 fails { Usage } {
     x
 }
 
+/// `, did you mean "x"?` for the closest of `known`, or nothing when none is close.
+priv fn guess(word: str, known: [str]) -> str {
+    let best = ""
+    let least: u64 = 3
+    for k in known {
+        if std.text.damerau_levenshtein(word, k, 2) is .Some(d) && d < least && d < word.len() {
+            best = k.clone()
+            least = d
+        }
+    }
+    if best == "" { "" } else { ", did you mean $best?" }
+}
+
+/// Fails unless `command` takes the option `name`.
+priv fn check_taken(command: str, name: str) fails { Usage } {
+    for (option, takers) in TAKERS {
+        if option != name { continue }
+        if takers.split(" ").contains(command) { return }
+        fail Usage { message: "$command has no option $name, only ${takers.replace(" ", ", ")}" }
+    }
+    let known: Vec<str> = [option.clone() for (option, _) in TAKERS]
+    fail Usage { message: "unknown option $name${guess(name, known)}" }
+}
+
 /// Reads the arguments that follow the program's name.
 pub fn parse_args(args: [str]) -> Options fails { Usage } {
     if args.len() == 0 { fail Usage { message: "no command" } }
     let command: view str = args[0]
-    match command {
-        "inspect" | "tokenize" | "generate" | "bench" | "serve" => {}
-        _ => fail Usage { message: "unknown command \"$command\"" }
+    for a in args {
+        if a == "--" { break }
+        if a == "--help" || a == "-h" { return Options { command: "help", model: "" } }
     }
+    if command == "help" { return Options { command: "help", model: "" } }
+    if !COMMANDS.any({ c => c == command }) { fail Usage { message: "unknown command \"$command\"${guess(command, COMMANDS)}" } }
     let o = Options { command: command.to_owned(), model: "" }
+    // A conversation is only limited by the context.
+    if command == "chat" { o.max_tokens = MAX_COUNT }
     let words: Vec<str> = []
     let i: u64 = 1
     let plain = false
     while i < args.len() {
-        let name: view str = args[i]
+        let arg: view str = args[i]
         i += 1
-        if plain || !name.starts_with("-") || name == "-" {
-            words.push(name.to_owned())
+        if plain || !arg.starts_with("-") || arg == "-" {
+            words.push(arg.to_owned())
             continue
         }
-        if name == "--" {
+        if arg == "--" {
             plain = true
             continue
         }
-        if name == "--lookup" {
-            o.lookup = true
+        // Both `--ctx 100` and `--ctx=100`.
+        let equals: Option<u64> = if arg.starts_with("--") { (try arg.find("=")).ok() } else { .None }
+        let name = arg[..equals ?? arg.len()]
+        check_taken(command, name)?
+        if name == "--raw" || name == "--lookup" || name == "--stats" || name == "--json" || name == "--all" {
+            if equals.is_some() { fail Usage { message: "$name takes no value" } }
+            match name {
+                "--raw" => { o.raw = true }
+                "--lookup" => { o.lookup = true }
+                "--stats" => { o.stats = true }
+                "--json" => { o.json = true }
+                _ => { o.all = true }
+            }
             continue
         }
-        if name == "--raw" {
-            o.raw = true
-            continue
+        let value: str = if equals is .Some(at) { arg[at + 1..].clone() } else {
+            if i >= args.len() { fail Usage { message: "$name needs a value" } }
+            i += 1
+            args[i - 1].clone()
         }
-        if i >= args.len() { fail Usage { message: "unknown option, or one without its value: $name" } }
-        let value: view str = args[i]
-        i += 1
         match name {
+            "--file" => { o.file = some_text(name, value)? }
             "-n" => { o.max_tokens = count(name, value, 1)? }
+            "--system" => { o.system = some_text(name, value)? }
+            "--stop" => { o.stops.push(some_text(name, value)?) }
             "--temperature" => { o.temperature = real(name, value, 100.0)? }
             "--top-k" => { o.top_k = count(name, value, 0)?.to_u32() }
             "--top-p" => { o.top_p = real(name, value, 1.0)? }
@@ -133,22 +234,31 @@ pub fn parse_args(args: [str]) -> Options fails { Usage } {
             "--ctx" => { o.ctx = count(name, value, 2)? }
             "--slots" => { o.slots = count(name, value, 1)? }
             "--batch" => { o.batch = count(name, value, 1)? }
-            "--host" => { o.host = value.to_owned() }
+            "--threads" => { o.threads = count(name, value, 1)? }
+            "--host" => { o.host = some_text(name, value)? }
             "--port" => {
                 let port = count(name, value, 0)?
                 if port > 65535 { fail Usage { message: "--port needs a number from 0 to 65535, not \"$value\"" } }
                 o.port = port.to_u16()
             }
-            "--id" => { o.id = value.to_owned() }
+            "--id" => { o.id = some_text(name, value)? }
             "--queue" => { o.queue = count(name, value, 0)? }
             "--prompt" => { o.prompt_tokens = count(name, value, 1)? }
             "--parallel" => { o.parallel = count(name, value, 1)? }
-            "--repeat" => { o.repeat = count(name, value, 1)? }
-            _ => fail Usage { message: "unknown option $name" }
+            _ => { o.repeat = count(name, value, 1)? }
         }
     }
     if words.is_empty() { fail Usage { message: "$command needs a model file" } }
+    if words.len() > 1 && command != "generate" && command != "tokenize" {
+        fail Usage { message: "$command takes a model file and options, not \"${words[1]}\"" }
+    }
+    if o.raw && o.system != "" { fail Usage { message: "--system needs the chat template, which --raw turns off" } }
     o.model = words[0].clone()
     for w in words[1..] { o.text.push(w.clone()) }
     o
+}
+
+priv fn some_text(name: str, value: str) -> str fails { Usage } {
+    if value == "" { fail Usage { message: "$name needs some text" } }
+    value.clone()
 }

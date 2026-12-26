@@ -1,0 +1,267 @@
+/// Everything about the commands that needs no real model.
+namespace bie.app
+
+/// A GGUF file with no tensors and these string keys.
+fn tiny_gguf(pairs: [(str, str)]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(0)
+    b.push_u64_le(pairs.len())
+    for (key, value) in pairs {
+        b.push_u64_le(key.len())
+        b.push_str(key)
+        b.push_u32_le(8)
+        b.push_u64_le(value.len())
+        b.push_str(value)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// What a run printed and answered.
+struct Run { code: u8, out: str, err: str }
+
+/// Files and streams in memory, the rest real.
+priv layer Sandbox = {
+    std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks.Deterministic, std.sys.Net.Live, std.sys.Poll.Live,
+    std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Random.Live
+}
+
+/// Runs `args` where `/m` holds a few bad models, with `input` on standard input.
+fn run_with(args: [str], input: str, tty: bool) -> Run needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Signals, std.sys.Random
+} fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all("/m/dir")?
+    std.sys.Fs.write("/m/empty", [])?
+    std.sys.Fs.write("/m/text", std.bytes.of_str("hello, this is no model"))?
+    std.sys.Fs.write("/m/short", std.bytes.of_str("GGUF\x03"))?
+    std.sys.Fs.write("/m/other.gguf", tiny_gguf([("general.architecture", "gemma\x1b[31m")]))?
+    std.sys.Fs.write("/m/none.gguf", tiny_gguf([("general.name", "two\nlines")]))?
+    std.sys.Stdio.Capture.feed_text(input)
+    std.sys.Stdio.Capture.set_tty(tty)
+    let code = launch(args)
+    let r = Run { code, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()? }
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    r
+}
+
+test "a file that can't be a model is refused by name, in one line" {
+    provide { Sandbox } {
+        let cases: Vec<(str, str)> = [
+            ("/m/gone", "bie: there is no file /m/gone\n")
+            ("/m/dir", "bie: /m/dir is a directory, not a GGUF file\n")
+            ("/m/empty", "bie: /m/empty is empty\n")
+            ("/m/text", "bie: /m/text is not a GGUF file\n")
+            ("/m/short", "bie: can't use /m/short: the file ends inside the version (at byte 4)\n")
+        ]
+        for (path, message) in cases {
+            for command in COMMANDS {
+                let r = run_with([command.clone(), path.clone()], "text", false)?
+                assert r.err == message
+                assert r.code == 1 && r.out == ""
+            }
+        }
+    }
+}
+
+test "an unsupported architecture is named, and can't colour the terminal" {
+    provide { Sandbox } {
+        for command in ["chat", "generate", "serve", "bench"] {
+            let r = run_with([command.clone(), "/m/other.gguf"], "text", false)?
+            assert r.code == 1 && r.out == ""
+            assert r.err == "bie: can't run this model: architecture gemma\u{fffd}[31m is not supported\n"
+        }
+    }
+}
+
+test "inspect describes a model that can't run" {
+    provide { Sandbox } {
+        let r = run_with(["inspect", "/m/other.gguf", "--all"], "", true)?
+        assert r.code == 0 && r.err == ""
+        assert r.out.contains("runs here      no: architecture gemma\u{fffd}[31m is not supported\n")
+        assert r.out.contains("general.architecture = gemma\u{fffd}[31m\n")
+        assert !r.out.contains("\x1b")
+        let none = run_with(["inspect", "/m/none.gguf"], "", false)?
+        assert none.out.contains("architecture   not given\n") && none.out.contains("name           two\\nlines\n")
+        assert none.out.contains("no: the file lacks the key general.architecture\n")
+    }
+}
+
+test "help goes to standard output, and a bad command line to standard error" {
+    provide { Sandbox } {
+        let help = run_with(["--help"], "", false)?
+        assert help.code == 0 && help.out == "$HELP\n" && help.err == ""
+        let bad = run_with(["generate"], "", false)?
+        assert bad.code == 2 && bad.out == "" && bad.err.starts_with("bie: generate needs a model file\n")
+    }
+}
+
+/// `read_prompt` for the command line `generate m` and `args`.
+fn prompt_of(args: [str], input: str, tty: bool) -> str {
+    let all: Vec<str> = ["generate", "m"]
+    for a in args { all.push(a.clone()) }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("/note", std.bytes.of_str("from a file\r\n")) ?? ()
+        std.sys.Fs.write("/latin", [65, 0xff, 66]) ?? ()
+        std.sys.Stdio.Capture.feed_text(input)
+        std.sys.Stdio.Capture.set_tty(tty)
+        try { read_prompt(parse_args(all)?)? } catch {
+            Usage { message } | Failure { message } => "! $message"
+            std.sys.IoError { .. } => "! io"
+        }
+    }
+}
+
+test "the prompt comes from words, standard input and a file" {
+    assert prompt_of(["Hi", "there"], "unread", false) == "Hi there"
+    assert prompt_of([], "piped\n", false) == "piped"
+    assert prompt_of([], "two\n\n", false) == "two\n"
+    assert prompt_of(["Sum", "up:", "-"], "a\nb", false) == "Sum up:\n\na\nb"
+    assert prompt_of(["--file", "/note"], "unread", false) == "from a file"
+    assert prompt_of(["Read", "-", "--file", "/note"], "in", false) == "Read\n\nin\n\nfrom a file"
+    assert prompt_of(["-"], "typed", true) == "typed"
+}
+
+test "a prompt that can't be read says why" {
+    assert prompt_of([], "", true).starts_with("! generate needs a text")
+    assert prompt_of(["--file", "/gone"], "", false) == "! there is no file /gone"
+    assert prompt_of(["--file", "/latin"], "", false) == "! /latin is not UTF-8 text (at byte 1)"
+}
+
+test "a line is taken only once its line break has come" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("one\r\n\ntw")
+    assert take_line(mut b) == .Some("one")
+    assert take_line(mut b) == .Some("")
+    assert take_line(mut b) == .None
+    b.push_str("o\n")
+    assert take_line(mut b) == .Some("two")
+    assert b.is_empty()
+}
+
+fn words(messages: [bie.tok.ChatMessage]) -> Vec<u32> {
+    let n: u64 = 0
+    for m in messages { n += m.content.len() }
+    [0 for _ in 0..n]
+}
+
+fn contents(t: Talk) -> str { std.text.join([m.content.clone() for m in t.messages], "|") }
+
+fn long_talk() -> Talk {
+    let t = Talk.new("S")
+    for word in ["aaaa", "bbbb", "cccc", "dddd", "eeee"] {
+        t.add("user", word)
+        if word != "eeee" { t.add("assistant", word) }
+    }
+    t
+}
+
+test "a conversation that fits is left alone" {
+    let t = long_talk()
+    let (ids, dropped) = t.fit<std.tasks.NoError>(50, 13) { m => words(m) }
+    assert ids.len() == 37 && dropped == 0 && t.messages.len() == 10
+    // A quarter of the context is room enough for an answer, and one position less is not.
+    let (_, cut) = t.fit<std.tasks.NoError>(49, 1000) { m => words(m) }
+    assert cut == 0
+    let (_, tight) = t.fit<std.tasks.NoError>(48, 1000) { m => words(m) }
+    assert tight == 2
+}
+
+test "a long conversation forgets its oldest exchanges, down to half the context" {
+    let t = long_talk()
+    let (ids, dropped) = t.fit<std.tasks.NoError>(40, 1000) { m => words(m) }
+    assert dropped == 3 && ids.len() == 13
+    assert contents(t) == "S|dddd|dddd|eeee"
+    assert t.messages[0].role == "system" && t.messages[1].role == "user"
+}
+
+test "the newest question is never forgotten, even when it can't fit" {
+    let t = long_talk()
+    let (ids, dropped) = t.fit<std.tasks.NoError>(4, 1000) { m => words(m) }
+    assert dropped == 4 && ids.len() == 5
+    assert contents(t) == "S|eeee"
+    t.take_back()
+    assert contents(t) == "S"
+}
+
+test "starting over keeps the system message" {
+    let t = long_talk()
+    t.clear()
+    assert contents(t) == "S"
+    let bare = Talk.new("")
+    bare.add("user", "x")
+    bare.clear()
+    assert bare.messages.is_empty()
+}
+
+test "sizes and counts use the largest unit that fits" {
+    assert size_text(0) == "0 bytes" && size_text(1023) == "1023 bytes"
+    assert size_text(1024) == "1.0 KiB" && size_text(675710816) == "644.4 MiB"
+    assert size_text(std.u64.MAX) == "16777216.0 TiB"
+    assert count_text(999) == "999" && count_text(134515008) == "134.5 million"
+    assert many(1, "token") == "1 token" && many(0, "token") == "0 tokens"
+}
+
+test "text from a model can't steer the terminal" {
+    assert harmless("a\x1b]0;x\x07b\r\n\tc\x7f\u{9b}é🙂") == "a\u{fffd}]0;x\u{fffd}b\n\tc\u{fffd}\u{fffd}é🙂"
+    assert one_line("a\nb") == "a\\nb"
+}
+
+test "colour needs a terminal that wants it" {
+    for (tty, term, off, want) in [
+        (true, "xterm", "", true)
+        (false, "xterm", "", false)
+        (true, "dumb", "", false)
+        (true, "", "", false)
+        (true, "xterm", "1", false)
+    ] {
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Stdio.Capture.set_tty(tty)
+            std.sys.Env.Test.set("TERM", term)
+            std.sys.Env.Test.set("NO_COLOR", off)
+            assert colour_on(2) == want
+        }
+    }
+}
+
+test "the tightest limit on memory counts" {
+    let meminfo = "MemTotal:  9 kB\nMemAvailable:    300 kB\n"
+    let limits = "Max file size     5    5   bytes\nMax address space      1048576     unlimited   bytes\n"
+    assert Limits { meminfo: meminfo.clone() }.free() == .Some(307200)
+    assert Limits { meminfo: meminfo.clone(), cgroup: "max\n" }.free() == .Some(307200)
+    assert Limits { meminfo: meminfo.clone(), cgroup: "4096\n" }.free() == .Some(4096)
+    assert Limits { meminfo: meminfo.clone(), limits: limits.clone(), status: "VmSize:\t 1000 kB\n" }.free() == .Some(24576)
+    assert Limits { limits: limits.clone(), status: "VmSize:\t 2000 kB\n" }.free() == .Some(0)
+    assert Limits { limits: "Max address space      unlimited     unlimited   bytes\n" }.free() == .None
+    assert Limits {}.free() == .None
+}
+
+test "a cache must leave some memory over" {
+    assert !fits(1, 0) && !fits(1, SPARE_BYTES)
+    assert fits(1, SPARE_BYTES + 1) && !fits(std.u64.MAX, std.u64.MAX)
+}
+
+test "a thread limit only lowers the width" {
+    provide { std.tasks.PoolTasks } {
+        let all = std.tasks.Tasks.width()
+        assert provide { Threads(1) } { std.tasks.Tasks.width() } == 1
+        assert provide { Threads(all + 5) } { std.tasks.Tasks.width() } == all
+    }
+}
+
+test "rates keep the runs in order and take the middle one" {
+    let r = rates(9, [3.0, 1.0, 2.0])
+    assert r.median == 2.0 && r.min == 1.0 && r.max == 3.0 && r.runs == [3.0, 1.0, 2.0]
+    assert rates(9, [1.0, 2.0]).median == 1.5
+    let report = Report { model: "a \"b\"", threads: 2, ctx: 3, batch: 4, parallel: 5, prompt: r.clone(), generate: r.clone() }
+    assert std.json.decode<Report>(std.json.encode(report))? == report
+}
+
+test "the speed line counts what the cache saved" {
+    assert stats(10, 5, 14, 0.5, 1.5).starts_with("10 prompt tokens, 5 generated at 4.0 tokens/s, first text after 500.0 ms")
+    assert stats(10, 5, 6, 0.5, 1.5).starts_with("10 prompt tokens (8 from the cache), 5")
+    assert stats(1, 1, 1, 0.1, 0.1).starts_with("1 prompt token, 1 generated, first")
+    assert stats(10, 0, 0, 0.0, 0.2) == "stopped before the first token, after 0.2 s"
+}
