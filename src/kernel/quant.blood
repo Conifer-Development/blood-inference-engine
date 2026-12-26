@@ -10,12 +10,12 @@ priv const ROW_PAD: u64 = 12
 
 /// Bytes in a quantized row of `cols` floats, padding included.
 priv fn quantized_bytes(u: Unit, cols: u64) -> u64 {
-    let bytes: u64 = match u { .Dot => 1, .Madd => 2, .Pairs => 9 }
+    let bytes: u64 = match u { .Dot | .Sdot => 1, .Madd => 2, .Pairs => 9 }
     cols / BLOCK * 8 + cols * bytes + ROW_PAD
 }
 
 /// Quantizes a row of floats in blocks of 32 to `-127..=127`. `out` holds, in order, one `f32` scale per
-/// block, one `i32` correction per block, then the values (`i8` for `.Dot` and `.Pairs`, `i16` for `.Madd`).
+/// block, one `i32` correction per block, then the values (`i8` for `.Dot`, `.Sdot` and `.Pairs`, `i16` for `.Madd`).
 ///
 /// `.Pairs` appends eight copies of each four-byte group. Broadcasting inside the tile loop
 /// lets LLVM fold away the even/odd shuffles required to select vpmaddubsw.

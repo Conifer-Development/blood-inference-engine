@@ -80,16 +80,24 @@ priv fn put_rows8(r: [simd<i16, 16>; 8], mut out: [u8], at: u64) {
 }
 
 /// The weights of one block as the kernel multiplies them: all 32 columns as offset `u8` for `.Dot`
-/// (`half` is 0), or 16 columns as `i16` for `.Madd`. Q4_0 stays offset by 8 in both.
+/// (`half` is 0), or 16 columns as `i16` for `.Madd`. Only `.Sdot` centers both formats at zero.
 @inline(always)
+@overflow(wrap)
 priv fn unpacked(u: Unit, q4: bool, w: [u8], half: u64) -> simd<i16, 16> {
-    if u is .Dot {
+    if u is .Dot || u is .Sdot {
+        if !q4 && u is .Sdot { return std.simd.i16x16.load(w, 2) }
         if !q4 { return std.simd.i16x16.load(w, 2) ^ std.simd.i16x16.splat(-32640) }
         let v = std.simd.i16x8.load(w, 2)
         let mask = std.simd.i16x8.splat(0x0F0F)
         let a = (v & mask).to_array()
         let b = ((v >> std.simd.i16x8.splat(4)) & mask).to_array()
-        return std.simd.i16x16.from_array([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+        let bytes = std.simd.i16x16.from_array([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+        // Bias each byte before subtracting so there is no borrow between bytes.
+        if u is .Sdot {
+            let bias = std.simd.i16x16.splat(-32640)
+            return ((bytes | bias) - std.simd.i16x16.splat(0x0808)) ^ bias
+        }
+        return bytes
     }
     if !q4 { return std.simd.i16x16.widen_i8(std.simd.i8x16.load(w, 2 + half * 16)) }
     let v = std.simd.u8x16.load(w, 2)
@@ -102,7 +110,7 @@ priv fn unpacked(u: Unit, q4: bool, w: [u8], half: u64) -> simd<i16, 16> {
 priv fn pack_as(u: Unit, q4: bool, w: [u8], row: u64, blocks: u64, mut weights: [u8], mut scales: [f32]) {
     let size: u64 = if q4 { 18 } else { 34 }
     let out = tile_block(u)
-    let halves: u64 = if u is .Dot { 1 } else { 2 }
+    let halves: u64 = if u is .Madd { 2 } else { 1 }
     for b in 0..blocks {
         for side in 0..2 {
             let r = side * 8 * row + b * size
@@ -129,11 +137,26 @@ priv fn pack_as(u: Unit, q4: bool, w: [u8], row: u64, blocks: u64, mut weights: 
     }
 }
 
-@inline(never)
+@inline(always)
 priv fn pack_tile(u: Unit, q4: bool, w: [u8], row: u64, blocks: u64, mut weights: [u8], mut scales: [f32]) {
-    match u {
-        .Dot | .Pairs => if q4 { pack_as(.Dot, true, w, row, blocks, mut weights, mut scales) } else { pack_as(.Dot, false, w, row, blocks, mut weights, mut scales) }
-        .Madd => if q4 { pack_as(.Madd, true, w, row, blocks, mut weights, mut scales) } else { pack_as(.Madd, false, w, row, blocks, mut weights, mut scales) }
+    if u is .Sdot {
+        pack_signed(q4, w, row, blocks, mut weights, mut scales)
+    } else {
+        pack_tile_base(u, q4, w, row, blocks, mut weights, mut scales)
+    }
+}
+
+@inline(never)
+priv fn pack_signed(q4: bool, w: [u8], row: u64, blocks: u64, mut weights: [u8], mut scales: [f32]) {
+    if q4 { pack_as(.Sdot, true, w, row, blocks, mut weights, mut scales) } else { pack_as(.Sdot, false, w, row, blocks, mut weights, mut scales) }
+}
+
+@inline(never)
+priv fn pack_tile_base(u: Unit, q4: bool, w: [u8], row: u64, blocks: u64, mut weights: [u8], mut scales: [f32]) {
+    if u is .Madd {
+        if q4 { pack_as(.Madd, true, w, row, blocks, mut weights, mut scales) } else { pack_as(.Madd, false, w, row, blocks, mut weights, mut scales) }
+    } else {
+        if q4 { pack_as(.Dot, true, w, row, blocks, mut weights, mut scales) } else { pack_as(.Dot, false, w, row, blocks, mut weights, mut scales) }
     }
 }
 
@@ -178,6 +201,85 @@ priv fn Lanes16.put(l: Lanes16, mut out: [f32], at: u64) {
 
 @inline(always)
 priv fn spread_f32(x: [u8], at: u64) -> simd<f32, 8> { std.simd.f32x8.splat(std.simd.f32x4.load(x, at).to_array()[0]) }
+
+/// Keep the four bytes in a single lane of the source register for indexed SDOT.
+@inline(always)
+priv fn signed_lane(acc: simd<i32, 8>, w: [u8], at: u64, x: simd<i8, 16>, lane: u64) -> simd<i32, 8> {
+    let v = x.to_array()
+    let j = lane * 4
+    let (a, b, c, d) = (v[j], v[j + 1], v[j + 2], v[j + 3])
+    let q = std.simd.i8x32.from_array([a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d,
+                                      a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d])
+    std.simd.i8x32.sdot(acc, std.simd.i8x32.load(w, at), q)
+}
+
+@inline(always)
+priv fn signed_half(acc: simd<i32, 8>, w: [u8], at: u64, x: simd<i8, 16>) -> simd<i32, 8> {
+    let s = signed_lane(acc, w, at, x, 0)
+    s = signed_lane(s, w, at + 64, x, 1)
+    s = signed_lane(s, w, at + 128, x, 2)
+    signed_lane(s, w, at + 192, x, 3)
+}
+
+@inline(never)
+priv fn tile1_sdot(weights: [u8], scales: [f32], x: [u8], blocks: u64, mut out: [f32]) {
+    let l = Lanes16.zero()
+    let z = std.simd.i32x8.splat(0)
+    for b in 0..blocks {
+        let w = weights[b * 512..b * 512 + 512]
+        let at = blocks * 8 + b * 32
+        let a = std.simd.i8x16.load(x, at)
+        let c = std.simd.i8x16.load(x, at + 16)
+        let lo = signed_half(signed_half(z, w, 0, a), w, 256, c)
+        let hi = signed_half(signed_half(z, w, 32, a), w, 288, c)
+        l = l.add(lo, hi, std.simd.f32x8.load_slice(scales, b * 16), std.simd.f32x8.load_slice(scales, b * 16 + 8), spread_f32(x, b * 4))
+    }
+    l.put(mut out, 0)
+}
+
+/// Four inputs times two running lanes for all 16 rows would consume all 32 NEON registers.
+@derive(Copy)
+priv struct Lanes8 { even: simd<f32, 8>, odd: simd<f32, 8> }
+
+@inline(always)
+priv fn Lanes8.zero() -> Lanes8 {
+    let z = std.simd.f32x8.splat(0.0)
+    Lanes8 { even: z, odd: z }
+}
+
+@inline(always)
+priv fn Lanes8.add(l: Lanes8, w: [u8], x: [u8], at: u64, sw: simd<f32, 8>, b: u64) -> Lanes8 {
+    let a = signed_half(std.simd.i32x8.splat(0), w, 0, std.simd.i8x16.load(x, at))
+    let sum = signed_half(a, w, 256, std.simd.i8x16.load(x, at + 16))
+    Lanes8 { even: l.odd, odd: std.simd.f32x8.fma(sw * spread_f32(x, b * 4), sum.to_f32(), l.even) }
+}
+
+@inline(never)
+priv fn tile4_sdot(weights: [u8], scales: [f32], x: [u8], stride: u64, blocks: u64, mut out: [f32], step: u64) {
+    let x1 = x[stride..]
+    let x2 = x[2 * stride..]
+    let x3 = x[3 * stride..]
+    for side in 0..2 {
+        let l0 = Lanes8.zero()
+        let l1 = Lanes8.zero()
+        let l2 = Lanes8.zero()
+        let l3 = Lanes8.zero()
+        for b in 0..blocks {
+            let from = b * 512 + side * 32
+            let w = weights[from..from + 480]
+            let sw = std.simd.f32x8.load_slice(scales, b * 16 + side * 8)
+            let at = blocks * 8 + b * 32
+            l0 = l0.add(w, x, at, sw, b)
+            l1 = l1.add(w, x1, at, sw, b)
+            l2 = l2.add(w, x2, at, sw, b)
+            l3 = l3.add(w, x3, at, sw, b)
+        }
+        std.simd.f32x8.store_slice(l0.even + l0.odd, mut out, side * 8)
+        std.simd.f32x8.store_slice(l1.even + l1.odd, mut out, step + side * 8)
+        std.simd.f32x8.store_slice(l2.even + l2.odd, mut out, 2 * step + side * 8)
+        std.simd.f32x8.store_slice(l3.even + l3.odd, mut out, 3 * step + side * 8)
+    }
+}
 
 /// 16 rows by 4 inputs. Input `k` is `x[k * stride ..]` and its results go to `out[k * step ..]`.
 @inline(never)
@@ -342,6 +444,7 @@ priv fn tile_run(u: Unit, weights: [u8], scales: [f32], x: [u8], stride: u64, n:
     while k + 4 <= n {
         let xs = x[k * stride..(k + 4) * stride]
         match u {
+            .Sdot => tile4_sdot(weights, scales, xs, stride, blocks, mut out[k * step..], step)
             .Pairs => tile4_pairs(weights, scales, xs, stride, blocks, mut out[k * step..], step)
             .Dot => tile4_dot(weights, scales, xs, stride, blocks, mut out[k * step..], step)
             .Madd => tile4_madd(weights, scales, xs, stride, blocks, mut out[k * step..], step)
@@ -351,6 +454,7 @@ priv fn tile_run(u: Unit, weights: [u8], scales: [f32], x: [u8], stride: u64, n:
     while k < n {
         let xs = x[k * stride..(k + 1) * stride]
         match u {
+            .Sdot => tile1_sdot(weights, scales, xs, blocks, mut out[k * step..])
             .Dot | .Pairs => tile1_dot(weights, scales, xs, blocks, mut out[k * step..])
             .Madd => tile1_madd(weights, scales, xs, blocks, mut out[k * step..])
         }

@@ -36,7 +36,7 @@ pub struct Scratch {
     priv lanes: Vec<Lane>
 }
 
-/// Empty buffers. This also times both integer kernels for a few microseconds and keeps the faster one,
+/// Empty buffers. On x86 this also times both integer kernels for a few microseconds and keeps the faster one,
 /// because Blood 0.0.23 can't tell a program which CPU features it was built for. Both give the same bits.
 pub fn Scratch.new() -> Scratch { scratch_for(fastest_unit()) }
 
@@ -46,6 +46,8 @@ priv fn scratch_for(u: Unit) -> Scratch { Scratch { unit: u, inputs: [], lanes: 
 pub fn Scratch.unit(s: Scratch) -> Unit { s.unit }
 
 priv fn fastest_unit() -> Unit {
+    // The arm64 release targets +dotprod. Generic builds get Blood's exact fallback.
+    if std.os.host_cpu() is .Aarch64 { return .Sdot }
     let weights: Vec<u8> = Vec.filled(4 * tile_block(.Madd), 1)
     let scales: Vec<f32> = Vec.filled(4 * 16, 1.0)
     let x: Vec<u8> = Vec.filled(4 * quantized_bytes(.Madd, 128), 0)
@@ -85,7 +87,13 @@ pub fn matmul(t: DType, w: [u8], rows: u64, cols: u64, x: [f32], n: u64, mut y: 
     let threads = if rows * cols * n < INLINE_WORK { 1 } else { std.tasks.Tasks.width() }
     match t {
         .F32 | .F16 => matmul_float(t is .F16, w, rows, cols, x, n, mut y, threads)
-        .Q5_0 | .Q4_K | .Q5_K | .Q6_K => matmul_k(t, w, rows, cols, x, n, mut y, mut s, threads)
+        .Q5_0 | .Q4_K | .Q5_K | .Q6_K => {
+            // K packing only understands the original two layouts.
+            let unit = s.unit
+            if unit is .Sdot { s.unit = .Madd }
+            matmul_k(t, w, rows, cols, x, n, mut y, mut s, threads)
+            s.unit = unit
+        }
         .Q4_0 | .Q8_0 => matmul_quant(t is .Q4_0, w, rows, cols, x, n, mut y, mut s, threads)
     }
 }
@@ -119,7 +127,7 @@ priv fn chunk_items(n: u64, threads: u64, per_thread: u64) -> u64 {
 }
 
 /// What a kernel's weights have added to them: Q4_0 stores values plus 8, and `u8` needs signed weights plus 128.
-priv fn weight_offset(u: Unit, q4: bool) -> i32 { if q4 { 8 } else if u is .Dot { 128 } else { 0 } }
+priv fn weight_offset(u: Unit, q4: bool) -> i32 { if u is .Sdot { 0 } else if q4 { 8 } else if u is .Dot { 128 } else { 0 } }
 
 priv fn matmul_quant(q4: bool, w: [u8], rows: u64, cols: u64, x: [f32], n: u64, mut y: [f32], mut s: Scratch, threads: u64) needs { std.tasks.Tasks } {
     let u = if n == 1 { s.unit } else { tile_unit(s.unit, q4) }
