@@ -13,11 +13,12 @@ beside it and are never needed to build or run it.
 | Sampling | `bie.sample` | `src/sample/` | Greedy, temperature, top-k, top-p, seeded |
 | Scheduler | `bie.sched` | `src/sched/` | Continuous batching over KV cache slots |
 | Server | `bie.server` | `src/server/` | OpenAI-compatible HTTP API |
-| CLI | `bie` | `src/main.blood` | `inspect`, `tokenize`, `generate`, `bench`, `serve` |
+| Commands | `bie.app` | `src/app/` | `inspect`, `tokenize`, `generate`, `bench`, `serve`, and the closure that joins server and scheduler |
+| Entry point | `bie` | `src/main.blood` | Reads the arguments, prints errors |
 
 ## Rules that cross modules
 
-- **The model file stays mapped.** `main` owns the `std.ReadMap` and lends `data: [u8]` down. Modules
+- **The model file stays mapped.** `bie.app.run` owns the `std.ReadMap` and lends `data: [u8]` down. Modules
   store byte offsets and lengths, never views, so no struct borrows the file.
 - **A file is untrusted input.** Bad GGUF bytes return an error. They never trap, over-allocate from
   a length field, or index past the end.
@@ -27,8 +28,7 @@ beside it and are never needed to build or run it.
 
 ## Interfaces
 
-These signatures are fixed. Change one only with the lead's agreement, since other modules are
-written against them. Add whatever else a module needs.
+The calls that cross a module boundary. The code has the full documentation.
 
 ### `bie.kernel`
 
@@ -69,7 +69,9 @@ pub fn File.get_str(f: File, key: str) -> Option<view str>
 pub fn File.get_strs(f: File, key: str) -> Option<view Vec<Vec<u8>>>   // token text isn't always UTF-8
 pub fn File.get_i32s(f: File, key: str) -> Option<view Vec<i32>>
 pub fn File.tensor(f: File, name: str) -> Option<view TensorInfo>
-pub fn File.tensors(f: File) -> view [TensorInfo]
+pub fn File.tensors(f: File) -> [TensorInfo]
+pub fn File.metadata_keys(f: File) -> [str]
+pub fn File.describe(f: File, key: str) -> Option<str>       // a value as text, for `inspect`
 ```
 
 A tensor whose type isn't in `DType` fails with an error that names the tensor and the type id.
@@ -150,8 +152,13 @@ pub fn Engine.step(mut e: Engine, t: bie.tok.Tokenizer, mut events: Vec<Event>, 
 ### `bie.server`
 
 ```blood
-pub struct Options { pub host: str = "127.0.0.1", pub port: u16 = 8080, pub slots: u64 = 4, pub ctx: u64 = 2048, pub model_id: str }
+pub struct Options { host, port, slots, ctx, model_id, max_queue, drain_ms }
+/// Serves until SIGINT or SIGTERM. `engine` runs on the calling thread, once per scheduling round.
+pub fn serve(o: Options, engine: (mut Turn) -> ()) fails { std.sys.IoError }
+pub struct Turn { pub cancels: Vec<u64>, pub jobs: Vec<Job>, pub replies: Vec<Reply>, pub busy: bool }
 ```
+
+The server knows nothing about tokens or models. `bie.app` gives it the closure that does.
 
 `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` and `POST /v1/completions`, with and
 without `"stream": true`. Errors use OpenAI's `{"error": {"message", "type", "param", "code"}}` shape.

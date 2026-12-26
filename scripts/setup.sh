@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Installs Clang, Blood 0.0.23 and the test models on a fresh Ubuntu sandbox. Safe to run again.
+# Installs Clang, Blood 0.0.23 and the test models on Ubuntu (1.2 GB). Safe to run again.
+#   scripts/setup.sh [--small]    with --small, only the 139 MB model
 set -euo pipefail
 
 BLOOD_VERSION=0.0.23
@@ -31,15 +32,17 @@ fetch() { # url, renamed into place only when complete
 pids=()
 clang_job & pids+=($!)
 blood_job & pids+=($!)
-fetch Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q8_0.gguf & pids+=($!)
-fetch Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_0.gguf & pids+=($!)
+if [ "${1:-}" != --small ]; then
+  fetch Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q8_0.gguf & pids+=($!)
+  fetch Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_0.gguf & pids+=($!)
+fi
 fetch bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q8_0.gguf & pids+=($!)
 for pid in "${pids[@]}"; do wait "$pid"; done
 
 line='export PATH="$HOME/.blood/bin:$PATH"'
 grep -qxF "$line" "$HOME/.profile" 2>/dev/null || echo "$line" >> "$HOME/.profile"
 export PATH="$HOME/.blood/bin:$PATH"
-(cd "$(dirname "$0")/.." && [ -f package.lock ] && blood pkg fetch >/dev/null) || true
+(cd "$(dirname "$0")/.." && blood pkg fetch)
 clang --version | head -1
 blood --version
 ls -lh "$MODELS"

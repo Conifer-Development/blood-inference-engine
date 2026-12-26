@@ -1,0 +1,44 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: ~/models
+          key: smollm2-135m-q8_0
+      - run: scripts/setup.sh --small
+      - run: echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      - name: Compare with llama.cpp's logits
+        run: BIE_ORACLE=full blood test --release src/model/oracle_tests.blood --show-output
+      - run: blood build --release -o /tmp/bie
+      - name: Serve a real model to the openai client
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q openai
+          /tmp/venv/bin/python tests/serve_real.py /tmp/bie ~/models/SmolLM2-135M-Instruct-Q8_0.gguf
+      - name: Attack the server with bad requests, overload and lost clients
+        run: |
+          blood build --release bie.server.fake.main -o /tmp/bie-fake
+          /tmp/venv/bin/python src/server/e2e.py /tmp/bie-fake
