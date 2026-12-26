@@ -127,3 +127,28 @@ test "Q5_0 odd groups and rounding ties on direct and packed rows" {
         }
     }
 }
+
+test "Q5_0 each bitmap bit selects exactly one signed weight" {
+    provide { std.tasks.PoolTasks } {
+        let w: Vec<u8> = Vec.filled(32 * 22, 0)
+        let x: Vec<f32> = Vec.filled(32 * 32, 0.0)
+        for i in 0..32 {
+            w[i * 22 + 1] = 0x3c
+            w[i * 22 + 2 + i / 8] = 1u8 << (i % 8).to_u8()
+            x[i * 32 + i] = 127.0
+        }
+        for u in UNITS {
+            let scratch = scratch_for(u)
+            let y: Vec<f32> = Vec.filled(32 * 32, 0.0)
+            for n in [32u64, 1] {
+                for b in 0..32 / n {
+                    matmul(.Q5_0, w, 32, 32, x[b * n * 32..(b + 1) * n * 32], n, mut y[0..n * 32], mut scratch)
+                    for j in 0..n * 32 {
+                        let want: f32 = if j % 32 == b * n + j / 32 { 0.0 } else { -2032.0 }
+                        assert y[j] == want
+                    }
+                }
+            }
+        }
+    }
+}
