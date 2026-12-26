@@ -269,16 +269,12 @@ priv fn Engine.fill_batch(mut e: Engine) {
         let end = a.job.prompt.len()
         // Earlier prompts already include this batch in their token logs, but their KV
         // won't be readable until next round. Never wait on a younger job.
-        let defer_chunk = false
-        for i in 0..k {
+        let defer_chunk = for i in 0..k {
             let older = e.active[i]
             if older.job.made > 0 { continue }
-            let shared = common_prefix(e.slots[older.slot].cache, a.job.prompt)
-            if shared >= SHARE && shared > from && from + 1 < end {
-                defer_chunk = true
-                break
-            }
-        }
+            let shared = std.num.min(common_prefix(e.slots[older.slot].cache, a.job.prompt), end - 1)
+            if shared >= SHARE && shared > from { break true }
+        } else { false }
         if defer_chunk { continue }
         for at in from..std.num.min(end, from + (e.max_batch - e.batch.len())) {
             e.batch.push(e.slots[a.slot].append(a.slot, a.job.prompt[at], at + 1 == end))
