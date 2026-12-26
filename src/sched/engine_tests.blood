@@ -244,3 +244,23 @@ test "copy from a busy decoder and from a long idle slot without evicting it" {
     assert f.kv[0].len() == 25 && f.kv[1] == other
     assert f.fault == ""
 }
+
+test "penalties and biases reach the sampler, and see generated tokens only" {
+    let e = Engine.new(1, 64, 8, TOY_VOCAB)
+    let r = request(1, [0], 3, [])
+    r.params = bie.sample.Params { presence_penalty: 2.0 }
+    r.logit_bias = [(1, 0.5)]
+    e.submit(r)?
+    let events: Vec<Event> = []
+    let ran: Vec<u32> = []
+    while e.has_work() {
+        round(mut e, toy(), mut events, { _, batch, mut out =>
+            let at: u64 = 0
+            for s in batch { ran.push(s.token) }
+            scripted([0], mut at, batch, mut out)
+        })
+    }
+    // Token 0 has logit 1, and token 1 has 0.5 from its bias. Token 0 wins until it has been generated,
+    // though the prompt already held it.
+    assert ran == [0, 0, 1]
+}

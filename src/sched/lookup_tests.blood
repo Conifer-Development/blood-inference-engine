@@ -1,0 +1,94 @@
+namespace bie.sched
+
+test "lookup prefers longer matches to newer ones and ignores short matches" {
+    assert continuation([0, 1, 2, 0, 1, 2]) == 6
+    assert continuation([0, 1, 2, 3, 4, 5, 6, 6, 1, 2, 3, 4, 5, 6, 5, 0, 1, 2, 3, 4, 5, 6]) == 7
+    assert continuation([0, 1, 0, 1, 0, 1, 0, 1]) == 6
+}
+
+test "lookup accepts a whole overlapping draft then stops inside a short final batch" {
+    let e = Engine.new(1, 19, 8, TOY_VOCAB)
+    e.lookup = true
+    e.submit(request(1, [0, 0, 0, 0, 0, 0], 32, []))?
+    let f = fake(1, 19, 8)
+    let events: Vec<Event> = []
+    while e.has_work() { all_a(mut e, mut f, mut events) }
+    assert f.fault == ""
+    assert f.batches.len() == 3
+    assert f.batches[1].len() == 8
+    assert f.batches[2].len() == 4
+    assert e.slots[0].cache.len() == 18
+    assert events[13] == .Done { id: 1, finish: .Length, prompt_tokens: 6, completion_tokens: 13 }
+}
+
+/// Force two hits then a miss. Subsequent logits depend on the actual KV history.
+priv fn lookup_run(enabled: bool, temperature: f32, seed: u64) -> (Vec<u32>, Vec<Event>) fails { Refused } {
+    let e = Engine.new(1, 32, 8, TOY_VOCAB)
+    e.lookup = enabled
+    let r = request(1, [0, 0, 0, 0, 0, 0], 24, [])
+    r.params = bie.sample.Params { temperature, seed }
+    e.submit(move r)?
+    let f = fake(1, 32, 8)
+    let events: Vec<Event> = []
+    while e.has_work() {
+        round(mut e, toy(), mut events, { copies, batch, mut out =>
+            fake_forward(mut f, copies, batch, mut out)
+            let row: u64 = 0
+            for s in batch {
+                if !s.logits { continue }
+                if s.pos <= 8 {
+                    let pick: u64 = if s.pos == 8 { 1 } else { 0 }
+                    out[row * TOY_VOCAB + pick] = 1000.0
+                }
+                row += 1
+            }
+        })
+    }
+    assert f.fault == ""
+    if enabled {
+        assert f.batches[1].len() == 8
+        assert f.batches[2][0].pos == 9
+        assert f.batches[2][0].token == 1
+    }
+    (e.slots[0].cache.clone(), events)
+}
+
+test "lookup rollback preserves greedy tokens and seeded sampler draws" {
+    for seed in 0..24 {
+        let temp: f32 = if seed == 0 { 0.0 } else { 0.85 }
+        assert lookup_run(true, temp, seed)? == lookup_run(false, temp, seed)?
+    }
+}
+
+test "lookup stops mid draft without publishing trailing KV" {
+    let e = Engine.new(1, 32, 8, TOY_VOCAB)
+    e.lookup = true
+    e.submit(request(1, [0, 0, 0, 0, 0, 0], 24, ["aaa"]))?
+    let f = fake(1, 32, 8)
+    let events: Vec<Event> = []
+    while e.has_work() { all_a(mut e, mut f, mut events) }
+    assert f.batches[1].len() == 8
+    assert e.slots[0].cache.len() == 8
+    assert events.len() == 1
+    assert events[0] == .Done { id: 1, finish: .Stop, prompt_tokens: 6, completion_tokens: 3 }
+}
+
+test "lookup backs off after a miss even when the new suffix matches" {
+    let e = Engine.new(1, 64, 6, TOY_VOCAB)
+    e.lookup = true
+    e.submit(request(1, [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0], 48, []))?
+    let f = fake(1, 64, 6)
+    let events: Vec<Event> = []
+    all_a(mut e, mut f, mut events)
+    all_a(mut e, mut f, mut events)
+    round(mut e, toy(), mut events, { copies, batch, mut out =>
+        let at: u64 = 0
+        fake_forward(mut f, copies, batch, mut out)
+        scripted([1, 1, 1, 1, 1, 1], mut at, batch, mut out)
+    })
+    assert e.batch.len() == 6
+    assert e.slots[0].cache.len() == 13
+    all_a(mut e, mut f, mut events)
+    assert e.batch.len() == 1
+    assert continuation(e.slots[0].cache) == 6
+}

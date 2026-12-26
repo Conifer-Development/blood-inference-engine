@@ -41,10 +41,13 @@ pub fn Sampler.new(p: Params) -> Sampler {
     Sampler.with_history(p, [], [])
 }
 
-/// Initialize from prompt ids and sparse (id, bias) pairs. Pass an empty prompt for completion-only penalties.
+/// A sampler that knows its prompt and some logit biases. Prompt tokens count for `repetition_penalty` only:
+/// OpenAI's presence and frequency penalties are about what was generated.
 pub fn Sampler.with_history(p: Params, prompt: [u32], biases: [(u32, f32)]) -> Sampler {
     let s = Sampler { counts: Map.new(), biases: Map.new(), adjusted: [], params: p, rng: std.rand.seeded(p.seed), probs: [], best: [] }
-    for id in prompt { s.accept(id) }
+    if p.repetition_penalty != 1.0 {
+        for id in prompt { s.counts.insert(id, 0) }
+    }
     for pair in biases { s.logit_bias(pair.0, pair.1) }
     s
 }
@@ -176,7 +179,7 @@ priv fn take_mass(probs: [f32], need: f32, mut best: Vec<Candidate>) {
     rank(mut best)
 }
 
-/// Record a committed token, not a speculative draw. Feed prompt ids too for prompt-inclusive penalties.
+/// Counts a generated token for the penalties.
 pub fn Sampler.accept(mut s: Sampler, id: u32) {
     let p = s.params
     if p.repetition_penalty == 1.0 && p.presence_penalty == 0.0 && p.frequency_penalty == 0.0 { return }
@@ -210,7 +213,8 @@ pub fn Sampler.pick(mut s: Sampler, logits: [f32]) -> u32 {
         let r = p.repetition_penalty
         if r > 0.0 { x = if x > 0.0 { x / r } else { x * r } }
         let count = s.counts.get(id) ?? 0
-        s.adjusted[i] = x - p.presence_penalty - count.to_f32() * p.frequency_penalty
+        if count > 0 { x -= p.presence_penalty + count.to_f32() * p.frequency_penalty }
+        s.adjusted[i] = x
     }
     draw(p, s.adjusted, mut s.rng, mut s.probs, mut s.best)
 }

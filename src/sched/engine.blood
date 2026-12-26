@@ -17,6 +17,8 @@ pub struct Request {
     pub params: bie.sample.Params
     /// Text that ends the completion. The stop itself is never emitted. Empty strings are ignored.
     pub stops: Vec<str>
+    /// Added to these tokens' logits.
+    pub logit_bias: Vec<(u32, f32)> = []
 }
 
 /// Why a completion ended.
@@ -85,6 +87,7 @@ priv struct Job {
     last: u32 = 0
     /// Tokens sampled so far.
     made: u64 = 0
+    retry: u64 = 0
 }
 
 /// A job that holds a slot.
@@ -105,6 +108,8 @@ priv struct Slot {
 pub struct CacheCopy { pub src: u64, pub dst: u64, pub start: u64, pub end: u64 }
 
 pub struct Engine {
+    /// Opt in to prompt lookup when only one sequence is decoding.
+    pub lookup: bool = false
     priv copies: Vec<CacheCopy>
     priv ctx: u64
     priv max_batch: u64
@@ -151,7 +156,7 @@ pub fn Engine.submit(mut e: Engine, move r: Request) fails { Refused } {
         e.owed.push(.Done { id: r.id, finish: .Length, prompt_tokens: r.prompt.len(), completion_tokens: 0 })
         return
     }
-    let sampler = bie.sample.Sampler.new(r.params)
+    let sampler = bie.sample.Sampler.with_history(r.params, r.prompt, r.logit_bias)
     let Request { id, prompt, max_tokens, stops, .. } = move r
     stops.retain { s => !s.is_empty() }
     e.waiting.push(Job { id, prompt, max_tokens, stops, sampler, decoder: bie.tok.StreamDecoder.new() })
@@ -194,6 +199,7 @@ priv fn round<V: Vocab>(mut e: Engine, t: V, mut events: Vec<Event>, forward: ([
     }
     e.admit()
     e.fill_batch()
+    let drafted = e.lookup && draft(mut e)
     if e.batch.is_empty() { return }
     forward(e.copies, e.batch, mut e.logits)
     let row: u64 = 0
@@ -206,7 +212,9 @@ priv fn round<V: Vocab>(mut e: Engine, t: V, mut events: Vec<Event>, forward: ([
         if e.active[k].job.accept(t, token, e.ctx, mut events) is .Some(finish) {
             events.push(e.active[k].job.done(finish))
             e.release(k)
+            if drafted { break }
         }
+        if drafted && !confirm(mut e, i, token) { break }
     }
 }
 
@@ -350,6 +358,7 @@ priv fn Job.done(j: Job, finish: Finish) -> Event {
 priv fn Job.accept<V: Vocab>(mut j: Job, t: V, token: u32, ctx: u64, mut events: Vec<Event>) -> Option<Finish> {
     j.last = token
     j.made += 1
+    j.sampler.accept(token)
     let eog = t.is_eog(token)
     let full = j.made >= j.max_tokens || j.prompt.len() + j.made >= ctx
     if !eog { j.held.push(j.decoder.push(t.piece(token))) }

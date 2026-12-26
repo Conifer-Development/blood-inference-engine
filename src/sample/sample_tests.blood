@@ -190,3 +190,12 @@ test "repetition rescales each sign once, even for greedy" {
     s.logit_bias(0, 3.0)
     assert s.pick([-2.0, 0.4]) == 0
 }
+
+test "the prompt counts for repetition and not for presence or frequency" {
+    let quiet = Sampler.with_history(Params { presence_penalty: 5.0, frequency_penalty: 5.0 }, [0, 0], [])
+    assert quiet.pick([4.0, 3.0]) == 0
+    let both = Sampler.with_history(Params { repetition_penalty: 1.1, presence_penalty: 5.0 }, [0], [])
+    assert both.pick([4.0, 3.0]) == 0
+    both.accept(0)
+    assert both.pick([4.0, 3.0]) == 1
+}
