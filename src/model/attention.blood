@@ -97,6 +97,128 @@ priv fn attend_one(mut work: [f32], at: u64, scores: u64, keys: [f32], vals: [f3
     mix(mut work, at, scores, vals, hd)
 }
 
+@inline(always)
+priv fn outer_row(q: simd<f32, 8>, x0: simd<f32, 8>, x1: simd<f32, 8>, x2: simd<f32, 8>, x3: simd<f32, 8>,
+                  mut a: simd<f32, 8>, mut b: simd<f32, 8>, mut c: simd<f32, 8>, mut d: simd<f32, 8>) {
+    a = std.simd.f32x8.fma(q, x0, a)
+    b = std.simd.f32x8.fma(q, x1, b)
+    c = std.simd.f32x8.fma(q, x2, c)
+    d = std.simd.f32x8.fma(q, x3, d)
+}
+
+// Four consecutive queries share all but the causal fringe. Keep the prefix a
+// multiple of eight: score uses a different reduction for its last partial tile.
+priv fn attend_four(mut w: [f32], at: u64, stride: u64, scores: u64, pitch: u64, keys: [f32], vals: [f32], n: u64) {
+    let common = n / 8 * 8
+    let p: u64 = 0
+    while p < common {
+        let rows = keys[p * 64..(p + 4) * 64]
+        let z = std.simd.f32x8.splat(0.0)
+        let (a0, a1, a2, a3) = (z, z, z, z)
+        let (b0, b1, b2, b3) = (z, z, z, z)
+        let (c0, c1, c2, c3) = (z, z, z, z)
+        let (d0, d1, d2, d3) = (z, z, z, z)
+        for j in 0..8 {
+            let x0 = std.simd.f32x8.load_slice(rows, j * 8)
+            let x1 = std.simd.f32x8.load_slice(rows, 64 + j * 8)
+            let x2 = std.simd.f32x8.load_slice(rows, 128 + j * 8)
+            let x3 = std.simd.f32x8.load_slice(rows, 192 + j * 8)
+            let q0 = std.simd.f32x8.load_slice(w, at + j * 8)
+            let q1 = std.simd.f32x8.load_slice(w, at + stride + j * 8)
+            let q2 = std.simd.f32x8.load_slice(w, at + 2 * stride + j * 8)
+            let q3 = std.simd.f32x8.load_slice(w, at + 3 * stride + j * 8)
+            outer_row(q0, x0, x1, x2, x3, mut a0, mut a1, mut a2, mut a3)
+            outer_row(q1, x0, x1, x2, x3, mut b0, mut b1, mut b2, mut b3)
+            outer_row(q2, x0, x1, x2, x3, mut c0, mut c1, mut c2, mut c3)
+            outer_row(q3, x0, x1, x2, x3, mut d0, mut d1, mut d2, mut d3)
+        }
+        put_scores(mut w, scores + p, a0, a1, a2, a3)
+        put_scores(mut w, scores + pitch + p, b0, b1, b2, b3)
+        put_scores(mut w, scores + 2 * pitch + p, c0, c1, c2, c3)
+        put_scores(mut w, scores + 3 * pitch + p, d0, d1, d2, d3)
+        p += 4
+    }
+    for r in 0..4 {
+        let start = scores + r * pitch
+        score(mut w, at + r * stride, start + common, keys[common * 64..(n + r) * 64], 64, 0.125)
+        bie.kernel.softmax(mut w[start..start + n + r])
+    }
+
+    // Revisit the second half while the same 32 KiB of values is hot.
+    let first: u64 = 0
+    while first < n {
+        let limit = std.num.min(n, first + 128)
+        // Each half of the four outputs stays in registers as values stream past.
+        for half in 0..2 {
+            let (a0, a1, a2, a3) = partial_mix(w, at + half * 32, first)
+            let (b0, b1, b2, b3) = partial_mix(w, at + stride + half * 32, first)
+            let (c0, c1, c2, c3) = partial_mix(w, at + 2 * stride + half * 32, first)
+            let (d0, d1, d2, d3) = partial_mix(w, at + 3 * stride + half * 32, first)
+            for pos in first..limit {
+                let base = pos * 64 + half * 32
+                let row = vals[base..base + 32]
+                let x0 = std.simd.f32x8.load_slice(row, 0)
+                let x1 = std.simd.f32x8.load_slice(row, 8)
+                let x2 = std.simd.f32x8.load_slice(row, 16)
+                let x3 = std.simd.f32x8.load_slice(row, 24)
+                let q0 = std.simd.f32x8.splat(w[scores + pos])
+                let q1 = std.simd.f32x8.splat(w[scores + pitch + pos])
+                let q2 = std.simd.f32x8.splat(w[scores + 2 * pitch + pos])
+                let q3 = std.simd.f32x8.splat(w[scores + 3 * pitch + pos])
+                outer_row(q0, x0, x1, x2, x3, mut a0, mut a1, mut a2, mut a3)
+                outer_row(q1, x0, x1, x2, x3, mut b0, mut b1, mut b2, mut b3)
+                outer_row(q2, x0, x1, x2, x3, mut c0, mut c1, mut c2, mut c3)
+                outer_row(q3, x0, x1, x2, x3, mut d0, mut d1, mut d2, mut d3)
+            }
+            put_mix(mut w, at + half * 32, a0, a1, a2, a3)
+            put_mix(mut w, at + stride + half * 32, b0, b1, b2, b3)
+            put_mix(mut w, at + 2 * stride + half * 32, c0, c1, c2, c3)
+            put_mix(mut w, at + 3 * stride + half * 32, d0, d1, d2, d3)
+        }
+        first = limit
+    }
+    for r in 1..4 {
+        let out = at + r * stride
+        for pos in n..n + r {
+            let weight = w[scores + r * pitch + pos]
+            bie.kernel.axpy(weight, vals[pos * 64..(pos + 1) * 64], mut w[out..out + 64])
+        }
+    }
+}
+
+@inline priv fn put_scores(mut w: [f32], at: u64, a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8>) {
+    w[at] = std.simd.f32x8.reduce_add(a) * 0.125
+    w[at + 1] = std.simd.f32x8.reduce_add(b) * 0.125
+    w[at + 2] = std.simd.f32x8.reduce_add(c) * 0.125
+    w[at + 3] = std.simd.f32x8.reduce_add(d) * 0.125
+}
+
+@inline(always)
+priv fn partial_mix(w: [f32], at: u64, first: u64) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    if first == 0 {
+        let z = std.simd.f32x8.splat(0.0)
+        return (z, z, z, z)
+    }
+    (std.simd.f32x8.load_slice(w, at), std.simd.f32x8.load_slice(w, at + 8),
+     std.simd.f32x8.load_slice(w, at + 16), std.simd.f32x8.load_slice(w, at + 24))
+}
+
+@inline priv fn put_mix(mut w: [f32], at: u64, a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8>) {
+    std.simd.f32x8.store_slice(a, mut w, at)
+    std.simd.f32x8.store_slice(b, mut w, at + 8)
+    std.simd.f32x8.store_slice(c, mut w, at + 16)
+    std.simd.f32x8.store_slice(d, mut w, at + 24)
+}
+
+priv fn consecutive(batch: [Step], step: u64) -> bool {
+    let s = batch[step]
+    for r in 1..4 {
+        let next = batch[step + r]
+        if next.slot != s.slot || next.pos.to_u64() != s.pos.to_u64() + r { return false }
+    }
+    true
+}
+
 /// Below this many multiply-adds a parallel section costs more than it saves.
 const PAR_MIN: u64 = 1 << 17
 
@@ -115,23 +237,42 @@ fn attend(c: Cache, layer: u64, batch: [Step], q: [f32], cos: [f32], sin: [f32],
         longest = std.num.max(longest, s.pos.to_u64() + 1)
         total += s.pos.to_u64() + 1
     }
-    // A chunk is `group` heads, stored as their vectors and then one row of scores.
+    // A chunk is `group` heads, stored as their vectors and then reusable score rows.
     let parts = if total * heads * hd * 2 < PAR_MIN { 1 } else { std.num.min(units, std.tasks.Tasks.width() * 4) }
     let group = (units + parts - 1) / parts
+    let blocked = hd == 64 && group >= 4 * heads
+    if blocked { group = group / (4 * heads) * (4 * heads) }
     let chunks = (units + group - 1) / group
-    let size = group * hd + longest
+    let size = group * hd + longest * (if blocked { 4 } else { 1 })
     grow(mut work, chunks * size)
     std.tasks.par_for_chunks_mut(mut work.slice_mut(0, chunks * size), size) { i, mut chunk =>
         let first = i * group
-        for u in first..std.num.min(first + group, units) {
+        let limit = std.num.min(first + group, units)
+        for u in first..limit {
             let step = u / heads
             let at = (u - first) * hd
             let _ = std.slice.copy_from(mut chunk[at..at + hd], q[u * hd..(u + 1) * hd])
             rotate(c.shape.arch, mut chunk[at..at + hd], cos[step * half..(step + 1) * half], sin[step * half..(step + 1) * half])
+        }
+        let u = first
+        while u < limit {
+            let step = u / heads
+            let at = (u - first) * hd
             let s = batch[step]
+            if blocked && u % heads == 0 && u + 4 * heads <= limit && consecutive(batch, step) {
+                let n = s.pos.to_u64() + 1
+                for h in 0..heads {
+                    let base = c.head_at(layer, s.slot.to_u64(), h * c.shape.kv_heads / heads)
+                    let end = base + (n + 3) * hd
+                    attend_four(mut chunk, at + h * hd, heads * hd, group * hd, longest, c.keys[base..end], c.vals[base..end], n)
+                }
+                u += 4 * heads
+                continue
+            }
             let base = c.head_at(layer, s.slot.to_u64(), u % heads * c.shape.kv_heads / heads)
             let end = base + (s.pos.to_u64() + 1) * hd
             attend_one(mut chunk, at, group * hd, c.keys[base..end], c.vals[base..end], hd)
+            u += 1
         }
     }
     for i in 0..chunks {
