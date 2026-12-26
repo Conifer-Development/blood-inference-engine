@@ -36,9 +36,12 @@ fn compare(file: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.
         let last = e.prompt.len() - 1
         let batch = [Step { token: e.prompt[i], pos: i.to_u32(), slot: 0, logits: i == last } for i in 0..e.prompt.len()]
         m.forward(data, mut c, mut w, batch, mut out)
-        let worst: f32 = 0.0
+        let gap: f32 = 0.0
+        let exact_gap: f32 = 0.0
         for i in 0..10 {
-            worst = std.f32.max(worst, std.f32.abs(out[e.top_ids[i].to_u64()] - e.top_logits[i]))
+            let got = out[e.top_ids[i].to_u64()]
+            gap = std.f32.max(gap, std.f32.abs(got - e.top_logits[i]))
+            exact_gap = std.f32.max(exact_gap, std.f32.abs(got - e.exact_logits[i]))
         }
         let same: u64 = 0
         let near: f32 = 0.0
@@ -49,7 +52,7 @@ fn compare(file: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.
             let next = Step { token: e.greedy[i], pos: (last + 1 + i).to_u32(), slot: 0, logits: true }
             m.forward(data, mut c, mut w, [next], mut out)
         }
-        std.sys.Stdio.eprintln("$file ${e.name}: worst top-10 logit gap $worst, greedy $same/${e.greedy.len()}, worst miss $near")
+        std.sys.Stdio.eprintln("$file ${e.name}: top-10 logits within $gap of llama.cpp, $exact_gap of exact; greedy $same/${e.greedy.len()}, worst miss $near")
     }
 }
 
