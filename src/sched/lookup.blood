@@ -1,0 +1,54 @@
+/// Prompt lookup for a lone decoder. Never take batch space from another job.
+namespace bie.sched
+
+/// Prefer the longest recent suffix match, newest on ties. Bound the scan even for long contexts.
+priv fn continuation(history: [u32]) -> u64 {
+    let n = history.len()
+    let best = n
+    let width: u64 = 5
+    for gap in 1..std.num.min(n, 16385) {
+        let end = n - gap
+        if end <= width { break }
+        let count: u64 = 0
+        while count < end && history[end - count - 1] == history[n - count - 1] {
+            count += 1
+            if count == 16 { return end }
+        }
+        if count > width {
+            width = count
+            best = end
+        }
+    }
+    best
+}
+
+priv fn draft(mut e: Engine) -> bool {
+    if e.active.len() != 1 || e.batch.len() != 1 { return false }
+    let a = e.active[0]
+    if a.job.made == 0 || a.job.made < a.job.retry { return false }
+    let n = e.slots[a.slot].cache.len()
+    let room = std.num.min(e.ctx - n, a.job.max_tokens - a.job.made)
+    let limit = std.num.min(8, std.num.min(room, e.max_batch))
+    if limit <= 1 { return false }
+    let start = continuation(e.slots[a.slot].cache)
+    if start == n { return false }
+    // A match overlapping the suffix predicts a repeating pattern.
+    for i in 0..limit - 1 {
+        let token = e.slots[a.slot].cache[start + i % (n - start)]
+        e.batch.push(bie.model.Step { token, pos: (n + i).to_u32(), slot: a.slot.to_u32(), logits: true })
+    }
+    true
+}
+
+/// Only advance the logical cache over confirmed inputs. After a miss the next round overwrites
+/// the first wrong KV entry; causal attention cannot see any of the later ones.
+priv fn confirm(mut e: Engine, i: u64, token: u32) -> bool {
+    if i + 1 == e.batch.len() { return true }
+    if token != e.batch[i + 1].token {
+        if i == 0 { e.active[0].job.retry = e.active[0].job.made + 32 }
+        return false
+    }
+    let slot = e.active[0].slot
+    e.slots[slot].cache.push(token)
+    true
+}

@@ -85,6 +85,7 @@ priv struct Job {
     last: u32 = 0
     /// Tokens sampled so far.
     made: u64 = 0
+    retry: u64 = 0
 }
 
 /// A job that holds a slot.
@@ -101,6 +102,8 @@ priv struct Slot {
 }
 
 pub struct Engine {
+    /// Opt in to prompt lookup when only one sequence is decoding.
+    pub lookup: bool = false
     priv ctx: u64
     priv max_batch: u64
     priv vocab: u64
@@ -181,6 +184,7 @@ priv fn round<V: Vocab>(mut e: Engine, t: V, mut events: Vec<Event>, forward: ([
     events.append_move(std.mem.take(mut e.owed))
     e.admit()
     e.fill_batch()
+    let drafted = e.lookup && draft(mut e)
     if e.batch.is_empty() { return }
     forward(e.batch, mut e.logits)
     let row: u64 = 0
@@ -193,7 +197,9 @@ priv fn round<V: Vocab>(mut e: Engine, t: V, mut events: Vec<Event>, forward: ([
         if e.active[k].job.accept(t, token, e.ctx, mut events) is .Some(finish) {
             events.push(e.active[k].job.done(finish))
             e.release(k)
+            if drafted { break }
         }
+        if drafted && !confirm(mut e, i, token) { break }
     }
 }
 
