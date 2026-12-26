@@ -10,6 +10,7 @@ import signal
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 
 import load
@@ -48,7 +49,7 @@ def parse_args(argv):
     p.add_argument("--max-other", type=float, default=0.3, help="CPUs used by other processes that spoil a run")
     p.add_argument("--retries", type=int, default=2, help="new tries for a spoilt run")
     p.add_argument("--note", action="append", default=[], metavar="KEY=TEXT", help="goes into the report")
-    p.add_argument("--out", default="bench-result", help="writes OUT.json and OUT.md")
+    p.add_argument("--out", default=os.path.join(tempfile.gettempdir(), "bie-bench"), help="writes OUT.json and OUT.md (%(default)s)")
     a = p.parse_args(argv)
     a.levels = [int(x) for x in a.clients.split(",") if x]
     a.counts = {int(k): int(v) for k, v in (x.split(":") for x in a.requests.split(","))}
@@ -264,7 +265,7 @@ class Bench:
         self.rounds()
         self.check_texts()
         self.save()
-        print("\n" + report.markdown(self.result))
+        print(f"\n{report.markdown(self.result)}\nWrote {self.a.out}.json and {self.a.out}.md")
         return 1 if self.result["problems"] else 0
 
 

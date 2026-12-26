@@ -4,7 +4,7 @@
 # LLAMA_TAG picks the release, BENCH_WORK the directory for builds, outside the repo.
 # BLOOD_CPU= (empty) measures the portable build of bie. See bench/README.md.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+repo=$(realpath "$(dirname "$0")/..")
 model=$(realpath "$1")
 shift
 tag=${LLAMA_TAG:-v1.2.0}
@@ -24,11 +24,11 @@ fi
 
 bie=$work/bie-${cpu:-portable}
 if [ -n "$cpu" ]; then export BLOOD_CPU=$cpu; else unset BLOOD_CPU; fi
-blood build --release --lto full -o "$bie"
-commit=$(git rev-parse --short HEAD)
-git diff --quiet HEAD -- src package.blood package.lock || commit="$commit with local changes"
+(cd "$repo" && blood build --release --lto full -o "$bie")
+commit=$(git -C "$repo" rev-parse --short HEAD)
+git -C "$repo" diff --quiet HEAD -- src package.blood package.lock || commit="$commit with local changes"
 
-exec python3 bench/bench.py "$model" \
+exec python3 "$repo/bench/bench.py" "$model" \
   --engine "bie=bie:$bie" \
   --engine "llama.cpp=llama:$llama/build/bin $llama_args" \
   --note "bie source=commit $commit, $(blood --version)" \

@@ -49,7 +49,8 @@ llama.cpp's settings, chosen by trying them on an 8 vCPU Ryzen 9950X with Qwen2.
 ## What still favours one side
 
 - **For bie: temperature 0.** bie then only looks for the largest logit. Above 0 it runs a softmax over the whole
-  vocabulary for each sequence, one after another. `--temperature 0.7` samples on both sides.
+  vocabulary for each sequence, one after another. `--temperature 0.7` samples on both sides: at 16 clients
+  that changed little in the two rounds we ran.
 - **For bie: short contexts.** Its cache holds `f32` and takes memory page by page as positions fill.
   llama.cpp's holds `f16`, half the size, and is allocated whole at the start. So bie looks good in the memory rows
   while contexts are mostly empty, and falls behind when they are full: with 4 slots and about 1600 of 2048
