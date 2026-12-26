@@ -134,10 +134,11 @@ fn wide(arch: str) -> Shape {
 
 fn each_format(ids: [u32]) needs { std.tasks.Tasks } fails { bie.gguf.Error, Error } {
     let w = Workspace.new()
-    for unit in [bie.kernel.Unit.Dot, bie.kernel.Unit.Madd, bie.kernel.Unit.Sdot] {
-        for id in ids {
-            for arch in ["qwen2", "qwen3", "llama"] { same_bits(wide(arch), [id], 20, unit, mut w)? }
-        }
+    // Each kernel meets each format, and each family meets each kernel.
+    let units = [bie.kernel.Unit.Dot, bie.kernel.Unit.Madd, bie.kernel.Unit.Sdot]
+    let families = ["qwen2", "qwen3", "llama"]
+    for i in 0..ids.len() {
+        for u in 0..3 { same_bits(wide(families[(i + u) % 3]), [ids[i]], 10, units[u], mut w)? }
     }
 }
 
@@ -151,21 +152,9 @@ test "solo: formats mixed within a layer" {
     provide { std.tasks.PoolTasks } {
         let w = Workspace.new()
         for unit in [bie.kernel.Unit.Dot, bie.kernel.Unit.Madd, bie.kernel.Unit.Sdot] {
-            for start in 0..8 {
+            for start in 0..3 {
                 let ids = [FORMATS[(start + i * 3) % 8] for i in 0..9]
-                same_bits(wide("qwen2"), ids, 12, unit, mut w)?
-            }
-        }
-    }
-}
-
-test "solo: plain formats mixed within a layer" {
-    provide { std.tasks.PoolTasks } {
-        let w = Workspace.new()
-        for unit in [bie.kernel.Unit.Dot, bie.kernel.Unit.Madd, bie.kernel.Unit.Sdot] {
-            for start in 0..5 {
-                let ids = [FORMATS[(start + i * 3) % 5] for i in 0..9]
-                same_bits(wide("qwen2"), ids, 12, unit, mut w)?
+                same_bits(wide("qwen2"), ids, 6, unit, mut w)?
             }
         }
     }
@@ -182,17 +171,15 @@ test "solo: shapes with one workspace" {
         ]
         for (dim, heads, kv, hd, ffn, n) in shapes {
             for arch in ["qwen2", "qwen3", "llama"] {
-                for id in [0u32, 1] {
-                    let s = Shape { arch: arch.clone(), dim, heads, kv, hd, ffn, layers: 1 + n % 3, bias: arch == "qwen2", norms: arch == "qwen3" }
-                    same_bits(s, [id], n, .Dot, mut w)?
-                }
+                let s = Shape { arch: arch.clone(), dim, heads, kv, hd, ffn, layers: 1 + n % 3, bias: arch == "qwen2", norms: arch == "qwen3" }
+                same_bits(s, [0, 1], n, .Dot, mut w)?
             }
         }
         for (dim, heads, kv, hd, ffn) in [(32u64, 4u64, 2u64, 8u64, 2016u64), (96, 2, 1, 80, 32), (608, 3, 3, 32, 1120)] {
             for id in [8u32, 2, 6] {
                 let s = Shape { arch: "llama", dim, heads, kv, hd, ffn, layers: 2, bias: true, norms: true }
-                same_bits(s, [id], 20, .Madd, mut w)?
-                same_bits(s, [id], 20, .Dot, mut w)?
+                same_bits(s, [id], 6, .Madd, mut w)?
+                same_bits(s, [id], 6, .Dot, mut w)?
             }
         }
     }

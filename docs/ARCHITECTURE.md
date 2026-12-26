@@ -98,11 +98,10 @@ pub fn StreamDecoder.finish(mut d: StreamDecoder) -> str       // U+FFFD for a t
 pub struct ChatMessage { pub role: str, pub content: str }
 /// Token ids for a chat, ending with the assistant header. Message text is encoded without
 /// `parse_special`, so a user can't inject control tokens.
-pub fn Tokenizer.encode_chat(t: Tokenizer, messages: [ChatMessage]) -> Vec<u32> fails { Error }
+pub fn Tokenizer.encode_chat(t: Tokenizer, messages: [ChatMessage], o: ChatOptions) -> Vec<u32> fails { Error }
 /// `thinking` turns the thoughts of Qwen3 and SmolLM3 on or off, and `date` is for templates that print it.
 pub struct ChatOptions { pub thinking: bool = true, pub date: Option<Date> = .None }
 pub struct Date { pub year: u32, pub month: u32, pub day: u32 }
-pub fn Tokenizer.encode_chat(t: Tokenizer, messages: [ChatMessage], o: ChatOptions) -> Vec<u32> fails { Error }
 ```
 
 The chat format comes from the file's own template. `bie.tok` has no Jinja interpreter: it knows ChatML, Qwen3,
@@ -128,6 +127,12 @@ pub struct Workspace { .. }
 pub fn Workspace.new() -> Workspace
 ```
 
+A batch goes through the layers one matrix product at a time, and each product is a parallel section of its own.
+A single token takes another path, `src/model/solo.blood`, with the same bits. Its products are so short that
+starting a section, about 7 us with 7 threads, costs as much as some of them. So all layers form one section. The
+threads claim chunks from atomic counters, share results through atomic cells, and wait for each other by looking
+at a counter, about 1 us a phase. They only read the cache, and the new position goes in after the last layer.
+
 ### `bie.sample`
 
 ```blood
@@ -145,7 +150,7 @@ pub struct Request { pub id: u64, pub prompt: Vec<u32>, pub max_tokens: u64, pub
 @derive(Copy, Eq, Show) pub enum Finish { Stop, Length, Cancelled }
 pub enum Event {
     Text { id: u64, text: str }
-    Done { id: u64, finish: Finish, prompt_tokens: u64, completion_tokens: u64 }
+    Done { id: u64, finish: Finish, prompt_tokens: u64, cached_tokens: u64, completion_tokens: u64 }
 }
 pub struct Engine { .. }
 pub fn Engine.new(slots: u64, ctx: u64, max_batch: u64, vocab: u64) -> Engine
@@ -190,7 +195,7 @@ Linux comes first. No module may depend on macOS, Metal or a GPU.
 | Linux x86-64 with AVX2 (`linux-x64`) | Built, tested and benchmarked |
 | Linux x86-64 with AVX-512 VNNI or AVX-VNNI | Same source, `BLOOD_CPU=native`, benchmarked |
 | Linux x86-64 without AVX2 (`BLOOD_CPU=generic`) | Must build and give the same tokens |
-| Linux arm64 (`linux-arm64`) | Must build and give the same tokens |
+| Linux arm64 (`linux-arm64`) with dot-product instructions | CI runs every test, benchmarked on a Neoverse N2 |
 | macOS arm64 | Should build, since Blood supports it. Not a release target yet |
 
 SIMD goes through `std.simd`, which has a portable form on every target.
