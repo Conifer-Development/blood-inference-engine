@@ -30,3 +30,54 @@ test "attention kernels equal scalar code for every width and length" (seed: u64
         }
     }
 }
+
+test "four causal queries match single steps exactly across score tails and long contexts" {
+    let rng = std.rand.seeded(42)
+    let keys = [rng.range_f32(-1.0, 1.0) for _ in 0..4096u64 * 64]
+    let vals = [rng.range_f32(-1.0, 1.0) for _ in 0..4096u64 * 64]
+    let stride: u64 = 3 * 64
+    let scores = 4 * stride
+    for n in [1u64, 4, 5, 7, 8, 9, 127, 128, 509, 512, 4093] {
+        let pitch = n + 3
+        let w = [rng.range_f32(-1.0, 1.0) for _ in 0..scores + 4 * pitch]
+        let single = w.clone()
+        attend_four(mut w.view_of_mut(), 0, stride, scores, pitch, keys, vals, n)
+        for r in 0..4 {
+            let end = (n + r) * 64
+            attend_one(mut single.view_of_mut(), r * stride, scores, keys[0..end], vals[0..end], 64)
+        }
+        for i in 0..scores { assert w[i] == single[i] }
+    }
+}
+
+test "blocked GQA and mixed slot tails equal individual steps" {
+    let cfg = Config {
+        arch: .Qwen2, vocab: 10, dim: 256, layers: 1, heads: 4, kv_heads: 2,
+        head_dim: 64, ffn_dim: 256, ctx_train: 256, rope_base: 10000.0, rms_eps: 0.00001
+    }
+    let c = Cache.new(cfg, 2, 256)
+    let rng = std.rand.seeded(17)
+    for i in 0..c.keys.len() {
+        c.keys[i] = rng.range_f32(-1.0, 1.0)
+        c.vals[i] = rng.range_f32(-1.0, 1.0)
+    }
+    let n: u64 = 139
+    let batch: Vec<Step> = []
+    for i in 0..n {
+        let slot = if i < 127 { 0u32 } else { (i % 2).to_u32() }
+        batch.push(Step { slot, pos: i.to_u32(), token: 0, logits: true })
+    }
+    let q = [rng.range_f32(-1.0, 1.0) for _ in 0..n * 256]
+    let cos: Vec<f32> = Vec.filled(n * 32, 1.0)
+    let sin: Vec<f32> = Vec.filled(n * 32, 0.0)
+    let work: Vec<f32> = []
+    let all: Vec<f32> = Vec.filled(n * 256, 0.0)
+    let one: Vec<f32> = Vec.filled(256, 0.0)
+    provide { std.tasks.PoolTasks } {
+        attend(c, 0, batch, q, cos, sin, mut work, mut all)
+        for i in 0..n {
+            attend(c, 0, batch[i..i + 1], q[i * 256..(i + 1) * 256], cos, sin, mut work, mut one)
+            for j in 0..256 { assert one[j] == all[i * 256 + j] }
+        }
+    }
+}
