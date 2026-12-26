@@ -217,15 +217,34 @@ priv fn word_at(x: [u8], at: u64) -> u32 {
 }
 
 /// Fills `y` with `dot(w.row(first + r), x)`, reading the weights where they lie.
-@inline(never)
+@inline(always)
 priv fn rows_direct(u: Unit, q4: bool, w: [u8], row: u64, first: u64, x: [u8], blocks: u64, mut y: [f32]) {
+    if u is .Sdot {
+        rows_signed(q4, w, row, first, x, blocks, mut y)
+    } else {
+        rows_direct_base(u, q4, w, row, first, x, blocks, mut y)
+    }
+}
+
+@inline(never)
+priv fn rows_signed(q4: bool, w: [u8], row: u64, first: u64, x: [u8], blocks: u64, mut y: [f32]) {
     for r in 0..y.len() {
         let at = (first + r) * row
         let wr = w[at..at + row]
-        y[r] = match u {
-            .Dot | .Pairs => if q4 { row_dot(.Dot, true, wr, x, blocks) } else { row_dot(.Dot, false, wr, x, blocks) }
-            .Sdot => if q4 { row_dot(.Sdot, true, wr, x, blocks) } else { row_dot(.Sdot, false, wr, x, blocks) }
-            .Madd => if q4 { row_dot(.Madd, true, wr, x, blocks) } else { row_dot(.Madd, false, wr, x, blocks) }
+        y[r] = if q4 { row_dot(.Sdot, true, wr, x, blocks) } else { row_dot(.Sdot, false, wr, x, blocks) }
+    }
+}
+
+// Keep the signed path outside the loop so LLVM can still hoist the x86 dispatch.
+@inline(never)
+priv fn rows_direct_base(u: Unit, q4: bool, w: [u8], row: u64, first: u64, x: [u8], blocks: u64, mut y: [f32]) {
+    for r in 0..y.len() {
+        let at = (first + r) * row
+        let wr = w[at..at + row]
+        y[r] = if u is .Madd {
+            if q4 { row_dot(.Madd, true, wr, x, blocks) } else { row_dot(.Madd, false, wr, x, blocks) }
+        } else {
+            if q4 { row_dot(.Dot, true, wr, x, blocks) } else { row_dot(.Dot, false, wr, x, blocks) }
         }
     }
 }
