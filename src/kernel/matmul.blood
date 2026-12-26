@@ -96,7 +96,7 @@ priv fn matmul_float(half: bool, w: [u8], rows: u64, cols: u64, x: [f32], n: u64
         }
         return
     }
-    let step = chunk_items(rows, threads, 4)
+    let step = chunk_items(rows, threads, 2)
     for i in 0..n {
         let xi = x[i * cols..(i + 1) * cols]
         std.tasks.par_for_chunks_mut(mut y[i * rows..(i + 1) * rows], step) { c, mut out =>
@@ -130,7 +130,7 @@ priv fn matmul_quant(q4: bool, w: [u8], rows: u64, cols: u64, x: [f32], n: u64, 
     }
     if n == 1 {
         let inputs = s.inputs[0..stride]
-        let step = chunk_items(rows, threads, 8)
+        let step = chunk_items(rows, threads, 2)
         std.tasks.par_for_chunks_mut(mut y, step) { c, mut out =>
             rows_direct(u, q4, w, row, c * step, inputs, blocks, mut out)
         }
