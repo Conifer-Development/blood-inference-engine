@@ -2,8 +2,8 @@ namespace bie.model
 
 test "attention kernels equal scalar code for every width and length" (seed: u64) {
     let rng = std.rand.seeded(seed)
-    for hd in [2u64, 8, 18, 24, 32, 46, 64, 100] {
-        for n in [1u64, 3, 4, 9] {
+    for hd in [2u64, 8, 18, 24, 32, 46, 64, 100, 146] {
+        for n in [1u64, 3, 8, 21] {
             let keys = [rng.range_f32(-1.0, 1.0) for _ in 0..n * hd]
             let vals = [rng.range_f32(-1.0, 1.0) for _ in 0..n * hd]
             let query = [rng.range_f32(-1.0, 1.0) for _ in 0..hd]

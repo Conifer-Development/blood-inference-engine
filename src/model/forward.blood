@@ -1,29 +1,6 @@
 /// The transformer forward pass over a batch that mixes sequences and positions.
 namespace bie.model
 
-/// Keys and values of every position of every slot, as `f32`. One head's positions are contiguous:
-/// `[layer][slot][kv_head][pos][head_dim]`.
-pub struct Cache {
-    pub slots: u64
-    /// Positions per slot.
-    pub ctx: u64
-    priv shape: Config
-    priv keys: Vec<f32>
-    priv vals: Vec<f32>
-}
-
-/// Room for `slots` sequences of `ctx` positions. A slot needs no clearing before reuse, since a step
-/// never sees a position above its own.
-pub fn Cache.new(c: Config, slots: u64, ctx: u64) -> Cache {
-    let n = c.layers * slots * c.kv_heads * ctx * c.head_dim
-    Cache { slots, ctx, shape: c.clone(), keys: Vec.filled(n, 0.0), vals: Vec.filled(n, 0.0) }
-}
-
-/// Offset of position 0 of one head.
-priv fn Cache.head_at(c: Cache, layer: u64, slot: u64, head: u64) -> u64 {
-    ((layer * c.slots + slot) * c.shape.kv_heads + head) * c.ctx * c.shape.head_dim
-}
-
 /// One token of one sequence.
 @derive(Copy, Eq, Show)
 pub struct Step {
@@ -63,17 +40,14 @@ pub fn Workspace.new() -> Workspace {
     }
 }
 
-/// Below this many multiply-adds a parallel section costs more than it saves.
-const PAR_MIN: u64 = 1 << 17
-
 /// Makes `v` at least `n` long.
-priv fn grow(mut v: Vec<f32>, n: u64) {
+fn grow(mut v: Vec<f32>, n: u64) {
     if v.len() >= n { return }
     v.reserve(n - v.len())
     while v.len() < n { v.push(0.0) }
 }
 
-priv fn span(w: Weight, data: [u8]) -> [u8] { data[w.at..w.at + w.bytes] }
+fn span(w: Weight, data: [u8]) -> [u8] { data[w.at..w.at + w.bytes] }
 
 /// `y[i] = w * x[i]` for `n` rows, plus the bias if there is one.
 priv fn project(w: Weight, bias: Option<Weight>, data: [u8], x: [f32], n: u64, mut y: [f32], mut vector: Vec<f32>, mut s: bie.kernel.Scratch)
@@ -100,103 +74,6 @@ priv fn activate(mut gate: [f32], up: [f32], n: u64, width: u64) needs { std.tas
         let at = i * rows * width
         let len = part.len()
         bie.kernel.silu_mul(mut part, up[at..at + len])
-    }
-}
-
-/// Rotates one head's vector by the angles of its position.
-priv fn rotate(arch: Arch, mut v: [f32], cos: [f32], sin: [f32]) {
-    let half = cos.len()
-    match arch {
-        .Qwen2 => {
-            for i in 0..half {
-                let a = v[i]
-                let b = v[i + half]
-                v[i] = a * cos[i] - b * sin[i]
-                v[i + half] = a * sin[i] + b * cos[i]
-            }
-        }
-        .Llama => {
-            for i in 0..half {
-                let a = v[2 * i]
-                let b = v[2 * i + 1]
-                v[2 * i] = a * cos[i] - b * sin[i]
-                v[2 * i + 1] = a * sin[i] + b * cos[i]
-            }
-        }
-    }
-}
-
-/// Fills `cos` and `sin` with `head_dim / 2` angles for each step.
-priv fn Model.angles(m: Model, data: [u8], batch: [Step], mut w: Workspace) {
-    let half = m.freqs.len()
-    grow(mut w.cos, batch.len() * half)
-    grow(mut w.sin, batch.len() * half)
-    for i in 0..half { w.vector[i] = 1.0 }
-    if m.freq_factors is .Some(f) { bie.kernel.dequantize(f.t, span(f, data), mut w.vector.slice_mut(0, half)) }
-    for i in 0..batch.len() {
-        for j in 0..half {
-            let (sin, cos) = std.f64.sin_cos(batch[i].pos.to_f64() * m.freqs[j] / w.vector[j].to_f64())
-            w.cos[i * half + j] = cos.to_f32()
-            w.sin[i * half + j] = sin.to_f32()
-        }
-    }
-}
-
-/// Rotates the batch's keys and copies its keys and values into the cache.
-priv fn Cache.store(mut c: Cache, layer: u64, batch: [Step], mut k: [f32], v: [f32], cos: [f32], sin: [f32]) {
-    let hd = c.shape.head_dim
-    let half = hd / 2
-    let heads = c.shape.kv_heads
-    for i in 0..batch.len() {
-        let s = batch[i]
-        for h in 0..heads {
-            let from = (i * heads + h) * hd
-            rotate(c.shape.arch, mut k[from..from + hd], cos[i * half..(i + 1) * half], sin[i * half..(i + 1) * half])
-            let to = c.head_at(layer, s.slot.to_u64(), h) + s.pos.to_u64() * hd
-            let _ = std.slice.copy_from(mut c.keys.slice_mut(to, to + hd), k[from..from + hd])
-            let _ = std.slice.copy_from(mut c.vals.slice_mut(to, to + hd), v[from..from + hd])
-        }
-    }
-}
-
-/// Attention for every head of every step: reads queries from `q` and leaves results in `mixed`, both
-/// `[step][head][head_dim]`. The cache already holds the batch's own keys and values.
-priv fn attend(c: Cache, layer: u64, batch: [Step], q: [f32], cos: [f32], sin: [f32], mut work: Vec<f32>, mut mixed: Vec<f32>)
-    needs { std.tasks.Tasks }
-{
-    let hd = c.shape.head_dim
-    let half = hd / 2
-    let heads = c.shape.heads
-    let units = batch.len() * heads
-    let longest: u64 = 0
-    let total: u64 = 0
-    for s in batch {
-        longest = std.num.max(longest, s.pos.to_u64() + 1)
-        total += s.pos.to_u64() + 1
-    }
-    // A chunk is `group` heads, stored as their vectors and then one row of scores.
-    let parts = if total * heads * hd * 2 < PAR_MIN { 1 } else { std.num.min(units, std.tasks.Tasks.width() * 4) }
-    let group = (units + parts - 1) / parts
-    let chunks = (units + group - 1) / group
-    let size = group * hd + longest
-    grow(mut work, chunks * size)
-    std.tasks.par_for_chunks_mut(mut work.slice_mut(0, chunks * size), size) { i, mut chunk =>
-        let first = i * group
-        for u in first..std.num.min(first + group, units) {
-            let step = u / heads
-            let at = (u - first) * hd
-            let _ = std.slice.copy_from(mut chunk[at..at + hd], q[u * hd..(u + 1) * hd])
-            rotate(c.shape.arch, mut chunk[at..at + hd], cos[step * half..(step + 1) * half], sin[step * half..(step + 1) * half])
-            let s = batch[step]
-            let base = c.head_at(layer, s.slot.to_u64(), u % heads * c.shape.kv_heads / heads)
-            let end = base + (s.pos.to_u64() + 1) * hd
-            attend_one(mut chunk, at, group * hd, c.keys[base..end], c.vals[base..end], hd)
-        }
-    }
-    for i in 0..chunks {
-        let from = i * group * hd
-        let len = std.num.min(group * hd, units * hd - from)
-        let _ = std.slice.copy_from(mut mixed.slice_mut(from, from + len), work[i * size..i * size + len])
     }
 }
 

@@ -1,20 +1,20 @@
-/// Scaled dot-product attention for one query head over a run of cached positions.
+/// Scaled dot-product attention over the cache.
 ///
-/// Both kernels take one `work` buffer, since the borrow checker can't see that two parts of a chunk are
+/// The kernels take one `work` buffer, since the borrow checker can't see that two parts of a chunk are
 /// disjoint: the head's vector lies at `work[at..at + hd]` and its scores at `work[scores..scores + n]`.
 namespace bie.model
 
 /// `work[scores + p] = dot(work[at..at + hd], keys[p]) * scale` for each `hd`-float row of `keys`.
+///
+/// Eight rows at a time: a core starts two multiply-adds a cycle and each takes four, so eight sums keep it busy.
 priv fn score(mut work: [f32], at: u64, scores: u64, keys: [f32], hd: u64, scale: f32) {
     let n = keys.len() / hd
     let whole = hd / 8 * 8
     let p: u64 = 0
-    while p + 4 <= n {
-        let rows = keys[p * hd..(p + 4) * hd]
+    while p + 8 <= n {
+        let rows = keys[p * hd..(p + 8) * hd]
         let a = std.simd.f32x8.splat(0.0)
-        let b = a
-        let c = a
-        let d = a
+        let (b, c, d, e, f, g, h) = (a, a, a, a, a, a, a)
         let j: u64 = 0
         while j < whole {
             let q = std.simd.f32x8.load_slice(work, at + j)
@@ -22,14 +22,21 @@ priv fn score(mut work: [f32], at: u64, scores: u64, keys: [f32], hd: u64, scale
             b = std.simd.f32x8.fma(q, std.simd.f32x8.load_slice(rows, hd + j), b)
             c = std.simd.f32x8.fma(q, std.simd.f32x8.load_slice(rows, 2 * hd + j), c)
             d = std.simd.f32x8.fma(q, std.simd.f32x8.load_slice(rows, 3 * hd + j), d)
+            e = std.simd.f32x8.fma(q, std.simd.f32x8.load_slice(rows, 4 * hd + j), e)
+            f = std.simd.f32x8.fma(q, std.simd.f32x8.load_slice(rows, 5 * hd + j), f)
+            g = std.simd.f32x8.fma(q, std.simd.f32x8.load_slice(rows, 6 * hd + j), g)
+            h = std.simd.f32x8.fma(q, std.simd.f32x8.load_slice(rows, 7 * hd + j), h)
             j += 8
         }
-        let sums = [std.simd.f32x8.reduce_add(a), std.simd.f32x8.reduce_add(b), std.simd.f32x8.reduce_add(c), std.simd.f32x8.reduce_add(d)]
-        for r in 0..4 {
+        let sums = [
+            std.simd.f32x8.reduce_add(a), std.simd.f32x8.reduce_add(b), std.simd.f32x8.reduce_add(c), std.simd.f32x8.reduce_add(d),
+            std.simd.f32x8.reduce_add(e), std.simd.f32x8.reduce_add(f), std.simd.f32x8.reduce_add(g), std.simd.f32x8.reduce_add(h),
+        ]
+        for r in 0..8 {
             for t in whole..hd { sums[r] += work[at + t] * rows[r * hd + t] }
             work[scores + p + r] = sums[r] * scale
         }
-        p += 4
+        p += 8
     }
     while p < n {
         work[scores + p] = bie.kernel.dot(work[at..at + hd], keys[p * hd..(p + 1) * hd]) * scale
@@ -41,25 +48,39 @@ priv fn score(mut work: [f32], at: u64, scores: u64, keys: [f32], hd: u64, scale
 priv fn mix(mut work: [f32], at: u64, scores: u64, vals: [f32], hd: u64) {
     let n = vals.len() / hd
     let j: u64 = 0
-    // Columns in blocks of 32, so the sums stay in registers down the whole run of positions.
-    while j + 32 <= hd {
+    // Columns in blocks of 64, so eight sums stay in registers down the whole run of positions.
+    while j + 64 <= hd {
         let a = std.simd.f32x8.splat(0.0)
-        let b = a
-        let c = a
-        let d = a
+        let (b, c, d, e, f, g, h) = (a, a, a, a, a, a, a)
         for p in 0..n {
             let k = std.simd.f32x8.splat(work[scores + p])
-            let row = vals[p * hd + j..p * hd + j + 32]
+            let row = vals[p * hd + j..p * hd + j + 64]
             a = std.simd.f32x8.fma(k, std.simd.f32x8.load_slice(row, 0), a)
             b = std.simd.f32x8.fma(k, std.simd.f32x8.load_slice(row, 8), b)
             c = std.simd.f32x8.fma(k, std.simd.f32x8.load_slice(row, 16), c)
             d = std.simd.f32x8.fma(k, std.simd.f32x8.load_slice(row, 24), d)
+            e = std.simd.f32x8.fma(k, std.simd.f32x8.load_slice(row, 32), e)
+            f = std.simd.f32x8.fma(k, std.simd.f32x8.load_slice(row, 40), f)
+            g = std.simd.f32x8.fma(k, std.simd.f32x8.load_slice(row, 48), g)
+            h = std.simd.f32x8.fma(k, std.simd.f32x8.load_slice(row, 56), h)
         }
         std.simd.f32x8.store_slice(a, mut work, at + j)
         std.simd.f32x8.store_slice(b, mut work, at + j + 8)
         std.simd.f32x8.store_slice(c, mut work, at + j + 16)
         std.simd.f32x8.store_slice(d, mut work, at + j + 24)
-        j += 32
+        std.simd.f32x8.store_slice(e, mut work, at + j + 32)
+        std.simd.f32x8.store_slice(f, mut work, at + j + 40)
+        std.simd.f32x8.store_slice(g, mut work, at + j + 48)
+        std.simd.f32x8.store_slice(h, mut work, at + j + 56)
+        j += 64
+    }
+    while j + 8 <= hd {
+        let a = std.simd.f32x8.splat(0.0)
+        for p in 0..n {
+            a = std.simd.f32x8.fma(std.simd.f32x8.splat(work[scores + p]), std.simd.f32x8.load_slice(vals, p * hd + j), a)
+        }
+        std.simd.f32x8.store_slice(a, mut work, at + j)
+        j += 8
     }
     while j < hd {
         let sum: f32 = 0.0
@@ -74,4 +95,48 @@ priv fn attend_one(mut work: [f32], at: u64, scores: u64, keys: [f32], vals: [f3
     score(mut work, at, scores, keys, hd, 1.0 / std.f32.sqrt(hd.to_f32()))
     bie.kernel.softmax(mut work[scores..scores + keys.len() / hd])
     mix(mut work, at, scores, vals, hd)
+}
+
+/// Below this many multiply-adds a parallel section costs more than it saves.
+const PAR_MIN: u64 = 1 << 17
+
+/// Attention for every head of every step: reads queries from `q` and leaves results in `mixed`, both
+/// `[step][head][head_dim]`. The cache already holds the batch's own keys and values.
+fn attend(c: Cache, layer: u64, batch: [Step], q: [f32], cos: [f32], sin: [f32], mut work: Vec<f32>, mut mixed: Vec<f32>)
+    needs { std.tasks.Tasks }
+{
+    let hd = c.shape.head_dim
+    let half = hd / 2
+    let heads = c.shape.heads
+    let units = batch.len() * heads
+    let longest: u64 = 0
+    let total: u64 = 0
+    for s in batch {
+        longest = std.num.max(longest, s.pos.to_u64() + 1)
+        total += s.pos.to_u64() + 1
+    }
+    // A chunk is `group` heads, stored as their vectors and then one row of scores.
+    let parts = if total * heads * hd * 2 < PAR_MIN { 1 } else { std.num.min(units, std.tasks.Tasks.width() * 4) }
+    let group = (units + parts - 1) / parts
+    let chunks = (units + group - 1) / group
+    let size = group * hd + longest
+    grow(mut work, chunks * size)
+    std.tasks.par_for_chunks_mut(mut work.slice_mut(0, chunks * size), size) { i, mut chunk =>
+        let first = i * group
+        for u in first..std.num.min(first + group, units) {
+            let step = u / heads
+            let at = (u - first) * hd
+            let _ = std.slice.copy_from(mut chunk[at..at + hd], q[u * hd..(u + 1) * hd])
+            rotate(c.shape.arch, mut chunk[at..at + hd], cos[step * half..(step + 1) * half], sin[step * half..(step + 1) * half])
+            let s = batch[step]
+            let base = c.head_at(layer, s.slot.to_u64(), u % heads * c.shape.kv_heads / heads)
+            let end = base + (s.pos.to_u64() + 1) * hd
+            attend_one(mut chunk, at, group * hd, c.keys[base..end], c.vals[base..end], hd)
+        }
+    }
+    for i in 0..chunks {
+        let from = i * group * hd
+        let len = std.num.min(group * hd, units * hd - from)
+        let _ = std.slice.copy_from(mut mixed.slice_mut(from, from + len), work[i * size..i * size + len])
+    }
 }

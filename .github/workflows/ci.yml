@@ -32,7 +32,7 @@ jobs:
       - run: blood test
       - name: Compare with llama.cpp's logits
         run: BIE_ORACLE=full blood test --release src/model/oracle_tests.blood --show-output
-      - run: blood build --release -o /tmp/bie
+      - run: blood build --release --lto full -o /tmp/bie
       - name: Serve a real model to the openai client
         run: |
           python3 -m venv /tmp/venv

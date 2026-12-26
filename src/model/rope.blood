@@ -1,0 +1,41 @@
+/// Rotary position embeddings.
+namespace bie.model
+
+/// Rotates one head's vector by the angles of its position.
+fn rotate(arch: Arch, mut v: [f32], cos: [f32], sin: [f32]) {
+    let half = cos.len()
+    match arch {
+        .Qwen2 => {
+            for i in 0..half {
+                let a = v[i]
+                let b = v[i + half]
+                v[i] = a * cos[i] - b * sin[i]
+                v[i + half] = a * sin[i] + b * cos[i]
+            }
+        }
+        .Llama => {
+            for i in 0..half {
+                let a = v[2 * i]
+                let b = v[2 * i + 1]
+                v[2 * i] = a * cos[i] - b * sin[i]
+                v[2 * i + 1] = a * sin[i] + b * cos[i]
+            }
+        }
+    }
+}
+
+/// Fills `cos` and `sin` with `head_dim / 2` angles for each step.
+fn Model.angles(m: Model, data: [u8], batch: [Step], mut w: Workspace) {
+    let half = m.freqs.len()
+    grow(mut w.cos, batch.len() * half)
+    grow(mut w.sin, batch.len() * half)
+    for i in 0..half { w.vector[i] = 1.0 }
+    if m.freq_factors is .Some(f) { bie.kernel.dequantize(f.t, span(f, data), mut w.vector.slice_mut(0, half)) }
+    for i in 0..batch.len() {
+        for j in 0..half {
+            let (sin, cos) = std.f64.sin_cos(batch[i].pos.to_f64() * m.freqs[j] / w.vector[j].to_f64())
+            w.cos[i * half + j] = cos.to_f32()
+            w.sin[i * half + j] = sin.to_f32()
+        }
+    }
+}

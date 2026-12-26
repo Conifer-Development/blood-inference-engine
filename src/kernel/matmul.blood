@@ -16,6 +16,12 @@ priv const PASS_BYTES: u64 = 393_216
 /// Results held per pass before they are copied to `y`.
 priv const PASS_RESULTS: u64 = 131_072
 
+/// Inputs per thread from which threads share packed tiles. With fewer, reading the tiles from another
+/// core's cache costs more than copying results does.
+priv const SHARE_MIN: u64 = 16
+/// Packed weights per shared pass, which should fit in a small L3 cache.
+priv const PASS_PACKED: u64 = 2_097_152
+
 /// One work item's private buffers: a packed tile, and results in `[input][row]` order.
 priv struct Lane {
     priv weights: Vec<u8>
@@ -136,6 +142,10 @@ priv fn matmul_quant(q4: bool, w: [u8], rows: u64, cols: u64, x: [f32], n: u64, 
         }
         return
     }
+    if threads > 1 && n >= SHARE_MIN * threads {
+        shared_tiles(q4, w, row, rows, blocks, n, mut y, mut s, threads)
+        return
+    }
     let pass_n = std.num.max(PASS_BYTES / stride / 4 * 4, 4)
     let at: u64 = 0
     while at < n {
@@ -151,6 +161,62 @@ priv fn matmul_quant(q4: bool, w: [u8], rows: u64, cols: u64, x: [f32], n: u64, 
     }
 }
 
+/// All rows for many inputs. Each pass packs some tiles for every thread to read, then each thread runs
+/// its own inputs through all of them and writes straight into `y`, whose rows are whole inputs.
+priv fn shared_tiles(q4: bool, w: [u8], row: u64, rows: u64, blocks: u64, n: u64, mut y: [f32], mut s: Scratch, threads: u64)
+    needs { std.tasks.Tasks } {
+    let u = s.unit
+    let stride = quantized_bytes(u, blocks * BLOCK)
+    let whole = rows / TILE
+    let pass = std.num.clamp(PASS_PACKED / (blocks * tile_block(u)), threads, std.num.max(whole, threads))
+    reserve_lanes(mut s, std.num.min(pass, whole))
+    for k in 0..std.num.min(pass, whole) {
+        grow(mut s.lanes[k].weights, blocks * tile_block(u), 0)
+        grow(mut s.lanes[k].scales, blocks * TILE, 0.0)
+    }
+    // Fours, which is what a tile kernel takes at once, and few enough to stay in a core's L2 cache.
+    let each = std.num.min(chunk_items(n, threads, 2) + 3, std.num.max(PASS_BYTES / stride, 4)) / 4 * 4
+    let first: u64 = 0
+    while first < rows {
+        let tiles = std.num.min(whole - first / TILE, pass)
+        std.tasks.par_for_chunks_mut(mut s.lanes[0..tiles], 1) { k, mut lane =>
+            let from = first + k * TILE
+            let bytes = w[from * row..(from + TILE) * row]
+            read_ahead(bytes)
+            lane[0].pack(u, q4, bytes, row, blocks)
+        }
+        let done = first + tiles * TILE
+        // The last pass also takes the rows that don't fill a tile.
+        let end = if done / TILE == whole { rows } else { done }
+        let lanes = s.lanes.view_of()
+        let inputs = s.inputs.view_of()
+        std.tasks.par_for_chunks_mut(mut y[0..n * rows], each * rows) { c, mut out =>
+            let m = out.len() / rows
+            let mine = inputs[c * each * stride..(c * each + m) * stride]
+            for k in 0..tiles {
+                tile_run(u, lanes[k].weights, lanes[k].scales, mine, stride, m, blocks, mut out[first + k * TILE..], rows)
+            }
+            if done < end {
+                for i in 0..m {
+                    rows_direct(u, q4, w, row, done, mine[i * stride..(i + 1) * stride], blocks, mut out[i * rows + done..i * rows + end])
+                }
+            }
+        }
+        first = end
+    }
+}
+
+priv fn Lane.pack(mut l: Lane, u: Unit, q4: bool, w: [u8], row: u64, blocks: u64) {
+    pack_tile(u, q4, w, row, blocks, mut l.weights, mut l.scales)
+}
+
+priv fn reserve_lanes(mut s: Scratch, used: u64) {
+    if s.lanes.len() >= used { return }
+    let missing = used - s.lanes.len()
+    s.lanes.reserve(missing)
+    for _k in 0..missing { s.lanes.push(Lane { weights: [], scales: [], out: [] }) }
+}
+
 /// Rows `first .. first + count` for inputs `at .. at + m`. Work items cover a run of rows each and keep
 /// their results, then a second step copies those to `y`, whose rows interleave.
 priv fn packed_pass(q4: bool, w: [u8], row: u64, rows: u64, first: u64, count: u64, blocks: u64, at: u64, m: u64, mut y: [f32], mut s: Scratch, threads: u64)
@@ -160,11 +226,7 @@ priv fn packed_pass(q4: bool, w: [u8], row: u64, rows: u64, first: u64, count: u
     let tiles = (count + TILE - 1) / TILE
     let step = chunk_items(tiles, threads, 4) * TILE
     let used = (count + step - 1) / step
-    if s.lanes.len() < used {
-        let missing = used - s.lanes.len()
-        s.lanes.reserve(missing)
-        for _k in 0..missing { s.lanes.push(Lane { weights: [], scales: [], out: [] }) }
-    }
+    reserve_lanes(mut s, used)
     for k in 0..used {
         grow(mut s.lanes[k].weights, blocks * tile_block(u), 0)
         grow(mut s.lanes[k].scales, blocks * TILE, 0.0)
@@ -197,7 +259,7 @@ priv fn lane_rows(u: Unit, q4: bool, w: [u8], row: u64, first: u64, count: u64, 
         while r + TILE <= count {
             let rows = w[(first + r) * row..(first + r + TILE) * row]
             read_ahead(rows)
-            pack_tile(u, q4, rows, row, blocks, mut lane.weights, mut lane.scales)
+            lane.pack(u, q4, rows, row, blocks)
             tile_run(u, lane.weights, lane.scales, inputs, stride, m, blocks, mut lane.out[r..], step)
             r += TILE
         }

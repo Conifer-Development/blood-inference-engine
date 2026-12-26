@@ -1,0 +1,42 @@
+/// The key and value cache: one run of positions for each slot.
+namespace bie.model
+
+/// Keys and values of every position of every slot, as `f32`. One head's positions are contiguous:
+/// `[layer][slot][kv_head][pos][head_dim]`.
+pub struct Cache {
+    pub slots: u64
+    /// Positions per slot.
+    pub ctx: u64
+    priv shape: Config
+    priv keys: Vec<f32>
+    priv vals: Vec<f32>
+}
+
+/// Room for `slots` sequences of `ctx` positions. A slot needs no clearing before reuse, since a step
+/// never sees a position above its own.
+pub fn Cache.new(c: Config, slots: u64, ctx: u64) -> Cache {
+    let n = c.layers * slots * c.kv_heads * ctx * c.head_dim
+    Cache { slots, ctx, shape: c.clone(), keys: Vec.filled(n, 0.0), vals: Vec.filled(n, 0.0) }
+}
+
+/// Offset of position 0 of one head.
+fn Cache.head_at(c: Cache, layer: u64, slot: u64, head: u64) -> u64 {
+    ((layer * c.slots + slot) * c.shape.kv_heads + head) * c.ctx * c.shape.head_dim
+}
+
+/// Rotates the batch's keys and copies its keys and values into the cache.
+fn Cache.store(mut c: Cache, layer: u64, batch: [Step], mut k: [f32], v: [f32], cos: [f32], sin: [f32]) {
+    let hd = c.shape.head_dim
+    let half = hd / 2
+    let heads = c.shape.kv_heads
+    for i in 0..batch.len() {
+        let s = batch[i]
+        for h in 0..heads {
+            let from = (i * heads + h) * hd
+            rotate(c.shape.arch, mut k[from..from + hd], cos[i * half..(i + 1) * half], sin[i * half..(i + 1) * half])
+            let to = c.head_at(layer, s.slot.to_u64(), h) + s.pos.to_u64() * hd
+            let _ = std.slice.copy_from(mut c.keys.slice_mut(to, to + hd), k[from..from + hd])
+            let _ = std.slice.copy_from(mut c.vals.slice_mut(to, to + hd), v[from..from + hd])
+        }
+    }
+}

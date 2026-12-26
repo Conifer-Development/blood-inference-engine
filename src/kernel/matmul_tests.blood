@@ -224,6 +224,38 @@ test "several passes over inputs and rows meet without gaps" {
     }
 }
 
+test "threads that share packed tiles give the twin's bits" {
+    provide { std.tasks.PoolTasks } {
+        let r = std.rand.seeded(8)
+        for t in [DType.Q8_0, DType.Q4_0] {
+            // Whole tiles, none, and some with rows left over, for input counts that don't divide by four.
+            for shape in [(32u64, 64u64, 113u64), (5, 32, 40), (35, 96, 67)] {
+                let (rows, cols, n) = shape
+                assert n >= 2 * SHARE_MIN
+                assert matches_twin(t, random_weights(mut r, t, rows, cols), rows, cols, random_floats(mut r, n * cols), n)
+            }
+        }
+    }
+}
+
+test "shared tiles take several passes over a large matrix" {
+    provide { std.tasks.PoolTasks } {
+        let r = std.rand.seeded(9)
+        let (rows, cols, n) = (460u64, 4864u64, 35u64)
+        assert rows / TILE * cols * TILE > PASS_PACKED
+        let w = random_weights(mut r, .Q8_0, rows, cols)
+        let x = random_floats(mut r, n * cols)
+        for u in UNITS {
+            let s = scratch_for(u)
+            let alone: Vec<f32> = Vec.filled(rows * n, 0.0)
+            matmul_quant(false, w, rows, cols, x, n, mut alone, mut s, 1)
+            let shared: Vec<f32> = Vec.filled(rows * n, 0.0)
+            matmul_quant(false, w, rows, cols, x, n, mut shared, mut s, 2)
+            assert same_bits(shared, alone)
+        }
+    }
+}
+
 test "float matmul equals plain dot products of the dequantized rows" {
     provide { std.tasks.PoolTasks } {
         let r = std.rand.seeded(7)
