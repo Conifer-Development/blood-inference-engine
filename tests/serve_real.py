@@ -4,18 +4,21 @@
     python3 -m venv /tmp/venv && /tmp/venv/bin/pip install openai
     /tmp/venv/bin/python tests/serve_real.py /tmp/bie ~/models/qwen2.5-0.5b-instruct-q8_0.gguf
 """
-import signal, subprocess, sys, threading, time
+import json, signal, subprocess, sys, tempfile, threading, time
 import openai
 
 BIN, MODEL = sys.argv[1:3]
-server = subprocess.Popen([BIN, "serve", MODEL, "--port", "0", "--slots", "4", "--ctx", "512", "--id", "m"], stderr=subprocess.PIPE, text=True)
+key = tempfile.NamedTemporaryFile("w")
+print("sk-real", file=key, flush=True)
+server = subprocess.Popen([BIN, "serve", MODEL, "--port", "0", "--slots", "4", "--ctx", "512", "--id", "org/m", "--max-body", "8",
+                           "--api-key-file", key.name, "--cors", "https://a.example"], stderr=subprocess.PIPE, text=True)
 try:
     port = int(server.stderr.readline().rsplit(":", 1)[1])
-    ai = openai.OpenAI(base_url=f"http://127.0.0.1:{port}/v1", api_key="x", max_retries=0, timeout=120)
-    assert [m.id for m in ai.models.list()] == ["m"]
+    ai = openai.OpenAI(base_url=f"http://127.0.0.1:{port}/v1", api_key="sk-real", max_retries=0, timeout=120)
+    assert [m.id for m in ai.models.list()] == ["org/m"]
 
     def ask(text, **kw):
-        return ai.chat.completions.create(model="m", messages=[{"role": "user", "content": text}], **{"temperature": 0, "max_tokens": 24, **kw})
+        return ai.chat.completions.create(model="org/m", messages=[{"role": "user", "content": text}], **{"temperature": 0, "max_tokens": 24, **kw})
 
     def streamed(text, **kw):
         chunks = [c for c in ask(text, stream=True, **kw) if c.choices]
@@ -51,7 +54,28 @@ try:
     a, b = (ask("Tell me a story.", temperature=1.0, seed=7).choices[0].message.content for _ in range(2))
     assert a == b
 
-    raw = ai.completions.create(model="m", prompt="The capital of France is", max_tokens=4, temperature=0)
+    # Choices of one request differ, and are the same again for the same seed.
+    several = [[c.message.content for c in ask("Tell me a story.", temperature=1.0, seed=7, n=6).choices] for _ in range(2)]
+    assert several[0] == several[1] and len(set(several[0])) > 1 and several[0][0] == a, several
+    r = ask(prompts[0], n=2)
+    assert [c.message.content for c in r.choices] == [alone[0]] * 2
+    chunks = list(ask(prompts[0], n=2, stream=True, stream_options={"include_usage": True}))
+    for i in range(2):
+        assert "".join(x.delta.content or "" for c in chunks for x in c.choices if x.index == i) == alone[0]
+    assert chunks[-1].usage == r.usage, (chunks[-1].usage, r.usage)
+
+    assert ai.models.retrieve("org/m").id == "org/m"
+    for kind, call in ((openai.NotFoundError, lambda: ai.completions.create(model="other", prompt="x")),
+                       (openai.AuthenticationError, lambda: ai.with_options(api_key="sk-rea").models.list()),
+                       (openai.BadRequestError, lambda: ask("x", response_format={"type": "json_object"})),
+                       (openai.BadRequestError, lambda: ask("x", logprobs=True))):
+        try:
+            call()
+            raise SystemExit(f"no {kind.__name__}")
+        except kind as e:
+            print(e.message)
+
+    raw = ai.completions.create(model="org/m", prompt="The capital of France is", max_tokens=4, temperature=0)
     print(repr(raw.choices[0].text), raw.usage)
     assert "Paris" in raw.choices[0].text and raw.usage.completion_tokens == 4
 
@@ -60,6 +84,33 @@ try:
         raise SystemExit("a prompt longer than the context was accepted")
     except openai.BadRequestError as e:
         print(e.message)
+
+    def gaps(n):
+        """Milliseconds between the chunks of a stream of `n` tokens, sorted."""
+        times = [time.perf_counter() for _ in ask("Write a very long story.", stream=True, max_tokens=n)]
+        return sorted((b - a) * 1000 for a, b in zip(times, times[1:]))
+
+    # Prompts that take long to tokenize and never fit don't hold up a running reply.
+    calm, on = gaps(200), True
+    def flood():
+        while on:
+            try: ask("a" * 4_000_000)
+            except openai.BadRequestError as e: assert e.code == "context_length_exceeded", e
+    ts = [threading.Thread(target=flood) for _ in range(4)]
+    [t.start() for t in ts]
+    busy = gaps(200)
+    on = False
+    [t.join() for t in ts]
+    print(f"gap between chunks, median and worst: {calm[len(calm) // 2]:.1f} and {calm[-1]:.1f} ms alone, {busy[len(busy) // 2]:.1f} and {busy[-1]:.1f} ms under 4 MB prompts")
+
+    # With curl.
+    url = f"http://127.0.0.1:{port}"
+    curl = lambda *a: subprocess.run(["curl", "-sS", "-H", "Authorization: Bearer sk-real", *a], capture_output=True, check=True, text=True).stdout
+    body = {"messages": [{"role": "user", "content": [{"type": "text", "text": prompts[0]}]}], "temperature": 0, "max_completion_tokens": 24}
+    assert json.loads(curl(f"{url}/v1/chat/completions", "-d", json.dumps(body)))["choices"][0]["message"]["content"] == alone[0]
+    assert curl(f"{url}/v1/chat/completions", "-d", json.dumps({**body, "stream": True})).endswith("data: [DONE]\n\n")
+    assert json.loads(curl(f"{url}/v1/chat/completions", "-H", "Bad Header: x"))["error"]["code"] == "bad_request"
+    print("\n".join(x for x in curl(f"{url}/metrics").splitlines() if "_total" in x and x[0] != "#"))
 
     # A client that leaves frees its slot.
     for _ in range(8):
