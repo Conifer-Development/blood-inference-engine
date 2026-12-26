@@ -63,7 +63,7 @@ fn compare(file: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.
     let data = map.view_of()
     let m = Model.load(bie.gguf.parse(data)?)?
     // Room for the longest prompt and what follows it.
-    let c = Cache.new(m.config, 1, 768)
+    let c = Cache.new(m.config, 1, 1600)
     let w = Workspace.new()
     let out: Vec<f32> = []
     let full = std.sys.Env.var("BIE_ORACLE") == .Some("full")

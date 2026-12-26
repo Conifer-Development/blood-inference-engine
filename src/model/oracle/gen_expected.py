@@ -32,13 +32,15 @@ TEXTS = [
     ("chat", "<|im_start|>user\nExplain why the sky is blue.<|im_end|>\n<|im_start|>assistant\n"),
 ]
 LLAMA3_CHAT = "<|start_header_id|>user<|end_header_id|>\n\nExplain why the sky is blue.<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
-# Llama 3's frequency factors only slow the slowest pairs, which barely turn within a short prompt.
 LONG = "".join(f"Room {n} has a {c} door and {n * 7 % 31} chairs.\n" for n in range(1, 13) for c in ("red", "blue", "green")) + "Room 5 has a"
+# Llama 3's frequency factors only slow the slowest pairs. Ignoring them moves the top 10 logits here by 3.0, but
+# those after LONG by 0.4, which rounding could hide.
+COUNT = "".join(f"{n}, " for n in range(1, 500))
 
 
 def texts(file):
     if file.startswith("Llama-3"):
-        return TEXTS[:3] + [("chat", LLAMA3_CHAT), ("long", LONG)]
+        return TEXTS[:3] + [("chat", LLAMA3_CHAT), ("long", COUNT)]
     return TEXTS + [("long", LONG)] if file.startswith("Qwen3") else TEXTS
 
 
