@@ -1,0 +1,32 @@
+namespace bie.model
+
+test "attention kernels equal scalar code for every width and length" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for hd in [2u64, 8, 18, 24, 32, 46, 64, 100] {
+        for n in [1u64, 3, 4, 9] {
+            let keys = [rng.range_f32(-1.0, 1.0) for _ in 0..n * hd]
+            let vals = [rng.range_f32(-1.0, 1.0) for _ in 0..n * hd]
+            let query = [rng.range_f32(-1.0, 1.0) for _ in 0..hd]
+            // Five guard floats, the vector, seven more, then the scores.
+            let work: Vec<f32> = Vec.filled(5 + hd + 7 + n + 1, 9.0)
+            let _ = std.slice.copy_from(mut work.slice_mut(5, 5 + hd), query)
+            let scores = 5 + hd + 7
+            score(mut work.view_of_mut(), 5, scores, keys, hd, 0.5)
+            for p in 0..n {
+                let want: f32 = 0.0
+                for j in 0..hd { want += query[j] * keys[p * hd + j] * 0.5 }
+                assert std.f32.abs(work[scores + p] - want) < 0.00002
+            }
+            let weights = work[scores..scores + n].to_vec()
+            mix(mut work.view_of_mut(), 5, scores, vals, hd)
+            for j in 0..hd {
+                let want: f32 = 0.0
+                for p in 0..n { want += weights[p] * vals[p * hd + j] }
+                assert std.f32.abs(work[5 + j] - want) < 0.00005
+            }
+            for i in 0..5 { assert work[i] == 9.0 }
+            for i in 5 + hd..scores { assert work[i] == 9.0 }
+            assert work[scores + n] == 9.0
+        }
+    }
+}

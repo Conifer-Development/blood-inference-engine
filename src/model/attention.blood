@@ -1,0 +1,77 @@
+/// Scaled dot-product attention for one query head over a run of cached positions.
+///
+/// Both kernels take one `work` buffer, since the borrow checker can't see that two parts of a chunk are
+/// disjoint: the head's vector lies at `work[at..at + hd]` and its scores at `work[scores..scores + n]`.
+namespace bie.model
+
+/// `work[scores + p] = dot(work[at..at + hd], keys[p]) * scale` for each `hd`-float row of `keys`.
+priv fn score(mut work: [f32], at: u64, scores: u64, keys: [f32], hd: u64, scale: f32) {
+    let n = keys.len() / hd
+    let whole = hd / 8 * 8
+    let p: u64 = 0
+    while p + 4 <= n {
+        let rows = keys[p * hd..(p + 4) * hd]
+        let a = std.simd.f32x8.splat(0.0)
+        let b = a
+        let c = a
+        let d = a
+        let j: u64 = 0
+        while j < whole {
+            let q = std.simd.f32x8.load_slice(work, at + j)
+            a = std.simd.f32x8.fma(q, std.simd.f32x8.load_slice(rows, j), a)
+            b = std.simd.f32x8.fma(q, std.simd.f32x8.load_slice(rows, hd + j), b)
+            c = std.simd.f32x8.fma(q, std.simd.f32x8.load_slice(rows, 2 * hd + j), c)
+            d = std.simd.f32x8.fma(q, std.simd.f32x8.load_slice(rows, 3 * hd + j), d)
+            j += 8
+        }
+        let sums = [std.simd.f32x8.reduce_add(a), std.simd.f32x8.reduce_add(b), std.simd.f32x8.reduce_add(c), std.simd.f32x8.reduce_add(d)]
+        for r in 0..4 {
+            for t in whole..hd { sums[r] += work[at + t] * rows[r * hd + t] }
+            work[scores + p + r] = sums[r] * scale
+        }
+        p += 4
+    }
+    while p < n {
+        work[scores + p] = bie.kernel.dot(work[at..at + hd], keys[p * hd..(p + 1) * hd]) * scale
+        p += 1
+    }
+}
+
+/// `work[at..at + hd] = sum of work[scores + p] * vals[p]` over the `hd`-float rows of `vals`.
+priv fn mix(mut work: [f32], at: u64, scores: u64, vals: [f32], hd: u64) {
+    let n = vals.len() / hd
+    let j: u64 = 0
+    // Columns in blocks of 32, so the sums stay in registers down the whole run of positions.
+    while j + 32 <= hd {
+        let a = std.simd.f32x8.splat(0.0)
+        let b = a
+        let c = a
+        let d = a
+        for p in 0..n {
+            let k = std.simd.f32x8.splat(work[scores + p])
+            let row = vals[p * hd + j..p * hd + j + 32]
+            a = std.simd.f32x8.fma(k, std.simd.f32x8.load_slice(row, 0), a)
+            b = std.simd.f32x8.fma(k, std.simd.f32x8.load_slice(row, 8), b)
+            c = std.simd.f32x8.fma(k, std.simd.f32x8.load_slice(row, 16), c)
+            d = std.simd.f32x8.fma(k, std.simd.f32x8.load_slice(row, 24), d)
+        }
+        std.simd.f32x8.store_slice(a, mut work, at + j)
+        std.simd.f32x8.store_slice(b, mut work, at + j + 8)
+        std.simd.f32x8.store_slice(c, mut work, at + j + 16)
+        std.simd.f32x8.store_slice(d, mut work, at + j + 24)
+        j += 32
+    }
+    while j < hd {
+        let sum: f32 = 0.0
+        for p in 0..n { sum += work[scores + p] * vals[p * hd + j] }
+        work[at + j] = sum
+        j += 1
+    }
+}
+
+/// Replaces the query at `work[at..at + hd]` with its attention over `keys` and `vals`.
+priv fn attend_one(mut work: [f32], at: u64, scores: u64, keys: [f32], vals: [f32], hd: u64) {
+    score(mut work, at, scores, keys, hd, 1.0 / std.f32.sqrt(hd.to_f32()))
+    bie.kernel.softmax(mut work[scores..scores + keys.len() / hd])
+    mix(mut work, at, scores, vals, hd)
+}

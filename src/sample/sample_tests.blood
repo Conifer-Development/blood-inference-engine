@@ -1,0 +1,135 @@
+namespace bie.sample
+
+const N: u64 = 40000
+
+/// How often each token comes up in `N` picks from the same logits.
+fn shares(p: Params, logits: [f32]) -> Vec<f64> {
+    let s = Sampler.new(p)
+    let counts: Vec<u64> = Vec.filled(logits.len(), 0)
+    for _ in 0..N { counts[s.pick(logits).to_u64()] += 1 }
+    [c.to_f64() / N.to_f64() for c in counts]
+}
+
+/// Within five standard errors of `want`, and exactly 0 where it is 0.
+fn agree(got: [f64], want: [f64]) -> bool {
+    for i in 0..want.len() {
+        let slack = 5.0 * std.f64.sqrt(want[i] * (1.0 - want[i]) / N.to_f64())
+        if std.f64.abs(got[i] - want[i]) > slack { return false }
+    }
+    got.len() == want.len()
+}
+
+/// The distribution that weights `1, 2, 4, ..` for logits `0, ln 2, 2 ln 2, ..` should give over `kept` ids.
+fn powers(logits: [f32], t: f64, kept: [u64]) -> Vec<f64> {
+    let sum: f64 = 0.0
+    for i in kept { sum += std.f64.exp(logits[i].to_f64() / t) }
+    let out: Vec<f64> = Vec.filled(logits.len(), 0.0)
+    for i in kept { out[i] = std.f64.exp(logits[i].to_f64() / t) / sum }
+    out
+}
+
+const LN2: f32 = 0.693_147_2
+
+/// Probabilities at temperature 1: 4/15, 1/15, 8/15, 2/15.
+fn logits() -> Vec<f32> { [2.0 * LN2, 0.0, 3.0 * LN2, LN2] }
+
+test "greedy takes the best token, the first in a tie, and never NaN" {
+    let nan = std.f32.NAN
+    let s = Sampler.new(Params {})
+    assert s.pick([0.5, 2.0, -1.0, 2.0]) == 1
+    assert s.pick([nan, -3.0, nan, -2.0, nan]) == 3
+    assert s.pick([nan, std.f32.NEG_INFINITY]) == 1
+    assert s.pick([nan, nan]) == 0
+    assert s.pick([1.0, std.f32.INFINITY]) == 1
+    let bad = Sampler.new(Params { temperature: nan })
+    assert bad.pick([1.0, 3.0, 2.0]) == 1
+}
+
+test "temperature sampling follows the softmax distribution" {
+    for t in [0.5f32, 1.0, 2.0] {
+        assert agree(shares(Params { temperature: t, seed: 1 }, logits()), powers(logits(), t.to_f64(), [0, 1, 2, 3]))
+    }
+}
+
+test "top-k keeps the k best and their proportions" {
+    assert agree(shares(Params { temperature: 1.0, top_k: 1, seed: 2 }, logits()), [0.0, 0.0, 1.0, 0.0])
+    assert agree(shares(Params { temperature: 1.0, top_k: 2, seed: 2 }, logits()), powers(logits(), 1.0, [0, 2]))
+    assert agree(shares(Params { temperature: 1.0, top_k: 3, seed: 2 }, logits()), powers(logits(), 1.0, [0, 2, 3]))
+    assert agree(shares(Params { temperature: 1.0, top_k: 99, seed: 2 }, logits()), powers(logits(), 1.0, [0, 1, 2, 3]))
+    // Equal logits: the lower ids win the places.
+    assert agree(shares(Params { temperature: 1.0, top_k: 2, seed: 2 }, [1.0, 1.0, 1.0, 1.0]), [0.5, 0.5, 0.0, 0.0])
+}
+
+test "top-p keeps the fewest tokens that reach the mass" {
+    // Cumulative, best first: 8/15 = 0.533, 12/15 = 0.8, 14/15 = 0.933, 1.
+    let cases: Vec<(f32, Vec<u64>)> = [(0.0, [2]), (0.5, [2]), (0.6, [0, 2]), (0.79, [0, 2]), (0.85, [0, 2, 3]), (0.95, [0, 1, 2, 3]), (1.0, [0, 1, 2, 3])]
+    for c in cases {
+        assert agree(shares(Params { temperature: 1.0, top_p: c.0, seed: 3 }, logits()), powers(logits(), 1.0, c.1))
+    }
+    // After top_k 3 the best token has 8/14 = 0.571 of the mass, so 0.55 needs only that one.
+    assert agree(shares(Params { temperature: 1.0, top_k: 3, top_p: 0.55, seed: 3 }, logits()), [0.0, 0.0, 1.0, 0.0])
+    // Temperature comes first: at 0.5 the best has 64/85 = 0.753.
+    assert agree(shares(Params { temperature: 0.5, top_p: 0.7, seed: 3 }, logits()), [0.0, 0.0, 1.0, 0.0])
+}
+
+test "top-k and top-p agree with a full sort on a large vocabulary" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let xs = [rng.normal_f32() * 2.0 for _ in 0..5000]
+    let sum: f64 = 0.0
+    for x in xs { sum += std.f64.exp(x.to_f64()) }
+    let order: Vec<u64> = [i for i in 0..5000]
+    order.sort_by { a, b => if xs[a] > xs[b] { .Less } else if xs[a] < xs[b] { .Greater } else { a.cmp(b) } }
+    let allowed: Set<u32> = Set.new()
+    let mass: f64 = 0.0
+    for i in order {
+        if mass >= 0.3 { break }
+        mass += std.f64.exp(xs[i].to_f64()) / sum
+        allowed.insert(i.to_u32())
+    }
+    let top: Set<u32> = Set.new()
+    for i in order[0..40] { top.insert(i.to_u32()) }
+    let nucleus = Sampler.new(Params { temperature: 1.0, top_p: 0.3, seed })
+    let best = Sampler.new(Params { temperature: 1.0, top_k: 40, seed })
+    let seen: Set<u32> = Set.new()
+    for _ in 0..2000 {
+        assert allowed.contains(nucleus.pick(xs))
+        let id = best.pick(xs)
+        assert top.contains(id)
+        seen.insert(id)
+    }
+    assert seen.len() == 40
+}
+
+fn run(seed: u64, xs: [f32]) -> Vec<u32> {
+    let s = Sampler.new(Params { temperature: 1.0, top_p: 0.95, seed })
+    [s.pick(xs) for _ in 0..50]
+}
+
+test "a seed repeats its sequence and another seed doesn't" {
+    let xs = [0.1 * (i % 10).to_f32() for i in 0..100]
+    assert run(7, xs) == run(7, xs)
+    assert run(7, xs) != run(8, xs)
+}
+
+test "NaN and infinities never win while sampling" {
+    let nan = std.f32.NAN
+    let low = std.f32.NEG_INFINITY
+    for p in [Params { temperature: 1.0 }, Params { temperature: 1.0, top_k: 3 }, Params { temperature: 1.0, top_p: 0.99 }, Params { temperature: 1000.0, top_k: 4, top_p: 0.999 }] {
+        assert agree(shares(p, [nan, 1.0, low, 1.0, nan]), [0.0, 0.5, 0.0, 0.5, 0.0])
+    }
+    let s = Sampler.new(Params { temperature: 1.0 })
+    assert s.pick([nan, nan]) == 0
+    assert s.pick([0.0, std.f32.INFINITY, 1.0]) == 1
+    assert s.pick([nan, low]) == 1
+}
+
+test "a warm sampler allocates nothing" {
+    let xs = [(i * 37 % 101).to_f32() * 0.1 for i in 0..5000]
+    for p in [Params { temperature: 0.8 }, Params { temperature: 0.8, top_k: 40 }, Params { temperature: 0.8, top_p: 0.9 }] {
+        let s = Sampler.new(p)
+        let _ = s.pick(xs)
+        let before = std.perf.heap_allocs()
+        for _ in 0..10 { let _ = s.pick(xs) }
+        assert std.perf.heap_allocs() == before
+    }
+}
