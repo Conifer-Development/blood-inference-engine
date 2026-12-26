@@ -1,0 +1,121 @@
+/// Pre-tokenizers: cut text into the pieces that BPE merges within.
+///
+/// Each one is a hand-written matcher for one regular expression. Both read every byte a bounded number
+/// of times, whatever the text.
+namespace bie.tok
+
+/// A pre-tokenizer, named as in `tokenizer.ggml.pre`.
+@derive(Copy, Eq, Show)
+priv enum Pre {
+    /// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`,
+    /// on text in NFC.
+    Qwen2
+    /// Every numeric character on its own, then between them
+    /// `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`.
+    SmolLm
+}
+
+priv fn pre_from_name(name: str) -> Option<Pre> {
+    match name {
+        "qwen2" => .Some(.Qwen2)
+        "smollm" => .Some(.SmolLm)
+        _ => .None
+    }
+}
+
+/// The end of the piece that starts at `at`, which is before `end`. The text is `s[..end]`.
+priv fn piece_end(pre: Pre, table: [u8], s: [u8], at: u64, end: u64) -> u64 {
+    match pre {
+        .Qwen2 => qwen2_end(table, s, at, end)
+        .SmolLm => smollm_end(table, s, at, end)
+    }
+}
+
+priv fn qwen2_end(table: [u8], s: [u8], at: u64, end: u64) -> u64 {
+    let b = s[at]
+    if b == '\'' {
+        let n = contraction(s, at + 1, end, true)
+        if n > 0 { return at + 1 + n }
+    }
+    let c = look(table, s, at, end)
+    let class = c.class & CLASS
+    let next = at + c.len
+    if class == LETTER { return run_end(table, s, next, end, LETTER) }
+    if class == NUMBER { return next }
+    if next < end {
+        let after = look(table, s, next, end).class & CLASS
+        if after == LETTER && b != '\r' && b != '\n' { return run_end(table, s, next, end, LETTER) }
+        if class == OTHER || (b == ' ' && after == OTHER) {
+            let p = run_end(table, s, next, end, OTHER)
+            while p < end && (s[p] == '\r' || s[p] == '\n') { p += 1 }
+            return p
+        }
+    }
+    if class == OTHER { return next }
+    space_end(table, s, at, end, true)
+}
+
+priv fn smollm_end(table: [u8], s: [u8], at: u64, end: u64) -> u64 {
+    let b = s[at]
+    if b == '\'' {
+        let n = contraction(s, at + 1, end, false)
+        if n > 0 { return at + 1 + n }
+    }
+    let c = look(table, s, at, end)
+    let class = c.class & CLASS
+    let next = at + c.len
+    if class == NUMBER { return next }
+    if class != SPACE { return run_end(table, s, next, end, class) }
+    if b == ' ' && next < end {
+        let after = look(table, s, next, end).class & CLASS
+        if after == LETTER || after == OTHER { return run_end(table, s, next, end, after) }
+    }
+    space_end(table, s, at, end, false)
+}
+
+/// The end of the run of `class` scalars that starts at `at`.
+@inline
+priv fn run_end(table: [u8], s: [u8], at: u64, end: u64, class: u8) -> u64 {
+    let p = at
+    while p < end {
+        let c = look(table, s, p, end)
+        if c.class & CLASS != class { break }
+        p += c.len
+    }
+    p
+}
+
+/// The end of a piece of white space. With `lines` the piece ends after the last line break of the run
+/// (`\s*[\r\n]+`). Otherwise the last character is left for the word after it (`\s+(?!\S)`), unless it
+/// is the only one, or the text or a SmolLM number ends the run.
+priv fn space_end(table: [u8], s: [u8], at: u64, end: u64, lines: bool) -> u64 {
+    let p = at
+    let last = at
+    let break_end = at
+    let stop = SPACE
+    while p < end {
+        let c = look(table, s, p, end)
+        stop = c.class & CLASS
+        if stop != SPACE { break }
+        last = p
+        p += c.len
+        if s[last] == '\r' || s[last] == '\n' { break_end = p }
+    }
+    if lines && break_end > at { return break_end }
+    if p == end || last == at || (!lines && stop == NUMBER) { return p }
+    last
+}
+
+/// Bytes after the apostrophe in `'s 't 're 've 'm 'll 'd`, or 0. With `fold`, letters match in either
+/// case, and so does U+017F, which folds to `s`.
+priv fn contraction(s: [u8], at: u64, end: u64, fold: bool) -> u64 {
+    if at >= end { return 0 }
+    let mask: u8 = if fold { 0x20 } else { 0 }
+    let a = s[at] | mask
+    if a == 's' || a == 't' || a == 'm' || a == 'd' { return 1 }
+    if at + 1 >= end { return 0 }
+    if fold && s[at] == 0xc5 && s[at + 1] == 0xbf { return 2 }
+    let b = s[at + 1] | mask
+    if (a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l') { return 2 }
+    0
+}

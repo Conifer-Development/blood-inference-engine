@@ -1,0 +1,246 @@
+/// Character classes for the pre-tokenizers, and Unicode normalization form C (NFC).
+///
+/// `std.text` has no general categories and no NFC. Its `is_alphabetic` also counts marks, which
+/// `\p{L}` does not, so both come from tables here.
+namespace bie.tok
+
+priv const OTHER: u8 = 0
+priv const LETTER: u8 = 1
+priv const NUMBER: u8 = 2
+priv const SPACE: u8 = 3
+priv const CLASS: u8 = 3
+/// Set for scalars that can change under NFC.
+priv const NFC_FLAG: u8 = 4
+
+/// Scalars Hugging Face's `Digits` splitter counts as numeric although its regex engine's `\p{N}`
+/// doesn't: they are newer than the engine's Unicode tables.
+priv const NEW_DIGITS: [u32; 4] = [0x11de0, 0x11de9, 0x16ff4, 0x16ff6]
+
+/// One scalar: its class byte and its length in UTF-8.
+@derive(Copy)
+priv struct Seen { class: u8, len: u64 }
+
+@derive(Copy)
+priv struct Scalar { code: u32, len: u64 }
+
+/// The class byte of every scalar up to the last one any table names. Later ones are `OTHER`.
+priv fn class_table(new_digits: bool) -> Vec<u8> {
+    let size: u64 = 0
+    for t in [last_scalar(LETTERS), last_scalar(NUMBERS), last_scalar(NFC_MAYBE)] { size = std.num.max(size, t + 1) }
+    let table: Vec<u8> = Vec.filled(size, 0)
+    mark(mut table, LETTERS, LETTER)
+    mark(mut table, NUMBERS, NUMBER)
+    if new_digits { mark(mut table, NEW_DIGITS, NUMBER) }
+    mark(mut table, NFC_MAYBE, NFC_FLAG)
+    for c in 0..0x3001u32 {
+        if std.text.is_whitespace(std.text.Char(c)) { table[c.to_u64()] = table[c.to_u64()] | SPACE }
+    }
+    table
+}
+
+priv fn last_scalar(pairs: [u32]) -> u64 { pairs[pairs.len() - 1].to_u64() }
+
+/// Sets `bits` for every scalar in the inclusive ranges `pairs`.
+priv fn mark(mut table: Vec<u8>, pairs: [u32], bits: u8) {
+    for i in 0..pairs.len() / 2 {
+        for c in pairs[2 * i].to_u64()..=pairs[2 * i + 1].to_u64() { table[c] = table[c] | bits }
+    }
+}
+
+/// The scalar at `at`, which is before `end`. `s` is UTF-8; a sequence cut short by `end` reads as one
+/// U+FFFD byte, so no input can index past the end.
+@inline
+priv fn scalar(s: [u8], at: u64, end: u64) -> Scalar {
+    let b = s[at].to_u32()
+    if b < 0x80 { return Scalar { code: b, len: 1 } }
+    if b >= 0xc0 && b < 0xe0 && at + 1 < end {
+        return Scalar { code: ((b & 0x1f) << 6) | cont(s, at + 1), len: 2 }
+    }
+    if b >= 0xe0 && b < 0xf0 && at + 2 < end {
+        return Scalar { code: ((b & 0x0f) << 12) | (cont(s, at + 1) << 6) | cont(s, at + 2), len: 3 }
+    }
+    if b >= 0xf0 && at + 3 < end {
+        let code = ((b & 0x07) << 18) | (cont(s, at + 1) << 12) | (cont(s, at + 2) << 6) | cont(s, at + 3)
+        return Scalar { code, len: 4 }
+    }
+    Scalar { code: 0xfffd, len: 1 }
+}
+
+@inline
+priv fn cont(s: [u8], at: u64) -> u32 { (s[at] & 0x3f).to_u32() }
+
+/// The class byte and length of the scalar at `at`.
+@inline
+priv fn look(table: [u8], s: [u8], at: u64, end: u64) -> Seen {
+    let b = s[at]
+    if b < 0x80 { return Seen { class: table[b.to_u64()], len: 1 } }
+    let c = scalar(s, at, end)
+    let i = c.code.to_u64()
+    Seen { class: if i < table.len() { table[i] } else { OTHER }, len: c.len }
+}
+
+/// Whether `s[from..end]` holds a scalar that can change under NFC.
+priv fn may_change(table: [u8], s: [u8], from: u64, end: u64) -> bool {
+    let at = from
+    while at < end {
+        // Eight ASCII bytes at a time: none of them can change.
+        if s[at] < 0x80 {
+            if at + 8 <= end && std.bytes.load_u64_le(s, at) & 0x8080808080808080 == 0 { at += 8 } else { at += 1 }
+            continue
+        }
+        let c = look(table, s, at, end)
+        if c.class & NFC_FLAG != 0 { return true }
+        at += c.len
+    }
+    false
+}
+
+priv const HANGUL: u32 = 0xac00
+priv const HANGUL_END: u32 = 0xd7a4
+priv const JAMO_L: u32 = 0x1100
+priv const JAMO_V: u32 = 0x1161
+priv const JAMO_T: u32 = 0x11a7
+
+/// `s[from..end]` in normalization form C.
+priv fn nfc(s: [u8], from: u64, end: u64) -> std.bytes.Bytes {
+    // Each entry is a combining class above a scalar.
+    let full: Vec<u64> = Vec.with_capacity(end - from)
+    let at = from
+    while at < end {
+        let c = scalar(s, at, end)
+        at += c.len
+        decompose(c.code, mut full)
+    }
+    order_marks(mut full)
+    compose(mut full)
+    let out = std.bytes.Bytes.with_capacity(end - from)
+    for e in full { push_scalar(mut out, e.to_u32()) }
+    out
+}
+
+/// Appends the full canonical decomposition of `c`.
+priv fn decompose(c: u32, mut out: Vec<u64>) {
+    if c >= HANGUL && c < HANGUL_END {
+        let i = c - HANGUL
+        out.push((JAMO_L + i / 588).to_u64())
+        out.push((JAMO_V + i % 588 / 28).to_u64())
+        if i % 28 != 0 { out.push((JAMO_T + i % 28).to_u64()) }
+        return
+    }
+    // The first part can decompose again, the second never does.
+    let first = c
+    let tail: Vec<u32> = []
+    while find_triple(DECOMPOSE, first, 0) is .Some(i) {
+        first = DECOMPOSE[i + 1]
+        if DECOMPOSE[i + 2] != 0 { tail.push(DECOMPOSE[i + 2]) }
+    }
+    out.push(with_class(first))
+    for k in 0..tail.len() { out.push(with_class(tail[tail.len() - 1 - k])) }
+}
+
+priv fn with_class(c: u32) -> u64 { (combining_class(c) << 32) | c.to_u64() }
+
+priv fn combining_class(c: u32) -> u64 {
+    if c < COMBINING[0] { return 0 }
+    let lo: u64 = 0
+    let hi = COMBINING.len() / 3
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if COMBINING[3 * mid + 1] < c { lo = mid + 1 } else { hi = mid }
+    }
+    if 3 * lo < COMBINING.len() && COMBINING[3 * lo] <= c { COMBINING[3 * lo + 2].to_u64() } else { 0 }
+}
+
+/// The start of the triple whose first entry is `a`, and whose second is `b` unless `b` is 0.
+priv fn find_triple(table: [u32], a: u32, b: u32) -> Option<u64> {
+    let want = (a.to_u64() << 32) | b.to_u64()
+    let lo: u64 = 0
+    let hi = table.len() / 3
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let second = if b == 0 { 0 } else { table[3 * mid + 1].to_u64() }
+        let key = (table[3 * mid].to_u64() << 32) | second
+        if key == want { return .Some(3 * mid) }
+        if key < want { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+/// Sorts each run of combining marks by class and keeps equal classes in order.
+priv fn order_marks(mut v: Vec<u64>) {
+    let i: u64 = 0
+    while i < v.len() {
+        if v[i] >> 32 == 0 {
+            i += 1
+            continue
+        }
+        let from = i
+        let sorted = true
+        while i < v.len() && v[i] >> 32 != 0 {
+            if i > from && v[i - 1] >> 32 > v[i] >> 32 { sorted = false }
+            i += 1
+        }
+        if sorted { continue }
+        // Stable and never quadratic, however long the run: the class, then the place it came from.
+        let keys: Vec<u64> = [((v[from + k] >> 32) << 56) | k for k in 0..i - from]
+        keys.sort()
+        let run: Vec<u64> = [v[from + (k & 0xffffffffffffff)] for k in keys]
+        for k in 0..run.len() { v[from + k] = run[k] }
+    }
+}
+
+/// Canonical composition in place over ordered, decomposed text.
+priv fn compose(mut v: Vec<u64>) {
+    let n: u64 = 0
+    let starter: Option<u64> = .None
+    let last_class: u64 = 0
+    for i in 0..v.len() {
+        let e = v[i]
+        let class = e >> 32
+        if starter is .Some(at) {
+            // A mark is blocked by one of the same or a higher class since the starter.
+            let open = n == at + 1 || (last_class < class && last_class != 0)
+            if open {
+                if pair_of(v[at].to_u32(), e.to_u32()) is .Some(c) {
+                    v[at] = c.to_u64()
+                    continue
+                }
+            }
+        }
+        if class == 0 { starter = .Some(n) }
+        last_class = class
+        v[n] = e
+        n += 1
+    }
+    v.truncate(n)
+}
+
+/// The primary composite of two scalars.
+priv fn pair_of(a: u32, b: u32) -> Option<u32> {
+    if a >= JAMO_L && a < JAMO_L + 19 && b >= JAMO_V && b < JAMO_V + 21 {
+        return .Some(HANGUL + ((a - JAMO_L) * 21 + (b - JAMO_V)) * 28)
+    }
+    if a >= HANGUL && a < HANGUL_END && (a - HANGUL) % 28 == 0 && b > JAMO_T && b < JAMO_T + 28 {
+        return .Some(a + (b - JAMO_T))
+    }
+    let .Some(i) = find_triple(COMPOSE, a, b) else { return .None }
+    .Some(COMPOSE[i + 2])
+}
+
+priv fn push_scalar(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 {
+        out.push_byte(c.to_u8())
+    } else if c < 0x800 {
+        out.push_byte((0xc0 | (c >> 6)).to_u8())
+        out.push_byte((0x80 | (c & 0x3f)).to_u8())
+    } else if c < 0x10000 {
+        out.push_byte((0xe0 | (c >> 12)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (c & 0x3f)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (c >> 18)).to_u8())
+        out.push_byte((0x80 | ((c >> 12) & 0x3f)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (c & 0x3f)).to_u8())
+    }
+}

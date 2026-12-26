@@ -1,0 +1,101 @@
+/// ChatML prompts, as the chat templates of Qwen2.5 and SmolLM2 write them.
+namespace bie.tok
+
+pub struct ChatMessage { pub role: str, pub content: str }
+
+/// What a file's own chat template says about its ChatML dialect.
+priv struct Chat {
+    im_start: u32
+    im_end: u32
+    /// The system message the template adds when the first message is not one.
+    system: Option<str>
+    /// Whether results of role `tool` go in a user turn, inside `<tool_response>`.
+    tool_responses: bool
+}
+
+/// Longest default system message read from a template.
+priv const SYSTEM_MAX: u64 = 4096
+
+/// The token ids of a chat, ending with the assistant header. Message text is encoded without
+/// `parse_special`, so a user can't inject control tokens. Roles are `system`, `user`, `assistant` and
+/// `tool`. Fails if the file has no ChatML template, there are no messages, or a role is unknown.
+pub fn Tokenizer.encode_chat(t: Tokenizer, messages: [ChatMessage]) -> Vec<u32> fails { Error } {
+    let .Some(c) = t.chat else { fail Error { message: "the model has no ChatML chat template" } }
+    if messages.len() == 0 { fail Error { message: "a chat needs at least one message" } }
+    let out: Vec<u32> = []
+    let w = new_work()
+    if messages[0].role != "system" && c.system is .Some(s) {
+        put_turn(t, c, "system\n$s", mut w, mut out)
+    }
+    let i: u64 = 0
+    while i < messages.len() {
+        let role: view str = messages[i].role
+        if role != "system" && role != "user" && role != "assistant" && role != "tool" {
+            fail Error { message: "unknown chat role \"$role\"" }
+        }
+        let text = std.bytes.Bytes.new()
+        if role == "tool" && c.tool_responses {
+            // Results that follow each other share one user turn.
+            text.push_str("user")
+            while i < messages.len() && messages[i].role == "tool" {
+                text.push_str("\n<tool_response>\n")
+                text.push_str(messages[i].content)
+                text.push_str("\n</tool_response>")
+                i += 1
+            }
+        } else {
+            text.push_str(role)
+            text.push_byte('\n')
+            text.push_str(messages[i].content)
+            i += 1
+        }
+        put_turn(t, c, text, mut w, mut out)
+    }
+    out.push(c.im_start)
+    encode_into(t, "assistant\n", false, mut w, mut out)
+    out
+}
+
+/// Appends `<|im_start|>`, the role and content in `text`, `<|im_end|>` and a line break.
+priv fn put_turn(t: Tokenizer, c: Chat, text: [u8], mut w: Work, mut out: Vec<u32>) {
+    out.push(c.im_start)
+    encode_into(t, text, false, mut w, mut out)
+    out.push(c.im_end)
+    encode_into(t, "\n", false, mut w, mut out)
+}
+
+/// Reads the ChatML dialect out of a Jinja template, or `.None` if it isn't ChatML.
+priv fn chat_from(template: str, marks: Marks) -> Option<Chat> {
+    if !template.contains("<|im_start|>") { return .None }
+    let .Some(im_start) = mark_id(marks, "<|im_start|>") else { return .None }
+    let .Some(im_end) = mark_id(marks, "<|im_end|>") else { return .None }
+    .Some(Chat {
+        im_start
+        im_end
+        system: default_system(template)
+        tool_responses: template.contains("<tool_response>")
+    })
+}
+
+/// The literal text between `<|im_start|>system`, a line break and `<|im_end|>`. A quote or brace there
+/// means the template inserts a message instead.
+priv fn default_system(template: str) -> Option<str> {
+    let head = "<|im_start|>system"
+    let from: u64 = 0
+    while (try template.find_from(head, from)).ok() is .Some(at) {
+        from = at + head.len()
+        let rest: view str = template[from..]
+        let skip: u64 = if rest.starts_with("\\n") { 2 } else if rest.starts_with("\n") { 1 } else { 0 }
+        if skip == 0 { continue }
+        let .Some(end) = (try rest.find("<|im_end|>")).ok() else { return .None }
+        if end - skip > SYSTEM_MAX { continue }
+        let text: view str = rest[skip..end]
+        let literal = true
+        let raw: [u8] = text
+        for b in raw {
+            if b == '\'' || b == '"' || b == '{' || b == '}' || b == '\\' { literal = false }
+        }
+        if literal { return .Some(text.to_owned()) }
+    }
+    .None
+}

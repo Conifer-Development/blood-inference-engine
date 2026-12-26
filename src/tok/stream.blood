@@ -1,0 +1,48 @@
+/// Text from token bytes that arrive a few at a time.
+namespace bie.tok
+
+/// Holds back an incomplete UTF-8 sequence until its last byte arrives.
+pub struct StreamDecoder { priv held: std.bytes.Bytes }
+
+pub fn StreamDecoder.new() -> StreamDecoder { StreamDecoder { held: std.bytes.Bytes.new() } }
+
+/// The text that `bytes` completes. Bytes that can't be UTF-8 become U+FFFD.
+pub fn StreamDecoder.push(mut d: StreamDecoder, bytes: [u8]) -> str {
+    d.held.push_bytes(bytes)
+    let ready = d.held.len() - open_tail(d.held)
+    let text = std.text.from_utf8_lossy(d.held.view_range(0, ready))
+    d.held.consume(ready)
+    text
+}
+
+/// What is left at the end: U+FFFD for a truncated sequence, or nothing.
+pub fn StreamDecoder.finish(mut d: StreamDecoder) -> str {
+    let text = std.text.from_utf8_lossy(d.held)
+    d.held.clear()
+    text
+}
+
+/// Bytes at the end of `s`, at most 3, that start a valid sequence but don't finish it.
+priv fn open_tail(s: [u8]) -> u64 {
+    for n in 1..=std.num.min(3, s.len()) {
+        let at = s.len() - n
+        let b = s[at]
+        if b & 0xc0 == 0x80 { continue }
+        let full: u64 = if b >= 0xc2 && b < 0xe0 { 2 } else if b >= 0xe0 && b < 0xf0 { 3 } else if b >= 0xf0 && b < 0xf5 { 4 } else { 0 }
+        if full <= n { return 0 }
+        if n > 1 {
+            // The first continuation byte is narrower after these leads: overlong, surrogate, too large.
+            let c = s[at + 1]
+            let ok = match b {
+                0xe0 => c >= 0xa0
+                0xed => c < 0xa0
+                0xf0 => c >= 0x90
+                0xf4 => c < 0x90
+                _ => true
+            }
+            if !ok { return 0 }
+        }
+        return n
+    }
+    0
+}

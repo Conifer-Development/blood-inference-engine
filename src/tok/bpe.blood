@@ -1,0 +1,554 @@
+/// Byte-level BPE from a GGUF vocabulary (`tokenizer.ggml.model` = "gpt2").
+namespace bie.tok
+
+/// Why a vocabulary or a chat was refused.
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+pub struct Tokenizer {
+    priv pre: Pre
+    /// Character classes, by scalar.
+    priv classes: Vec<u8>
+    /// Every token's decoded bytes, end to end. Token `i` is `bytes[ends[i]..ends[i + 1]]`.
+    priv bytes: Vec<u8>
+    priv ends: Vec<u64>
+    /// Tokens that BPE rebuilds from their own bytes, so a whole piece can skip the merge loop.
+    priv whole: Vec<bool>
+    /// The token of each single byte, or `NO_TOKEN`.
+    priv byte_ids: Vec<u32>
+    /// Normal tokens by content: open addressing, `hash << 32 | id + 1`, 0 if empty.
+    priv vocab: Vec<u64>
+    /// Merges by pair: open addressing, `left << 32 | right` then `rank << 32 | merged`.
+    priv pairs: Vec<u64>
+    /// Tokens matched in text before BPE runs: with `parse_special`, and without.
+    priv all_marks: Marks
+    priv user_marks: Marks
+    priv eog: Vec<u32>
+    priv bos_id: Option<u32>
+    priv chat: Option<Chat>
+}
+
+/// Tokens that are matched as whole strings, sorted by their text.
+priv struct Marks {
+    text: Vec<Vec<u8>>
+    ids: Vec<u32>
+    /// Whether some text starts with this byte.
+    first: Vec<bool>
+    /// The byte every text starts with, if there is only one.
+    only: Option<u8>
+}
+
+priv const NO_TOKEN: u32 = 0xffffffff
+priv const NO_PAIR: u64 = 0xffffffffffffffff
+/// Longest probe allowed in a hash table. A real vocabulary stays far below it, so only a file built to
+/// collide reaches it.
+priv const MAX_PROBE: u64 = 1024
+/// Pieces up to this many bytes merge by scanning, longer ones with a heap.
+priv const SCAN_MAX: u64 = 48
+/// Longer pieces are cut, so a position fits 32 bits.
+priv const PIECE_MAX: u64 = 1 << 30
+
+/// `tokenizer.ggml.token_type` values.
+priv const UNKNOWN: i32 = 2
+priv const CONTROL: i32 = 3
+priv const USER_DEFINED: i32 = 4
+priv const UNUSED: i32 = 5
+
+/// End-of-turn and end-of-text tokens, for files that name only one of them by id.
+priv const EOG_NAMES: [str; 7] = [
+    "<|im_end|>", "<|endoftext|>", "<|end_of_text|>", "<|eot_id|>", "<|eom_id|>", "<|end|>", "<end_of_turn>",
+]
+
+/// Buffers that `encode` reuses from piece to piece.
+priv struct Work {
+    ids: Vec<u32>
+    values: Vec<u64>
+    prev: Vec<u32>
+    next: Vec<u32>
+    heap: std.BinaryHeap<u64>
+}
+
+priv fn new_work() -> Work { Work { ids: [], values: [], prev: [], next: [], heap: std.BinaryHeap.new() } }
+
+/// Builds a tokenizer from `tokenizer.ggml.*`. Fails on a model other than "gpt2", a pre-tokenizer other
+/// than "qwen2" or "smollm", or a vocabulary that contradicts itself.
+pub fn Tokenizer.from_gguf(f: bie.gguf.File) -> Tokenizer fails { Error } {
+    let model = f.get_str("tokenizer.ggml.model") ?? ""
+    if model != "gpt2" { fail Error { message: "tokenizer model \"$model\" is not supported, only \"gpt2\"" } }
+    let name = f.get_str("tokenizer.ggml.pre") ?? ""
+    let .Some(pre) = pre_from_name(name) else {
+        fail Error { message: "pre-tokenizer \"$name\" is not supported, only \"qwen2\" and \"smollm\"" }
+    }
+    let .Some(tokens) = f.get_strs("tokenizer.ggml.tokens") else {
+        fail Error { message: "tokenizer.ggml.tokens is missing" }
+    }
+    let n = tokens.len()
+    if n == 0 || n >= 1 << 31 { fail Error { message: "a vocabulary of $n tokens is not supported" } }
+    let none: Vec<i32> = []
+    let types: [i32] = if f.get_i32s("tokenizer.ggml.token_type") is .Some(v) { v.view_of() } else { none.view_of() }
+    if types.len() != 0 && types.len() != n {
+        fail Error { message: "tokenizer.ggml.token_type has ${types.len()} entries for $n tokens" }
+    }
+
+    let t = Tokenizer {
+        pre
+        classes: class_table(pre == .SmolLm)
+        bytes: []
+        ends: Vec.with_capacity(n + 1)
+        whole: Vec.filled(n, false)
+        byte_ids: Vec.filled(256, NO_TOKEN)
+        vocab: Vec.filled(table_size(n), 0)
+        pairs: []
+        all_marks: new_marks()
+        user_marks: new_marks()
+        eog: []
+        bos_id: .None
+        chat: .None
+    }
+    let decode = byte_decoder()
+    let scratch: Vec<u8> = []
+    let all: Vec<u32> = []
+    let user: Vec<u32> = []
+    t.ends.push(0)
+    for i in 0..n {
+        let kind = if types.len() == 0 { 1 } else { types[i] }
+        let id = i.to_u32()
+        match kind {
+            UNKNOWN | CONTROL => { all.push(id) }
+            UNUSED => {}
+            USER_DEFINED => {
+                all.push(id)
+                user.push(id)
+                t.bytes.append_copy(tokens[i])
+            }
+            _ => {
+                scratch.clear()
+                unmap(decode, tokens[i], mut scratch)
+                t.bytes.append_copy(scratch)
+                if scratch.len() == 1 && t.byte_ids[scratch[0].to_u64()] == NO_TOKEN {
+                    t.byte_ids[scratch[0].to_u64()] = id
+                }
+                if scratch.len() > 0 { add_token(mut t.vocab, t.bytes, t.ends, scratch, id)? }
+            }
+        }
+        t.ends.push(t.bytes.len())
+    }
+    t.all_marks = marks_of(tokens, move all)
+    t.user_marks = marks_of(tokens, move user)
+    add_merges(mut t, f, decode)?
+    find_whole(mut t, types)
+
+    if f.get_bool("tokenizer.ggml.add_bos_token") == .Some(true) {
+        t.bos_id = id_key(f, "tokenizer.ggml.bos_token_id", n)?
+    }
+    for key in ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"] {
+        if id_key(f, key, n)? is .Some(id) && !t.eog.contains(id) { t.eog.push(id) }
+    }
+    for text in EOG_NAMES {
+        if mark_id(t.all_marks, text) is .Some(id) && !t.eog.contains(id) { t.eog.push(id) }
+    }
+    t.chat = chat_from(f.get_str("tokenizer.chat_template") ?? "", t.all_marks)
+    t
+}
+
+/// The token ids of `text`. With `parse_special`, text such as `<|im_start|>` becomes its control token.
+/// Without it, that text is encoded as ordinary bytes. User-defined tokens such as `<tool_call>` match
+/// either way, as they do in the reference tokenizers. Never adds BOS.
+///
+/// Bytes that have no token are dropped, also as in the reference. SmolLM2 has 21 such bytes, none of
+/// them printable ASCII. Qwen2 text is normalized to NFC first.
+pub fn Tokenizer.encode(t: Tokenizer, text: str, parse_special: bool) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(text.len() / 3 + 8)
+    let w = new_work()
+    encode_into(t, text, parse_special, mut w, mut out)
+    out
+}
+
+/// The bytes token `id` stands for: empty for control and unused tokens, and past the vocabulary.
+pub fn Tokenizer.piece(t: Tokenizer, id: u32) -> [u8] {
+    let i = std.num.min(id.to_u64(), t.vocab_size())
+    let last = std.num.min(i + 1, t.vocab_size())
+    t.bytes[t.ends[i]..t.ends[last]]
+}
+
+/// Whether `id` ends a turn or the text.
+pub fn Tokenizer.is_eog(t: Tokenizer, id: u32) -> bool { t.eog.contains(id) }
+
+/// The token to put before a prompt, set only when the file's `add_bos_token` is true.
+pub fn Tokenizer.bos(t: Tokenizer) -> Option<u32> { t.bos_id }
+
+pub fn Tokenizer.vocab_size(t: Tokenizer) -> u64 { t.whole.len() }
+
+/// An optional token id key, which must be inside the vocabulary.
+priv fn id_key(f: bie.gguf.File, key: str, n: u64) -> Option<u32> fails { Error } {
+    let .Some(id) = f.get_u64(key) else { return .None }
+    if id >= n { fail Error { message: "$key is $id, past the $n tokens of the vocabulary" } }
+    .Some(id.to_u32())
+}
+
+/// GPT-2 writes each byte as a printable character. This maps those characters back, with 256 for the rest.
+priv fn byte_decoder() -> Vec<u16> {
+    let table: Vec<u16> = Vec.filled(324, 256)
+    let moved: u64 = 256
+    for b in 0..256u64 {
+        let plain = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174
+        if plain {
+            table[b] = b.to_u16()
+        } else {
+            table[moved] = b.to_u16()
+            moved += 1
+        }
+    }
+    table
+}
+
+/// Appends the bytes that vocabulary text stands for, or the text itself if a character isn't a mapped byte.
+priv fn unmap(decode: [u16], text: [u8], mut out: Vec<u8>) {
+    let from = out.len()
+    let at: u64 = 0
+    while at < text.len() {
+        let c = scalar(text, at, text.len())
+        let b: u16 = if c.code < 324 { decode[c.code.to_u64()] } else { 256 }
+        if b == 256 {
+            out.truncate(from)
+            out.push_bytes(text)
+            return
+        }
+        out.push(b.to_u8())
+        at += c.len
+    }
+}
+
+/// A power of two at least twice `n`.
+priv fn table_size(n: u64) -> u64 {
+    let size: u64 = 16
+    while size < 2 * n { size *= 2 }
+    size
+}
+
+priv fn hash_bytes(d: [u8]) -> u64 { std.hash.wyhash(d, 0x62696521) }
+
+priv fn token_bytes(t: Tokenizer, id: u32) -> [u8] { t.bytes[t.ends[id.to_u64()]..t.ends[id.to_u64() + 1]] }
+
+/// Adds `text`, whose bytes are already the last ones in `bytes`. The first of two equal tokens wins.
+priv fn add_token(mut table: Vec<u64>, bytes: [u8], ends: [u64], text: [u8], id: u32) fails { Error } {
+    let h = hash_bytes(text)
+    let mask = table.len() - 1
+    for probe in 0..MAX_PROBE {
+        let i = (h + probe) & mask
+        let e = table[i]
+        if e == 0 {
+            table[i] = (h >> 32 << 32) | (id.to_u64() + 1)
+            return
+        }
+        if e >> 32 == h >> 32 {
+            let k = (e & 0xffffffff) - 1
+            if std.bytes.eq(bytes[ends[k]..ends[k + 1]], text) { return }
+        }
+    }
+    fail Error { message: "the vocabulary's hash table is too crowded" }
+}
+
+/// The normal token whose bytes are `text`.
+priv fn find_token(t: Tokenizer, text: [u8]) -> Option<u32> {
+    let h = hash_bytes(text)
+    let table: [u64] = t.vocab
+    let mask = table.len() - 1
+    let i = h & mask
+    loop {
+        let e = table[i]
+        if e == 0 { return .None }
+        if e >> 32 == h >> 32 {
+            let id = ((e & 0xffffffff) - 1).to_u32()
+            if std.bytes.eq(token_bytes(t, id), text) { return .Some(id) }
+        }
+        i = (i + 1) & mask
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn pair_slot(key: u64, mask: u64) -> u64 {
+    let h = key * 0x9e3779b97f4a7c15
+    (h ^ (h >> 32)) & mask
+}
+
+/// `rank << 32 | merged` for a pair of tokens, or `NO_PAIR`.
+@inline
+priv fn find_pair(pairs: [u64], left: u32, right: u32) -> u64 {
+    let key = (left.to_u64() << 32) | right.to_u64()
+    let mask = pairs.len() / 2 - 1
+    let i = pair_slot(key, mask)
+    loop {
+        let k = pairs[2 * i]
+        if k == key { return pairs[2 * i + 1] }
+        if k == NO_PAIR { return NO_PAIR }
+        i = (i + 1) & mask
+    }
+}
+
+priv fn add_merges(mut t: Tokenizer, f: bie.gguf.File, decode: [u16]) fails { Error } {
+    let .Some(merges) = f.get_strs("tokenizer.ggml.merges") else {
+        fail Error { message: "tokenizer.ggml.merges is missing" }
+    }
+    if merges.len() >= 1 << 31 { fail Error { message: "too many merges" } }
+    let size = table_size(merges.len())
+    let pairs: Vec<u64> = Vec.filled(2 * size, NO_PAIR)
+    let text: Vec<u8> = []
+    for rank in 0..merges.len() {
+        let m: [u8] = merges[rank]
+        let cut = std.bytes.find_byte(m, 0, m.len(), ' ')
+        if cut == 0 || cut + 1 >= m.len() { fail Error { message: "merge $rank is not two tokens" } }
+        text.clear()
+        unmap(decode, m[..cut], mut text)
+        let split = text.len()
+        unmap(decode, m[cut + 1..], mut text)
+        let both: [u8] = text
+        let left = find_token(t, both[..split])
+        let right = find_token(t, both[split..])
+        let merged = find_token(t, both)
+        if left is .Some(l) && right is .Some(r) && merged is .Some(id) {
+            add_pair(mut pairs, (l.to_u64() << 32) | r.to_u64(), (rank << 32) | id.to_u64())?
+        } else {
+            fail Error { message: "merge $rank uses a token that is not in the vocabulary" }
+        }
+    }
+    t.pairs = move pairs
+}
+
+/// The first of two equal pairs wins, since it has the lower rank.
+priv fn add_pair(mut pairs: Vec<u64>, key: u64, value: u64) fails { Error } {
+    let mask = pairs.len() / 2 - 1
+    for probe in 0..MAX_PROBE {
+        let i = (pair_slot(key, mask) + probe) & mask
+        if pairs[2 * i] == key { return }
+        if pairs[2 * i] == NO_PAIR {
+            pairs[2 * i] = key
+            pairs[2 * i + 1] = value
+            return
+        }
+    }
+    fail Error { message: "the merge hash table is too crowded" }
+}
+
+/// Marks the normal tokens that BPE gives back for their own bytes.
+priv fn find_whole(mut t: Tokenizer, types: [i32]) {
+    let w = new_work()
+    let out: Vec<u32> = []
+    for i in 0..t.whole.len() {
+        let kind = if types.len() == 0 { 1 } else { types[i] }
+        if kind == UNKNOWN || kind == CONTROL || kind == USER_DEFINED || kind == UNUSED { continue }
+        out.clear()
+        merge(t, token_bytes(t, i.to_u32()), mut w, mut out)
+        if out.len() == 1 && out[0] == i.to_u32() { t.whole[i] = true }
+    }
+}
+
+priv fn new_marks() -> Marks { Marks { text: [], ids: [], first: Vec.filled(256, false), only: .None } }
+
+priv fn marks_of(tokens: Vec<Vec<u8>>, move ids: Vec<u32>) -> Marks {
+    let m = new_marks()
+    ids.sort_by { a, b => tokens[a.to_u64()].view_of().cmp(tokens[b.to_u64()].view_of()) }
+    let starts: u64 = 0
+    for id in ids {
+        let text: [u8] = tokens[id.to_u64()]
+        if text.len() == 0 || (m.text.len() > 0 && std.bytes.eq(m.text[m.text.len() - 1], text)) { continue }
+        if !m.first[text[0].to_u64()] {
+            m.first[text[0].to_u64()] = true
+            starts += 1
+            m.only = if starts == 1 { .Some(text[0]) } else { .None }
+        }
+        m.text.push(text.to_vec())
+        m.ids.push(id)
+    }
+    m
+}
+
+priv fn mark_id(m: Marks, text: [u8]) -> Option<u32> {
+    if mark_at(m, text, 0) is .Some(k) && m.text[k].len() == text.len() { .Some(m.ids[k]) } else { .None }
+}
+
+/// The longest marked text that starts at `at`, as an index into `m`.
+priv fn mark_at(m: Marks, s: [u8], at: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let lo: u64 = 0
+    let hi = m.text.len()
+    let depth: u64 = 0
+    // Every text in `lo..hi` starts with the first `depth` bytes at `at`. A text of exactly that length
+    // sorts first.
+    while lo < hi {
+        if m.text[lo].len() == depth {
+            best = .Some(lo)
+            lo += 1
+            continue
+        }
+        if at + depth >= s.len() { break }
+        let b = s[at + depth]
+        lo = first_from(m, lo, hi, depth, b.to_u16())
+        hi = first_from(m, lo, hi, depth, b.to_u16() + 1)
+        depth += 1
+    }
+    best
+}
+
+/// The first text in `lo..hi` whose byte at `depth` is at least `b`.
+priv fn first_from(m: Marks, lo: u64, hi: u64, depth: u64, b: u16) -> u64 {
+    let a = lo
+    let z = hi
+    while a < z {
+        let mid = (a + z) / 2
+        if m.text[mid][depth].to_u16() < b { a = mid + 1 } else { z = mid }
+    }
+    a
+}
+
+/// The next place at or after `at` where a marked text could start, or the length of `s`.
+priv fn next_mark(m: Marks, s: [u8], at: u64) -> u64 {
+    if m.ids.len() == 0 { return s.len() }
+    if m.only is .Some(b) { return std.bytes.find_byte(s, at, s.len(), b) }
+    let p = at
+    while p < s.len() && !m.first[s[p].to_u64()] { p += 1 }
+    p
+}
+
+/// Appends the ids of `s`, cutting it at marked tokens.
+priv fn encode_into(t: Tokenizer, s: [u8], parse_special: bool, mut w: Work, mut out: Vec<u32>) {
+    let marks: view Marks = if parse_special { t.all_marks } else { t.user_marks }
+    let from: u64 = 0
+    let at: u64 = 0
+    loop {
+        at = next_mark(marks, s, at)
+        if at >= s.len() { break }
+        if mark_at(marks, s, at) is .Some(k) {
+            encode_plain(t, s, from, at, mut w, mut out)
+            out.push(marks.ids[k])
+            at += marks.text[k].len()
+            from = at
+        } else {
+            at += 1
+        }
+    }
+    encode_plain(t, s, from, s.len(), mut w, mut out)
+}
+
+/// Appends the ids of `s[from..end]`, which holds no marked token.
+priv fn encode_plain(t: Tokenizer, s: [u8], from: u64, end: u64, mut w: Work, mut out: Vec<u32>) {
+    if from >= end { return }
+    if t.pre == .Qwen2 && may_change(t.classes, s, from, end) {
+        let n = nfc(s, from, end)
+        encode_pieces(t, n, 0, n.len(), mut w, mut out)
+    } else {
+        encode_pieces(t, s, from, end, mut w, mut out)
+    }
+}
+
+priv fn encode_pieces(t: Tokenizer, s: [u8], from: u64, end: u64, mut w: Work, mut out: Vec<u32>) {
+    let at = from
+    while at < end {
+        let stop = std.num.min(piece_end(t.pre, t.classes, s, at, end), at + PIECE_MAX)
+        let piece = s[at..stop]
+        at = stop
+        if find_token(t, piece) is .Some(id) && t.whole[id.to_u64()] {
+            out.push(id)
+        } else {
+            merge(t, piece, mut w, mut out)
+        }
+    }
+}
+
+/// Appends the BPE of one piece: join the lowest-ranked pair, leftmost first, until no pair has a merge.
+priv fn merge(t: Tokenizer, piece: [u8], mut w: Work, mut out: Vec<u32>) {
+    w.ids.clear()
+    for b in piece {
+        let id = t.byte_ids[b.to_u64()]
+        if id != NO_TOKEN { w.ids.push(id) }
+    }
+    if w.ids.len() <= 1 {
+        out.append_copy(w.ids)
+    } else if w.ids.len() <= SCAN_MAX {
+        merge_by_scan(t.pairs, mut w, mut out)
+    } else {
+        merge_by_heap(t.pairs, mut w, mut out)
+    }
+}
+
+/// Merges `w.ids` (2 or more) by looking at every pair each round: quadratic, and fastest when short.
+priv fn merge_by_scan(pairs: [u64], mut w: Work, mut out: Vec<u32>) {
+    let n = w.ids.len()
+    w.values.clear()
+    for i in 0..n - 1 { w.values.push(find_pair(pairs, w.ids[i], w.ids[i + 1])) }
+    while n > 1 {
+        // Values order by rank first, and equal ranks are the same pair, so the leftmost minimum is right.
+        let best = NO_PAIR
+        let k: u64 = 0
+        for i in 0..n - 1 {
+            if w.values[i] < best {
+                best = w.values[i]
+                k = i
+            }
+        }
+        if best == NO_PAIR { break }
+        w.ids[k] = best.to_u32()
+        for i in k + 1..n - 1 {
+            w.ids[i] = w.ids[i + 1]
+            w.values[i - 1] = w.values[i]
+        }
+        n -= 1
+        if k + 1 < n { w.values[k] = find_pair(pairs, w.ids[k], w.ids[k + 1]) }
+        if k > 0 { w.values[k - 1] = find_pair(pairs, w.ids[k - 1], w.ids[k]) }
+    }
+    for i in 0..n { out.push(w.ids[i]) }
+}
+
+/// Merges `w.ids` (2 or more) with a heap of pairs over a linked list, in O(n log n).
+priv fn merge_by_heap(pairs: [u64], mut w: Work, mut out: Vec<u32>) {
+    let n = w.ids.len()
+    let end = n.to_u32()
+    w.values.clear()
+    w.prev.clear()
+    w.next.clear()
+    w.heap.clear()
+    for i in 0..n {
+        let v = if i + 1 < n { find_pair(pairs, w.ids[i], w.ids[i + 1]) } else { NO_PAIR }
+        w.values.push(v)
+        w.prev.push(if i == 0 { NO_TOKEN } else { (i - 1).to_u32() })
+        w.next.push((i + 1).to_u32())
+        push_pair(mut w.heap, v, i)
+    }
+    while w.heap.pop() is .Some(e) {
+        let rank = ~e >> 32
+        let i = ~e & 0xffffffff
+        let v = w.values[i]
+        // A pair that changed since it was pushed has a new entry of its own. A merged-away one has none.
+        if v == NO_PAIR || v >> 32 != rank { continue }
+        let right = w.next[i].to_u64()
+        let after = w.next[right]
+        w.ids[i] = v.to_u32()
+        w.values[right] = NO_PAIR
+        w.next[i] = after
+        if after != end {
+            w.prev[after.to_u64()] = i.to_u32()
+            w.values[i] = find_pair(pairs, w.ids[i], w.ids[after.to_u64()])
+            push_pair(mut w.heap, w.values[i], i)
+        } else {
+            w.values[i] = NO_PAIR
+        }
+        if w.prev[i] != NO_TOKEN {
+            let p = w.prev[i].to_u64()
+            w.values[p] = find_pair(pairs, w.ids[p], w.ids[i])
+            push_pair(mut w.heap, w.values[p], p)
+        }
+    }
+    let i: u32 = 0
+    while i != end {
+        out.push(w.ids[i.to_u64()])
+        i = w.next[i.to_u64()]
+    }
+}
+
+/// Queues the pair at `i`. The heap pops its largest entry, so entries are inverted: lowest rank, then
+/// leftmost.
+@inline
+priv fn push_pair(mut heap: std.BinaryHeap<u64>, value: u64, i: u64) {
+    if value != NO_PAIR { heap.push(~((value >> 32 << 32) | i)) }
+}
