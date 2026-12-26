@@ -1,6 +1,6 @@
 -- Facts about one byte and one lane. A byte has 256 values, so the claims about bits are run on all of them.
 
-from Prim.Native.Nat use bit_and, bit_xor, suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌
+from Prim.Native.Nat use bit_and, bit_xor, suc, zero, ℕ, ◌%◌, ◌<◌
 from Rattle.core.specs.Numbers.Int use signed
 from Rattle.dot.specs use Between
 from RattleIntegers.Integer use eqb_ℤ, negsuc, pos, ℤ, ◌+ℤ◌
@@ -10,7 +10,7 @@ from RattleLanguage.Syntax use IntTy
 from native.Bool use eqb
 from std.Bool use Bool, true, ◌&&◌
 from std.Logic use inl, inr, ◌⊎◌
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
 all_below : (ℕ → Bool) → ℕ → Bool
 all_below test zero = true

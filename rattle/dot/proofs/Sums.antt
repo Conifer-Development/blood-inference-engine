@@ -21,7 +21,7 @@ same_sum f g (suc n) each =
 pub sum_split : (f : ℕ → ℤ) (n m : ℕ)
     → sum_to f (n + m) ≡ sum_to f n +ℤ sum_to (λ i. f (n + i)) m
 unfolding sum_to
-sum_split f n zero = ap (sum_to f) omega ∙ sym (+ℤ-zero (sum_to f n))
+sum_split f n zero = (let same : n + 0 ≡ n = omega in ap (sum_to f) same) ∙ sym (+ℤ-zero (sum_to f n))
 sum_split f n (suc m) =
     ap (sum_to f) (add-suc n m)
     ∙ ap (λ it. it +ℤ f (n + m)) (sum_split f n m)
