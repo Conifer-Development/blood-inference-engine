@@ -204,6 +204,18 @@ test "large jobs give the same bits on one thread, on the pool, and one input at
     }
 }
 
+test "a partial final tile after a full result buffer matches the scalar twin" {
+    provide { std.tasks.PoolTasks } {
+        let r = std.rand.seeded(17)
+        let (cols, n) = (32u64, 31u64)
+        let rows = PASS_RESULTS / n / TILE * TILE + 3
+        for t in [DType.Q8_0, DType.Q4_0] {
+            let w = random_weights(mut r, t, rows, cols)
+            assert matches_twin(t, w, rows, cols, random_floats(mut r, n * cols), n)
+        }
+    }
+}
+
 test "several passes over inputs and rows meet without gaps" {
     provide { std.tasks.PoolTasks } {
         // Wide rows shrink a pass to a few inputs, so this takes more than one.
@@ -241,7 +253,7 @@ test "threads that share packed tiles give the twin's bits" {
 test "shared tiles take several passes over a large matrix" {
     provide { std.tasks.PoolTasks } {
         let r = std.rand.seeded(9)
-        let (rows, cols, n) = (460u64, 4864u64, 35u64)
+        let (rows, cols, n) = (1315u64, 4864u64, 35u64)
         assert rows / TILE * cols * TILE > PASS_PACKED
         let w = random_weights(mut r, .Q8_0, rows, cols)
         let x = random_floats(mut r, n * cols)
