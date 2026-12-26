@@ -33,7 +33,9 @@ def parse_args(argv):
     p.add_argument("--engine", action="append", required=True, metavar="NAME=KIND:PATH ARGS", type=Engine,
                    help="bie:BINARY or llama:BIN_DIR. The first is compared with the second. Repeat it")
     p.add_argument("--threads", type=int, help="engine threads, each on a CPU of its own (all CPUs but one)")
-    p.add_argument("--rounds", type=int, default=5)
+    p.add_argument("--rounds", type=int, default=5,
+                   help="valid rounds wanted of each test. On a noisy machine up to three times as many are tried")
+    p.add_argument("--resume", action="store_true", help="add to the runs in OUT.json")
     p.add_argument("--clients", default="1,4,16,32", help="numbers of clients, or an empty string")
     p.add_argument("--requests", default="1:6,4:12,16:32,32:48", help="requests for each number of clients")
     p.add_argument("--no-kernel", action="store_true", help="skip `bie bench` and `llama-bench`")
@@ -44,7 +46,7 @@ def parse_args(argv):
     p.add_argument("--temperature", type=float, default=0.0, help="above 0 also sets top_k 40 and top_p 0.95")
     p.add_argument("--max-steal", type=float, default=5.0, help="stolen ticks a second that spoil a run")
     p.add_argument("--max-other", type=float, default=0.3, help="CPUs used by other processes that spoil a run")
-    p.add_argument("--retries", type=int, default=6, help="new tries for a spoilt run")
+    p.add_argument("--retries", type=int, default=2, help="new tries for a spoilt run")
     p.add_argument("--note", action="append", default=[], metavar="KEY=TEXT", help="goes into the report")
     p.add_argument("--out", default="bench-result", help="writes OUT.json and OUT.md")
     a = p.parse_args(argv)
@@ -94,6 +96,8 @@ class Bench:
             "tests": ([] if args.no_kernel else ["kernel"]) + args.levels,
             "workload": {}, "runs": [], "problems": [],
         }
+        if args.resume:
+            self.resume()
 
     def body(self, i, prompt, tokens):
         body = {"messages": [{"role": "user", "content": prompt}], "max_tokens": tokens, "temperature": self.a.temperature,
@@ -187,7 +191,36 @@ class Bench:
                 f"{r['output_tps']:.1f} tokens/s, first {r['ttft_p50_ms']:.0f} ms, gap {r['gap_p50_ms']:.1f} ms, {r['peak_mb']:.0f} MB")
             print(f"round {number} {test!s:>6} {engine.name:<12} {brief}{'  INVALID: ' + ', '.join(why) if why else ''}", flush=True)
             if not why:
+                return True
+        return False
+
+    def valid_rounds(self, test):
+        """Rounds in which every engine has a valid run."""
+        each = [{r["round"] for r in report.valid_runs(self.result["runs"], e.name, test)} for e in self.a.engine]
+        return len(set.intersection(*each))
+
+    def rounds(self):
+        """Repeats each test until it has enough valid rounds. Only noise decides that, never who is ahead."""
+        first = 1 + max((r["round"] for r in self.result["runs"]), default=-1)
+        for number in range(first, first + 3 * self.a.rounds):
+            left = [t for t in self.result["tests"] if self.valid_rounds(t) < self.a.rounds]
+            if not left:
                 return
+            for test in left:
+                for engine in self.a.engine if number % 2 == 0 else self.a.engine[::-1]:
+                    if not self.measure(engine, test, number):
+                        break  # Without this one the round can't count, so don't run the others.
+
+    def resume(self):
+        with open(self.a.out + ".json") as f:
+            old = json.load(f)
+        # `rounds` may differ: that is how to ask for more.
+        for key, new in (("model", self.result["model"]), ("engines", self.result["engines"]),
+                         ("config", self.result["config"] | {"rounds": old["config"]["rounds"]})):
+            if old[key] != new:
+                sys.exit(f"{self.a.out}.json was measured with another {key}")
+        self.result["runs"], self.result["problems"] = old["runs"], old["problems"]
+        self.result["workload"] = old["workload"]
 
     def check_texts(self):
         """Counts the tokens again from the text alone, and compares the engines' answers."""
@@ -228,10 +261,7 @@ class Bench:
         with open(self.a.model, "rb") as f:
             while f.read(1 << 24):
                 pass
-        for number in range(self.a.rounds):
-            for test in self.result["tests"]:
-                for engine in self.a.engine if number % 2 == 0 else self.a.engine[::-1]:
-                    self.measure(engine, test, number)
+        self.rounds()
         self.check_texts()
         self.save()
         print("\n" + report.markdown(self.result))

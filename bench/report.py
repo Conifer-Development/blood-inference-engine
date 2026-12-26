@@ -31,16 +31,11 @@ def valid_runs(runs, engine, test):
 
 
 def summary(runs, engine, test, metric):
-    """Median and range over the valid runs. The p95 of time to first token has few samples in one run, so
-    its middle value comes from all runs together."""
-    good = valid_runs(runs, engine, test)
-    values = [r[metric] for r in good]
+    """Median and range over the valid runs."""
+    values = [r[metric] for r in valid_runs(runs, engine, test)]
     if not values:
         return None
-    middle = statistics.median(values)
-    if metric == "ttft_p95_ms":
-        middle = percentile([t for r in good for t in r["ttft_ms"]], 95)
-    return {"median": middle, "low": min(values), "high": max(values), "runs": len(values)}
+    return {"median": statistics.median(values), "low": min(values), "high": max(values), "runs": len(values)}
 
 
 def verdict(runs, subject, reference, test, metric, higher):
@@ -95,7 +90,7 @@ def markdown(result):
                        f"({w['shortest']} to {w['longest']} each), {w['output_tokens']} generated tokens")
     out += ["", table(result), ""]
     out += ["Each number is the median of the valid runs, with the lowest and the highest run. A win or a loss means "
-            "that every round agreed, of at least four. The p95 of time to first token pools the requests of all valid runs.", ""]
+            "that every round agreed, of at least four. With few requests in a run, a p95 is close to the slowest one.", ""]
     thrown = [r for r in result["runs"] if r["why_invalid"]]
     out.append(f"{len(result['runs'])} runs, {len(thrown)} thrown out for noise. Limits: {c['max_steal']} stolen ticks a second "
                f"and {c['max_other']} CPUs used by other processes.")

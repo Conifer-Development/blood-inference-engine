@@ -191,6 +191,31 @@ class NoiseTest(unittest.TestCase):
         self.assertIn("stolen", b.result["runs"][0]["why_invalid"][0])
         self.assertIn("others", b.result["runs"][1]["why_invalid"][0])
 
+    def test_rounds_go_on_until_enough_are_valid(self):
+        b = bench.Bench.__new__(bench.Bench)
+        b.a = bench.parse_args([*MODEL_ARGS, "--rounds", "2", "--retries", "0"])
+        b.result = {"runs": [], "tests": ["kernel", 4]}
+        # Test 4 is spoilt for llama.cpp in rounds 0 and 1. Nothing else is.
+        order = []
+
+        def measure(engine, test, number):
+            order.append((number, test, engine.name))
+            valid = not (test == 4 and engine.name == "llama.cpp" and number < 2)
+            b.result["runs"].append({"engine": engine.name, "test": test, "round": number, "valid": valid})
+            return valid
+
+        b.measure = measure
+        b.rounds()
+        self.assertEqual((b.valid_rounds("kernel"), b.valid_rounds(4)), (2, 2))
+        self.assertEqual({n for n, test, _ in order if test == "kernel"}, {0, 1}, "a finished test runs no more")
+        self.assertEqual({n for n, test, _ in order if test == 4}, {0, 1, 2, 3})
+        self.assertEqual([e for n, test, e in order if (n, test) == (0, "kernel")], ["bie", "llama.cpp"])
+        self.assertEqual([e for n, test, e in order if (n, test) == (1, "kernel")], ["llama.cpp", "bie"])
+        self.assertEqual([e for n, test, e in order if (n, test) == (1, 4)], ["llama.cpp"], "no use running the other half")
+        before = len(order)
+        b.rounds()
+        self.assertEqual(len(order), before, "nothing left to do")
+
     def test_watch_sees_work_that_is_not_ours(self):
         w = machine.Watch()
         end = time.monotonic() + 0.5
