@@ -1,0 +1,53 @@
+namespace bie.sched
+
+priv const PARTS: [str; 3] = ["a", "b", "é"]
+
+test "the first stop to complete wins, and the longest on a tie" {
+    assert find_stop("xxabcd", ["abcd", "bc"]) == .Some(3)
+    assert find_stop("xxabcd", ["cd", "abcd"]) == .Some(2)
+    assert find_stop("abab", ["ab"]) == .Some(0)
+    assert find_stop("ab", ["abc"]) == .None
+    assert find_stop("", ["a"]) == .None
+    assert find_stop("abc", []) == .None
+}
+
+test "only a tail that could grow into a stop is held" {
+    assert stop_overlap("hello wor", ["world"]) == 3
+    assert stop_overlap("hello", ["world"]) == 0
+    assert stop_overlap("aab", ["abab", "bx"]) == 2
+    assert stop_overlap("aa", ["aaab"]) == 2
+    assert stop_overlap("", ["x"]) == 0
+    assert stop_overlap("caf", ["fée"]) == 1
+}
+
+test "feeding text in any pieces cuts it where a search of the whole text would" {
+    verify.property(seed: 2, trials: 3000) { mut t =>
+        let stops: Vec<str> = []
+        for _ in 0..t.uint_span(1, 3) {
+            let stop = ""
+            for _ in 0..t.uint_span(1, 4) { stop.push(PARTS[t.pick(3)]) }
+            stops.push(stop)
+        }
+        let whole = ""
+        let held = ""
+        let out = ""
+        let cut = false
+        for _ in 0..t.pick(12) {
+            let piece = ""
+            for _ in 0..t.pick(4) { piece.push(PARTS[t.pick(3)]) }
+            whole.push(piece)
+            if cut { continue }
+            held.push(piece)
+            if find_stop(held, stops) is .Some(at) {
+                out.push(held[..at])
+                cut = true
+            } else {
+                let keep = stop_overlap(held, stops)
+                out.push(held[..held.len() - keep])
+                held = held[held.len() - keep..].clone()
+            }
+        }
+        if !cut { out.push(held) }
+        out == (naive_cut(whole, stops) ?? whole)
+    }
+}

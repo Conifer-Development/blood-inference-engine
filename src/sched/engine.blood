@@ -173,11 +173,11 @@ pub fn Engine.has_work(e: Engine) -> bool {
 /// with one decode step per running sequence, run it, sample, and append events. `forward` isn't called
 /// when there is nothing to run.
 pub fn Engine.step(mut e: Engine, t: bie.tok.Tokenizer, mut events: Vec<Event>, forward: ([bie.model.Step], mut Vec<f32>) -> ()) {
-    e.round(t, mut events, forward)
+    round(mut e, t, mut events, forward)
 }
 
 /// `Engine.step` over any `Vocab`.
-priv fn Engine.round<V: Vocab>(mut e: Engine, t: V, mut events: Vec<Event>, forward: ([bie.model.Step], mut Vec<f32>) -> ()) {
+priv fn round<V: Vocab>(mut e: Engine, t: V, mut events: Vec<Event>, forward: ([bie.model.Step], mut Vec<f32>) -> ()) {
     events.append_move(std.mem.take(mut e.owed))
     e.admit()
     e.fill_batch()

@@ -1,0 +1,145 @@
+/// What the scheduler tests run the engine on: a made-up vocabulary, a deterministic fake forward that
+/// polices its batches, and an oracle that generates one request alone without the engine.
+namespace bie.sched
+
+/// Pieces that split characters, overlap stop strings, and decode to nothing.
+priv const PIECES: [str; 5] = ["a", "b", "ab", "ba ", ""]
+priv const E_ACUTE_HEAD: u32 = 5
+priv const E_ACUTE_TAIL: u32 = 6
+priv const EOG: u32 = 7
+priv const TOY_VOCAB: u64 = 8
+
+priv struct Toy { pieces: Vec<Vec<u8>> }
+
+priv fn toy() -> Toy {
+    let pieces: Vec<Vec<u8>> = [std.bytes.of_str(p) for p in PIECES]
+    pieces.push([0xC3])
+    pieces.push([0xA9])
+    pieces.push(std.bytes.of_str("<eog>"))
+    Toy { pieces }
+}
+
+impl Vocab for Toy {
+    fn piece(t: Self, id: u32) -> [u8] { t.pieces[id] }
+    fn is_eog(_t: Self, id: u32) -> bool { id == EOG }
+}
+
+/// Logits that depend on every token of `history` and its order.
+priv fn push_logits(history: [u32], mut out: Vec<f32>) {
+    let h: u64 = 1
+    for token in history { h = std.rand.splitmix_mix(h ^ (token.to_u64() + 1)) }
+    for v in 0..TOY_VOCAB {
+        out.push((std.rand.splitmix_word(h, v) % 1000).to_f32() / 250.0)
+    }
+}
+
+/// A fake KV cache. It holds the tokens themselves, so a wrong position, slot or stale entry changes the
+/// output. `fault` keeps the first broken batch rule.
+priv struct Fake {
+    kv: Vec<Vec<u32>>
+    ctx: u64
+    max_batch: u64
+    fault: str = ""
+    /// Every batch so far.
+    batches: Vec<Vec<bie.model.Step>> = []
+}
+
+priv fn fake(slots: u64, ctx: u64, max_batch: u64) -> Fake {
+    Fake { kv: [[] for _ in 0..slots], ctx, max_batch }
+}
+
+priv fn fake_forward(mut f: Fake, batch: [bie.model.Step], mut out: Vec<f32>) {
+    out.clear()
+    if batch.is_empty() { f.fault = "an empty batch" }
+    if batch.len() > f.max_batch { f.fault = "a batch of ${batch.len()} over max_batch ${f.max_batch}" }
+    let ran: Vec<bool> = [false for _ in f.kv]
+    let log: Vec<bie.model.Step> = []
+    for s in batch {
+        log.push(s)
+        if s.slot >= f.kv.len() || s.pos >= f.ctx || s.token >= TOY_VOCAB {
+            f.fault = "a step outside the cache"
+            return
+        }
+        let have = f.kv[s.slot].len()
+        // A slot may rewind to reuse a prefix, but never skip ahead, and never rewind inside a batch.
+        if s.pos > have || (ran[s.slot] && s.pos != have) {
+            f.fault = "slot ${s.slot} jumps from ${have} to ${s.pos}"
+            return
+        }
+        ran[s.slot] = true
+        f.kv[s.slot].truncate(s.pos.to_u64())
+        f.kv[s.slot].push(s.token)
+        if s.logits { push_logits(f.kv[s.slot], mut out) }
+    }
+    f.batches.push(log)
+}
+
+/// Everything one request produced.
+@derive(Eq, Show)
+priv struct Outcome { text: str, finish: Finish, prompt_tokens: u64, completion_tokens: u64 }
+
+/// `r` generated alone, straight from the definitions: rerun the whole history for each token, and
+/// search the whole text for a stop each time.
+priv fn oracle(r: Request, ctx: u64) -> Outcome {
+    let vocab = toy()
+    let sampler = bie.sample.Sampler.new(r.params)
+    let decoder = bie.tok.StreamDecoder.new()
+    let history = r.prompt.clone()
+    let text = ""
+    let made: u64 = 0
+    while made < r.max_tokens && history.len() < ctx {
+        let logits: Vec<f32> = []
+        push_logits(history, mut logits)
+        let token = sampler.pick(logits)
+        made += 1
+        history.push(token)
+        let last = token == EOG || made == r.max_tokens || history.len() == ctx
+        if token != EOG { text.push(decoder.push(vocab.piece(token))) }
+        if last { text.push(decoder.finish()) }
+        if naive_cut(text, r.stops) is .Some(cut) {
+            return Outcome { text: cut, finish: .Stop, prompt_tokens: r.prompt.len(), completion_tokens: made }
+        }
+        if token == EOG {
+            return Outcome { text, finish: .Stop, prompt_tokens: r.prompt.len(), completion_tokens: made }
+        }
+    }
+    Outcome { text, finish: .Length, prompt_tokens: r.prompt.len(), completion_tokens: made }
+}
+
+/// `text` before the stop that completes first, the longest of them on a tie.
+priv fn naive_cut(text: str, stops: [str]) -> Option<str> {
+    let best_end = std.u64.MAX
+    let best_start: u64 = 0
+    for stop in stops {
+        if stop.is_empty() { continue }
+        let start = text.find(stop) catch { NotFound => continue }
+        let end = start + stop.len()
+        if end < best_end || (end == best_end && start < best_start) {
+            best_end = end
+            best_start = start
+        }
+    }
+    if best_end == std.u64.MAX { return .None }
+    .Some(text[..best_start].clone())
+}
+
+/// Joins the events of `id`. `.None` until its `Done`, or when an event is empty, follows the `Done`, or
+/// repeats it.
+priv fn outcome(events: [Event], id: u64) -> Option<Outcome> {
+    let joined = ""
+    let found: Option<Outcome> = .None
+    for e in events {
+        match e {
+            .Text { id: owner, text } if owner == id => {
+                if text.is_empty() || found is .Some(_) { return .None }
+                joined.push(text)
+            }
+            .Done { id: owner, finish, prompt_tokens, completion_tokens } if owner == id => {
+                if found is .Some(_) { return .None }
+                found = .Some(Outcome { text: joined.clone(), finish, prompt_tokens, completion_tokens })
+            }
+            _ => {}
+        }
+    }
+    found
+}
