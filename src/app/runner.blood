@@ -63,6 +63,7 @@ pub fn Runner.new(f: bie.gguf.File, o: Options, slots: u64) -> Runner needs { st
     let cache = bie.model.Cache.new(c, slots, ctx)
     let engine = bie.sched.Engine.new(slots, ctx, std.num.max(o.batch, slots), vocab)
     engine.lookup = o.lookup
+    engine.isolate = o.isolate
     Runner {
         tok
         engine

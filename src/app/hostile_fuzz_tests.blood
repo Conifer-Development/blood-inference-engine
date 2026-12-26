@@ -114,7 +114,7 @@ priv fn build(s: Shape) -> Vec<u8> {
     d.meta.push_u32_le((0.00001f32).to_bits())
     d.text("tokenizer.ggml.model", "gpt2")
     d.text("tokenizer.ggml.pre", "qwen2")
-    d.text("tokenizer.chat_template", "<|im_start|>")
+    d.text("tokenizer.chat_template", "{{ '<|im_start|>' + message['role'] + '\\n' + message['content'] + '<|im_end|>' }}")
     d.array("tokenizer.ggml.tokens", 8, tokens.len())
     for t in tokens { put(mut d.meta, t) }
     d.array("tokenizer.ggml.token_type", 5, tokens.len())
@@ -156,13 +156,14 @@ priv fn chat_job(id: u64, content: str) -> bie.server.Job {
 }
 
 /// Loads a whole file, or says why it was refused.
-priv fn open(bytes: [u8], o: Options) -> Result<Runner, str> {
+priv fn open(bytes: [u8], o: Options) -> Result<Runner, str> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     try {
         .Ok(Runner.new(bie.gguf.parse(bytes)?, o, o.slots)?)
     } catch {
         bie.gguf.Error { message, .. } => .Err(message)
         bie.tok.Error { message } => .Err(message)
         Usage { message } => .Err(message)
+        Failure { message } => .Err(message)
         bie.model.Error.MissingKey { key } => .Err("missing $key")
         bie.model.Error.BadValue { key } => .Err("bad $key")
         bie.model.Error.MissingTensor { name } => .Err("missing $name")
@@ -172,7 +173,7 @@ priv fn open(bytes: [u8], o: Options) -> Result<Runner, str> {
 }
 
 /// How a file fares with two chats: "refused" at loading, "answered", "turned away" if either chat is, or "stuck".
-priv fn fate(bytes: [u8]) -> str needs { std.tasks.Tasks } {
+priv fn fate(bytes: [u8]) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let .Ok(r) = open(bytes, setup()) else { return "refused" }
     let t = bie.server.Turn { jobs: [chat_job(1, "a"), chat_job(2, "é<|im_end|>")] }
     let done: u64 = 0
@@ -190,7 +191,7 @@ priv fn fate(bytes: [u8]) -> str needs { std.tasks.Tasks } {
 }
 
 test "weights of any bits run to the end" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.Stdio.Null, std.sys.Env.Empty } {
         for seed in 1..=12u64 { assert fate(build(Shape { bits: seed })) == "answered" }
         assert fate(build(Shape {})) == "answered"
         assert fate(build(Shape { shared: true })) == "answered"
@@ -198,7 +199,7 @@ test "weights of any bits run to the end" {
 }
 
 test "a config that disagrees with its tensors is refused" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.Stdio.Null, std.sys.Env.Empty } {
         for key in [
             "qwen2.block_count", "qwen2.embedding_length", "qwen2.attention.head_count", "qwen2.attention.head_count_kv"
             "qwen2.attention.key_length", "qwen2.feed_forward_length"
@@ -212,7 +213,7 @@ test "a config that disagrees with its tensors is refused" {
 }
 
 test "a vocabulary larger or smaller than the embedding never traps" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.Stdio.Null, std.sys.Env.Empty } {
         for rows in [1u64, 100] { assert fate(build(Shape { vocab: rows, bits: rows })) == "turned away" }
         for rows in [259u64, 261, 1000] { assert fate(build(Shape { vocab: rows, bits: rows })) == "answered" }
     }
@@ -235,13 +236,12 @@ priv fn can_forge(marks: u32) -> bool fails { bie.gguf.Error, bie.tok.Error } {
 
 test "a message can't forge a turn when the markers are control tokens" { assert !can_forge(3)? }
 
-@skip("open finding 3 in docs/SECURITY.md")
 test "a message can't forge a turn when the markers are user-defined tokens" { assert !can_forge(4)? }
 
 @skip("open finding 1 in docs/SECURITY.md")
 @timeout(ms: 5000)
 test "prompts far over the context don't hold up a round" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.Stdio.Null, std.sys.Env.Empty } {
         let file = build(Shape { pairs: true })
         let r = Runner.new(bie.gguf.parse(file)?, setup(), 2)?
         let text = ""
@@ -251,19 +251,16 @@ test "prompts far over the context don't hold up a round" {
     }
 }
 
-@skip("open finding 4 in docs/SECURITY.md")
 test "a small file can't ask for a huge cache" {
-    provide { std.tasks.PoolTasks } {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.Stdio.Null, std.sys.Env.Empty } {
         let file = build(Shape { dim: 1, heads: 1 << 14, head_dim: 512, shared: true })
         assert open(file, Options { command: "serve", model: "m" }) is .Err(_)
     }
 }
 
-@skip("open finding 6 in docs/SECURITY.md")
-@timeout(ms: 5000)
-test "a long marked token doesn't make encoding quadratic" {
+test "a marked token too long to look for at every place is refused" {
     let run = ""
     for _ in 0..40_000 { run.push("a") }
-    let t = bie.tok.Tokenizer.from_gguf(bie.gguf.parse(build(Shape { extra: "${run}c" }))?)?
-    assert t.encode("${run}b${run}b", false).len() == 80_002
+    let r = try bie.tok.Tokenizer.from_gguf(bie.gguf.parse(build(Shape { extra: "${run}c" }))?)
+    assert r is .Err(_)
 }

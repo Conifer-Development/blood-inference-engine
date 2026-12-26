@@ -1,13 +1,26 @@
 /// Stop strings that hold back as much text as they can.
-///
-/// A skipped test is an open finding of docs/SECURITY.md: it fails today. Remove its `@skip` with the fix.
 namespace bie.sched
 
-@skip("open finding 8 in docs/SECURITY.md")
 @timeout(ms: 5000)
 test "a stop that matches all the text so far costs time in step with the text" {
     let text = ""
     for _ in 0..2_000_000 { text.push("a") }
     let stop = "${text}b"
     assert stop_overlap(text, [stop]) == 2_000_000
+}
+
+test "the overlap is the longest tail that starts a stop" {
+    let stops = ["abab", "aabaaab", "b", "", "babaabab"]
+    // Every text of up to 9 letters a and b, against a plain search.
+    for len in 0..10u64 {
+        for bits in 0..1u64 << len {
+            let text = ""
+            for i in 0..len { text.push(if (bits >> i) & 1 == 0 { "a" } else { "b" }) }
+            let longest: u64 = 0
+            for stop in stops {
+                for n in 1..stop.len() { if n <= len && n > longest && text.ends_with(stop[..n]) { longest = n } }
+            }
+            assert stop_overlap(text, stops) == longest
+        }
+    }
 }

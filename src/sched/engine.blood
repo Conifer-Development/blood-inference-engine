@@ -110,6 +110,9 @@ pub struct CacheCopy { pub src: u64, pub dst: u64, pub start: u64, pub end: u64 
 pub struct Engine {
     /// Opt in to prompt lookup when only one sequence is decoding.
     pub lookup: bool = false
+    /// Never reuse one request's cache for another. Reuse is faster, and that speed tells a client whether
+    /// somebody else sent the same prompt.
+    pub isolate: bool = false
     priv copies: Vec<CacheCopy>
     priv ctx: u64
     priv max_batch: u64
@@ -193,7 +196,7 @@ priv fn round<V: Vocab>(mut e: Engine, t: V, mut events: Vec<Event>, forward: ([
     e.copies.clear()
     // Claim last round's shared chunks before admission can recycle their slots.
     for a in e.active {
-        if a.job.made == 0 {
+        if a.job.made == 0 && !e.isolate {
             reuse(mut e.slots, mut e.copies, a.slot, a.job.prompt)
         }
     }
@@ -231,9 +234,9 @@ priv fn Engine.admit(mut e: Engine) {
         room -= 1
         let slot = pick_slot(e.slots, job.prompt)
         // The last prompt token always runs, since sampling needs its logits.
-        let keep = std.num.min(common_prefix(e.slots[slot].cache, job.prompt), job.prompt.len() - 1)
+        let keep = if e.isolate { 0 } else { std.num.min(common_prefix(e.slots[slot].cache, job.prompt), job.prompt.len() - 1) }
         e.slots[slot].cache.truncate(keep)
-        reuse(mut e.slots, mut e.copies, slot, job.prompt)
+        if !e.isolate { reuse(mut e.slots, mut e.copies, slot, job.prompt) }
         e.slots[slot].busy = true
         e.active.push(Active { slot, job })
     }
@@ -279,7 +282,7 @@ priv fn Engine.fill_batch(mut e: Engine) {
         // won't be readable until next round. Never wait on a younger job.
         let defer_chunk = for i in 0..k {
             let older = e.active[i]
-            if older.job.made > 0 { continue }
+            if older.job.made > 0 || e.isolate { continue }
             let shared = std.num.min(common_prefix(e.slots[older.slot].cache, a.job.prompt), end - 1)
             if shared >= SHARE && shared > from { break true }
         } else { false }

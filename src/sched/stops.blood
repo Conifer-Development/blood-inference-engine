@@ -18,14 +18,36 @@ priv fn find_stop(text: str, stops: [str]) -> Option<u64> {
     .None
 }
 
-/// The length of the longest tail of `text` that could be the start of a stop.
+/// The length of the longest tail of `text` that could be the start of a stop. Takes time in step with the
+/// text, however much of it matches (Knuth, Morris and Pratt).
 priv fn stop_overlap(text: str, stops: [str]) -> u64 {
+    let bytes: [u8] = text
     let longest: u64 = 0
+    let borders: Vec<u64> = []
     for stop in stops {
-        let bytes: [u8] = stop
-        for n in longest + 1..std.num.min(bytes.len(), text.len() + 1) {
-            if std.bytes.ends_with(text, bytes[..n]) { longest = n }
+        let whole: [u8] = stop
+        if whole.len() == 0 { continue }
+        // The stop itself never fits: `find_stop` has already looked for it.
+        let start = whole[..std.num.min(whole.len() - 1, bytes.len())]
+        if start.len() <= longest { continue }
+        // `borders[i]`: how much of the end of `start[..=i]` is also its start, short of all of it.
+        borders.clear()
+        let k: u64 = 0
+        for i in 0..start.len() {
+            if i > 0 { k = extend(start, borders, k, start[i]) }
+            borders.push(k)
         }
+        k = 0
+        for b in bytes[bytes.len() - start.len()..] { k = extend(start, borders, k, b) }
+        longest = std.num.max(longest, k)
     }
     longest
+}
+
+/// How much of `start` the text matches after one more byte `b`, if it matched `k` bytes before.
+@inline(always)
+priv fn extend(start: [u8], borders: [u64], k: u64, b: u8) -> u64 {
+    let n = k
+    while n > 0 && (n == start.len() || start[n] != b) { n = borders[n - 1] }
+    if start.len() > 0 && start[n] == b { n + 1 } else { n }
 }

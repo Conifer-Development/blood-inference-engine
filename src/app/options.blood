@@ -25,6 +25,8 @@ pub struct Options {
     pub raw: bool = false
     /// Guess the next tokens from repeated text when one sequence runs alone.
     pub lookup: bool = false
+    /// `serve`: never reuse one request's cache for another.
+    pub isolate: bool = false
     /// `chat`: report the speed of each answer.
     pub stats: bool = false
     /// Positions per sequence. 0 is 4096, or what the model was trained for if that is less.
@@ -89,6 +91,7 @@ serve
   --port N          0 picks a free one (8080)
   --slots N         requests that run at once (4)
   --queue N         requests that may wait (64)
+  --isolate         don't reuse cached prompts between requests, so response times give nothing away
   --id NAME         the model's name in the API (the file's name)
 
 inspect
@@ -106,7 +109,7 @@ In a chat, Ctrl-C stops the answer, and at the prompt it leaves. So does Ctrl-D,
 priv const COMMANDS: [str; 6] = ["chat", "generate", "serve", "bench", "inspect", "tokenize"]
 
 /// Each option, and the commands that take it.
-priv const TAKERS: [(str, str); 24] = [
+priv const TAKERS: [(str, str); 25] = [
     ("--file", "generate tokenize")
     ("-n", "chat generate bench")
     ("--system", "chat generate")
@@ -130,6 +133,7 @@ priv const TAKERS: [(str, str); 24] = [
     ("--ctx", "chat generate serve bench")
     ("--batch", "chat generate serve bench")
     ("--threads", "chat generate serve bench")
+    ("--isolate", "serve")
     ("--lookup", "chat generate serve bench")
 ]
 
@@ -203,11 +207,12 @@ pub fn parse_args(args: [str]) -> Options fails { Usage } {
         let equals: Option<u64> = if arg.starts_with("--") { (try arg.find("=")).ok() } else { .None }
         let name = arg[..equals ?? arg.len()]
         check_taken(command, name)?
-        if name == "--raw" || name == "--lookup" || name == "--stats" || name == "--json" || name == "--all" {
+        if name == "--raw" || name == "--lookup" || name == "--isolate" || name == "--stats" || name == "--json" || name == "--all" {
             if equals.is_some() { fail Usage { message: "$name takes no value" } }
             match name {
                 "--raw" => { o.raw = true }
                 "--lookup" => { o.lookup = true }
+                "--isolate" => { o.isolate = true }
                 "--stats" => { o.stats = true }
                 "--json" => { o.json = true }
                 _ => { o.all = true }
