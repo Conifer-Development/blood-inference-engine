@@ -4,6 +4,7 @@
 //!     q4 WEIGHTS INPUTS SCALAR OFFSET           16 bytes of weights
 //!     file BYTES none
 //!     file BYTES START+SIZE ..                  one range for each tensor
+//!     damaged BYTES ..                          the same, for a file that was changed or cut off
 //!
 //! Bytes are in hex. The run is the same each time.
 
@@ -62,8 +63,8 @@ fn signed(x: &[u8; 32]) -> [i8; 32] {
     out
 }
 
-fn show_file(bytes: &[u8]) {
-    print!("file {}", hex(bytes));
+fn show_file(kind: &str, bytes: &[u8]) {
+    print!("{} {}", kind, hex(bytes));
     match tensors(bytes) {
         None => print!(" none"),
         Some(found) => {
@@ -174,14 +175,14 @@ fn main() {
 
     for _ in 0..200 {
         let mut file = random_file(&mut r);
-        show_file(&file);
+        show_file("file", &file);
         // The same file with a few bytes changed or its end cut off.
         for _ in 0..1 + r.below(3) {
             let at = r.below(file.len() as u64) as usize;
             file[at] = r.byte();
         }
-        show_file(&file);
+        show_file("damaged", &file);
         file.truncate(r.below(file.len() as u64) as usize);
-        show_file(&file);
+        show_file("damaged", &file);
     }
 }
