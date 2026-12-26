@@ -1,15 +1,11 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ◌-◌
 from Rattle.dot.crate.given use add_up-given, correction-given, q4_scalar-given, q8_scalar-given
-from Rattle.dot.specs use Between, input, q4_weight, q8_weight, sum_to
-from RattleIntegers.Integer use ℤ, ◌*ℤ◌, ◌+ℤ◌
-from std.Path use ◌≡◌
-
--- The sum of the first `n` terms, each of them at most `most` from 0.
-abbrev SoFar : (sum : ℤ) (term : ℕ → ℤ) (most n end : ℕ) → Type 0
-SoFar sum term most n end = (n ≤ end) × (sum ≡ sum_to term n) × Between (most * n) (most * n) sum
+from Rattle.dot.crate.proofs.Loops use SoFar
+from Rattle.dot.specs use input, q4_weight, q8_weight
+from RattleIntegers.Integer use ◌*ℤ◌, ◌+ℤ◌
 
 abbrev pub q8_scalar {𝓁} : q8_scalar-given {𝓁, _}
 q8_scalar = record {
