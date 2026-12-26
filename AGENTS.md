@@ -14,7 +14,8 @@ module boundaries and the interfaces every module is written against.
 
 ## Rules
 
-- No C, no FFI and no ML libraries. Other engines may be used as a test oracle, never linked or copied.
+- No C, no FFI and no ML libraries. The default build is all Blood. Rattle stays in `rattle/` (see the
+  architecture notes). Other engines may be used as a test oracle, never linked or copied.
 - Never commit model files.
 - Only claim numbers you measured, with the command, the model and the machine.
 

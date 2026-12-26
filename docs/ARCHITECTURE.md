@@ -1,7 +1,8 @@
 # Architecture
 
-One package, `bie`, pinned to Blood 0.0.23. Everything is Blood: no C, no FFI, no ML library. The
-only dependency is Blood's own `http` package, for the server.
+One package, `bie`, pinned to Blood 0.0.23. The engine is all Blood: no C, no FFI, no ML library. The
+only dependency is Blood's own `http` package, for the server. Proofs in [Rattle](#the-rattle-track) sit
+beside it and are never needed to build or run it.
 
 | Module | Namespace | Files | Job |
 |---|---|---|---|
@@ -156,3 +157,33 @@ pub struct Options { pub host: str = "127.0.0.1", pub port: u16 = 8080, pub slot
 without `"stream": true`. Errors use OpenAI's `{"error": {"message", "type", "param", "code"}}` shape.
 One thread owns the engine. The HTTP reactor hands it requests over a channel and never blocks on it.
 A client that disconnects cancels its request and frees the slot.
+
+## Performance target
+
+Beat llama.cpp on the same CPU, GGUF file, thread count and prompt. We compare against a current release
+build with its default CPU optimizations on, runs interleaved, and report medians:
+
+1. Decode tokens per second, one sequence.
+2. Prefill tokens per second, 512-token prompt.
+3. Total tokens per second with 1, 4, 16 and 32 concurrent requests.
+4. Time to first token under that load, and peak memory.
+
+This is a goal, not a result. The README claims a win only for a row we measured, and lists the losses too.
+
+## The Rattle track
+
+[Rattle](https://github.com/anthropics/rattle) is a Rust-like language whose contracts are proved. It's a
+research preview for x86-64 Linux, so the engine doesn't depend on it. It lives in `rattle/` and covers
+code where a bug is silent or a hostile file could reach it:
+
+| Piece | Contract |
+|---|---|
+| Q8_0 and Q4_0 integer dot products | The vector code equals the exact integer sum, and no lane overflows for any input |
+| GGUF tensor ranges | Every accepted range lies inside the file, for any bytes, with no overflow |
+| KV slot allocator | A position belongs to at most one sequence, and freed slots are reusable |
+
+- **First use: an oracle.** The proved code runs on the same inputs as the Blood code, and any difference fails.
+  A proof of the Rattle version is not a proof of the Blood version, and the docs say so.
+- **Second use: linked in, optional.** Only if it links into a Blood binary cleanly and isn't slower than the
+  Blood kernel. Rattle's theorem doesn't cover an executable that foreign code calls into, so a linked build
+  can't be called verified end to end.
