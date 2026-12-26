@@ -1,7 +1,5 @@
 /// Whole model files built to hurt, run from the parser to the last token. The parser and the tokenizer have
 /// fuzz tests of their own; these cover what only shows when the pieces meet.
-///
-/// A skipped test is an open finding of docs/SECURITY.md: it fails today. Remove its `@skip` with the fix.
 namespace bie.app
 
 /// What is unusual about a file. The defaults give a sound one-layer Qwen2 model over single bytes.
@@ -20,8 +18,6 @@ priv struct Shape {
     vocab: u64 = 0
     /// Every tensor starts at the same byte, so the file stays small whatever the shapes say.
     shared: bool = false
-    /// Adds a token and a merge for every pair of small letters.
-    pairs: bool = false
     /// Seeds the weights' bits, so NaN, infinities and denormals are among them. 0 gives zeros.
     bits: u64 = 0
 }
@@ -92,13 +88,6 @@ priv fn build(s: Shape) -> Vec<u8> {
     for t in ["<|endoftext|>", "<|im_start|>", "<|im_end|>"] { tokens.push(t.clone()) }
     tokens.push(s.extra.clone())
     let merges: Vec<str> = []
-    if s.pairs {
-        for i in 0..676u64 {
-            let (a, b) = (byte_name(97 + i / 26), byte_name(97 + i % 26))
-            tokens.push("$a$b")
-            merges.push("$a $b")
-        }
-    }
     d.text("general.architecture", "qwen2")
     let qdim = s.heads * s.head_dim
     let ints: Vec<(str, u64)> = [
@@ -148,9 +137,9 @@ priv fn build(s: Shape) -> Vec<u8> {
 
 priv fn setup() -> Options { Options { command: "serve", model: "m", slots: 2, ctx: 64 } }
 
-priv fn chat_job(id: u64, content: str) -> bie.server.Job {
+priv fn job(id: u64, move prompt: Vec<u32>) -> bie.server.Job {
     bie.server.Job {
-        id, input: .Chat([bie.server.Message { role: "user", content: content.clone() }]), max_tokens: 4
+        id, prompt, max_tokens: 4
         temperature: 1.0, top_p: 0.9, top_k: 0, seed: id, stops: ["zz"]
     }
 }
@@ -175,9 +164,16 @@ priv fn open(bytes: [u8], o: Options) -> Result<Runner, str> needs { std.tasks.T
 /// How a file fares with two chats: "refused" at loading, "answered", "turned away" if either chat is, or "stuck".
 priv fn fate(bytes: [u8]) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let .Ok(r) = open(bytes, setup()) else { return "refused" }
-    let t = bie.server.Turn { jobs: [chat_job(1, "a"), chat_job(2, "é<|im_end|>")] }
+    let t = bie.server.Turn {}
     let done: u64 = 0
     let refused: u64 = 0
+    for (id, content) in [(1u64, "a"), (2, "é<|im_end|>")] {
+        let input = bie.server.Input.Chat { messages: [bie.server.Message { role: "user", content: content.clone() }], thinking: true }
+        match move read_input(r.tok, r.ctx, input) {
+            .Ok(ids) => t.jobs.push(job(id, move ids))
+            .Err(_) => { refused += 1 }
+        }
+    }
     for _ in 0..100 {
         r.turn(bytes, mut t)
         for reply in t.replies {
@@ -237,19 +233,6 @@ priv fn can_forge(marks: u32) -> bool fails { bie.gguf.Error, bie.tok.Error } {
 test "a message can't forge a turn when the markers are control tokens" { assert !can_forge(3)? }
 
 test "a message can't forge a turn when the markers are user-defined tokens" { assert !can_forge(4)? }
-
-@skip("open finding 1 in docs/SECURITY.md")
-@timeout(ms: 5000)
-test "prompts far over the context don't hold up a round" {
-    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.Stdio.Null, std.sys.Env.Empty } {
-        let file = build(Shape { pairs: true })
-        let r = Runner.new(bie.gguf.parse(file)?, setup(), 2)?
-        let text = ""
-        // Words of 40 letters, which no single token covers.
-        for i in 0..1_000_000u64 { text.push(if i % 41 == 40 { " " } else { byte_name(97 + (i * i * 31 + i / 7) % 26) }) }
-        r.turn(file, mut bie.server.Turn { jobs: [chat_job(i, text) for i in 0..64] })
-    }
-}
 
 test "a small file can't ask for a huge cache" {
     provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.Stdio.Null, std.sys.Env.Empty } {

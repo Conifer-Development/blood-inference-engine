@@ -77,7 +77,7 @@ priv fn generate(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.Tas
     let r = Runner.new(f, o, 1)?
     let talk = Talk.new(o.system)
     talk.add("user", text)
-    let prompt = if o.raw { encode_raw(r.tok, text) } else { r.encode_talk(talk.messages)? }
+    let prompt = if o.raw { encode_raw(r.tok, text) } else { r.encode_talk(talk.messages, o)? }
     let a = r.begin(move prompt, o)?
     while r.engine.has_work() { a.round(mut r, data, o)? }
     if a.cut != "" { note(a.cut) }

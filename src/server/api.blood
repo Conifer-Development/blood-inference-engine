@@ -40,7 +40,8 @@ pub struct Message {
 
 @derive(Eq, Show)
 pub enum Input {
-    Chat(Vec<Message>)
+    /// `thinking` asks a model that has the switch, such as Qwen3, to think first.
+    Chat { messages: Vec<Message>, thinking: bool }
     /// A raw prompt, for `/v1/completions`.
     Text(str)
 }
@@ -57,6 +58,14 @@ pub struct Job {
     pub top_p: f32
     /// `0` keeps every token.
     pub top_k: u32
+    /// Drops tokens less likely than this share of the likeliest one.
+    pub min_p: f32 = 0.0
+    /// 1 is none.
+    pub repetition_penalty: f32 = 1.0
+    pub presence_penalty: f32 = 0.0
+    pub frequency_penalty: f32 = 0.0
+    /// Added to the logits of these tokens. A token outside the vocabulary changes nothing.
+    pub logit_bias: Vec<(u32, f32)> = []
     /// What the client sent, or a random one. It differs between the jobs of one request.
     pub seed: u64
     /// At most 4, none empty or over 1024 bytes.

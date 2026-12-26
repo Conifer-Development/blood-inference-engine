@@ -14,7 +14,7 @@ priv fn verdict(fields: str) -> str {
 
 test "a chat gets OpenAI's defaults" {
     let a = ask(true, r#"{"messages":[{"role":"developer","content":"a"},{"role":"user","content":[{"type":"text","text":"b"},{"type":"text","text":"c"}]}]}"#)?
-    assert a.input == .Chat([Message { role: "system", content: "a" }, Message { role: "user", content: "bc" }])
+    assert a.input == .Chat { messages: [Message { role: "system", content: "a" }, Message { role: "user", content: "bc" }], thinking: true }
     assert a.n == 1 && a.job.seed == 42
     assert a.job.temperature == 1.0 && a.job.top_p == 1.0 && a.job.top_k == 0
     assert a.job.max_tokens == 100
@@ -82,7 +82,7 @@ test "hostile JSON is refused, not fatal" {
 
 test "a lone surrogate becomes U+FFFD" {
     let a = ask(true, r#"{"messages":[{"role":"user","content":"\ud800!"}]}"#)?
-    assert a.input == .Chat([Message { role: "user", content: "\u{fffd}!" }])
+    assert a.input == .Chat { messages: [Message { role: "user", content: "\u{fffd}!" }], thinking: true }
 }
 
 test "a prompt or a stop the engine would choke on never reaches it" {

@@ -27,17 +27,17 @@ priv fn answers(requests: Vec<str>) -> Vec<str> needs {
             got
         }
         let f = bie.server.fake.Fake { slots: 2, ctx: 100, delay_ms: 1 }
-        let served = try run(Options { model_id: "m" }, move server, handle, { mut t => f.round(mut t) })
+        let served = try run(Options { model_id: "m" }, move server, handle, bie.server.fake.tokenize, { mut t => f.round(mut t) })
         let got = std.tasks.Task.join(move client)?
         assert served is .Ok(_)
         got
     }
 }
 
-priv const POST: str = "POST /v1/completions HTTP/1.1\r\nHost: x\r\n"
+priv const POST: str = "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\n"
 priv const BODY: str = "{\"prompt\":\"a b\"}"
 /// A second request, which only a confused server would find behind the first.
-priv const HIDDEN: str = "GET /v1/models HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+priv const HIDDEN: str = "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
 
 @timeout(ms: 20000)
 test "a request whose length is ambiguous is refused, and nothing after it is read as a request" {
@@ -99,8 +99,8 @@ test "oversized heads and bodies are refused without being read to the end" {
         let long = ""
         for _ in 0..100_000 { long.push("a") }
         let got = answers([
-            "GET /health HTTP/1.1\r\nHost: x\r\nX: $long\r\n\r\n"
-            "GET /$long HTTP/1.1\r\nHost: x\r\n\r\n"
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nX: $long\r\n\r\n"
+            "GET /$long HTTP/1.1\r\nHost: localhost\r\n\r\n"
             "${POST}Content-Length: 1048577\r\n\r\n"
             "${POST}Content-Length: 18446744073709551615\r\n\r\n"
         ])?
@@ -110,21 +110,24 @@ test "oversized heads and bodies are refused without being read to the end" {
 }
 
 test "random fields are taken within their limits or refused, never fatal" {
-    let keys: [str; 12] = [
+    let keys: [str; 18] = [
         "prompt", "messages", "stop", "max_tokens", "max_completion_tokens", "temperature", "top_p", "top_k", "seed", "stream", "stream_options", "\\ud800"
+        "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty", "logit_bias", "chat_template_kwargs"
     ]
-    let values: [str; 16] = [
+    let values: [str; 18] = [
         "1", "0", "-1", "99999", "18446744073709551615", "1e999", "0.5", "true", "null", "{}", "[]", "\"\"", "\"a\"", "[\"a\",\"b\"]"
-        "[{\"role\":\"user\",\"content\":\"a\"}]", "[{\"role\":1}"
+        "[{\"role\":\"user\",\"content\":\"a\"}]", "[{\"role\":1}", "{\"7\":-1.5}", "{\"enable_thinking\":false}"
     ]
     verify.property(seed: 7, trials: 5000) { mut t =>
         let chat = t.bool()
         let body = if chat { "{\"messages\":[{\"role\":\"user\",\"content\":\"a\"}]" } else { "{\"prompt\":\"a\"" }
-        for _ in 0..t.uint_span(0, 3) { body.push(",\"${keys[t.pick(12)]}\":${values[t.pick(16)]}") }
+        for _ in 0..t.uint_span(0, 3) { body.push(",\"${keys[t.pick(18)]}\":${values[t.pick(18)]}") }
         body.push("}")
-        match try read_ask(chat, 1, body, Options { model_id: "m", ctx: 100 }, 0) {
+        match try read_ask(chat, body, Options { model_id: "m", ctx: 100 }, 0) {
             .Ok(a) => a.job.max_tokens >= 1 && a.job.max_tokens <= 100 && a.job.stops.len() <= MAX_STOPS
                 && a.job.temperature >= 0.0 && a.job.temperature <= 2.0 && a.job.top_p <= 1.0
+                && a.job.min_p >= 0.0 && a.job.min_p <= 1.0 && a.job.repetition_penalty > 0.0
+                && std.num.max(std.f32.abs(a.job.presence_penalty), std.f32.abs(a.job.frequency_penalty)) <= 2.0
             .Err(e) => e.status == 400
         }
     }

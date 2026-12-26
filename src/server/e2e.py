@@ -4,8 +4,7 @@
     python3 -m venv /tmp/venv && /tmp/venv/bin/pip install openai prometheus_client
     /tmp/venv/bin/python src/server/e2e.py /tmp/bie-fake [TEST...]
 
-With no names it runs every test but `timeout`, which takes a minute, and `overhead`, which measures
-and wants a release build and a quiet machine.
+With no names it runs every test but `overhead`, which measures and wants a release build and a quiet machine.
 """
 import atexit, glob, http.client, json, random, signal, socket, subprocess, sys, threading, time, warnings
 import openai
@@ -198,7 +197,7 @@ def auth():
     except openai.AuthenticationError as e:
         assert e.code == "invalid_api_key"
     # Turned away on its head, before the body comes.
-    k = s.raw(b"POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000\r\n\r\n")
+    k = s.raw(b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000000\r\n\r\n")
     assert b" 401 " in k.recv(4096)
     s.stop()
 
@@ -234,17 +233,17 @@ def read_all(k):
 def refusals():
     """What the HTTP package refuses by itself comes as JSON too."""
     s = Server(delay_ms=0, max_body=3_000_000)
-    post = b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+    post = b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
     big = b"".join(b"10000\r\n" + b" " * 65536 + b"\r\n" for _ in range(50))
     for data, status, code in (
         (b"\0" * 5000, 400, "bad_request"), (b"GET\r\n\r\n", 400, "bad_request"), (post + b"Content-Length: -1\r\n\r\n", 400, "bad_request"),
-        (post + b"Transfer-Encoding: chunked\r\n\r\nzz\r\n", 400, "bad_request"), (b"GET /%zz HTTP/1.1\r\nHost: x\r\n\r\n", 400, "bad_request"),
-        (b"GET /" + b"a" * 100_000 + b" HTTP/1.1\r\n\r\n", 414, "uri_too_long"), (b"GET / HTTP/1.1\r\nHost: x\r\nX: " + b"a" * 9000 + b"\r\n\r\n", 431, "headers_too_large"),
-        (b"GET / HTTP/1.1\r\nHost: x\r\n" + b"X: 1\r\n" * 99 + b"\r\n", 431, "headers_too_large"),
+        (post + b"Transfer-Encoding: chunked\r\n\r\nzz\r\n", 400, "bad_request"), (b"GET /%zz HTTP/1.1\r\nHost: localhost\r\n\r\n", 400, "bad_request"),
+        (b"GET /" + b"a" * 100_000 + b" HTTP/1.1\r\n\r\n", 414, "uri_too_long"), (b"GET / HTTP/1.1\r\nHost: localhost\r\nX: " + b"a" * 9000 + b"\r\n\r\n", 431, "headers_too_large"),
+        (b"GET / HTTP/1.1\r\nHost: localhost\r\n" + b"X: 1\r\n" * 99 + b"\r\n", 431, "headers_too_large"),
         (b"CONNECT a:1 HTTP/1.1\r\nHost: a:1\r\n\r\n", 501, "not_implemented"),
         (post + b"Transfer-Encoding: chunked\r\n\r\n" + big, 413, "request_too_large"),
         (post + b"Content-Length: 3000001\r\n\r\n", 413, "request_too_large"),
-        (b"GET /health HTTP/1.1\r\nHost: x\r\n\r\nGET\r\n\r\n", 200, None),
+        (b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\nGET\r\n\r\n", 200, None),
     ):
         k = s.raw(b"")
         try: k.sendall(data)
@@ -266,9 +265,23 @@ def refusals():
 
 def timeout():
     s = Server()
-    k = s.raw(b"POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 50\r\n\r\n{", wait=70)
+    k = s.raw(b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 50\r\n\r\n{", wait=20)
     got = read_all(k)
     assert b" 408 " in got and json.loads(got.split(b"\r\n\r\n")[1])["error"]["code"] == "request_timeout", got
+    s.stop()
+
+
+def pages():
+    """Web pages: another origin, and a name that points at this machine, are turned away. Programs aren't."""
+    s = Server()
+    ask = b'{"messages":[{"role":"user","content":"hi"}]}'
+    def status(host, *more):
+        lines = [b"POST /v1/chat/completions HTTP/1.1", b"Host: " + host, b"Connection: close", b"Content-Length: %d" % len(ask), *more]
+        return int(read_all(s.raw(b"\r\n".join(lines) + b"\r\n\r\n" + ask)).split()[1])
+    for host in (b"localhost", b"127.0.0.1:%d" % s.port, b"[::1]:80", b"LOCALHOST:1"): assert status(host) == 200, host
+    assert status(b"localhost:80", b"Origin: http://localhost:80") == 200
+    for host, *more in ((b"evil.example",), (b"localhost.evil.example",), (b"localhost", b"Origin: https://evil.example"), (b"localhost", b"Origin: null"),
+                        (b"evil.example:80", b"Origin: http://evil.example:80")): assert status(host, *more) == 403, (host, more)
     s.stop()
 
 
@@ -315,7 +328,7 @@ def hostile():
     """A stream's pace while others stall, trickle, flood and hang up."""
     s = Server(delay_ms=5, slots=8)
     body = lambda text, **kw: json.dumps({"messages": [{"role": "user", "content": text}], **kw}).encode()
-    head = b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n"
+    head = b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n"
     on = True
 
     def gaps(n=300):
@@ -361,7 +374,7 @@ def overhead(n=32, tokens=2000):
     """CPU time per token of the server alone: the fake engine does next to nothing."""
     s = Server(delay_ms=3, slots=n)
     data = json.dumps({"messages": [{"role": "user", "content": f"!count {tokens}"}], "stream": True}).encode()
-    req = b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(data) + data
+    req = b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n" % len(data) + data
     # One process per eight streams, reading raw bytes, so that the client keeps up.
     drain = ("import socket,sys,select\n"
              "ks=[socket.create_connection(('127.0.0.1',int(sys.argv[1]))) for _ in range(8)]\n"
@@ -410,7 +423,7 @@ def concurrent(n=32, words=50):
 def disconnects():
     s = Server(delay_ms=10, slots=2)
     body = lambda stream: json.dumps({"messages": [{"role": "user", "content": "!count 2000"}], "stream": stream}).encode()
-    head = b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n"
+    head = b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n"
     for stream in (True, False):
         # Each round fills both slots with jobs that would run for 20 s, then hangs up.
         for how in ("close", "reset"):
@@ -511,13 +524,13 @@ BAD = [
     '"n":0', '"n":"1"', '"n":1e99', '"model":1', '"stream_options":{"include_usage":true}',
     '"stream":true,"stream_options":1', '"stream":true,"stream_options":{"include_usage":1}', '"stream":true,"stream_options":{"x":1}',
     '"logprobs":true', '"tools":[{"type":"function"}]', '"tool_choice":"auto"', '"response_format":{"type":"json_object"}',
-    '"response_format":1', '"presence_penalty":0.5', '"frequency_penalty":-1', '"logit_bias":{"1":1}', '"nonsense":1', '"":1',
+    '"response_format":1', '"presence_penalty":2.5', '"frequency_penalty":-3', '"logit_bias":{"x":1}', '"logit_bias":{"1":101}', '"repetition_penalty":0', '"min_p":2', '"chat_template_kwargs":{"x":1}', '"nonsense":1', '"":1',
     '"modalities":["audio"]', '"max_tokens":5,',
 ]]]
 GOOD = [("{" + M + "," + x + "}").encode() for x in [
     '"max_tokens":18446744073709551615', '"max_tokens":null,"stop":null,"temperature":null,"tools":null,"n":null,"stream":null', '"temperature":0',
     '"temperature":2', '"temperature":1e-300', '"temperature":-0.0', '"top_p":0', '"top_k":0', '"seed":-9223372036854775808', '"stop":[]', '"user":"u"',
-    '"n":1', '"n":2', '"model":"fake"', '"model":null', '"logprobs":false', '"presence_penalty":0', '"response_format":{"type":"text"}', '"tools":[]',
+    '"n":1', '"n":2', '"model":"fake"', '"model":null', '"logprobs":false', '"presence_penalty":0.5', '"frequency_penalty":-1', '"logit_bias":{"1":-100}', '"min_p":0.1', '"repetition_penalty":1.1', '"chat_template_kwargs":{"enable_thinking":false}', '"response_format":{"type":"text"}', '"tools":[]',
     '"max_completion_tokens":5',
 ]] + [b'{"messages":[{"role":"user","content":"\\ud800 x \\udc00"}]}', b'{"messages":[{"role":"developer","content":"a"},{"role":"user","content":"b"},{"role":"assistant","content":"c","refusal":null,"tool_calls":[]},{"role":"user","content":"d"}]}']
 
@@ -540,23 +553,23 @@ def malformed():
     print(f"    {len(BAD) + 9} bad bodies got a 400, {len(GOOD) + 1} odd but valid ones a 200")
 
     # The size limit, declared and not.
-    k = s.raw(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 99999999999\r\n\r\n")
+    k = s.raw(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999999999\r\n\r\n")
     r = k.recv(4096)
     assert b" 413 " in r and b"request_too_large" in r, r
     big = b'{"messages":[{"role":"user","content":"' + b"x" * 1_000_000 + b'"}]}'
     assert s.post(big)[0] == 200
-    for junk in (b"\0" * 5000, b"GET\r\n\r\n", b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: -1\r\n\r\n",
-                 b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", b"GET /" + b"a" * 100_000 + b" HTTP/1.1\r\n\r\n",
-                 b"GET /%ff%00 HTTP/1.1\r\nHost: x\r\n\r\n", b"GET /\xff\xfe HTTP/1.1\r\nHost: x\r\n\r\n"):
+    for junk in (b"\0" * 5000, b"GET\r\n\r\n", b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: -1\r\n\r\n",
+                 b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", b"GET /" + b"a" * 100_000 + b" HTTP/1.1\r\n\r\n",
+                 b"GET /%ff%00 HTTP/1.1\r\nHost: localhost\r\n\r\n", b"GET /\xff\xfe HTTP/1.1\r\nHost: localhost\r\n\r\n"):
         k = s.raw(junk)
         r = k.recv(4096)
         assert b" 40" in r or b" 41" in r or b" 43" in r, (junk[:60], r)
         k.close()
-    s.raw(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 50\r\n\r\n{").close()
+    s.raw(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 50\r\n\r\n{").close()
 
     # Two requests in one packet on one connection.
     one = b'{"messages":[{"role":"user","content":"pipelined"}]}'
-    k = s.raw((b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(one) + one) * 2)
+    k = s.raw((b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n" % len(one) + one) * 2)
     got = b""
     while got.count(b'"content":"pipelined"') < 2:
         piece = k.recv(65536)
@@ -597,9 +610,9 @@ def malformed():
 
 
 if __name__ == "__main__":
-    tests = [basics, choices, auth, cors, refusals, metrics, connections, concurrent, hostile, disconnects, overload, shutdown, stalled, malformed, timeout, overhead]
+    tests = [basics, choices, auth, cors, refusals, pages, metrics, connections, concurrent, hostile, disconnects, overload, shutdown, stalled, malformed, timeout, overhead]
     for test in tests:
-        if test.__name__ not in (sys.argv[2:] or [t.__name__ for t in tests[:-2]]): continue
+        if test.__name__ not in (sys.argv[2:] or [t.__name__ for t in tests[:-1]]): continue
         t = time.perf_counter()
         print(test.__name__, flush=True)
         test()

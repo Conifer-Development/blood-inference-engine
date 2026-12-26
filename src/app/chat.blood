@@ -69,7 +69,7 @@ fn chat(f: bie.gguf.File, data: [u8], o: Options) -> u8 needs {
     let r = Runner.new(f, o, 1)?
     let talk = Talk.new(o.system)
     // Say so now if the model has no chat template, not after the first question.
-    let _ = r.encode_talk([bie.tok.ChatMessage { role: "user", content: "" }])?
+    let _ = r.encode_talk([bie.tok.ChatMessage { role: "user", content: "" }], o)?
     let prompts = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2)
     if prompts { note("${file_stem(o.model)}, ${r.ctx} positions. Ctrl-C stops an answer, Ctrl-D leaves, /clear starts over.") }
     let pending = std.bytes.Bytes.new()
@@ -93,7 +93,7 @@ fn chat(f: bie.gguf.File, data: [u8], o: Options) -> u8 needs {
             _ => {}
         }
         talk.add("user", message)
-        let (ids, dropped) = talk.fit<Failure>(r.ctx, o.max_tokens) { m => r.encode_talk(m)? }?
+        let (ids, dropped) = talk.fit<Failure>(r.ctx, o.max_tokens) { m => r.encode_talk(m, o)? }?
         if ids.len() >= r.ctx {
             talk.take_back()
             note("That message is too long: ${many(ids.len(), "token")}, and the context holds ${r.ctx}. A larger --ctx may help.")

@@ -102,12 +102,7 @@ priv const MONTHS: [str; 12] = [
 ///
 /// The promise covers control tokens only. Where a template marks turns with ordinary text, as Mistral
 /// v0.1 (`[INST]`) and TinyLlama (`<|user|>`) do, message text can contain the same text.
-pub fn Tokenizer.encode_chat(t: Tokenizer, messages: [ChatMessage]) -> Vec<u32> fails { Error } {
-    t.encode_chat_with(messages, ChatOptions {})?
-}
-
-/// `encode_chat` with options for the template.
-pub fn Tokenizer.encode_chat_with(t: Tokenizer, messages: [ChatMessage], o: ChatOptions) -> Vec<u32> fails { Error } {
+pub fn Tokenizer.encode_chat(t: Tokenizer, messages: [ChatMessage], o: ChatOptions = ChatOptions {}) -> Vec<u32> fails { Error } {
     if t.chat is .Unknown(why) { fail Error { message: why.clone() } }
     if messages.len() == 0 { fail Error { message: "a chat needs at least one message" } }
     for m in messages {

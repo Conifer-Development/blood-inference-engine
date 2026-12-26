@@ -30,6 +30,14 @@ fn ApiError.no_key() -> ApiError {
     }
 }
 
+fn ApiError.foreign() -> ApiError {
+    ApiError {
+        status: 403
+        message: "This server only answers programs on its own machine. Start it with --cors ORIGIN to let a web page use it, or with --api-key-file to use another host name."
+        code: "origin_not_allowed"
+    }
+}
+
 fn ApiError.body_too_large(max: u64) -> ApiError {
     ApiError { status: 413, message: "The body is over $max bytes.", code: "request_too_large" }
 }

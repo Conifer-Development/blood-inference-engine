@@ -93,8 +93,8 @@ pub fn Net.forward(mut n: Net, data: [u8], batch: [bie.model.Step], mut logits: 
 }
 
 /// The tokens of a conversation, up to where the answer starts.
-fn Runner.encode_talk(r: Runner, messages: [bie.tok.ChatMessage]) -> Vec<u32> fails { Failure } {
-    r.tok.encode_chat(messages) catch {
+fn Runner.encode_talk(r: Runner, messages: [bie.tok.ChatMessage], o: Options) -> Vec<u32> fails { Failure } {
+    r.tok.encode_chat(messages, bie.tok.ChatOptions { thinking: !o.no_think }) catch {
         bie.tok.Error { message } => fail Failure { message: "$message. `bie generate --raw` continues a text without one." }
     }
 }

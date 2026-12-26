@@ -26,6 +26,9 @@ priv const MAX_STOP_BYTES: u64 = 1024
 /// The most choices one request may ask for, as in OpenAI's API.
 priv const MAX_N: u64 = 128
 
+/// The most tokens `logit_bias` may name.
+priv const MAX_BIASES: u64 = 1024
+
 priv fn want_bool(v: std.json.DocNode, name: str) -> bool fails { ApiError } {
     v.as_bool() ?? fail bad(name, "'$name' must be true or false.")
 }
@@ -44,6 +47,38 @@ priv fn want_real(v: std.json.DocNode, name: str, hi: f64) -> f32 fails { ApiErr
     // NaN and infinity fail both comparisons or the upper one.
     if v.as_f64() is .Some(x) && x >= 0.0 && x <= hi { return x.to_f32() }
     fail bad(name, "'$name' must be a number from 0 to ${hi.to_u64()}.")
+}
+
+/// A number from `-most` to `most`.
+priv fn want_penalty(v: std.json.DocNode, name: str, most: f64) -> f32 fails { ApiError } {
+    if v.as_f64() is .Some(x) && x >= -most && x <= most { return x.to_f32() }
+    fail bad(name, "'$name' must be a number from -${most.to_u64()} to ${most.to_u64()}.")
+}
+
+/// Reads `{"TOKEN ID": BIAS}`.
+priv fn read_biases(v: std.json.DocNode) -> Vec<(u32, f32)> fails { ApiError } {
+    if !v.is_object() || v.len() > MAX_BIASES { fail bad("logit_bias", "'logit_bias' must be an object of at most $MAX_BIASES tokens.") }
+    let biases: Vec<(u32, f32)> = []
+    let it = v.fields()
+    while it.next(v) is .Some(f) {
+        let id = std.num.parse_u64(f.key_str()) ?? std.u64.MAX
+        if id >= std.u32.MAX.to_u64() { fail bad("logit_bias", "The keys of 'logit_bias' must be token ids.") }
+        biases.push((id.to_u32(), want_penalty(f.value, "logit_bias", 100.0)?))
+    }
+    biases
+}
+
+/// Reads `{"enable_thinking": true}`, as other servers spell it.
+priv fn read_template_options(v: std.json.DocNode) -> bool fails { ApiError } {
+    if !v.is_object() { fail bad("chat_template_kwargs", "'chat_template_kwargs' must be an object.") }
+    let thinking = true
+    let it = v.fields()
+    while it.next(v) is .Some(f) {
+        let key = f.key_str()
+        if key != "enable_thinking" { fail unsupported("chat_template_kwargs.$key") }
+        thinking = want_bool(f.value, "chat_template_kwargs.enable_thinking")?
+    }
+    thinking
 }
 
 /// Any 64-bit integer. A negative one keeps its bits.
@@ -159,10 +194,8 @@ priv fn check_neutral(key: str, v: std.json.DocNode) fails { ApiError } {
         "user" | "metadata" | "store" | "service_tier" | "safety_identifier" | "prompt_cache_key" => true
         "logprobs" | "echo" => (v.as_bool() ?? true) == false
         "top_logprobs" => (v.as_u64() ?? 1) == 0
-        "presence_penalty" | "frequency_penalty" => (v.as_f64() ?? 1.0) == 0.0
         "best_of" => (v.as_u64() ?? 0) == 1
         "suffix" => (v.as_str() ?? "x").is_empty()
-        "logit_bias" => v.is_object() && v.len() == 0
         "tools" | "functions" => v.is_array() && v.len() == 0
         "tool_choice" | "function_call" => (v.as_str() ?? "") == "none"
         "parallel_tool_calls" => v.is_bool()
@@ -207,7 +240,7 @@ priv fn no_such_model(name: str, o: Options) -> ApiError {
 fn Input.bytes(input: Input) -> u64 {
     match input {
         .Text(s) => s.len()
-        .Chat(messages) => {
+        .Chat { messages, .. } => {
             let n: u64 = 0
             for m in messages { n += m.content.len() }
             n
@@ -222,6 +255,8 @@ priv fn read_ask(chat: bool, body: [u8], o: Options, seed: u64) -> Ask fails { A
     let root = doc.root()
     if !root.is_object() { fail ApiError { message: "The body must be a JSON object." } }
     let input: Option<Input> = .None
+    let messages: Option<Vec<Message>> = .None
+    let thinking = true
     let limit: Option<u64> = .None
     let job = Job { id: 0, prompt: [], max_tokens: 0, temperature: 1.0, top_p: 1.0, top_k: 0, seed, stops: [] }
     let n: u64 = 1
@@ -234,7 +269,8 @@ priv fn read_ask(chat: bool, body: [u8], o: Options, seed: u64) -> Ask fails { A
         // `null` means the default, for every field that has one.
         if v.is_null() && key != "messages" && key != "prompt" { continue }
         match key {
-            "messages" if chat => input = .Some(.Chat(read_messages(v)?))
+            "messages" if chat => messages = .Some(read_messages(v)?)
+            "chat_template_kwargs" if chat => thinking = read_template_options(v)?
             "prompt" if !chat => input = .Some(.Text(read_prompt(v)?))
             "model" => {
                 let name = want_str(v, "model")?
@@ -246,6 +282,14 @@ priv fn read_ask(chat: bool, body: [u8], o: Options, seed: u64) -> Ask fails { A
             "temperature" => job.temperature = want_real(v, key, 2.0)?
             "top_p" => job.top_p = want_real(v, key, 1.0)?
             "top_k" => job.top_k = want_uint(v, key, 0, std.u32.MAX.to_u64())?.to_u32()
+            "min_p" => job.min_p = want_real(v, key, 1.0)?
+            "repetition_penalty" => {
+                job.repetition_penalty = want_real(v, key, 2.0)?
+                if job.repetition_penalty == 0.0 { fail bad(key, "'$key' must be above 0.") }
+            }
+            "presence_penalty" => job.presence_penalty = want_penalty(v, key, 2.0)?
+            "frequency_penalty" => job.frequency_penalty = want_penalty(v, key, 2.0)?
+            "logit_bias" => job.logit_bias = read_biases(v)?
             "seed" => job.seed = want_seed(v)?
             "stop" => job.stops = read_stops(v)?
             "stream" => stream = want_bool(v, key)?
@@ -259,6 +303,7 @@ priv fn read_ask(chat: bool, body: [u8], o: Options, seed: u64) -> Ask fails { A
     if usage is .Some(_) && !stream {
         fail bad("stream_options", "'stream_options' needs 'stream' to be true.")
     }
+    if move messages is .Some(m) { input = .Some(.Chat { messages: move m, thinking }) }
     let missing = if chat { "messages" } else { "prompt" }
     let input = input ?? fail ApiError { message: "'$missing' is missing.", param: missing, code: "missing_required_parameter" }
     if input.bytes() > o.max_prompt {

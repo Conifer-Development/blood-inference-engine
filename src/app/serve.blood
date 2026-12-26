@@ -31,9 +31,9 @@ pub fn Runner.turn(mut r: Runner, data: [u8], mut t: bie.server.Turn) needs { st
 pub fn read_input(tok: bie.tok.Tokenizer, ctx: u64, input: bie.server.Input) -> Result<Vec<u32>, bie.server.Refusal> {
     let prompt: Vec<u32> = match input {
         .Text(text) => encode_raw(tok, text)
-        .Chat(messages) => {
+        .Chat { messages, thinking } => {
             let turns: Vec<bie.tok.ChatMessage> = [bie.tok.ChatMessage { role: m.role.clone(), content: m.content.clone() } for m in messages]
-            match try tok.encode_chat(turns) {
+            match try tok.encode_chat(turns, bie.tok.ChatOptions { thinking }) {
                 .Ok(ids) => ids
                 .Err(e) => return .Err(.Failed(e.message.clone()))
             }
@@ -46,14 +46,17 @@ pub fn read_input(tok: bie.tok.Tokenizer, ctx: u64, input: bie.server.Input) -> 
 
 /// Queues a job, or answers why it can't run.
 priv fn Runner.admit(mut r: Runner, move job: bie.server.Job) -> Option<bie.server.Refusal> {
-    let bie.server.Job { id, prompt, max_tokens, temperature, top_p, top_k, seed, stops } = move job
+    let bie.server.Job {
+        id, prompt, max_tokens, temperature, top_p, top_k, min_p, repetition_penalty, presence_penalty, frequency_penalty, logit_bias, seed, stops
+    } = move job
     let tokens = prompt.len()
     let request = bie.sched.Request {
         id
         prompt
         max_tokens
-        params: bie.sample.Params { temperature, top_k, top_p, seed }
+        params: bie.sample.Params { temperature, top_k, top_p, min_p, repetition_penalty, presence_penalty, frequency_penalty, seed }
         stops
+        logit_bias
     }
     match try r.engine.submit(move request) {
         .Ok(_) => .None

@@ -102,7 +102,7 @@ pub fn Tokenizer.encode_chat(t: Tokenizer, messages: [ChatMessage]) -> Vec<u32> 
 /// `thinking` turns the thoughts of Qwen3 and SmolLM3 on or off, and `date` is for templates that print it.
 pub struct ChatOptions { pub thinking: bool = true, pub date: Option<Date> = .None }
 pub struct Date { pub year: u32, pub month: u32, pub day: u32 }
-pub fn Tokenizer.encode_chat_with(t: Tokenizer, messages: [ChatMessage], o: ChatOptions) -> Vec<u32> fails { Error }
+pub fn Tokenizer.encode_chat(t: Tokenizer, messages: [ChatMessage], o: ChatOptions) -> Vec<u32> fails { Error }
 ```
 
 The chat format comes from the file's own template. `bie.tok` has no Jinja interpreter: it knows ChatML, Qwen3,

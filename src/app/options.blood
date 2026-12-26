@@ -23,6 +23,8 @@ pub struct Options {
     pub stops: Vec<str> = []
     /// Continue the text as it is, without the chat template.
     pub raw: bool = false
+    /// Tell a model with a thinking switch, such as Qwen3, not to think.
+    pub no_think: bool = false
     /// Guess the next tokens from repeated text when one sequence runs alone.
     pub lookup: bool = false
     /// `serve`: never reuse one request's cache for another.
@@ -81,6 +83,7 @@ chat and generate
   --top-k N         sample among the N likeliest tokens, 0 for all (0)
   --top-p X         sample among the likeliest tokens that add up to X (1)
   --seed N          the same seed gives the same answer (0)
+  --no-think        answer at once, for models that can also think first
   --raw             generate: continue the text instead of answering it
   --stats           chat: report the speed of each answer
 
@@ -118,7 +121,7 @@ In a chat, Ctrl-C stops the answer, and at the prompt it leaves. So does Ctrl-D,
 priv const COMMANDS: [str; 6] = ["chat", "generate", "serve", "bench", "inspect", "tokenize"]
 
 /// Each option, and the commands that take it.
-priv const TAKERS: [(str, str); 28] = [
+priv const TAKERS: [(str, str); 29] = [
     ("--file", "generate tokenize")
     ("-n", "chat generate bench")
     ("--system", "chat generate")
@@ -127,6 +130,7 @@ priv const TAKERS: [(str, str); 28] = [
     ("--top-k", "chat generate")
     ("--top-p", "chat generate")
     ("--seed", "chat generate bench")
+    ("--no-think", "chat generate")
     ("--raw", "generate")
     ("--stats", "chat")
     ("--prompt", "bench")
@@ -219,10 +223,11 @@ pub fn parse_args(args: [str]) -> Options fails { Usage } {
         let equals: Option<u64> = if arg.starts_with("--") { (try arg.find("=")).ok() } else { .None }
         let name = arg[..equals ?? arg.len()]
         check_taken(command, name)?
-        if name == "--raw" || name == "--lookup" || name == "--isolate" || name == "--stats" || name == "--json" || name == "--all" {
+        if name == "--raw" || name == "--no-think" || name == "--lookup" || name == "--isolate" || name == "--stats" || name == "--json" || name == "--all" {
             if equals.is_some() { fail Usage { message: "$name takes no value" } }
             match name {
                 "--raw" => { o.raw = true }
+                "--no-think" => { o.no_think = true }
                 "--lookup" => { o.lookup = true }
                 "--isolate" => { o.isolate = true }
                 "--stats" => { o.stats = true }

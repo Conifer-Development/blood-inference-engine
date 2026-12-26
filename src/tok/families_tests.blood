@@ -46,7 +46,7 @@ priv fn check_corpus(file: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, 
         chats += 1
         let o = ChatOptions { thinking: c.thinking, date: if c.dated { .Some(DAY) } else { .None } }
         let messages: Vec<ChatMessage> = [ChatMessage { role: m.role.clone(), content: m.content.clone() } for m in c.messages]
-        let got = (try t.encode_chat_with(messages, o)).ok() ?? []
+        let got = (try t.encode_chat(messages, o)).ok() ?? []
         if c.ids.len() == 0 { refused += 1 }
         if !same(got, c.ids) {
             bad += 1
@@ -187,7 +187,7 @@ priv fn render_all(t: Tokenizer) -> Vec<str> fails { std.json.Bad } {
         let messages: Vec<ChatMessage> = [ChatMessage { role: m.role.clone(), content: m.content.clone() } for m in turns]
         for k in 0..4u64 {
             let o = ChatOptions { thinking: k < 2, date: if k % 2 == 0 { .Some(DAY) } else { .None } }
-            out.push(if (try t.encode_chat_with(messages, o)).ok() is .Some(ids) { text_of(t, ids) } else { "-" })
+            out.push(if (try t.encode_chat(messages, o)).ok() is .Some(ids) { text_of(t, ids) } else { "-" })
         }
     }
     out

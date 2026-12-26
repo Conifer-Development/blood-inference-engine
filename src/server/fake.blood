@@ -29,7 +29,7 @@ pub fn tokenize(input: bie.server.Input) -> Result<Vec<u32>, bie.server.Refusal>
     let out: Vec<u32> = []
     match input {
         .Text(s) => push_words(mut out, s, LAST)
-        .Chat(ms) => {
+        .Chat { messages: ms, .. } => {
             for i in 0..ms.len() { push_words(mut out, ms[i].content, if i + 1 == ms.len() { LAST } else { 0 }) }
         }
     }
