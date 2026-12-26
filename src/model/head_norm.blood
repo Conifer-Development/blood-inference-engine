@@ -1,7 +1,7 @@
 /// The norm that Qwen3 puts on each query and key head before rotating it.
 namespace bie.model
 
-/// Heads in one parallel piece: about the work that pays for handing it to another thread.
+/// Heads in one parallel piece. More than one token has, so decoding one sequence stays on one thread.
 priv const HEADS_PER_PIECE: u64 = 256
 
 /// Replaces each `w.cols`-wide head of `heads` with its RMS norm times the weights in `w`.
