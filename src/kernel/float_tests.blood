@@ -1,0 +1,125 @@
+/// Float kernels against scalar twins and `f64` references.
+namespace bie.kernel
+
+fn values(seed: u64, n: u64, scale: f32) -> Vec<f32> {
+    let r = std.rand.seeded(seed)
+    let x: Vec<f32> = Vec.with_capacity(n)
+    for _i in 0..n { x.push(r.normal_f32() * scale) }
+    x
+}
+
+/// `dot` one value at a time: 32 lanes while 32 remain, then the first 8, then a scalar tail.
+fn twin_float_dot(a: [f32], b: [f32]) -> f32 {
+    let n = a.len()
+    let lanes: [f32; 32] = [0.0; 32]
+    let wide = n / 32 * 32
+    let mid = n / 8 * 8
+    for i in 0..mid {
+        let k = if i < wide { i % 32 } else { i % 8 }
+        lanes[k] = a[i].fma(b[i], lanes[k])
+    }
+    let sum: f32 = 0.0
+    for k in 0..8 {
+        let v = (lanes[k] + lanes[k + 8]) + (lanes[k + 16] + lanes[k + 24])
+        sum = if k == 0 { v } else { sum + v }
+    }
+    for i in mid..n { sum = a[i].fma(b[i], sum) }
+    sum
+}
+
+test "dot equals the scalar twin at every length to 100" {
+    for n in 0..100 {
+        let a = values(n, n, 1.0)
+        let b = values(n + 1000, n, 1.0)
+        assert dot(a, b).to_bits() == twin_float_dot(a, b).to_bits()
+    }
+}
+
+test "axpy and rms_norm equal the scalar twin at every length to 40" {
+    for n in 0..40 {
+        let x = values(n, n, 2.0)
+        let y = values(n + 50, n, 1.0)
+        let got = y.clone()
+        axpy(-0.75, x, mut got)
+        for i in 0..n { assert got[i].to_bits() == (-0.75f32).fma(x[i], y[i]).to_bits() }
+        rms_norm(x, y, 0.000001, mut got)
+        if n > 0 {
+            let scale = 1.0 / (dot(x, x) / n.to_f32() + 0.000001).sqrt()
+            for i in 0..n { assert got[i].to_bits() == (x[i] * scale * y[i]).to_bits() }
+        }
+    }
+    // A zero input stays zero instead of dividing by zero.
+    let zero: Vec<f32> = Vec.filled(9, 0.0)
+    let out: Vec<f32> = Vec.filled(9, 1.0)
+    rms_norm(zero, zero, 0.00001, mut out)
+    assert out[8] == 0.0
+}
+
+test "exp8 stays within 2 ulp over its range" {
+    let worst: f64 = 0.0
+    for i in 0..4000 {
+        let base = -87.3 + i.to_f64() * 0.0439
+        let x: [f32; 8] = [0.0; 8]
+        for k in 0..8 { x[k] = (base + k.to_f64() * 0.0051).to_f32() }
+        let y = exp8(std.simd.f32x8.from_array(x)).to_array()
+        for k in 0..8 {
+            if x[k] < 88.3 {
+                let want = x[k].to_f64().exp()
+                worst = std.num.max(worst, ((y[k].to_f64() - want) / want).abs())
+            }
+        }
+    }
+    assert worst < 2.0 * 0.00000011920929
+    let edge = exp8(std.simd.f32x8.from_array([-std.f32.INFINITY, -1000.0, -87.4, 0.0, 1000.0, std.f32.INFINITY, -0.0, 1.0])).to_array()
+    assert edge[0] == 0.0 && edge[1] == 0.0 && edge[2] == 0.0 && edge[3] == 1.0
+    assert edge[4].is_finite() && edge[4] > 1.0e38 && edge[5] == edge[4] && edge[6] == 1.0
+    assert exp8(std.simd.f32x8.splat(std.f32.NAN)).to_array()[0].is_nan()
+}
+
+test "softmax matches f64 at every length to 40" {
+    for n in 1..40 {
+        let x = values(n, n, 5.0)
+        let got = x.clone()
+        softmax(mut got)
+        let top: f64 = -1.0e30
+        for v in x { top = std.num.max(top, v.to_f64()) }
+        let sum: f64 = 0.0
+        for v in x { sum += (v.to_f64() - top).exp() }
+        let total: f64 = 0.0
+        for i in 0..n {
+            let want = (x[i].to_f64() - top).exp() / sum
+            total += got[i].to_f64()
+            assert (got[i].to_f64() - want).abs() <= want * 0.000001 + 1.0e-12
+        }
+        assert (total - 1.0).abs() < 0.000001
+    }
+}
+
+test "softmax handles masks, huge values and nothing" {
+    let x: Vec<f32> = [-std.f32.INFINITY, 3.0, -std.f32.INFINITY, 3.0, -std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY]
+    softmax(mut x)
+    assert x[0] == 0.0 && x[1] == 0.5 && x[3] == 0.5 && x[8] == 0.0
+    let big: Vec<f32> = [1.0e30, -1.0e30, 0.0]
+    softmax(mut big)
+    assert big[0] == 1.0 && big[1] == 0.0 && big[2] == 0.0
+    let none: Vec<f32> = []
+    softmax(mut none)
+    assert none.is_empty()
+}
+
+test "silu_mul matches f64 at every length to 40" {
+    for n in 0..40 {
+        let gate = values(n, n, 6.0)
+        let up = values(n + 7, n, 1.0)
+        let got = gate.clone()
+        silu_mul(mut got, up)
+        for i in 0..n {
+            let g = gate[i].to_f64()
+            let want = g / (1.0 + (-g).exp()) * up[i].to_f64()
+            assert (got[i].to_f64() - want).abs() <= want.abs() * 0.000001
+        }
+    }
+    let edge: Vec<f32> = [-200.0, 200.0, 0.0]
+    silu_mul(mut edge, [1.0, 1.0, 1.0])
+    assert edge[0].abs() < 1.0e-30 && edge[1] == 200.0 && edge[2] == 0.0
+}

@@ -1,0 +1,209 @@
+/// Float vector kernels. Each gives the same bits on every target: sums run in 32 lanes with fused
+/// multiply-adds, then add up in a fixed order.
+namespace bie.kernel
+
+/// Adds up four vectors of lanes, then the lanes in order.
+@inline(always)
+priv fn sum_lanes(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8>) -> f32 {
+    std.simd.f32x8.reduce_add((a + b) + (c + d))
+}
+
+/// Dot product. Uses the shorter length when they differ.
+pub fn dot(a: [f32], b: [f32]) -> f32 {
+    let n = std.num.min(a.len(), b.len())
+    let z = std.simd.f32x8.splat(0.0)
+    let (s0, s1, s2, s3) = (z, z, z, z)
+    let i: u64 = 0
+    while i + 32 <= n {
+        s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), s0)
+        s1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 8), std.simd.f32x8.load_slice(b, i + 8), s1)
+        s2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 16), std.simd.f32x8.load_slice(b, i + 16), s2)
+        s3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 24), std.simd.f32x8.load_slice(b, i + 24), s3)
+        i += 32
+    }
+    while i + 8 <= n {
+        s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), s0)
+        i += 8
+    }
+    let sum = sum_lanes(s0, s1, s2, s3)
+    while i < n {
+        sum = a[i].fma(b[i], sum)
+        i += 1
+    }
+    sum
+}
+
+@inline(always)
+priv fn float_block(half: bool, w: [u8], i: u64) -> simd<f32, 8> {
+    if half { std.simd.f16x8.load(w, i * 2).to_f32() } else { std.simd.f32x8.load(w, i * 4) }
+}
+
+/// [[dot]] with one side still in its file bytes, `f16` or `f32`.
+@inline(always)
+priv fn float_dot(half: bool, w: [u8], x: [f32]) -> f32 {
+    let n = x.len()
+    let z = std.simd.f32x8.splat(0.0)
+    let (s0, s1, s2, s3) = (z, z, z, z)
+    let i: u64 = 0
+    while i + 32 <= n {
+        s0 = std.simd.f32x8.fma(float_block(half, w, i), std.simd.f32x8.load_slice(x, i), s0)
+        s1 = std.simd.f32x8.fma(float_block(half, w, i + 8), std.simd.f32x8.load_slice(x, i + 8), s1)
+        s2 = std.simd.f32x8.fma(float_block(half, w, i + 16), std.simd.f32x8.load_slice(x, i + 16), s2)
+        s3 = std.simd.f32x8.fma(float_block(half, w, i + 24), std.simd.f32x8.load_slice(x, i + 24), s3)
+        i += 32
+    }
+    while i + 8 <= n {
+        s0 = std.simd.f32x8.fma(float_block(half, w, i), std.simd.f32x8.load_slice(x, i), s0)
+        i += 8
+    }
+    let sum = sum_lanes(s0, s1, s2, s3)
+    while i < n {
+        let v = if half { half_at(w, i * 2).to_f32() } else { std.f32.from_bits(word_at(w, i * 4)) }
+        sum = v.fma(x[i], sum)
+        i += 1
+    }
+    sum
+}
+
+/// `y[r] = dot(w.row(first + r), x)` for `f16` or `f32` weights.
+@inline(never)
+priv fn float_rows(half: bool, w: [u8], row: u64, first: u64, x: [f32], mut y: [f32]) {
+    for r in 0..y.len() {
+        let at = (first + r) * row
+        y[r] = if half { float_dot(true, w[at..at + row], x) } else { float_dot(false, w[at..at + row], x) }
+    }
+}
+
+/// `y += a * x`, fused. Uses the shorter length when they differ.
+pub fn axpy(a: f32, x: [f32], mut y: [f32]) {
+    let n = std.num.min(x.len(), y.len())
+    let k = std.simd.f32x8.splat(a)
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(k, std.simd.f32x8.load_slice(x, i), std.simd.f32x8.load_slice(y, i)), mut y, i)
+        i += 8
+    }
+    while i < n {
+        y[i] = a.fma(x[i], y[i])
+        i += 1
+    }
+}
+
+/// `out = x / sqrt(mean(x^2) + eps) * weight`
+pub fn rms_norm(x: [f32], weight: [f32], eps: f32, mut out: [f32]) requires weight.len() == x.len() && out.len() == x.len() {
+    let n = x.len()
+    if n == 0 { return }
+    let scale = 1.0 / (dot(x, x) / n.to_f32() + eps).sqrt()
+    let k = std.simd.f32x8.splat(scale)
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(x, i) * k * std.simd.f32x8.load_slice(weight, i), mut out, i)
+        i += 8
+    }
+    while i < n {
+        out[i] = x[i] * scale * weight[i]
+        i += 1
+    }
+}
+
+// exp(x) = 2^k * exp(r), with k = round(x / ln 2) and |r| <= ln(2) / 2. The polynomial is the Taylor
+// series to r^7, whose first dropped term is below 6e-9 relative. ln 2 is split so k * EXP_LN2_HI is exact.
+priv const EXP_LOG2E: f32 = 1.4426950408889634
+priv const EXP_LN2_HI: f32 = 0.693145751953125
+priv const EXP_LN2_LO: f32 = 0.00000142860682030941723212
+/// Below this, `exp` is under the smallest normal `f32` and becomes zero.
+priv const EXP_MIN: f32 = -87.33654
+priv const EXP_MAX: f32 = 88.37626
+
+/// `exp` in every lane, within 2 ulp on `EXP_MIN..=EXP_MAX`: 0 below it, clamped above it, NaN kept.
+@inline(always)
+@overflow(wrap)
+priv fn exp8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let lo = std.simd.f32x8.splat(EXP_MIN)
+    let hi = std.simd.f32x8.splat(EXP_MAX)
+    let v = std.simd.f32x8.select(x > hi, hi, x)
+    let shifted = std.simd.f32x8.fma(v, std.simd.f32x8.splat(EXP_LOG2E), std.simd.f32x8.splat(ROUND))
+    let k = shifted - std.simd.f32x8.splat(ROUND)
+    let r = std.simd.f32x8.fma(k, std.simd.f32x8.splat(-EXP_LN2_LO), std.simd.f32x8.fma(k, std.simd.f32x8.splat(-EXP_LN2_HI), v))
+    let p = std.simd.f32x8.splat(1.0 / 5040.0)
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0 / 720.0))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0 / 120.0))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0 / 24.0))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0 / 6.0))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.5))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0))
+    let e = bits_of(shifted).to_array()
+    let pow = std.simd.f32x8.from_array([
+        power(e[0]), power(e[1]), power(e[2]), power(e[3]), power(e[4]), power(e[5]), power(e[6]), power(e[7]),
+    ])
+    std.simd.f32x8.select(x < lo, std.simd.f32x8.splat(0.0), p * pow)
+}
+
+/// `2^k` from the bits of `k + ROUND`.
+@inline(always)
+@overflow(wrap)
+priv fn power(shifted: i32) -> f32 { std.f32.from_bits(((shifted - ROUND_BITS + 127) << 23).to_u32()) }
+
+/// The last `x.len() - i` (under 8) values from `i`, padded with `pad`.
+@inline(always)
+priv fn load_part(x: [f32], i: u64, pad: f32) -> simd<f32, 8> {
+    let a: [f32; 8] = [pad; 8]
+    for k in i..x.len() { a[k - i] = x[k] }
+    std.simd.f32x8.from_array(a)
+}
+
+@inline(always)
+priv fn store_part(v: simd<f32, 8>, mut x: [f32], i: u64) {
+    let a = v.to_array()
+    for k in i..x.len() { x[k] = a[k - i] }
+}
+
+/// Replaces `x` with `exp(x) / sum(exp(x))`. Entries 87 or more below the largest become zero.
+pub fn softmax(mut x: [f32]) {
+    let n = x.len()
+    if n == 0 { return }
+    let top = std.simd.f32x8.splat(-std.f32.INFINITY)
+    let i: u64 = 0
+    while i + 8 <= n {
+        top = std.simd.f32x8.max(top, std.simd.f32x8.load_slice(x, i))
+        i += 8
+    }
+    let peak = top.reduce_max()
+    while i < n {
+        if x[i] > peak { peak = x[i] }
+        i += 1
+    }
+    let shift = std.simd.f32x8.splat(peak)
+    let sum = std.simd.f32x8.splat(0.0)
+    i = 0
+    while i + 8 <= n {
+        let v = exp8(std.simd.f32x8.load_slice(x, i) - shift)
+        std.simd.f32x8.store_slice(v, mut x, i)
+        sum = sum + v
+        i += 8
+    }
+    if i < n {
+        let v = exp8(load_part(x, i, -std.f32.INFINITY) - shift)
+        store_part(v, mut x, i)
+        sum = sum + v
+    }
+    let scale = 1.0 / sum.reduce_add()
+    for v in mut x { v = v * scale }
+}
+
+/// `gate = silu(gate) * up`, where `silu(v) = v / (1 + exp(-v))`. Uses the shorter length when they differ.
+pub fn silu_mul(mut gate: [f32], up: [f32]) {
+    let n = std.num.min(gate.len(), up.len())
+    let one = std.simd.f32x8.splat(1.0)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = std.simd.f32x8.load_slice(gate, i)
+        std.simd.f32x8.store_slice(v / (one + exp8(-v)) * std.simd.f32x8.load_slice(up, i), mut gate, i)
+        i += 8
+    }
+    if i < n {
+        let v = load_part(gate[0..n], i, 0.0)
+        store_part(v / (one + exp8(-v)) * load_part(up[0..n], i, 0.0), mut gate[0..n], i)
+    }
+}
