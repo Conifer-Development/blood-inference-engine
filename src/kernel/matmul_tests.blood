@@ -1,7 +1,7 @@
 /// Integer kernels and `matmul` against scalar twins written from the definition in `unit.blood`.
 namespace bie.kernel
 
-const UNITS: [Unit; 2] = [.Dot, .Madd]
+const UNITS: [Unit; 3] = [.Dot, .Madd, .Sdot]
 
 // Scalar twins: one value at a time, with no code shared with the kernels.
 
@@ -88,7 +88,7 @@ fn matches_twin(t: DType, w: [u8], rows: u64, cols: u64, x: [f32], n: u64) -> bo
     true
 }
 
-test "quantized matmul equals the scalar twin for odd shapes, both units and any thread count" (seed: u64) {
+test "quantized matmul equals the scalar twin for odd shapes, all units and any thread count" (seed: u64) {
     provide { std.tasks.PoolTasks } {
         let r = std.rand.seeded(seed)
         for t in [DType.Q8_0, DType.Q4_0] {
@@ -331,8 +331,8 @@ test "quantized rows equal the scalar twin" (seed: u64) {
                 for j in 0..32 {
                     let want = twin_round(xb[j] * inv)
                     sum += want
-                    let at = blocks * 8 + (b * 32 + j) * (if u is .Dot { 1 } else { 2 })
-                    let got = if u is .Dot { out[at].to_i8().to_i32() } else { (out[at].to_u16() + out[at + 1].to_u16() * 256).to_i16().to_i32() }
+                    let at = blocks * 8 + (b * 32 + j) * (if !(u is .Madd) { 1 } else { 2 })
+                    let got = if !(u is .Madd) { out[at].to_i8().to_i32() } else { (out[at].to_u16() + out[at + 1].to_u16() * 256).to_i16().to_i32() }
                     assert got == want
                 }
                 assert word_at(out, b * 4) == (top / 127.0).to_bits()
@@ -391,4 +391,8 @@ test "a warm scratch allocates nothing" {
             assert std.perf.heap_allocs() == before
         }
     }
+}
+
+test "signed byte dots are selected only on arm64" {
+    assert (Scratch.new().unit() is .Sdot) == (std.os.host_cpu() is .Aarch64)
 }
