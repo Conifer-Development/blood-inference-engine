@@ -265,3 +265,16 @@ test "the speed line counts what the cache saved" {
     assert stats(1, 1, 0, 0.1, 0.1).starts_with("1 prompt token, 1 generated, first")
     assert stats(10, 0, 0, 0.0, 0.2) == "stopped before the first token, after 0.2 s"
 }
+
+/// A clock that stands at one moment, an hour east of UTC.
+priv layer Moment(at: i64): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn sleep(_d: std.time.Duration) {}
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: at } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 3600 }
+}
+
+test "the date a template gets is the local one" {
+    // 2026-12-31 23:30 UTC
+    provide { Moment(1_798_759_800_000_000_000) } { assert today() == bie.tok.Date { year: 2027, month: 1, day: 1 } }
+}

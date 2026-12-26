@@ -28,12 +28,12 @@ pub fn Runner.turn(mut r: Runner, data: [u8], mut t: bie.server.Turn) needs { st
 }
 
 /// The tokens of what a client sent, or why it can't run.
-pub fn read_input(tok: bie.tok.Tokenizer, ctx: u64, input: bie.server.Input) -> Result<Vec<u32>, bie.server.Refusal> {
+pub fn read_input(tok: bie.tok.Tokenizer, ctx: u64, input: bie.server.Input) -> Result<Vec<u32>, bie.server.Refusal> needs { std.sys.Clock } {
     let prompt: Vec<u32> = match input {
         .Text(text) => encode_raw(tok, text)
         .Chat { messages, thinking } => {
             let turns: Vec<bie.tok.ChatMessage> = [bie.tok.ChatMessage { role: m.role.clone(), content: m.content.clone() } for m in messages]
-            match try tok.encode_chat(turns, bie.tok.ChatOptions { thinking }) {
+            match try tok.encode_chat(turns, bie.tok.ChatOptions { thinking, date: .Some(today()) }) {
                 .Ok(ids) => ids
                 .Err(e) => return .Err(.Failed(e.message.clone()))
             }

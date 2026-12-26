@@ -61,7 +61,7 @@ priv fn prompt(mark: str) needs { std.sys.Stdio, std.sys.Env } fails { std.sys.I
 }
 
 fn chat(f: bie.gguf.File, data: [u8], o: Options) -> u8 needs {
-    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Poll, std.sys.Signals
+    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Poll, std.sys.Signals, std.sys.Clock
 } fails { std.sys.IoError, bie.model.Error, bie.tok.Error, Usage, Failure } {
     // Before the pool starts: its threads must have the signal blocked, or it would end the process.
     let signals = std.sys.Signals.open([.Int])?

@@ -90,10 +90,17 @@ pub fn Net.forward(mut n: Net, data: [u8], batch: [bie.model.Step], mut logits: 
 }
 
 /// The tokens of a conversation, up to where the answer starts.
-fn Runner.encode_talk(r: Runner, messages: [bie.tok.ChatMessage], o: Options) -> Vec<u32> fails { Failure } {
-    r.tok.encode_chat(messages, bie.tok.ChatOptions { thinking: !o.no_think }) catch {
+fn Runner.encode_talk(r: Runner, messages: [bie.tok.ChatMessage], o: Options) -> Vec<u32> needs { std.sys.Clock } fails { Failure } {
+    r.tok.encode_chat(messages, bie.tok.ChatOptions { thinking: !o.no_think, date: .Some(today()) }) catch {
         bie.tok.Error { message } => fail Failure { message: "$message. `bie generate --raw` continues a text without one." }
     }
+}
+
+/// Today where this computer is, or in UTC if it can't tell its time zone. Some chat templates state the date.
+fn today() -> bie.tok.Date needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let d = (std.time.local(now) ?? std.time.utc(now)).date
+    bie.tok.Date { year: d.year.to_u32(), month: d.month.to_u32(), day: d.day.to_u32() }
 }
 
 /// The tokens of a raw prompt, after BOS if the model wants one.
