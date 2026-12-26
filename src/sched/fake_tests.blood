@@ -87,7 +87,7 @@ priv struct Outcome { text: str, finish: Finish, prompt_tokens: u64, completion_
 /// search the whole text for a stop each time.
 priv fn oracle(r: Request, ctx: u64) -> Outcome {
     let vocab = toy()
-    let sampler = bie.sample.Sampler.new(r.params)
+    let sampler = bie.sample.Sampler.new(r.params, [], [])
     let decoder = bie.tok.StreamDecoder.new()
     let history = r.prompt.clone()
     let text = ""

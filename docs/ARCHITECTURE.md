@@ -124,10 +124,11 @@ pub fn Workspace.new() -> Workspace
 ### `bie.sample`
 
 ```blood
-@derive(Copy) pub struct Params { pub temperature: f32 = 0.0, pub top_k: u32 = 0, pub top_p: f32 = 1.0, pub seed: u64 = 0 }
+@derive(Copy) pub struct Params { temperature, top_k, top_p, min_p, seed, repetition_penalty, presence_penalty, frequency_penalty }
 pub struct Sampler { .. }
-pub fn Sampler.new(p: Params) -> Sampler
+pub fn Sampler.new(p: Params, prompt: [u32], biases: [(u32, f32)]) -> Sampler
 pub fn Sampler.pick(mut s: Sampler, logits: [f32]) -> u32      // temperature 0 is greedy, NaN never wins
+pub fn Sampler.accept(mut s: Sampler, id: u32)                 // counts a generated token for the penalties
 ```
 
 ### `bie.sched`
@@ -145,8 +146,9 @@ pub fn Engine.submit(mut e: Engine, move r: Request) fails { Refused }   // empt
 pub fn Engine.cancel(mut e: Engine, id: u64)
 pub fn Engine.has_work(e: Engine) -> bool
 /// One scheduling round: admit waiting requests to free slots, build one batch that mixes prompt chunks
-/// with one decode step per running sequence, run it, sample, and append events.
-pub fn Engine.step(mut e: Engine, t: bie.tok.Tokenizer, mut events: Vec<Event>, forward: ([bie.model.Step], mut Vec<f32>) -> ())
+/// with one decode step per running sequence, run it, sample, and append events. `forward` first copies
+/// the cache ranges it is given: prompts that start alike are computed once.
+pub fn Engine.step(mut e: Engine, t: bie.tok.Tokenizer, mut events: Vec<Event>, forward: ([CacheCopy], [bie.model.Step], mut Vec<f32>) -> ())
 ```
 
 ### `bie.server`

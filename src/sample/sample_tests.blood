@@ -4,7 +4,7 @@ const N: u64 = 40000
 
 /// How often each token comes up in `N` picks from the same logits.
 fn shares(p: Params, logits: [f32]) -> Vec<f64> {
-    let s = Sampler.new(p)
+    let s = Sampler.new(p, [], [])
     let counts: Vec<u64> = Vec.filled(logits.len(), 0)
     for _ in 0..N { counts[s.pick(logits).to_u64()] += 1 }
     [c.to_f64() / N.to_f64() for c in counts]
@@ -35,13 +35,13 @@ fn logits() -> Vec<f32> { [2.0 * LN2, 0.0, 3.0 * LN2, LN2] }
 
 test "greedy takes the best token, the first in a tie, and never NaN" {
     let nan = std.f32.NAN
-    let s = Sampler.new(Params {})
+    let s = Sampler.new(Params {}, [], [])
     assert s.pick([0.5, 2.0, -1.0, 2.0]) == 1
     assert s.pick([nan, -3.0, nan, -2.0, nan]) == 3
     assert s.pick([nan, std.f32.NEG_INFINITY]) == 1
     assert s.pick([nan, nan]) == 0
     assert s.pick([1.0, std.f32.INFINITY]) == 1
-    let bad = Sampler.new(Params { temperature: nan })
+    let bad = Sampler.new(Params { temperature: nan }, [], [])
     assert bad.pick([1.0, 3.0, 2.0]) == 1
 }
 
@@ -88,8 +88,8 @@ test "top-k and top-p agree with a full sort on a large vocabulary" (seed: u64) 
     }
     let top: Set<u32> = Set.new()
     for i in order[0..40] { top.insert(i.to_u32()) }
-    let nucleus = Sampler.new(Params { temperature: 1.0, top_p: 0.3, seed })
-    let best = Sampler.new(Params { temperature: 1.0, top_k: 40, seed })
+    let nucleus = Sampler.new(Params { temperature: 1.0, top_p: 0.3, seed }, [], [])
+    let best = Sampler.new(Params { temperature: 1.0, top_k: 40, seed }, [], [])
     let seen: Set<u32> = Set.new()
     for _ in 0..2000 {
         assert allowed.contains(nucleus.pick(xs))
@@ -101,7 +101,7 @@ test "top-k and top-p agree with a full sort on a large vocabulary" (seed: u64) 
 }
 
 fn run(seed: u64, xs: [f32]) -> Vec<u32> {
-    let s = Sampler.new(Params { temperature: 1.0, top_p: 0.95, seed })
+    let s = Sampler.new(Params { temperature: 1.0, top_p: 0.95, seed }, [], [])
     [s.pick(xs) for _ in 0..50]
 }
 
@@ -117,7 +117,7 @@ test "NaN and infinities never win while sampling" {
     for p in [Params { temperature: 1.0 }, Params { temperature: 1.0, top_k: 3 }, Params { temperature: 1.0, top_p: 0.99 }, Params { temperature: 1000.0, top_k: 4, top_p: 0.999 }] {
         assert agree(shares(p, [nan, 1.0, low, 1.0, nan]), [0.0, 0.5, 0.0, 0.5, 0.0])
     }
-    let s = Sampler.new(Params { temperature: 1.0 })
+    let s = Sampler.new(Params { temperature: 1.0 }, [], [])
     assert s.pick([nan, nan]) == 0
     assert s.pick([0.0, std.f32.INFINITY, 1.0]) == 1
     assert s.pick([nan, low]) == 1
@@ -126,7 +126,7 @@ test "NaN and infinities never win while sampling" {
 test "a warm sampler allocates nothing" {
     let xs = [(i * 37 % 101).to_f32() * 0.1 for i in 0..5000]
     for p in [Params { temperature: 0.8 }, Params { temperature: 0.8, top_k: 40 }, Params { temperature: 0.8, top_p: 0.9 }] {
-        let s = Sampler.new(p)
+        let s = Sampler.new(p, [], [])
         let _ = s.pick(xs)
         let before = std.perf.heap_allocs()
         for _ in 0..10 { let _ = s.pick(xs) }
@@ -135,7 +135,7 @@ test "a warm sampler allocates nothing" {
 }
 
 test "SIMD greedy agrees with scalar across tails, NaNs and repeated maxima" {
-    let s = Sampler.new(Params {})
+    let s = Sampler.new(Params {}, [], [])
     assert s.pick([]) == 0
     for n in 1..80 {
         let xs = [if i % 5 == 0 { std.f32.NAN } else { (i % 13).to_f32() } for i in 0..n]
@@ -159,13 +159,13 @@ test "min-p uses temperature and renormalizes before nucleus sampling" {
     p.min_p = 1.0
     assert agree(shares(p, [std.f32.NAN, 0.0, 2.0, 2.0]), [0.0, 0.0, 0.5, 0.5])
     p.min_p = 2.0
-    let s = Sampler.new(p)
+    let s = Sampler.new(p, [], [])
     assert s.pick(logits()) == 2
     assert s.pick([std.f32.NAN, std.f32.INFINITY, std.f32.INFINITY]) == 1
 }
 
 test "bias and accepted counts change weights without mutating input or counting picks" {
-    let s = Sampler.new(Params { temperature: 1.0, presence_penalty: LN2, frequency_penalty: LN2, seed: 92 })
+    let s = Sampler.new(Params { temperature: 1.0, presence_penalty: LN2, frequency_penalty: LN2, seed: 92 }, [], [])
     s.accept(0)
     s.accept(0)
     s.accept(1)
@@ -182,7 +182,7 @@ test "bias and accepted counts change weights without mutating input or counting
 }
 
 test "repetition rescales each sign once, even for greedy" {
-    let s = Sampler.with_history(Params { repetition_penalty: 2.0 }, [0], [(99, 10.0)])
+    let s = Sampler.new(Params { repetition_penalty: 2.0 }, [0], [(99, 10.0)])
     s.accept(0)
     assert s.pick([4.0, 3.0]) == 1
     assert s.pick([4.0, 1.5]) == 0
@@ -192,9 +192,9 @@ test "repetition rescales each sign once, even for greedy" {
 }
 
 test "the prompt counts for repetition and not for presence or frequency" {
-    let quiet = Sampler.with_history(Params { presence_penalty: 5.0, frequency_penalty: 5.0 }, [0, 0], [])
+    let quiet = Sampler.new(Params { presence_penalty: 5.0, frequency_penalty: 5.0 }, [0, 0], [])
     assert quiet.pick([4.0, 3.0]) == 0
-    let both = Sampler.with_history(Params { repetition_penalty: 1.1, presence_penalty: 5.0 }, [0], [])
+    let both = Sampler.new(Params { repetition_penalty: 1.1, presence_penalty: 5.0 }, [0], [])
     assert both.pick([4.0, 3.0]) == 0
     both.accept(0)
     assert both.pick([4.0, 3.0]) == 1

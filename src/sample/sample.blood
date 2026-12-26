@@ -37,13 +37,9 @@ pub struct Sampler {
     priv best: Vec<Candidate>
 }
 
-pub fn Sampler.new(p: Params) -> Sampler {
-    Sampler.with_history(p, [], [])
-}
-
 /// A sampler that knows its prompt and some logit biases. Prompt tokens count for `repetition_penalty` only:
 /// OpenAI's presence and frequency penalties are about what was generated.
-pub fn Sampler.with_history(p: Params, prompt: [u32], biases: [(u32, f32)]) -> Sampler {
+pub fn Sampler.new(p: Params, prompt: [u32], biases: [(u32, f32)]) -> Sampler {
     let s = Sampler { counts: Map.new(), biases: Map.new(), adjusted: [], params: p, rng: std.rand.seeded(p.seed), probs: [], best: [] }
     if p.repetition_penalty != 1.0 {
         for id in prompt { s.counts.insert(id, 0) }

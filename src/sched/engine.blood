@@ -156,7 +156,7 @@ pub fn Engine.submit(mut e: Engine, move r: Request) fails { Refused } {
         e.owed.push(.Done { id: r.id, finish: .Length, prompt_tokens: r.prompt.len(), completion_tokens: 0 })
         return
     }
-    let sampler = bie.sample.Sampler.with_history(r.params, r.prompt, r.logit_bias)
+    let sampler = bie.sample.Sampler.new(r.params, r.prompt, r.logit_bias)
     let Request { id, prompt, max_tokens, stops, .. } = move r
     stops.retain { s => !s.is_empty() }
     e.waiting.push(Job { id, prompt, max_tokens, stops, sampler, decoder: bie.tok.StreamDecoder.new() })
