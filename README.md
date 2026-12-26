@@ -45,7 +45,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 Add the last line to your `~/.profile` to keep it.
 
-**2. Get the source and build it.** Replace `OWNER` with this repository's owner.
+**2. Get the source and build it.**
 
 ```bash
 git clone https://github.com/Conifer-Development/blood-inference-engine
