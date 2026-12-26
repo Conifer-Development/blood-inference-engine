@@ -1,0 +1,142 @@
+/// Random arrivals, cancels and rounds, checked against each request generated alone.
+namespace bie.sched
+
+priv const STOP_PARTS: [str; 5] = ["a", "b", " ", "é", "\u{FFFD}"]
+
+priv fn draw_request(mut t: std.Tape, id: u64) -> Request {
+    // Two prompt tokens, so prompts often share a prefix with a slot's cache.
+    let prompt: Vec<u32> = [t.pick(2).to_u32() for _ in 0..t.uint_span(1, 12)]
+    let max_tokens = t.pick(10)
+    let params = bie.sample.Params { temperature: if t.bool() { 1.0 } else { 0.0 }, seed: t.pick(4) }
+    let stops: Vec<str> = []
+    for _ in 0..t.pick(3) {
+        let stop = ""
+        for _ in 0..t.pick(4) { stop.push(STOP_PARTS[t.pick(5)]) }
+        stops.push(stop)
+    }
+    Request { id, prompt, max_tokens, params, stops }
+}
+
+/// The rules that hold between any two rounds. Ids rise in arrival order.
+priv fn broken_rule(e: Engine, f: Fake) -> Option<str> {
+    if !f.fault.is_empty() { return .Some(f.fault.clone()) }
+    if e.active.len() > std.num.min(e.slots.len(), e.max_batch) { return .Some("too many active sequences") }
+    if e.slots.count({ s => s.busy }) != e.active.len() { return .Some("a slot leaked") }
+    for a in e.active {
+        if !e.slots[a.slot].busy { return .Some("a sequence runs in a free slot") }
+    }
+    for i in 0..e.slots.len() {
+        let cache = e.slots[i].cache
+        // An admitted job that hasn't run yet can leave the fake cache longer.
+        if cache.len() > f.kv[i].len() || common_prefix(cache, f.kv[i]) != cache.len() {
+            return .Some("slot $i forgot what its cache holds")
+        }
+    }
+    let order: Vec<u64> = [a.job.id for a in e.active]
+    for j in e.waiting { order.push(j.id) }
+    for i in 1..order.len() {
+        if order[i - 1] >= order[i] { return .Some("a later request got in first") }
+    }
+    .None
+}
+
+/// One round and the promises about it: every decoder gets its step, and the oldest prompt moves on.
+priv fn checked_round(mut e: Engine, mut f: Fake, vocab: Toy, mut events: Vec<Event>) -> Option<str> {
+    let decoding: Vec<(u64, u64)> = []
+    let filling: Option<(u64, u64)> = .None
+    for a in e.active {
+        let have = e.slots[a.slot].cache.len()
+        if have >= a.job.prompt.len() {
+            decoding.push((a.job.id, a.job.made))
+        } else if filling is .None {
+            filling = .Some((a.job.id, have))
+        }
+    }
+    let ran = f.batches.len()
+    round(mut e, vocab, mut events, { batch, mut out => fake_forward(mut f, batch, mut out) })
+    if broken_rule(e, f) is .Some(why) { return .Some(why.clone()) }
+    for d in decoding {
+        if e.active.find_index({ a => a.job.id == d.0 }) is .Some(k) {
+            if e.active[k].job.made != d.1 + 1 { return .Some("request ${d.0} missed its decode step") }
+        } else if outcome(events, d.0) is .Some(o) {
+            if o.completion_tokens != d.1 + 1 { return .Some("request ${d.0} missed its last decode step") }
+        } else {
+            return .Some("request ${d.0} vanished")
+        }
+    }
+    if ran < f.batches.len() {
+        for i in 0..decoding.len() {
+            if !f.batches[ran][i].logits { return .Some("a prompt went ahead of a decode step") }
+        }
+    }
+    if filling is .Some(p) && e.active.find_index({ a => a.job.id == p.0 }) is .Some(k) {
+        if e.slots[e.active[k].slot].cache.len() <= p.1 { return .Some("the oldest prompt stood still") }
+    }
+    .None
+}
+
+/// One random history. Answers what went wrong, if anything did.
+priv fn random_history(mut t: std.Tape) -> Option<str> {
+    let ctx = t.uint_span(2, 16)
+    let slots = t.uint_span(1, 4)
+    let max_batch = t.uint_span(1, 8)
+    let e = Engine.new(slots, ctx, max_batch, TOY_VOCAB)
+    let f = fake(slots, ctx, max_batch)
+    let vocab = toy()
+    let events: Vec<Event> = []
+    let accepted: Vec<Request> = []
+    let cancelled: Set<u64> = []
+    // Every round with work runs at least one token.
+    let work: u64 = 1
+    let rounds: u64 = 0
+    let total = t.uint_span(1, 8)
+    let sent: u64 = 0
+    while sent < total || e.has_work() {
+        let act = t.pick(8)
+        if act < 3 && sent < total {
+            let r = draw_request(mut t, sent)
+            sent += 1
+            let kept = r.clone()
+            let fits = r.prompt.len() < ctx
+            let took = try e.submit(move r)
+            if took.is_ok() != fits { return .Some("submit misjudged a prompt of ${kept.prompt.len()} for ctx $ctx") }
+            if fits {
+                work += kept.prompt.len() + kept.max_tokens + 1
+                accepted.push(kept)
+            }
+        } else if act == 3 {
+            // Now and then an id that is finished, refused or not sent yet.
+            let id = t.pick(total)
+            let owes = e.waiting.any({ j => j.id == id }) || e.active.any({ a => a.job.id == id })
+            e.cancel(id)
+            if owes { cancelled.insert(id) }
+            if broken_rule(e, f) is .Some(why) { return .Some("after a cancel: $why") }
+        } else {
+            let busy = e.has_work()
+            if checked_round(mut e, mut f, vocab, mut events) is .Some(why) { return .Some(why.clone()) }
+            if busy { rounds += 1 }
+            if rounds > work { return .Some("still busy after $rounds rounds") }
+        }
+    }
+    for r in accepted {
+        let .Some(got) = outcome(events, r.id) else { return .Some("request ${r.id} has no single Done at its end") }
+        let alone = oracle(r, ctx)
+        if cancelled.contains(r.id) {
+            if got.finish != .Cancelled { return .Some("request ${r.id} was cancelled but ended in ${got.finish}") }
+            if !alone.text.starts_with(got.text) { return .Some("cancelled request ${r.id} said ${got.text}, alone ${alone.text}") }
+        } else if got != alone {
+            return .Some("request ${r.id} gave $got, alone $alone")
+        }
+    }
+    let ends = events.count({ d => d is .Done })
+    if ends != accepted.len() { return .Some("$ends Done events for ${accepted.len()} accepted requests") }
+    .None
+}
+
+test "any interleaving gives each request what it would get alone" {
+    verify.property(seed: 1, trials: 3000) { mut t =>
+        let why = random_history(mut t)
+        if why is .Some(w) { t.show("why", w) }
+        why is .None
+    }
+}

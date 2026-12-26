@@ -1,0 +1,31 @@
+/// Stop strings in streamed text. A stop starts and ends on character boundaries, so byte offsets found
+/// here always split the text cleanly.
+namespace bie.sched
+
+/// Where the first stop to complete in `text` starts. When two complete on the same byte, the longer
+/// one wins. This makes the cut depend on the text alone, not on how tokens split it.
+priv fn find_stop(text: str, stops: [str]) -> Option<u64> {
+    let bytes: [u8] = text
+    for end in 1..=bytes.len() {
+        let start = end
+        for stop in stops {
+            if start > end - std.num.min(stop.len(), end) && std.bytes.ends_with(bytes[..end], stop) {
+                start = end - stop.len()
+            }
+        }
+        if start < end { return .Some(start) }
+    }
+    .None
+}
+
+/// The length of the longest tail of `text` that could be the start of a stop.
+priv fn stop_overlap(text: str, stops: [str]) -> u64 {
+    let longest: u64 = 0
+    for stop in stops {
+        let bytes: [u8] = stop
+        for n in longest + 1..std.num.min(bytes.len(), text.len() + 1) {
+            if std.bytes.ends_with(text, bytes[..n]) { longest = n }
+        }
+    }
+    longest
+}

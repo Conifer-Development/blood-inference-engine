@@ -1,0 +1,201 @@
+/// The scheduler's rules as a model small enough to walk whole: two slots, a batch of three, and three
+/// requests that may arrive, be cancelled and take rounds in any order. `verify` visits every reachable
+/// state, checks that each accepted request ends, and replays every edge on the real engine.
+namespace bie.sched
+
+priv const SPEC_SLOTS: u64 = 2
+priv const SPEC_BATCH: u64 = 3
+/// Prompt length and `max_tokens` of each request. Prompts share no prefix, so no cache is reused.
+priv const SPEC_JOBS: [(u64, u64); 3] = [(5, 2), (1, 3), (2, 1)]
+
+/// A sequence in a slot: positions run so far and tokens sampled so far.
+@derive(Copy, Eq, Hash, Show)
+priv struct SpecSeq { id: u64, run: u64, made: u64 }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum SpecEnd { Length, Cancelled }
+
+@derive(Eq, Hash, Show)
+priv struct SpecState {
+    sent: Vec<bool>
+    queue: Vec<u64>
+    active: Vec<SpecSeq>
+    /// Cancelled, with the `Done` still to come.
+    owed: Vec<u64>
+    ended: Vec<Option<SpecEnd>>
+}
+
+@derive(Copy, Eq, Show)
+priv enum SpecAct { Submit(u64), Cancel(u64), Round }
+
+@derive(Copy)
+priv struct SchedSpec {}
+
+priv fn spec_init() -> SpecState {
+    SpecState {
+        sent: [false for _ in SPEC_JOBS]
+        queue: []
+        active: []
+        owed: []
+        ended: [.None for _ in SPEC_JOBS]
+    }
+}
+
+/// One round, by the rules in ARCHITECTURE.md.
+priv fn spec_round(mut s: SpecState) {
+    for id in s.owed { s.ended[id] = .Some(.Cancelled) }
+    s.owed.clear()
+    while s.active.len() < SPEC_SLOTS && !s.queue.is_empty() {
+        s.active.push(SpecSeq { id: s.queue[0], run: 0, made: 0 })
+        s.queue.drop_front(1)
+    }
+    // Every decoder takes one step; prompts share the rest, oldest first.
+    let room = SPEC_BATCH - s.active.count({ a => a.made > 0 })
+    let next: Vec<SpecSeq> = []
+    for a in s.active {
+        let (prompt, max_tokens) = SPEC_JOBS[a.id]
+        let seq = a
+        if a.made > 0 {
+            seq.run += 1
+            seq.made += 1
+        } else {
+            let chunk = std.num.min(room, prompt - a.run)
+            room -= chunk
+            seq.run += chunk
+            if seq.run == prompt { seq.made = 1 }
+        }
+        if seq.made == max_tokens { s.ended[a.id] = .Some(.Length) } else { next.push(seq) }
+    }
+    s.active = next
+}
+
+impl verify.Model<SpecState, SpecAct> for SchedSpec {
+    fn init(_m: Self, mut out: Vec<SpecState>) { out.push(spec_init()) }
+
+    fn actions(_m: Self, s: SpecState, mut out: Vec<SpecAct>) {
+        for id in 0..SPEC_JOBS.len() {
+            if !s.sent[id] { out.push(.Submit(id)) }
+            if s.queue.contains(id) || s.active.any({ a => a.id == id }) { out.push(.Cancel(id)) }
+        }
+        if !(s.queue.is_empty() && s.active.is_empty() && s.owed.is_empty()) { out.push(.Round) }
+    }
+
+    fn step(_m: Self, s: SpecState, a: SpecAct) -> Option<SpecState> {
+        let next = s.clone()
+        match a {
+            .Submit(id) => {
+                next.sent[id] = true
+                next.queue.push(id)
+            }
+            .Cancel(id) => {
+                next.queue.retain { q => q != id }
+                next.active.retain { q => q.id != id }
+                next.owed.push(id)
+            }
+            .Round => spec_round(mut next)
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: SpecState, mut broken: Vec<verify.FailureId>) {
+        if s.active.len() > SPEC_SLOTS {
+            broken.push(verify.FailureId.invariant("state", .Custom("slots")))
+        }
+        for id in 0..SPEC_JOBS.len() {
+            // A request is in exactly one place from its submit on.
+            let places = s.queue.count({ q => q == id }) + s.active.count({ a => a.id == id })
+                + s.owed.count({ q => q == id }) + (if s.ended[id] is .Some(_) { 1 } else { 0 })
+            if places != (if s.sent[id] { 1 } else { 0 }) {
+                broken.push(verify.FailureId.invariant("state", .Custom("one place")))
+            }
+        }
+    }
+}
+
+impl verify.Named<SpecAct> for SchedSpec {
+    fn action_name(_m: Self, a: SpecAct) -> str { "$a" }
+}
+
+/// Request `id` was submitted, or has ended.
+@derive(Copy, Eq, Show)
+priv enum SpecFact { Sent(u64), Ended(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum SpecLaw { Rounds }
+
+impl verify.Temporal<SpecState, SpecAct, SpecFact, SpecLaw> for SchedSpec {
+    fn holds(_m: Self, p: SpecFact, s: SpecState) -> bool {
+        match p {
+            .Sent(id) => s.sent[id]
+            .Ended(id) => s.ended[id] is .Some(_)
+        }
+    }
+
+    fn law(_m: Self, a: SpecAct) -> Option<SpecLaw> { if a is .Round { .Some(.Rounds) } else { .None } }
+
+    /// If rounds keep happening, whatever was submitted ends.
+    fn properties(_m: Self, mut props: Vec<verify.Property<SpecFact>>, mut fair: Vec<verify.Fairness<SpecLaw>>) {
+        for id in 0..SPEC_JOBS.len() { props.push(.LeadsTo { trigger: .Sent(id), response: .Ended(id) }) }
+        fair.push(.Weak { law: .Rounds })
+    }
+}
+
+/// The real engine on the fake forward.
+priv struct EngineSut { e: Engine, f: Fake, events: Vec<Event>, sent: Vec<bool> }
+
+priv fn engine_sut() -> EngineSut {
+    EngineSut {
+        e: Engine.new(SPEC_SLOTS, 16, SPEC_BATCH, TOY_VOCAB)
+        f: fake(SPEC_SLOTS, 16, SPEC_BATCH)
+        events: []
+        sent: [false for _ in SPEC_JOBS]
+    }
+}
+
+impl verify.Sut<SpecState, SpecAct> for EngineSut {
+    fn reset(mut sut: Self) { sut = engine_sut() }
+
+    fn apply(mut sut: Self, a: SpecAct) fails { verify.Refused } {
+        match a {
+            .Submit(id) => {
+                // First tokens 1, 2, 3 differ, and every sampled token is 0.
+                let (prompt, max_tokens) = SPEC_JOBS[id]
+                let tokens: Vec<u32> = [id.to_u32() + 1 for _ in 0..prompt]
+                sut.e.submit(request(id, tokens, max_tokens, [])) catch { _ => fail verify.Refused {} }
+                sut.sent[id] = true
+            }
+            .Cancel(id) => sut.e.cancel(id)
+            .Round => {
+                all_a(mut sut.e, mut sut.f, mut sut.events)
+                if !sut.f.fault.is_empty() { fail verify.Refused {} }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> SpecState {
+        let ended: Vec<Option<SpecEnd>> = []
+        for id in 0..SPEC_JOBS.len() {
+            ended.push(match outcome(sut.events, id) {
+                .Some(o) if o.finish == .Length => .Some(.Length)
+                .Some(o) if o.finish == .Cancelled => .Some(.Cancelled)
+                _ => .None
+            })
+        }
+        SpecState {
+            sent: sut.sent.clone()
+            queue: [j.id for j in sut.e.waiting]
+            active: [SpecSeq { id: a.job.id, run: sut.e.slots[a.slot].cache.len(), made: a.job.made } for a in sut.e.active]
+            owed: [(if d is .Done { id, .. } { id } else { 99 }) for d in sut.e.owed]
+            ended
+        }
+    }
+}
+
+test "every reachable schedule of three requests is sound, ends them all, and is what the engine does" {
+    let sp = verify.spec<SchedSpec, SpecState, SpecAct>(SchedSpec {})
+    let space = sp.explore(.{ name: "sched" })
+    sp.liveness(space, .{ name: "sched" })
+    let sut = engine_sut()
+    sp.conform(space, mut sut, .{ name: "sched" })
+    assert space.is_exhausted() && space.states_len() == 353
+}
