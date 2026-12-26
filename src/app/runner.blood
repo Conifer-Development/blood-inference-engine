@@ -57,9 +57,9 @@ pub fn Net.forward(mut n: Net, data: [u8], batch: [bie.model.Step], mut logits: 
 }
 
 /// The tokens of a raw prompt, after BOS if the model wants one.
-pub fn Runner.encode_raw(r: Runner, text: str) -> Vec<u32> {
-    let ids = r.tok.encode(text, true)
-    let .Some(bos) = r.tok.bos() else { return ids }
+pub fn encode_raw(tok: bie.tok.Tokenizer, text: str) -> Vec<u32> {
+    let ids = tok.encode(text, true)
+    let .Some(bos) = tok.bos() else { return ids }
     if ids.len() > 0 && ids[0] == bos { return ids }
     let out: Vec<u32> = [bos]
     out.append_copy(ids)
