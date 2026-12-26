@@ -1,0 +1,104 @@
+/// Matrix product benchmarks at the sizes of Qwen2.5-0.5B's layers.
+///
+/// - `blood bench -k matmul`: the one-input path on one thread, with weights in cache. `blood bench` refuses
+///   functions that need `Tasks`, so these call the kernels `matmul` calls.
+/// - `blood run --release bie.kernel.bench.main`: `matmul` itself on one thread and on the pool, in GB/s of
+///   weights read. Set `BLOOD_CPU=native` for this machine's instructions and `BLOOD_THREADS` for the width.
+namespace bie.kernel
+
+/// Whole-block weights with ordinary scales.
+fn bench_weights(t: DType, len: u64) -> Vec<u8> {
+    let r = std.rand.seeded(1)
+    let w: Vec<u8> = Vec.with_capacity(len + 8)
+    while w.len() < len { w.push_u64_le(r.next()) }
+    w.truncate(len)
+    for b in 0..len / t.block_bytes() { w[b * t.block_bytes() + 1] = 0x20 }
+    w
+}
+
+fn bench_floats(n: u64) -> Vec<f32> {
+    let r = std.rand.seeded(2)
+    let x: Vec<f32> = Vec.with_capacity(n)
+    for _i in 0..n { x.push(r.range_f32(-1.0, 1.0)) }
+    x
+}
+
+priv fn bench_rows(mut b: std.perf.Bencher, t: DType, rows: u64, cols: u64) -> u64 {
+    let w = bench_weights(t, rows * t.row_bytes(cols))
+    let x = bench_floats(cols)
+    let y: Vec<f32> = Vec.filled(rows, 0.0)
+    let u = fastest_unit()
+    let q: Vec<u8> = Vec.filled(quantized_bytes(u, cols), 0)
+    b.set_bytes_per_iter(w.len())
+    let sum: u64 = 0
+    while b.step() {
+        quantize_row(u, weight_offset(u, t is .Q4_0), x, mut q)
+        rows_direct(u, t is .Q4_0, w, t.row_bytes(cols), 0, q, cols / BLOCK, mut y)
+        sum = sum.wrapping_add(y[0].to_bits().to_u64())
+    }
+    sum
+}
+
+pub fn bench_matmul_896x896_q8_0(mut b: std.perf.Bencher) -> u64 { bench_rows(mut b, .Q8_0, 896, 896) }
+pub fn bench_matmul_896x896_q4_0(mut b: std.perf.Bencher) -> u64 { bench_rows(mut b, .Q4_0, 896, 896) }
+pub fn bench_matmul_896x4864_q8_0(mut b: std.perf.Bencher) -> u64 { bench_rows(mut b, .Q8_0, 896, 4864) }
+pub fn bench_matmul_896x4864_q4_0(mut b: std.perf.Bencher) -> u64 { bench_rows(mut b, .Q4_0, 896, 4864) }
+
+namespace bie.kernel.bench
+
+/// Weight bytes walked before a matrix comes round again in the `memory` rows: more than the L3 cache here,
+/// as in decode, which reads every weight from memory once per token.
+priv const MEMORY_BYTES: u64 = 134_217_728
+
+/// Best and median nanoseconds for one `matmul`, over about a quarter of a second. On a shared machine the
+/// median moves by a factor of two with the neighbours' load, so the best is the steadier of the two.
+priv fn time_matmul(t: bie.kernel.DType, w: [u8], rows: u64, cols: u64, x: [f32], n: u64) -> (u64, u64) needs { std.tasks.Tasks } {
+    let one = rows * t.row_bytes(cols)
+    let y: Vec<f32> = Vec.filled(n * rows, 0.0)
+    let s = bie.kernel.Scratch.new()
+    let times: Vec<u64> = []
+    let at: u64 = 0
+    let start = std.perf.now_ns()
+    while times.len() < 5 || std.perf.now_ns() - start < 250_000_000 {
+        let t0 = std.perf.now_ns()
+        bie.kernel.matmul(t, w[at..at + one], rows, cols, x, n, mut y, mut s)
+        times.push(std.perf.now_ns() - t0)
+        at = if at + 2 * one <= w.len() { at + one } else { 0 }
+    }
+    let _ = y[0].black_box()
+    times.sort()
+    (times[0], times[times.len() / 2])
+}
+
+/// `count` per nanosecond with one decimal: GB/s for bytes, GMAC/s for multiply-adds.
+priv fn rate(count: u64, ns: u64) -> str {
+    let tenths = count * 10 / ns
+    "${tenths / 10}.${tenths % 10}"
+}
+
+priv fn report(label: str, bytes: u64, macs: u64, ns: (u64, u64)) needs { std.sys.Stdio } {
+    let (best, median) = ns
+    std.sys.Stdio.eprintln("$label best ${rate(bytes, best)} GB/s ${rate(macs, best)} GMAC/s, median ${rate(bytes, median)} GB/s ${rate(macs, median)} GMAC/s")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let threads = std.tasks.Tasks.width()
+        std.sys.Stdio.eprintln("multiply-add: ${bie.kernel.Scratch.new().unit()}")
+        for t in [bie.kernel.DType.Q8_0, bie.kernel.DType.Q4_0] {
+            let memory = bie.kernel.bench_weights(t, MEMORY_BYTES / t.block_bytes() * t.block_bytes())
+            for cols in [896u64, 4864] {
+                let one = 896 * t.row_bytes(cols)
+                for (n, place) in [(1u64, "memory"), (1, "cache"), (4, "memory"), (512, "cache")] {
+                    let w = if place == "memory" { memory[0..] } else { memory[0..one] }
+                    let x = bie.kernel.bench_floats(n * cols)
+                    let label = "896x$cols $t n=$n from $place,"
+                    let alone = provide { std.tasks.Tasks.Deterministic } { time_matmul(t, w, 896, cols, x, n) }
+                    report("$label 1 thread:", one, 896 * cols * n, alone)
+                    report("$label $threads threads:", one, 896 * cols * n, time_matmul(t, w, 896, cols, x, n))
+                }
+            }
+        }
+    }
+    0
+}

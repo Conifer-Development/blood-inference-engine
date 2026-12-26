@@ -19,15 +19,10 @@ pub enum Unit {
 }
 
 /// Weight rows in one packed tile.
-pub fn Unit.tile(u: Unit) -> u64 {
-    match u {
-        .Dot => 16
-        .Madd => 8
-    }
-}
+pub const TILE: u64 = 16
 
-/// Packed weight bytes in one block of a tile, 32 columns by [[Unit.tile]] rows.
-pub const TILE_BLOCK: u64 = 512
+/// Packed weight bytes in one block of a tile, 32 columns by [[TILE]] rows.
+priv fn tile_block(u: Unit) -> u64 { if u is .Dot { 512 } else { 1024 } }
 
 /// Four horizontal sums, one for each vector.
 @inline(always)
@@ -60,6 +55,7 @@ priv fn high_pair(v: [f32; 4]) -> simd<f32, 2> { std.simd.f32x2.from_array([v[2]
 
 /// The 32 weights of the Q4_0 block at `at`, still offset by 8.
 @inline(always)
+@overflow(wrap)
 priv fn nibbles(w: [u8], at: u64) -> simd<u8, 32> {
     let v = std.simd.u8x16.load(w, at + 2)
     let mask = std.simd.u8x16.splat(15)
