@@ -1,3 +1,5 @@
+-- UNCHECKED: this needs the Rattle compiler, which hasn't run on it. See `rattle/README.md`.
+
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 

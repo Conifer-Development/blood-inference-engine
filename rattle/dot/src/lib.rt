@@ -1,10 +1,13 @@
+//! UNCHECKED: the Rattle compiler hasn't seen these contracts yet, so none is proved. See `rattle/README.md`.
+//!
 //! The integer dot product of one block, for Q8_0 and Q4_0, and vector code that gives the same number.
 //!
 //! These have the shapes of the Blood kernels in `src/kernel/unit.blood`. `_madd` is its `Unit.Madd`, which
 //! multiplies `i16` by `i16`. `_offset` is its `Unit.Dot`, which makes the weights unsigned and corrects for it.
 //!
-//! `+`, `*` and `as` are checked by proof, so none here can overflow. On vectors the plain operators wrap, so
-//! this uses `unchecked_add` and `unchecked_mul`, which ask for a proof that no lane does.
+//! Rattle asks for a proof that no `+`, `*` or `as` overflows. On vectors the plain operators wrap, so this uses
+//! `unchecked_add` and `unchecked_mul`, which ask for a proof that no lane does. Without those proofs, a lane that
+//! overflows is undefined behaviour.
 
 #![targets("x86_64-linux")]
 #![total]
@@ -95,7 +98,7 @@ pub fn correction(x: &[i8], offset: u8) -> i32
 
 // ---- All of them on one block
 
-/// Each kernel run on one Q8_0 block. That they agree is proved, so nothing needs to look at the answer.
+/// Each kernel run on one Q8_0 block.
 pub fn q8_all(w: &[u8], x: &[i8]) -> (i32, i32, i32)
     requires weights { length w.now ≡ 32 }
     requires inputs { length x.now ≡ 32 }

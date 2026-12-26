@@ -1,8 +1,14 @@
+-- UNCHECKED: this needs the Rattle compiler, which hasn't run on it. See `rattle/README.md`.
+
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod Blocks
 pub mod Bytes
+pub mod Kernels
+pub mod Loops
 pub mod Sums
+pub mod Vectors
 from Rattle.core.specs.Lemmas.Auto use auto
 
 pub ruleset default_tactic = (auto)

@@ -1,7 +1,9 @@
+//! UNCHECKED: the Rattle compiler hasn't seen these contracts yet, so none is proved. See `rattle/README.md`.
+//!
 //! Where the tensors of a GGUF file are, with the checks of `src/gguf/gguf.blood`.
 //!
-//! Whatever the bytes are, every range that [`tensors`] gives is inside the file. `+` and `*` are checked by
-//! proof, so no size can wrap around and pass a check.
+//! The contract to prove is that every range that [`tensors`] gives is inside the file, whatever the bytes are.
+//! Rattle also asks for a proof that no `+` or `*` overflows, so that no size can wrap around and pass a check.
 
 #![targets("x86_64-linux")]
 #![total]

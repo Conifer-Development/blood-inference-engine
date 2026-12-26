@@ -1,4 +1,6 @@
-//! Runs the proved code and prints each input with its answer, for the Blood tests to compare with.
+//! UNCHECKED: the code that this runs isn't proved yet. See `rattle/README.md`.
+//!
+//! Runs the kernels and the GGUF ranges, and prints each input with its answer, for the Blood tests to compare with.
 //!
 //!     q8 WEIGHTS INPUTS SCALAR MADD OFFSET      32 bytes of weights
 //!     q4 WEIGHTS INPUTS SCALAR OFFSET           16 bytes of weights
@@ -138,7 +140,7 @@ fn random_file(r: &mut Random) -> Vec<u8> {
     out
 }
 
-fn main() {
+fn main() -> u8 {
     let mut r = Random(1);
 
     // Every pair of the bytes at the ends of a range, which is where a lane would overflow.
@@ -185,4 +187,5 @@ fn main() {
         file.truncate(r.below(file.len() as u64) as usize);
         show_file("damaged", &file);
     }
+    0
 }
