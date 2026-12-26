@@ -13,14 +13,14 @@ priv const PACK_MIN: u64 = 3
 
 /// Inputs per pass, so that a pass's quantized rows stay in the L2 cache.
 priv const PASS_BYTES: u64 = 393_216
-/// Results held per pass before they are copied to `y`.
-priv const PASS_RESULTS: u64 = 131_072
+/// One MiB of results keeps a 32-input FFN projection in one compute/copy pass.
+priv const PASS_RESULTS: u64 = 262_144
 
 /// Inputs per thread from which threads share packed tiles. With fewer, reading the tiles from another
 /// core's cache costs more than copying results does.
 priv const SHARE_MIN: u64 = 16
-/// Packed weights per shared pass, which should fit in a small L3 cache.
-priv const PASS_PACKED: u64 = 2_097_152
+/// Keep a typical FFN projection in one shared pass to avoid repeated pack/run barriers.
+priv const PASS_PACKED: u64 = 6_291_456
 
 /// One work item's private buffers: a packed tile, and results in `[input][row]` order.
 priv struct Lane {
@@ -136,7 +136,8 @@ priv fn matmul_quant(q4: bool, w: [u8], rows: u64, cols: u64, x: [f32], n: u64, 
     }
     if n == 1 {
         let inputs = s.inputs[0..stride]
-        let step = chunk_items(rows, threads, 2)
+        // More chances to steal work on the vocabulary projection, but keep short streams contiguous.
+        let step = chunk_items(rows, threads, if w.len() >= 16_777_216 { 8 } else { 2 })
         std.tasks.par_for_chunks_mut(mut y, step) { c, mut out =>
             rows_direct(u, q4, w, row, c * step, inputs, blocks, mut out)
         }
@@ -174,8 +175,9 @@ priv fn shared_tiles(q4: bool, w: [u8], row: u64, rows: u64, blocks: u64, n: u64
         grow(mut s.lanes[k].weights, blocks * tile_block(u), 0)
         grow(mut s.lanes[k].scales, blocks * TILE, 0.0)
     }
-    // Fours, which is what a tile kernel takes at once, and few enough to stay in a core's L2 cache.
-    let each = std.num.min(chunk_items(n, threads, 2) + 3, std.num.max(PASS_BYTES / stride, 4)) / 4 * 4
+    // A worker can fall behind over a long pass. Give the pool more chunks to steal,
+    // keeping each a multiple of the kernel's four inputs and within L2.
+    let each = std.num.min(chunk_items(n, threads, 8) + 3, std.num.max(PASS_BYTES / stride, 4)) / 4 * 4
     let first: u64 = 0
     while first < rows {
         let tiles = std.num.min(whole - first / TILE, pass)
@@ -224,7 +226,8 @@ priv fn packed_pass(q4: bool, w: [u8], row: u64, rows: u64, first: u64, count: u
     let u = s.unit
     let stride = quantized_bytes(u, blocks * BLOCK)
     let tiles = (count + TILE - 1) / TILE
-    let step = chunk_items(tiles, threads, 4) * TILE
+    // Each chunk needs its own packing buffers and a separate copy per input.
+    let step = chunk_items(tiles, threads, 2) * TILE
     let used = (count + step - 1) / step
     reserve_lanes(mut s, used)
     for k in 0..used {

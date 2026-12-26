@@ -48,7 +48,7 @@ namespace bie.kernel.bench
 
 /// Weight bytes walked before a matrix comes round again in the `memory` rows: more than the L3 cache here,
 /// as in decode, which reads every weight from memory once per token.
-priv const MEMORY_BYTES: u64 = 134_217_728
+priv const MEMORY_BYTES: u64 = 167_772_160
 
 /// Best and median nanoseconds for one `matmul`, over about a quarter of a second. On a shared machine the
 /// median moves by a factor of two with the neighbours' load, so the best is the steadier of the two.
@@ -87,6 +87,12 @@ pub fn main() -> u8 {
         std.sys.Stdio.eprintln("multiply-add: ${bie.kernel.Scratch.new().unit()}")
         for t in [bie.kernel.DType.Q8_0, bie.kernel.DType.Q4_0] {
             let memory = bie.kernel.bench_weights(t, MEMORY_BYTES / t.block_bytes() * t.block_bytes())
+            // The vocabulary projection streams a much larger matrix than the FFN.
+            let vocab = 151_936u64
+            let bytes = vocab * t.row_bytes(896)
+            let token = bie.kernel.bench_floats(896)
+            report("${vocab}x896 $t n=1 from memory, $threads threads:", bytes, vocab * 896,
+                time_matmul(t, memory, vocab, 896, token, 1))
             for (rows, cols) in [(896u64, 896u64), (4864, 896), (896, 4864)] {
                 let one = rows * t.row_bytes(cols)
                 for (n, place) in [(1u64, "memory"), (1, "cache"), (2, "memory"), (4, "memory"), (8, "memory"), (16, "memory"), (32, "memory"), (512, "cache")] {
