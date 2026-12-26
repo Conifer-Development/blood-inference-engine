@@ -9,7 +9,7 @@ priv const INLINE_WORK: u64 = 200_000
 priv const COPY_WORK: u64 = 32_768
 
 /// With fewer inputs than this, reading rows where they lie beats packing them first.
-priv const PACK_MIN: u64 = 2
+priv const PACK_MIN: u64 = 3
 
 /// Inputs per pass, so that a pass's quantized rows stay in the L2 cache.
 priv const PASS_BYTES: u64 = 393_216
@@ -125,7 +125,7 @@ priv fn matmul_quant(q4: bool, w: [u8], rows: u64, cols: u64, x: [f32], n: u64, 
             quantize_row(u, offset, x[i * cols..(i + 1) * cols], mut out[k * stride..(k + 1) * stride])
         }
     }
-    if n < PACK_MIN {
+    if n == 1 {
         let inputs = s.inputs[0..stride]
         let step = chunk_items(rows, threads, 8)
         std.tasks.par_for_chunks_mut(mut y, step) { c, mut out =>
@@ -186,14 +186,33 @@ priv fn packed_pass(q4: bool, w: [u8], row: u64, rows: u64, first: u64, count: u
 /// One work item: whole tiles are packed and run on all inputs, and leftover rows are read in place.
 priv fn lane_rows(u: Unit, q4: bool, w: [u8], row: u64, first: u64, count: u64, inputs: [u8], stride: u64, m: u64, blocks: u64, mut lane: Lane, step: u64) {
     let r: u64 = 0
-    while r + TILE <= count {
-        pack_tile(u, q4, w[(first + r) * row..(first + r + TILE) * row], row, blocks, mut lane.weights, mut lane.scales)
-        tile_run(u, lane.weights, lane.scales, inputs, stride, m, blocks, mut lane.out[r..], step)
-        r += TILE
-    }
-    if r < count {
-        for i in 0..m {
-            rows_direct(u, q4, w, row, first + r, inputs[i * stride..(i + 1) * stride], blocks, mut lane.out[i * step + r..i * step + count])
+    if m >= PACK_MIN {
+        while r + TILE <= count {
+            let rows = w[(first + r) * row..(first + r + TILE) * row]
+            read_ahead(rows)
+            pack_tile(u, q4, rows, row, blocks, mut lane.weights, mut lane.scales)
+            tile_run(u, lane.weights, lane.scales, inputs, stride, m, blocks, mut lane.out[r..], step)
+            r += TILE
         }
     }
+    // One row at a time, so weights stream in file order and each row is still in L1 for the next input.
+    while r < count {
+        for i in 0..m {
+            rows_direct(u, q4, w, row, first + r, inputs[i * stride..(i + 1) * stride], blocks, mut lane.out[i * step + r..i * step + r + 1])
+        }
+        r += 1
+    }
+}
+
+/// Reads `w` in order so the hardware prefetcher brings it into cache. Packing reads 16 rows side by side,
+/// a pattern the prefetcher doesn't follow, which halved throughput for weights in main memory.
+@inline(never)
+priv fn read_ahead(w: [u8]) {
+    let seen = std.simd.u8x64.splat(0)
+    let at: u64 = 0
+    while at + 64 <= w.len() {
+        seen = seen | std.simd.u8x64.load(w, at)
+        at += 64
+    }
+    let _ = seen.reduce_add().black_box()
 }

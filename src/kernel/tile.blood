@@ -5,96 +5,126 @@
 /// each block.
 namespace bie.kernel
 
-/// Writes the transpose of four rows of four 32-bit groups, one column every `step` bytes.
+// The three stages of an 8 by 8 transpose of 32-bit groups, each group two `i16`. Clang turns each one into
+// a single AVX2 shuffle (`vpunpckldq`, `vpunpckhdq`, `vpunpcklqdq`, `vpunpckhqdq`, `vperm2i128`).
+
 @inline(always)
-priv fn put_rows4(a: simd<u32, 4>, b: simd<u32, 4>, c: simd<u32, 4>, d: simd<u32, 4>, mut out: [u8], at: u64, step: u64) {
-    let p = a.to_array()
-    let q = b.to_array()
-    let r = c.to_array()
-    let s = d.to_array()
-    let ab0 = std.simd.u32x4.from_array([p[0], q[0], p[1], q[1]]).to_array()
-    let ab1 = std.simd.u32x4.from_array([p[2], q[2], p[3], q[3]]).to_array()
-    let cd0 = std.simd.u32x4.from_array([r[0], s[0], r[1], s[1]]).to_array()
-    let cd1 = std.simd.u32x4.from_array([r[2], s[2], r[3], s[3]]).to_array()
-    std.simd.u32x4.store(std.simd.u32x4.from_array([ab0[0], ab0[1], cd0[0], cd0[1]]), mut out, at)
-    std.simd.u32x4.store(std.simd.u32x4.from_array([ab0[2], ab0[3], cd0[2], cd0[3]]), mut out, at + step)
-    std.simd.u32x4.store(std.simd.u32x4.from_array([ab1[0], ab1[1], cd1[0], cd1[1]]), mut out, at + 2 * step)
-    std.simd.u32x4.store(std.simd.u32x4.from_array([ab1[2], ab1[3], cd1[2], cd1[3]]), mut out, at + 3 * step)
+priv fn low_groups(x: simd<i16, 16>, y: simd<i16, 16>) -> simd<i16, 16> {
+    let a = x.to_array()
+    let b = y.to_array()
+    std.simd.i16x16.from_array([a[0], a[1], b[0], b[1], a[2], a[3], b[2], b[3], a[8], a[9], b[8], b[9], a[10], a[11], b[10], b[11]])
 }
 
-/// Writes four rows of eight `i16` pairs, one pair of columns every 64 bytes.
 @inline(always)
-priv fn put_pairs4(a: simd<i16, 16>, b: simd<i16, 16>, c: simd<i16, 16>, d: simd<i16, 16>, mut out: [u8], at: u64) {
-    let p = a.to_array()
-    let q = b.to_array()
-    let r = c.to_array()
-    let s = d.to_array()
-    std.simd.i16x8.store(std.simd.i16x8.from_array([p[0], p[1], q[0], q[1], r[0], r[1], s[0], s[1]]), mut out, at)
-    std.simd.i16x8.store(std.simd.i16x8.from_array([p[2], p[3], q[2], q[3], r[2], r[3], s[2], s[3]]), mut out, at + 64)
-    std.simd.i16x8.store(std.simd.i16x8.from_array([p[4], p[5], q[4], q[5], r[4], r[5], s[4], s[5]]), mut out, at + 128)
-    std.simd.i16x8.store(std.simd.i16x8.from_array([p[6], p[7], q[6], q[7], r[6], r[7], s[6], s[7]]), mut out, at + 192)
-    std.simd.i16x8.store(std.simd.i16x8.from_array([p[8], p[9], q[8], q[9], r[8], r[9], s[8], s[9]]), mut out, at + 256)
-    std.simd.i16x8.store(std.simd.i16x8.from_array([p[10], p[11], q[10], q[11], r[10], r[11], s[10], s[11]]), mut out, at + 320)
-    std.simd.i16x8.store(std.simd.i16x8.from_array([p[12], p[13], q[12], q[13], r[12], r[13], s[12], s[13]]), mut out, at + 384)
-    std.simd.i16x8.store(std.simd.i16x8.from_array([p[14], p[15], q[14], q[15], r[14], r[15], s[14], s[15]]), mut out, at + 448)
+priv fn high_groups(x: simd<i16, 16>, y: simd<i16, 16>) -> simd<i16, 16> {
+    let a = x.to_array()
+    let b = y.to_array()
+    std.simd.i16x16.from_array([a[4], a[5], b[4], b[5], a[6], a[7], b[6], b[7], a[12], a[13], b[12], b[13], a[14], a[15], b[14], b[15]])
 }
 
-/// Columns `half * 16 ..` of the block at `at`, as the `i16` the `.Madd` kernel multiplies.
 @inline(always)
-priv fn half_i16(q4: bool, w: [u8], at: u64, half: u64) -> simd<i16, 16> {
-    if q4 {
-        let v = std.simd.u8x16.load(w, at + 2)
-        let mask = std.simd.u8x16.splat(15)
-        std.simd.i16x16.widen_u8(if half == 0 { v & mask } else { (v >> std.simd.u8x16.splat(4)) & mask })
-    } else {
-        std.simd.i16x16.widen_i8(std.simd.i8x16.load(w, at + 2 + half * 16))
+priv fn low_pairs(x: simd<i16, 16>, y: simd<i16, 16>) -> simd<i16, 16> {
+    let a = x.to_array()
+    let b = y.to_array()
+    std.simd.i16x16.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], a[8], a[9], a[10], a[11], b[8], b[9], b[10], b[11]])
+}
+
+@inline(always)
+priv fn high_pairs(x: simd<i16, 16>, y: simd<i16, 16>) -> simd<i16, 16> {
+    let a = x.to_array()
+    let b = y.to_array()
+    std.simd.i16x16.from_array([a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7], a[12], a[13], a[14], a[15], b[12], b[13], b[14], b[15]])
+}
+
+@inline(always)
+priv fn low_lanes(x: simd<i16, 16>, y: simd<i16, 16>) -> simd<i16, 16> {
+    let a = x.to_array()
+    let b = y.to_array()
+    std.simd.i16x16.from_array([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+@inline(always)
+priv fn high_lanes(x: simd<i16, 16>, y: simd<i16, 16>) -> simd<i16, 16> {
+    let a = x.to_array()
+    let b = y.to_array()
+    std.simd.i16x16.from_array([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]])
+}
+
+/// Writes the transpose of eight rows of eight 32-bit groups, one group column every 64 bytes.
+@inline(always)
+priv fn put_rows8(r: [simd<i16, 16>; 8], mut out: [u8], at: u64) {
+    let a0 = low_groups(r[0], r[1])
+    let a1 = high_groups(r[0], r[1])
+    let a2 = low_groups(r[2], r[3])
+    let a3 = high_groups(r[2], r[3])
+    let a4 = low_groups(r[4], r[5])
+    let a5 = high_groups(r[4], r[5])
+    let a6 = low_groups(r[6], r[7])
+    let a7 = high_groups(r[6], r[7])
+    let b0 = low_pairs(a0, a2)
+    let b1 = high_pairs(a0, a2)
+    let b2 = low_pairs(a1, a3)
+    let b3 = high_pairs(a1, a3)
+    let b4 = low_pairs(a4, a6)
+    let b5 = high_pairs(a4, a6)
+    let b6 = low_pairs(a5, a7)
+    let b7 = high_pairs(a5, a7)
+    std.simd.i16x16.store(low_lanes(b0, b4), mut out, at)
+    std.simd.i16x16.store(low_lanes(b1, b5), mut out, at + 64)
+    std.simd.i16x16.store(low_lanes(b2, b6), mut out, at + 128)
+    std.simd.i16x16.store(low_lanes(b3, b7), mut out, at + 192)
+    std.simd.i16x16.store(high_lanes(b0, b4), mut out, at + 256)
+    std.simd.i16x16.store(high_lanes(b1, b5), mut out, at + 320)
+    std.simd.i16x16.store(high_lanes(b2, b6), mut out, at + 384)
+    std.simd.i16x16.store(high_lanes(b3, b7), mut out, at + 448)
+}
+
+/// The weights of one block as the kernel multiplies them: all 32 columns as offset `u8` for `.Dot`
+/// (`half` is 0), or 16 columns as `i16` for `.Madd`. Q4_0 stays offset by 8 in both.
+@inline(always)
+priv fn unpacked(u: Unit, q4: bool, w: [u8], half: u64) -> simd<i16, 16> {
+    if u is .Dot {
+        if !q4 { return std.simd.i16x16.load(w, 2) ^ std.simd.i16x16.splat(-32640) }
+        let v = std.simd.i16x8.load(w, 2)
+        let mask = std.simd.i16x8.splat(0x0F0F)
+        let a = (v & mask).to_array()
+        let b = ((v >> std.simd.i16x8.splat(4)) & mask).to_array()
+        return std.simd.i16x16.from_array([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
     }
-}
-
-/// Columns `half * 16 ..` of the block at `at`, as the offset `u8` the `.Dot` kernel multiplies.
-@inline(always)
-priv fn half_u8(q4: bool, w: [u8], at: u64, half: u64) -> simd<u32, 4> {
-    if q4 {
-        let v = std.simd.u32x4.load(w, at + 2)
-        let mask = std.simd.u32x4.splat(0x0F0F0F0F)
-        if half == 0 { v & mask } else { (v >> std.simd.u32x4.splat(4)) & mask }
-    } else {
-        std.simd.u32x4.load(w, at + 2 + half * 16) ^ std.simd.u32x4.splat(0x80808080)
-    }
-}
-
-/// Packs one block of four rows. `out` is the block's [[tile_block]] bytes.
-@inline(always)
-priv fn pack_quad(u: Unit, q4: bool, w0: [u8], w1: [u8], w2: [u8], w3: [u8], mut out: [u8], quad: u64) {
-    for half in 0..2 {
-        let at = half * (tile_block(u) / 2) + quad * 16
-        if u is .Dot {
-            put_rows4(half_u8(q4, w0, 0, half), half_u8(q4, w1, 0, half), half_u8(q4, w2, 0, half), half_u8(q4, w3, 0, half),
-                mut out, at, 64)
-        } else {
-            put_pairs4(half_i16(q4, w0, 0, half), half_i16(q4, w1, 0, half), half_i16(q4, w2, 0, half), half_i16(q4, w3, 0, half),
-                mut out, at)
-        }
-    }
+    if !q4 { return std.simd.i16x16.widen_i8(std.simd.i8x16.load(w, 2 + half * 16)) }
+    let v = std.simd.u8x16.load(w, 2)
+    let mask = std.simd.u8x16.splat(15)
+    std.simd.i16x16.widen_u8(if half == 0 { v & mask } else { (v >> std.simd.u8x16.splat(4)) & mask })
 }
 
 /// Packs [[TILE]] rows. `w` is exactly those rows in their GGUF layout.
 @inline(always)
 priv fn pack_as(u: Unit, q4: bool, w: [u8], row: u64, blocks: u64, mut weights: [u8], mut scales: [f32]) {
     let size: u64 = if q4 { 18 } else { 34 }
-    let size_out = tile_block(u)
+    let out = tile_block(u)
+    let halves: u64 = if u is .Dot { 1 } else { 2 }
     for b in 0..blocks {
-        for quad in 0..TILE / 4 {
-            let r = quad * 4 * row + b * size
+        for side in 0..2 {
+            let r = side * 8 * row + b * size
             let w0 = w[r..r + size]
             let w1 = w[r + row..r + row + size]
             let w2 = w[r + 2 * row..r + 2 * row + size]
             let w3 = w[r + 3 * row..r + 3 * row + size]
-            pack_quad(u, q4, w0, w1, w2, w3, mut weights[b * size_out..b * size_out + size_out], quad)
-            let s = std.simd.f32x4.from_array([
+            let w4 = w[r + 4 * row..r + 4 * row + size]
+            let w5 = w[r + 5 * row..r + 5 * row + size]
+            let w6 = w[r + 6 * row..r + 6 * row + size]
+            let w7 = w[r + 7 * row..r + 7 * row + size]
+            for half in 0..halves {
+                put_rows8([
+                    unpacked(u, q4, w0, half), unpacked(u, q4, w1, half), unpacked(u, q4, w2, half), unpacked(u, q4, w3, half),
+                    unpacked(u, q4, w4, half), unpacked(u, q4, w5, half), unpacked(u, q4, w6, half), unpacked(u, q4, w7, half),
+                ], mut weights[b * out..b * out + out], half * 512 + side * 32)
+            }
+            let s = std.simd.f32x8.from_array([
                 half_at(w0, 0).to_f32(), half_at(w1, 0).to_f32(), half_at(w2, 0).to_f32(), half_at(w3, 0).to_f32(),
+                half_at(w4, 0).to_f32(), half_at(w5, 0).to_f32(), half_at(w6, 0).to_f32(), half_at(w7, 0).to_f32(),
             ])
-            std.simd.f32x4.store_slice(s, mut scales, b * TILE + quad * 4)
+            std.simd.f32x8.store_slice(s, mut scales, b * TILE + side * 8)
         }
     }
 }
