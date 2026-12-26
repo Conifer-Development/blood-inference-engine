@@ -133,3 +133,60 @@ test "a warm sampler allocates nothing" {
         assert std.perf.heap_allocs() == before
     }
 }
+
+test "SIMD greedy agrees with scalar across tails, NaNs and repeated maxima" {
+    let s = Sampler.new(Params {})
+    assert s.pick([]) == 0
+    for n in 1..80 {
+        let xs = [if i % 5 == 0 { std.f32.NAN } else { (i % 13).to_f32() } for i in 0..n]
+        let winner: u64 = 0
+        for i in 0..n {
+            if !std.f32.is_nan(xs[i]) && (std.f32.is_nan(xs[winner]) || xs[i] > xs[winner]) { winner = i }
+        }
+        assert s.pick(xs) == winner.to_u32()
+    }
+}
+
+test "min-p uses temperature and renormalizes before nucleus sampling" {
+    let p = Params { temperature: 1.0, min_p: 0.4, seed: 44 }
+    assert agree(shares(p, logits()), powers(logits(), 1.0, [0, 2]))
+    p.top_k = 3
+    p.top_p = 0.6
+    assert agree(shares(p, logits()), [0.0, 0.0, 1.0, 0.0])
+    p.top_p = 1.0
+    p.temperature = 0.5
+    assert agree(shares(p, logits()), [0.0, 0.0, 1.0, 0.0])
+    p.min_p = 1.0
+    assert agree(shares(p, [std.f32.NAN, 0.0, 2.0, 2.0]), [0.0, 0.0, 0.5, 0.5])
+    p.min_p = 2.0
+    let s = Sampler.new(p)
+    assert s.pick(logits()) == 2
+    assert s.pick([std.f32.NAN, std.f32.INFINITY, std.f32.INFINITY]) == 1
+}
+
+test "bias and accepted counts change weights without mutating input or counting picks" {
+    let s = Sampler.new(Params { temperature: 1.0, presence_penalty: LN2, frequency_penalty: LN2, seed: 92 })
+    s.accept(0)
+    s.accept(0)
+    s.accept(1)
+    s.accept(99)
+    s.logit_bias(2, 10.0)
+    s.logit_bias(2, -LN2)
+    s.logit_bias(99, 100.0)
+    let xs: Vec<f32> = [0.0, 0.0, 0.0]
+    let counts: Vec<u64> = [0, 0, 0]
+    for _ in 0..N { counts[s.pick(xs).to_u64()] += 1 }
+    let got = [c.to_f64() / N.to_f64() for c in counts]
+    assert agree(got, [1.0 / 7.0, 2.0 / 7.0, 4.0 / 7.0])
+    assert xs == [0.0, 0.0, 0.0]
+}
+
+test "repetition rescales each sign once, even for greedy" {
+    let s = Sampler.with_history(Params { repetition_penalty: 2.0 }, [0], [(99, 10.0)])
+    s.accept(0)
+    assert s.pick([4.0, 3.0]) == 1
+    assert s.pick([4.0, 1.5]) == 0
+    assert s.pick([-2.0, -3.0]) == 1
+    s.logit_bias(0, 3.0)
+    assert s.pick([-2.0, 0.4]) == 0
+}

@@ -11,6 +11,14 @@ pub struct Params {
     /// Then among the fewest best tokens whose probabilities, after temperature and `top_k`, sum to at least
     /// `top_p`. 1 is no limit.
     pub top_p: f32 = 1.0
+    /// Before top-p, keep weights at least this fraction of the largest (0..1).
+    pub min_p: f32 = 0.0
+    /// Positive factor: divide positive repeated logits and multiply negative ones.
+    pub repetition_penalty: f32 = 1.0
+    /// Subtract once per distinct accepted id.
+    pub presence_penalty: f32 = 0.0
+    /// Subtract once per occurrence.
+    pub frequency_penalty: f32 = 0.0
     /// The same seed, parameters and logits give the same tokens.
     pub seed: u64 = 0
 }
@@ -21,13 +29,24 @@ priv struct Candidate { p: f32, id: u32 }
 /// One sequence's sampling state.
 pub struct Sampler {
     priv params: Params
+    priv counts: Map<u32, u64>
+    priv biases: Map<u32, f32>
+    priv adjusted: Vec<f32>
     priv rng: std.rand.Rng
     priv probs: Vec<f32>
     priv best: Vec<Candidate>
 }
 
 pub fn Sampler.new(p: Params) -> Sampler {
-    Sampler { params: p, rng: std.rand.seeded(p.seed), probs: [], best: [] }
+    Sampler.with_history(p, [], [])
+}
+
+/// Initialize from prompt ids and sparse (id, bias) pairs. Pass an empty prompt for completion-only penalties.
+pub fn Sampler.with_history(p: Params, prompt: [u32], biases: [(u32, f32)]) -> Sampler {
+    let s = Sampler { counts: Map.new(), biases: Map.new(), adjusted: [], params: p, rng: std.rand.seeded(p.seed), probs: [], best: [] }
+    for id in prompt { s.accept(id) }
+    for pair in biases { s.logit_bias(pair.0, pair.1) }
+    s
 }
 
 /// The highest logit's index, and the lowest such index in a tie. 0 when every logit is NaN.
@@ -157,62 +176,117 @@ priv fn take_mass(probs: [f32], need: f32, mut best: Vec<Candidate>) {
     rank(mut best)
 }
 
-/// Picks a token. Temperature 0 is greedy. NaN never wins, unless every logit is NaN: then the answer is 0.
-/// Each call draws one random number unless it's greedy.
-pub fn Sampler.pick(mut s: Sampler, logits: [f32]) -> u32 requires logits.len() > 0 {
-    let best = argmax(logits)
+/// Record a committed token, not a speculative draw. Feed prompt ids too for prompt-inclusive penalties.
+pub fn Sampler.accept(mut s: Sampler, id: u32) {
     let p = s.params
+    if p.repetition_penalty == 1.0 && p.presence_penalty == 0.0 && p.frequency_penalty == 0.0 { return }
+    let n = s.counts.get(id) ?? 0
+    s.counts.insert(id, n + 1)
+}
+
+/// Set an additive logit bias before penalties and temperature. Unknown ids have no effect.
+pub fn Sampler.logit_bias(mut s: Sampler, id: u32, bias: f32) {
+    s.biases.insert(id, bias)
+}
+
+/// Greedy for nonpositive or NaN temperature. Empty or all NaN returns 0.
+/// Each nonempty, nongreedy pick advances the RNG once; history changes only on accept.
+pub fn Sampler.pick(mut s: Sampler, logits: [f32]) -> u32 {
+    if logits.len() == 0 { return 0 }
+    let p = s.params
+    if s.counts.len() == 0 && s.biases.len() == 0 {
+        return draw(p, logits, mut s.rng, mut s.probs, mut s.best)
+    }
+    if s.adjusted.len() != logits.len() { s.adjusted = Vec.filled(logits.len(), 0.0) }
+    let _ = std.slice.copy_from(mut s.adjusted.view_of_mut(), logits)
+    for id in s.biases.keys_view() {
+        let i = id.to_u64()
+        if i < logits.len() { s.adjusted[i] += s.biases.get(id) ?? 0.0 }
+    }
+    for id in s.counts.keys_view() {
+        let i = id.to_u64()
+        if i >= logits.len() { continue }
+        let x = s.adjusted[i]
+        let r = p.repetition_penalty
+        if r > 0.0 { x = if x > 0.0 { x / r } else { x * r } }
+        let count = s.counts.get(id) ?? 0
+        s.adjusted[i] = x - p.presence_penalty - count.to_f32() * p.frequency_penalty
+    }
+    draw(p, s.adjusted, mut s.rng, mut s.probs, mut s.best)
+}
+
+priv fn draw(p: Params, logits: [f32], mut rng: std.rand.Rng, mut probs: Vec<f32>, mut ranked: Vec<Candidate>) -> u32 {
+    let best = argmax(logits)
     if !(p.temperature > 0.0) { return best }
-    let u = s.rng.unit()
+    let u = rng.unit()
     let top = logits[best.to_u64()]
     // An infinite logit takes all the probability. With only NaN or -infinity there is nothing to weigh.
     if !std.f32.is_finite(top) { return best }
     let n = logits.len()
     let nucleus = p.top_p < 1.0
-    if p.top_k > 0 && p.top_k.to_u64() < n {
-        take_top_k(logits, p.top_k.to_u64(), mut s.best)
-        s.probs.clear()
-        for c in s.best {
-            let x = (c.p - top) / p.temperature
-            s.probs.push(if x > -200.0 { x } else { -200.0 })
+    let limited = p.top_k > 0 && p.top_k.to_u64() < n
+    if limited || p.min_p > 0.0 {
+        if limited { take_top_k(logits, p.top_k.to_u64(), mut ranked) }
+        if p.min_p > 0.0 {
+            // Compare differences in f64 so a large common offset cannot round the cutoff up.
+            let cutoff = p.temperature.to_f64() * std.f64.ln(p.min_p.to_f64())
+            if limited {
+                let kept: u64 = 0
+                while kept < ranked.len() && ranked[kept].p.to_f64() - top.to_f64() >= cutoff { kept += 1 }
+                ranked.truncate(kept)
+            } else {
+                ranked.clear()
+                for i in 0..n {
+                    if std.f32.is_finite(logits[i]) && logits[i].to_f64() - top.to_f64() >= cutoff {
+                        ranked.push(Candidate { p: logits[i], id: i.to_u32() })
+                    }
+                }
+                if nucleus { rank(mut ranked) }
+            }
+            if ranked.len() == 0 { return best }
         }
-        bie.kernel.softmax(mut s.probs.view_of_mut())
-        for i in 0..s.best.len() { s.best[i].p = s.probs[i] }
+        probs.clear()
+        for c in ranked {
+            let x = (c.p - top) / p.temperature
+            probs.push(if x > -200.0 { x } else { -200.0 })
+        }
+        bie.kernel.softmax(mut probs.view_of_mut())
+        for i in 0..ranked.len() { ranked[i].p = probs[i] }
     } else {
-        distribution(logits, top, p.temperature, mut s.probs)
+        distribution(logits, top, p.temperature, mut probs)
         if nucleus {
-            take_mass(s.probs, p.top_p, mut s.best)
+            take_mass(probs, p.top_p, mut ranked)
         } else {
             let sum: f64 = 0.0
-            for x in s.probs { sum += x.to_f64() }
+            for x in probs { sum += x.to_f64() }
             let left = u * sum
             for i in 0..n {
-                left -= s.probs[i].to_f64()
+                left -= probs[i].to_f64()
                 if left < 0.0 { return i.to_u32() }
             }
             return best
         }
     }
     if nucleus {
-        // `top_p` is a share of what `top_k` left, or of everything (a sum of 1) without it.
+        // `top_p` is a share of what the filters left, or of everything (a sum of 1) without it.
         let sum: f64 = 1.0
-        if p.top_k > 0 && p.top_k.to_u64() < n {
+        if limited || p.min_p > 0.0 {
             sum = 0.0
-            for c in s.best { sum += c.p.to_f64() }
+            for c in ranked { sum += c.p.to_f64() }
         }
         let need = p.top_p.to_f64() * sum
         let kept: u64 = 0
         let mass: f64 = 0.0
-        while kept < s.best.len() && (kept == 0 || mass < need) {
-            mass += s.best[kept].p.to_f64()
+        while kept < ranked.len() && (kept == 0 || mass < need) {
+            mass += ranked[kept].p.to_f64()
             kept += 1
         }
-        s.best.truncate(kept)
+        ranked.truncate(kept)
     }
     let sum: f64 = 0.0
-    for c in s.best { sum += c.p.to_f64() }
+    for c in ranked { sum += c.p.to_f64() }
     let left = u * sum
-    for c in s.best {
+    for c in ranked {
         left -= c.p.to_f64()
         if left < 0.0 && !std.f32.is_nan(logits[c.id.to_u64()]) { return c.id }
     }
