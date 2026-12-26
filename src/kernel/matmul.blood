@@ -122,7 +122,7 @@ priv fn chunk_items(n: u64, threads: u64, per_thread: u64) -> u64 {
 priv fn weight_offset(u: Unit, q4: bool) -> i32 { if q4 { 8 } else if u is .Dot { 128 } else { 0 } }
 
 priv fn matmul_quant(q4: bool, w: [u8], rows: u64, cols: u64, x: [f32], n: u64, mut y: [f32], mut s: Scratch, threads: u64) needs { std.tasks.Tasks } {
-    let u = s.unit
+    let u = if n == 1 { s.unit } else { tile_unit(s.unit, q4) }
     let offset = weight_offset(u, q4)
     let row = w.len() / rows
     let blocks = cols / BLOCK
@@ -167,7 +167,7 @@ priv fn matmul_quant(q4: bool, w: [u8], rows: u64, cols: u64, x: [f32], n: u64, 
 /// its own inputs through all of them and writes straight into `y`, whose rows are whole inputs.
 priv fn shared_tiles(q4: bool, w: [u8], row: u64, rows: u64, blocks: u64, n: u64, mut y: [f32], mut s: Scratch, threads: u64)
     needs { std.tasks.Tasks } {
-    let u = s.unit
+    let u = tile_unit(s.unit, q4)
     let stride = quantized_bytes(u, blocks * BLOCK)
     let whole = rows / TILE
     let pass = std.num.clamp(PASS_PACKED / (blocks * tile_block(u)), threads, std.num.max(whole, threads))
@@ -224,7 +224,7 @@ priv fn reserve_lanes(mut s: Scratch, used: u64) {
 /// their results, then a second step copies those to `y`, whose rows interleave.
 priv fn packed_pass(q4: bool, w: [u8], row: u64, rows: u64, first: u64, count: u64, blocks: u64, at: u64, m: u64, mut y: [f32], mut s: Scratch, threads: u64)
     needs { std.tasks.Tasks } {
-    let u = s.unit
+    let u = tile_unit(s.unit, q4)
     let stride = quantized_bytes(u, blocks * BLOCK)
     let tiles = (count + TILE - 1) / TILE
     // Each chunk needs its own packing buffers and a separate copy per input.
