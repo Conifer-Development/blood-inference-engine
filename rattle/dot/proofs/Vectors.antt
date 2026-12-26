@@ -139,22 +139,27 @@ input_lanes x at fits items i below =
 
 -- ---- Products
 
+magnitude-mul : (a b : ℤ) → magnitude (a *ℤ b) ≡ magnitude a * magnitude b
+magnitude-mul (pos m) (pos n) = refl
+magnitude-mul (pos m) (negsuc n) = grind integers
+magnitude-mul (negsuc m) (pos n) = grind integers
+magnitude-mul (negsuc m) (negsuc n) = refl
+
+pub small_product : (a b : ℤ) (m n : ℕ)
+    → magnitude a ≤ m
+    → magnitude b ≤ n
+    → Between (m * n) (m * n) (a *ℤ b)
+small_product a b m n in_a in_b =
+    let most = mul-le-mul in_a in_b in
+    let is = magnitude-mul a b in
+    (omega (integers, most, is), omega (integers, most, is))
+
 pub product_between : (a b : ℤ)
     → Between 128 255 a
     → Between 128 127 b
     → Between 32640 32640 (a *ℤ b)
 product_between a b in_a in_b =
-    let left : magnitude a ≤ 255 = omega (integers, in_a) in
-    let right : magnitude b ≤ 128 = omega (integers, in_b) in
-    let most = mul-le-mul left right in
-    let is = magnitude-mul a b in
-    (omega (integers, most, is), omega (integers, most, is))
-  where
-    magnitude-mul : (a b : ℤ) → magnitude (a *ℤ b) ≡ magnitude a * magnitude b
-    magnitude-mul (pos m) (pos n) = refl
-    magnitude-mul (pos m) (negsuc n) = grind integers
-    magnitude-mul (negsuc m) (pos n) = grind integers
-    magnitude-mul (negsuc m) (negsuc n) = refl
+    small_product a b 255 128 (omega (integers, in_a)) (omega (integers, in_b))
 
 pub product_lanes : (w x : List ℤ)
     → length w ≡ 16
