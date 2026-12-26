@@ -1,16 +1,17 @@
 -- How the pieces of a vector kernel make a block's dot product.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.dot.crate.proofs.Bytes use signed_between
-from Rattle.dot.crate.proofs.Sums use corrected, two_halves
-from Rattle.dot.crate.proofs.Vectors use Items, item, product_between
+from Rattle.dot.crate.proofs.Sums use corrected, sum_between, two_halves
+from Rattle.dot.crate.proofs.Vectors use Items, item, product_between, small_product
 from Rattle.dot.specs use
     Between, Lanes, correction, dot, input, q4_weight, q8_weight, sum_to
-from RattleIntegers.Integer use pos, ℤ, ◌*ℤ◌, ◌+ℤ◌
+from RattleIntegers.Integer use pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
 from RattleIntegers.Proofs.Integer use integers
 from native.List use get_or, length
 from std.List use List
-from std.Path use ap, sym, ◌∙◌, ◌≡◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
 
 -- The weights and inputs of 16 columns from `at` on, and the products of the two.
 pub record Half (weight : ℕ → ℤ) (x : List ℤ) (at : ℕ) (products : List ℤ) : Type 0 where
@@ -85,3 +86,106 @@ products_between a b products in_a in_b are i below =
     let small = product_between (input a i) (input b i) (in_a i below) (in_b i below) in
     let is = are i below in
     (omega (integers, small, is), omega (integers, small, is))
+
+-- Lanes are in a range if what they equal is.
+pub fit : (low high : ℕ) (lanes : List ℤ) (value : ℕ → ℤ)
+    → Lanes 16 lanes value
+    → ((i : ℕ) → i < 16 → Between low high (value i))
+    → (i : ℕ)
+    → i < 16
+    → Between low high (input lanes i)
+fit low high lanes value are in_range i below = subst (Between low high) (sym (are i below)) (in_range i below)
+
+-- What each kind of weight comes to: a signed byte, one with 128 added, or half a byte.
+pub signed_fit : (w : List ℕ) (at : ℕ)
+    → Items (λ b. b < 256) w
+    → at + 16 ≤ length w
+    → (i : ℕ)
+    → i < 16
+    → Between 128 255 (q8_weight w (at + i))
+signed_fit w at bytes fits i below =
+    let small = q8_between w (at + i) bytes (omega only (fits, below)) in
+    (small.0, omega (integers, small))
+
+pub offset_fit : (w : List ℕ) (at : ℕ)
+    → Items (λ b. b < 256) w
+    → at + 16 ≤ length w
+    → (i : ℕ)
+    → i < 16
+    → Between 128 255 (q8_weight w (at + i) +ℤ pos 128)
+offset_fit w at bytes fits i below =
+    let small = q8_between w (at + i) bytes (omega only (fits, below)) in
+    (omega (integers, small), omega (integers, small))
+
+pub low_fit : (bytes : List ℕ) (i : ℕ) → Between 128 255 (pos (get_or bytes i 0 % 16))
+low_fit bytes i = (omega integers, omega integers)
+
+pub high_fit : (bytes : List ℕ)
+    → length bytes ≡ 16
+    → Items (λ b. b < 256) bytes
+    → (i : ℕ)
+    → i < 16
+    → Between 128 255 (pos (get_or bytes i 0 / 16))
+high_fit bytes long each i below =
+    let byte : get_or bytes i 0 < 256 = item {P = λ b. b < 256} bytes i 0 each (omega only (long, below)) in
+    (omega integers, omega integers)
+
+pub inputs_fit : (x : List ℤ) (at : ℕ)
+    → Items (Between 128 127) x
+    → at + 16 ≤ length x
+    → (i : ℕ)
+    → i < 16
+    → Between 128 127 (input x (at + i))
+inputs_fit x at items fits i below = inputs_between x (at + i) items (omega only (fits, below))
+
+-- ---- Whole sums fit 32 bits
+
+pub q8_dot_between : (w : List ℕ) (x : List ℤ)
+    → Items (λ b. b < 256) w
+    → Items (Between 128 127) x
+    → length w ≡ 32
+    → length x ≡ 32
+    → Between 524288 524288 (dot (q8_weight w) x)
+q8_dot_between w x bytes items long_w long_x =
+    sum_between (λ j. q8_weight w j *ℤ input x j) 16384 16384 32 λ j below.
+      let a = q8_between w j bytes (omega only (long_w, below)) in
+      let b = inputs_between x j items (omega only (long_x, below)) in
+      small_product (q8_weight w j) (input x j) 128 128 (omega (integers, a)) (omega (integers, b))
+
+pub q4_between : (w : List ℕ) (j : ℕ)
+    → Items (λ b. b < 256) w
+    → length w ≡ 16
+    → j < 32
+    → Between 8 7 (q4_weight w j)
+q4_between w j bytes long below =
+    let side : (j < 16) ⊎ (16 ≤ j) = omega in
+    elim side [
+      | inl low ↦
+          let part : (get_or w j 0) % 16 < 16 = omega in
+          let is : q4_weight w j ≡ pos (get_or w j 0 % 16) -ℤ pos 8 = grind only low in
+          (omega (integers, part, is), omega (integers, part, is))
+      | inr high ↦
+          let byte : get_or w (j - 16) 0 < 256 =
+            item {P = λ b. b < 256} w (j - 16) 0 bytes (omega only (long, below, high)) in
+          let is : q4_weight w j ≡ pos (get_or w (j - 16) 0 / 16) -ℤ pos 8 = grind only high in
+          (omega (integers, byte, is), omega (integers, byte, is))
+    ]
+
+pub q4_dot_between : (w : List ℕ) (x : List ℤ)
+    → Items (λ b. b < 256) w
+    → Items (Between 128 127) x
+    → length w ≡ 16
+    → length x ≡ 32
+    → Between 32768 32768 (dot (q4_weight w) x)
+q4_dot_between w x bytes items long_w long_x =
+    sum_between (λ j. q4_weight w j *ℤ input x j) 1024 1024 32 λ j below.
+      let a = q4_between w j bytes long_w below in
+      let b = inputs_between x j items (omega only (long_x, below)) in
+      small_product (q4_weight w j) (input x j) 8 128 (omega (integers, a)) (omega (integers, b))
+
+pub offset_between : (offset : ℕ) (sum : ℤ)
+    → offset ≤ 128
+    → Between 4096 4096 sum
+    → Between 524288 524288 (pos offset *ℤ sum)
+offset_between offset sum small in_sum =
+    small_product (pos offset) sum 128 4096 (omega (integers, small)) (omega (integers, in_sum))
