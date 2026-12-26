@@ -11,6 +11,10 @@ pub enum DType {
     Q4_0
     /// 32 weights in 34 bytes: an `f16` scale, then 32 `i8` values.
     Q8_0
+    Q5_0
+    Q4_K
+    Q5_K
+    Q6_K
 }
 
 /// Weights per quantized block.
@@ -23,6 +27,10 @@ pub fn DType.from_ggml(id: u32) -> Option<DType> {
         1 => .Some(.F16)
         2 => .Some(.Q4_0)
         8 => .Some(.Q8_0)
+        6 => .Some(.Q5_0)
+        12 => .Some(.Q4_K)
+        13 => .Some(.Q5_K)
+        14 => .Some(.Q6_K)
         _ => .None
     }
 }
@@ -31,7 +39,8 @@ pub fn DType.from_ggml(id: u32) -> Option<DType> {
 pub fn DType.block_len(t: DType) -> u64 {
     match t {
         .F32 | .F16 => 1
-        .Q4_0 | .Q8_0 => BLOCK
+        .Q4_0 | .Q5_0 | .Q8_0 => BLOCK
+        .Q4_K | .Q5_K | .Q6_K => 256
     }
 }
 
@@ -42,6 +51,10 @@ pub fn DType.block_bytes(t: DType) -> u64 {
         .F16 => 2
         .Q4_0 => 18
         .Q8_0 => 34
+        .Q5_0 => 22
+        .Q4_K => 144
+        .Q5_K => 176
+        .Q6_K => 210
     }
 }
 

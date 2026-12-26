@@ -98,6 +98,7 @@ pub fn dequantize(t: DType, src: [u8], mut out: [f32]) requires src.len() == t.r
                 out[b * BLOCK + 16 + j] = s * ((v >> 4).to_i32() - 8).to_f32()
             }
         }
+        .Q5_0 | .Q4_K | .Q5_K | .Q6_K => dequant_k(t, src, mut out)
         .Q8_0 => for b in 0..n / BLOCK {
             let at = b * 34
             let s = half_at(src, at).to_f32()

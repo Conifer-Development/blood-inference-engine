@@ -1,0 +1,114 @@
+/// GGUF K superblocks and the Q5_0 fallback for widths not divisible by 256.
+namespace bie.kernel
+
+/// A Q5_0 bitmap is little-endian, one bit per weight in output order.
+@inline(always)
+@overflow(wrap)
+priv fn fifth(w: [u8], at: u64) -> simd<u8, 32> {
+    let a = w[at]
+    let b = w[at + 1]
+    let c = w[at + 2]
+    let d = w[at + 3]
+    let v = std.simd.u8x32.from_array([a,a,a,a,a,a,a,a,b,b,b,b,b,b,b,b,c,c,c,c,c,c,c,c,d,d,d,d,d,d,d,d])
+    let mask = std.simd.u8x32.from_array([1,2,4,8,16,32,64,128,1,2,4,8,16,32,64,128,1,2,4,8,16,32,64,128,1,2,4,8,16,32,64,128])
+    std.simd.u8x32.select((v & mask) == mask, std.simd.u8x32.splat(16), std.simd.u8x32.splat(0))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn unpack_k(t: DType, w: [u8], g: u64) -> simd<u8, 32> {
+    if t is .Q5_0 { return nibbles(w, 4) | fifth(w, 2) }
+    let six = t is .Q6_K
+    // Q6 pairs groups two apart in each half; Q4 and Q5 pair neighbours.
+    let at = if six { g / 4 * 64 + g % 2 * 32 } else { (if t is .Q4_K { 16 } else { 48 }) + g / 2 * 32 }
+    let v = std.simd.u8x32.load(w, at)
+    let upper = if six { g % 4 >= 2 } else { g % 2 == 1 }
+    let low = (if upper { v >> std.simd.u8x32.splat(4) } else { v }) & std.simd.u8x32.splat(15)
+    if t is .Q4_K { return low }
+    let h = std.simd.u8x32.load(w, if six { 128 + g / 4 * 32 } else { 16 })
+    let shift = if six { g % 4 * 2 } else { g }
+    let bits = (h >> std.simd.u8x32.splat(shift.to_u8())) & std.simd.u8x32.splat(if six { 3 } else { 1 })
+    low | (bits << std.simd.u8x32.splat(4))
+}
+
+/// First four scale/min pairs donate their top two bits to the last four.
+@inline(always)
+priv fn affine_k(t: DType, w: [u8], g: u64) -> (f32, f32, f32, i32) {
+    if t is .Q5_0 {
+        let d = half_at(w, 0).to_f32()
+        return (d, d, 0.0, 16)
+    }
+    if t is .Q6_K {
+        let d = half_at(w, 208).to_f32()
+        return (d * w[192 + g * 2].to_i8().to_f32(), d * w[193 + g * 2].to_i8().to_f32(), 0.0, 32)
+    }
+    let a = w[4 + g % 4]
+    let b = w[8 + g % 4]
+    let c = w[12 + g % 4]
+    let scale = if g < 4 { a & 63 } else { (a >> 6) * 16 + (c & 15) }
+    let min = if g < 4 { b & 63 } else { (b >> 6) * 16 + (c >> 4) }
+    let d = half_at(w, 0).to_f32() * scale.to_f32()
+    (d, d, half_at(w, 2).to_f32() * min.to_f32(), 0)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn expand_k(q: [u8; 32], j: u64, zero: i32, d: f32, m: f32) -> simd<f32, 8> {
+    let v = std.simd.i32x8.from_array([
+        q[j].to_i32(), q[j+1].to_i32(), q[j+2].to_i32(), q[j+3].to_i32(),
+        q[j+4].to_i32(), q[j+5].to_i32(), q[j+6].to_i32(), q[j+7].to_i32(),
+    ])
+    (v - std.simd.i32x8.splat(zero)).to_f32() * std.simd.f32x8.splat(d) - std.simd.f32x8.splat(m)
+}
+
+priv fn dequant_k(t: DType, src: [u8], mut out: [f32]) {
+    let size = t.block_bytes()
+    for b in 0..src.len() / size {
+        let w = src[b * size..(b + 1) * size]
+        for g in 0..t.block_len() / 32 {
+            let q = unpack_k(t, w, g).to_array()
+            let (d, e, m, zero) = affine_k(t, w, g)
+            let at = b * t.block_len() + g * 32
+            for j in 0..4 {
+                std.simd.f32x8.store_slice(expand_k(q, j * 8, zero, if j < 2 { d } else { e }, m), mut out, at + j * 8)
+            }
+        }
+    }
+}
+
+/// Keep one expanded row per worker hot across inputs. Bound the transpose buffer for large batches.
+priv fn matmul_k(t: DType, w: [u8], rows: u64, cols: u64, x: [f32], n: u64, mut y: [f32], mut s: Scratch, threads: u64)
+    needs { std.tasks.Tasks } {
+    let row = w.len() / rows
+    let step = chunk_items(rows, threads, 2)
+    let used = (rows + step - 1) / step
+    reserve_lanes(mut s, used)
+    let pass = std.num.min(n, 64)
+    for k in 0..used {
+        grow(mut s.lanes[k].scales, cols, 0.0)
+        grow(mut s.lanes[k].out, pass * step, 0.0)
+    }
+    let at: u64 = 0
+    while at < n {
+        let m = std.num.min(pass, n - at)
+        std.tasks.par_for_chunks_mut(mut s.lanes[0..used], 1) { k, mut lane =>
+            for r in 0..std.num.min(step, rows - k * step) {
+                let start = (k * step + r) * row
+                dequant_k(t, w[start..start + row], mut lane[0].scales[0..cols])
+                for i in 0..m {
+                    let p = (at + i) * cols
+                    lane[0].out[i * step + r] = dot(lane[0].scales[0..cols], x[p..p + cols])
+                }
+            }
+        }
+        let lanes = s.lanes.view_of()
+        std.tasks.par_for_chunks_mut(mut y[at * rows..(at + m) * rows], rows) { i, mut out =>
+            for k in 0..used {
+                let start = k * step
+                let len = std.num.min(step, rows - start)
+                let _ = std.slice.copy_from(mut out[start..start + len], lanes[k].out[i * step..i * step + len])
+            }
+        }
+        at += m
+    }
+}

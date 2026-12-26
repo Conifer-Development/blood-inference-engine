@@ -1,0 +1,60 @@
+namespace bie.kernel
+
+// Read one weight by its logical index, independently of SIMD group unpacking.
+fn scalar_k(t: DType, w: [u8], i: u64) -> f32 {
+    if t is .Q5_0 {
+        let v = w[6 + i % 16]
+        let lo = if i < 16 { v % 16 } else { v / 16 }
+        let bit = (w[2 + i / 8] >> (i % 8).to_u8()) & 1
+        return twin_half(w, 0) * ((lo + bit * 16).to_i32() - 16).to_f32()
+    }
+    if t is .Q6_K {
+        let j = i % 128
+        let v = w[i / 128 * 64 + j % 64]
+        let lo = if j < 64 { v % 16 } else { v / 16 }
+        let hi = w[128 + i / 128 * 32 + j % 32] >> (j / 32 * 2).to_u8()
+        let q = (lo + hi % 4 * 16).to_i32() - 32
+        return twin_half(w, 208) * w[192 + i / 16].to_i8().to_f32() * q.to_f32()
+    }
+    let g = i / 32
+    let s = if g < 4 { w[4 + g] % 64 } else { w[g] / 64 * 16 + w[g + 8] % 16 }
+    let m = if g < 4 { w[8 + g] % 64 } else { w[g + 4] / 64 * 16 + w[g + 8] / 16 }
+    let v = w[w.len() - 128 + i / 64 * 32 + i % 32]
+    let q = if i % 64 < 32 { v % 16 } else { v / 16 }
+    if t is .Q5_K { q += ((w[16 + i % 32] >> g.to_u8()) & 1) * 16 }
+    twin_half(w, 0) * s.to_f32() * q.to_f32() - twin_half(w, 2) * m.to_f32()
+}
+
+test "K layouts and threaded products agree exactly across pass and row tails" {
+    provide { std.tasks.PoolTasks } {
+        let scratch = Scratch.new()
+        let rows: u64 = 17
+        let cols: u64 = 512
+        let x = values(311, cols * 65, 0.3)
+        for t in [DType.Q4_K, DType.Q5_K, DType.Q6_K, DType.Q5_0] {
+            let size = t.block_bytes()
+            let w: Vec<u8> = Vec.filled(rows * t.row_bytes(cols), 0)
+            for i in 0..w.len() { w[i] = (i * 197 + i / 7 * 79).to_u8() }
+            for b in 0..w.len() / size {
+                let p = b * size
+                w[p + (if t is .Q6_K { 209 } else { 1 })] = 0x34
+                if t is .Q4_K || t is .Q5_K { w[p + 3] = 0x39 }
+            }
+            let weights: Vec<f32> = Vec.filled(rows * cols, 0.0)
+            dequantize(t, w, mut weights)
+            for i in 0..weights.len() {
+                let p = i / t.block_len() * size
+                assert weights[i] == scalar_k(t, w[p..p + size], i % t.block_len())
+            }
+            for n in [1u64, 65, 3] {
+                let y: Vec<f32> = Vec.filled(n * rows, 0.0)
+                matmul(t, w, rows, cols, x[0..n * cols], n, mut y, mut scratch)
+                for i in 0..n {
+                    for r in 0..rows {
+                        assert y[i * rows + r] == twin_float_dot(weights[r * cols..(r + 1) * cols], x[i * cols..(i + 1) * cols])
+                    }
+                }
+            }
+        }
+    }
+}

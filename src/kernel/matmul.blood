@@ -85,6 +85,7 @@ pub fn matmul(t: DType, w: [u8], rows: u64, cols: u64, x: [f32], n: u64, mut y: 
     let threads = if rows * cols * n < INLINE_WORK { 1 } else { std.tasks.Tasks.width() }
     match t {
         .F32 | .F16 => matmul_float(t is .F16, w, rows, cols, x, n, mut y, threads)
+        .Q5_0 | .Q4_K | .Q5_K | .Q6_K => matmul_k(t, w, rows, cols, x, n, mut y, mut s, threads)
         .Q4_0 | .Q8_0 => matmul_quant(t is .Q4_0, w, rows, cols, x, n, mut y, mut s, threads)
     }
 }
