@@ -76,127 +76,152 @@ priv fn dequant_k(t: DType, src: [u8], mut out: [f32]) {
     }
 }
 
-/// Keep four expanded rows per worker hot across inputs. Bound the transpose buffer for large batches.
-priv fn matmul_k(t: DType, w: [u8], rows: u64, cols: u64, x: [f32], n: u64, mut y: [f32], mut s: Scratch, threads: u64)
-    needs { std.tasks.Tasks } {
-    let row = w.len() / rows
-    let step = chunk_items(rows, threads, 2)
-    let used = (rows + step - 1) / step
-    reserve_lanes(mut s, used)
-    let pass = std.num.min(n, 64)
-    for k in 0..used {
-        grow(mut s.lanes[k].scales, 4 * cols, 0.0)
-        grow(mut s.lanes[k].out, pass * step, 0.0)
+/// Quantize once per 32 activations as in quantize_row. Use unit.blood's two
+/// alternating fma lanes, with these logical (integer sum, weight scale) blocks:
+/// Q5_0: dot(q-16,x), d. Q6_K: dot(q-32,x) for each half, scaled by d then e.
+/// Q4_K/Q5_K: dot(q,x), d then -sum(x), m. Both blocks use the same input
+/// scale. Even the uncorrected 32*63*127 fits exactly in i32 and f32.
+priv fn input_k(t: DType, u: Unit, x: [f32], mut out: [u8]) {
+    if t is .Q5_0 {
+        quantize_row(u, 16, x, mut out)
+        return
     }
-    let at: u64 = 0
-    while at < n {
-        let m = std.num.min(pass, n - at)
-        std.tasks.par_for_chunks_mut(mut s.lanes[0..used], 1) { k, mut lane =>
-            let count = std.num.min(step, rows - k * step)
-            let r: u64 = 0
-            while r < count {
-                let nr = std.num.min(4, count - r)
-                for j in 0..nr {
-                    let start = (k * step + r + j) * row
-                    dequant_k(t, w[start..start + row], mut lane[0].scales[j * cols..(j + 1) * cols])
-                }
-                panel_k(mut lane[0], nr, x[at * cols..(at + m) * cols], m, cols, step, r)
-                r += nr
-            }
+    let six = t is .Q6_K
+    let size: u64 = if u is .Dot { 32 } else { 64 }
+    let blocks = x.len() / 16
+    let tmp: [u8; 84] = [0; 84]
+    for g in 0..blocks / 2 {
+        quantize_row(u, if six { 32 } else { 1 }, x[g * 32..g * 32 + 32], mut tmp)
+        for h in 0..2 {
+            let b = g * 2 + h
+            put_word(mut out, b * 4, word_at(tmp, 0))
+            put_word(mut out, (blocks + b) * 4, if six || h == 1 { word_at(tmp, 4) } else { 0 })
+            let at = blocks * 8 + b * size
+            let _ = std.slice.copy_from(mut out[at..at + size], tmp[8..8 + size])
         }
-        let lanes = s.lanes.view_of()
-        std.tasks.par_for_chunks_mut(mut y[at * rows..(at + m) * rows], rows) { i, mut out =>
-            for k in 0..used {
-                let start = k * step
-                let len = std.num.min(step, rows - start)
-                let _ = std.slice.copy_from(mut out[start..start + len], lanes[k].out[i * step..i * step + len])
-            }
-        }
-        at += m
     }
 }
 
-/// Reuse each load in four products. Eight independent sums per output fit a 4x4 tile
-/// in registers on AVX-512. Tails use exactly the same accumulation order.
-priv fn panel_k(mut lane: Lane, nr: u64, x: [f32], m: u64, cols: u64, step: u64, r: u64) {
-    let z = std.simd.f32x8.splat(0.0)
-    let i: u64 = 0
-    if nr == 4 {
-        while i + 4 <= m {
-            let (s00, s01, s02, s03) = (z, z, z, z)
-            let (s10, s11, s12, s13) = (z, z, z, z)
-            let (s20, s21, s22, s23) = (z, z, z, z)
-            let (s30, s31, s32, s33) = (z, z, z, z)
-            for b in 0..cols / 8 {
-                let a0 = std.simd.f32x8.load_slice(lane.scales, 0 * cols + b * 8)
-                let a1 = std.simd.f32x8.load_slice(lane.scales, 1 * cols + b * 8)
-                let a2 = std.simd.f32x8.load_slice(lane.scales, 2 * cols + b * 8)
-                let a3 = std.simd.f32x8.load_slice(lane.scales, 3 * cols + b * 8)
-                let x0 = std.simd.f32x8.load_slice(x, (i + 0) * cols + b * 8)
-                s00 = std.simd.f32x8.fma(a0, x0, s00)
-                s01 = std.simd.f32x8.fma(a1, x0, s01)
-                s02 = std.simd.f32x8.fma(a2, x0, s02)
-                s03 = std.simd.f32x8.fma(a3, x0, s03)
-                let x1 = std.simd.f32x8.load_slice(x, (i + 1) * cols + b * 8)
-                s10 = std.simd.f32x8.fma(a0, x1, s10)
-                s11 = std.simd.f32x8.fma(a1, x1, s11)
-                s12 = std.simd.f32x8.fma(a2, x1, s12)
-                s13 = std.simd.f32x8.fma(a3, x1, s13)
-                let x2 = std.simd.f32x8.load_slice(x, (i + 2) * cols + b * 8)
-                s20 = std.simd.f32x8.fma(a0, x2, s20)
-                s21 = std.simd.f32x8.fma(a1, x2, s21)
-                s22 = std.simd.f32x8.fma(a2, x2, s22)
-                s23 = std.simd.f32x8.fma(a3, x2, s23)
-                let x3 = std.simd.f32x8.load_slice(x, (i + 3) * cols + b * 8)
-                s30 = std.simd.f32x8.fma(a0, x3, s30)
-                s31 = std.simd.f32x8.fma(a1, x3, s31)
-                s32 = std.simd.f32x8.fma(a2, x3, s32)
-                s33 = std.simd.f32x8.fma(a3, x3, s33)
-            }
-            lane.out[(i + 0) * step + r + 0] = s00.reduce_add()
-            lane.out[(i + 0) * step + r + 1] = s01.reduce_add()
-            lane.out[(i + 0) * step + r + 2] = s02.reduce_add()
-            lane.out[(i + 0) * step + r + 3] = s03.reduce_add()
-            lane.out[(i + 1) * step + r + 0] = s10.reduce_add()
-            lane.out[(i + 1) * step + r + 1] = s11.reduce_add()
-            lane.out[(i + 1) * step + r + 2] = s12.reduce_add()
-            lane.out[(i + 1) * step + r + 3] = s13.reduce_add()
-            lane.out[(i + 2) * step + r + 0] = s20.reduce_add()
-            lane.out[(i + 2) * step + r + 1] = s21.reduce_add()
-            lane.out[(i + 2) * step + r + 2] = s22.reduce_add()
-            lane.out[(i + 2) * step + r + 3] = s23.reduce_add()
-            lane.out[(i + 3) * step + r + 0] = s30.reduce_add()
-            lane.out[(i + 3) * step + r + 1] = s31.reduce_add()
-            lane.out[(i + 3) * step + r + 2] = s32.reduce_add()
-            lane.out[(i + 3) * step + r + 3] = s33.reduce_add()
+@inline(always)
+priv fn logical_k(t: DType, w: [u8], b: u64) -> (simd<u8, 32>, f32) {
+    if t is .Q5_0 {
+        let v = w[b * 22..b * 22 + 22]
+        return (unpack_k(t, v, 0), half_at(v, 0).to_f32())
+    }
+    let size = t.block_bytes()
+    let at = b / 16 * size
+    let v = w[at..at + size]
+    let g = b / 2 % 8
+    let (d, e, m, _) = affine_k(t, v, g)
+    if t is .Q6_K {
+        // The unused half cancels its share of the whole group's correction.
+        let mask = join_u8(std.simd.u8x16.splat(0), std.simd.u8x16.splat(1))
+        let q = unpack_k(t, v, g)
+        return (std.simd.u8x32.select(mask == std.simd.u8x32.splat((b % 2).to_u8()), q, std.simd.u8x32.splat(32)), if b % 2 == 0 { d } else { e })
+    }
+    if b % 2 == 1 { return (std.simd.u8x32.splat(0), m) }
+    (unpack_k(t, v, g), d)
+}
 
-            i += 4
+@inline(always)
+@overflow(wrap)
+priv fn direct_k(t: DType, u: Unit, w: [u8], x: [u8], blocks: u64) -> f32 {
+    let a: f32 = 0.0
+    let c: f32 = 0.0
+    for b in 0..blocks {
+        let (q, d) = logical_k(t, w, b)
+        let at = blocks * 8 + b * (if u is .Dot { 32u64 } else { 64 })
+        let sums = if u is .Dot {
+            std.simd.u8x32.usdot(std.simd.i32x8.splat(0), q, std.simd.i8x32.load(x, at))
+        } else {
+            let tmp: [u8; 32] = [0; 32]
+            std.simd.u8x32.store(q, mut tmp, 0)
+            std.simd.i16x16.madd(std.simd.i16x16.widen_u8(std.simd.u8x16.load(tmp, 0)), std.simd.i16x16.load(x, at))
+                + std.simd.i16x16.madd(std.simd.i16x16.widen_u8(std.simd.u8x16.load(tmp, 16)), std.simd.i16x16.load(x, at + 32))
         }
-        while i < m {
-            let (a, b, c, d) = (z, z, z, z)
-            for k in 0..cols / 8 {
-                let v = std.simd.f32x8.load_slice(x, i * cols + k * 8)
-                a = std.simd.f32x8.fma(std.simd.f32x8.load_slice(lane.scales, k * 8), v, a)
-                b = std.simd.f32x8.fma(std.simd.f32x8.load_slice(lane.scales, cols + k * 8), v, b)
-                c = std.simd.f32x8.fma(std.simd.f32x8.load_slice(lane.scales, 2 * cols + k * 8), v, c)
-                d = std.simd.f32x8.fma(std.simd.f32x8.load_slice(lane.scales, 3 * cols + k * 8), v, d)
+        let sum = sums.reduce_add() + word_at(x, (blocks + b) * 4).to_i32()
+        let next = (d * std.f32.from_bits(word_at(x, b * 4))).fma(sum.to_f32(), a)
+        a = c
+        c = next
+    }
+    a + c
+}
+
+priv fn pack_k(t: DType, u: Unit, w: [u8], row: u64, blocks: u64, mut l: Lane) {
+    let size = tile_block(u)
+    for b in 0..blocks {
+        for side in 0..2 {
+            let lo = [std.simd.i16x16.splat(0); 8]
+            let hi = [std.simd.i16x16.splat(0); 8]
+            for j in 0..8 {
+                let r = side * 8 + j
+                let (q, d) = logical_k(t, w[r * row..(r + 1) * row], b)
+                l.scales[b * TILE + r] = d
+                let tmp: [u8; 32] = [0; 32]
+                std.simd.u8x32.store(q, mut tmp, 0)
+                if u is .Dot {
+                    lo[j] = std.simd.i16x16.load(tmp, 0)
+                } else {
+                    lo[j] = std.simd.i16x16.widen_u8(std.simd.u8x16.load(tmp, 0))
+                    hi[j] = std.simd.i16x16.widen_u8(std.simd.u8x16.load(tmp, 16))
+                }
             }
-            lane.out[i * step + r] = a.reduce_add()
-            lane.out[i * step + r + 1] = b.reduce_add()
-            lane.out[i * step + r + 2] = c.reduce_add()
-            lane.out[i * step + r + 3] = d.reduce_add()
-            i += 1
+            let at = b * size + side * 32
+            put_rows8(lo, mut l.weights, at)
+            if u is .Madd { put_rows8(hi, mut l.weights, at + 512) }
         }
     }
-    while i < m {
-        for j in 0..nr {
-            let sum = z
-            for b in 0..cols / 8 {
-                let a = std.simd.f32x8.load_slice(lane.scales, j * cols + b * 8)
-                sum = std.simd.f32x8.fma(a, std.simd.f32x8.load_slice(x, i * cols + b * 8), sum)
-            }
-            lane.out[i * step + r + j] = sum.reduce_add()
+}
+
+priv fn matmul_k(t: DType, w: [u8], rows: u64, cols: u64, x: [f32], n: u64, mut y: [f32], mut s: Scratch, threads: u64)
+    needs { std.tasks.Tasks } {
+    let u = s.unit
+    let row = w.len() / rows
+    let blocks = if t is .Q5_0 { cols / 32 } else { cols / 16 }
+    let stride = quantized_bytes(u, blocks * BLOCK)
+    grow(mut s.inputs, n * stride, 0)
+    let each = chunk_items(n, if n * cols < COPY_WORK { 1 } else { threads }, 2)
+    std.tasks.par_for_chunks_mut(mut s.inputs[0..n * stride], each * stride) { c, mut out =>
+        for k in 0..out.len() / stride {
+            let i = c * each + k
+            input_k(t, u, x[i * cols..(i + 1) * cols], mut out[k * stride..(k + 1) * stride])
         }
-        i += 1
+    }
+    let whole = if n >= PACK_MIN { rows / TILE } else { 0 }
+    let pass = std.num.min(whole, std.num.max(threads, PASS_PACKED / (blocks * tile_block(u))))
+    reserve_lanes(mut s, pass)
+    for k in 0..pass {
+        grow(mut s.lanes[k].weights, blocks * tile_block(u), 0)
+        grow(mut s.lanes[k].scales, blocks * TILE, 0.0)
+    }
+    let inputs = s.inputs.view_of()
+    let first: u64 = 0
+    while first < whole {
+        let count = std.num.min(whole - first, pass)
+        std.tasks.par_for_chunks_mut(mut s.lanes[0..count], 1) { k, mut lane =>
+            let start = (first + k) * TILE * row
+            pack_k(t, u, w[start..start + TILE * row], row, blocks, mut lane[0])
+        }
+        let lanes = s.lanes.view_of()
+        let batch = std.num.min((each + 3) / 4 * 4, std.num.max(4, PASS_BYTES / stride / 4 * 4))
+        std.tasks.par_for_chunks_mut(mut y, batch * rows) { c, mut out =>
+            for k in 0..count {
+                tile_run(u, lanes[k].weights, lanes[k].scales, inputs[c * batch * stride..], stride, out.len() / rows, blocks, mut out[(first + k) * TILE..], rows)
+            }
+        }
+        first += count
+    }
+    let tail = whole * TILE
+    if tail == rows { return }
+    let step = chunk_items(rows - tail, threads, 2)
+    for i in 0..n {
+        let xs = inputs[i * stride..(i + 1) * stride]
+        std.tasks.par_for_chunks_mut(mut y[i * rows + tail..(i + 1) * rows], step) { c, mut out =>
+            for j in 0..out.len() {
+                let r = tail + c * step + j
+                let v = w[r * row..(r + 1) * row]
+                out[j] = if t is .Q5_0 { direct_k(.Q5_0, u, v, xs, blocks) } else { direct_k(t, u, v, xs, blocks) }
+            }
+        }
     }
 }
