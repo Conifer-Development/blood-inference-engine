@@ -46,6 +46,13 @@ llama.cpp's settings, chosen by trying them on an 8 vCPU Ryzen 9950X with Qwen2.
   llama.cpp time and memory.
 - `-DGGML_NATIVE=ON`, and otherwise its defaults: OpenMP, weight repacking, automatic flash attention, `f16` cache.
 
+## Results
+
+`results/` has the runs behind the README. `epyc-server` is a server-class EPYC (family 26, model 2), and
+`epyc-desktop` is one built like a desktop CPU, with much less memory bandwidth. Virtual machines call both "AMD EPYC".
+The `portable` files measure `bie` without `BLOOD_CPU=native`. `ryzen-9950x-6t-...-q8-defaults` compares with
+llama.cpp's default settings, at an older commit of `bie`.
+
 ## What still favours one side
 
 - **For bie: temperature 0.** bie then only looks for the largest logit. Above 0 it runs a softmax over the whole
