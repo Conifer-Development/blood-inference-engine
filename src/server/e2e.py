@@ -1,11 +1,15 @@
 """End-to-end test of the server over real sockets, with the fake engine and the `openai` client.
 
     blood build bie.server.fake.main -o /tmp/bie-fake
-    python3 -m venv /tmp/venv && /tmp/venv/bin/pip install openai
-    /tmp/venv/bin/python src/server/e2e.py /tmp/bie-fake
+    python3 -m venv /tmp/venv && /tmp/venv/bin/pip install openai prometheus_client
+    /tmp/venv/bin/python src/server/e2e.py /tmp/bie-fake [TEST...]
+
+With no names it runs every test but `timeout`, which takes a minute, and `overhead`, which measures
+and wants a release build and a quiet machine.
 """
-import atexit, http.client, json, random, signal, socket, subprocess, sys, threading, time, warnings
+import atexit, glob, http.client, json, random, signal, socket, subprocess, sys, threading, time, warnings
 import openai
+from prometheus_client.parser import text_string_to_metric_families
 
 warnings.simplefilter("ignore", DeprecationWarning)  # /v1/completions
 
@@ -15,11 +19,12 @@ BIN = sys.argv[1]
 class Server:
     """The fake engine, on a free port. The keywords are its arguments."""
 
-    def __init__(self, delay_ms=5, slots=4, max_queue=64, drain_ms=30_000):
-        self.p = subprocess.Popen([BIN, "0", str(delay_ms), str(slots), str(max_queue), str(drain_ms)], stderr=subprocess.PIPE, text=True)
+    def __init__(self, delay_ms=5, slots=4, max_queue=64, drain_ms=30_000, max_body=2**20, key="", cors=""):
+        args = [0, delay_ms, slots, max_queue, drain_ms, max_body, key, cors]
+        self.p = subprocess.Popen([BIN, *map(str, args)], stderr=subprocess.PIPE, text=True)
         atexit.register(self.p.kill)
         self.port = int(self.p.stderr.readline().rsplit(":", 1)[1])
-        self.ai = openai.OpenAI(base_url=f"http://127.0.0.1:{self.port}/v1", api_key="x", max_retries=0, timeout=60)
+        self.ai = openai.OpenAI(base_url=f"http://127.0.0.1:{self.port}/v1", api_key=key or "x", max_retries=0, timeout=60)
 
     def chat(self, text, **kw):
         return self.ai.chat.completions.create(model="fake", messages=[{"role": "user", "content": text}], **kw)
@@ -36,6 +41,18 @@ class Server:
         s = socket.create_connection(("127.0.0.1", self.port), timeout=wait)
         s.sendall(data)
         return s
+
+    def curl(self, path, *args):
+        """Status, headers in lower case, body."""
+        r = subprocess.run(["curl", "-sS", "-i", "-m", "20", *args, f"http://127.0.0.1:{self.port}{path}"], capture_output=True, check=True)
+        head, _, body = r.stdout.partition(b"\r\n\r\n")
+        status, *lines = head.decode().split("\r\n")
+        return int(status.split()[1]), {k.lower(): v for k, v in (x.split(": ", 1) for x in lines)}, body
+
+    def metrics(self, *args):
+        status, head, body = self.curl("/metrics", *args)
+        assert status == 200 and head["content-type"] == "text/plain; version=0.0.4", head
+        return {(x.name, *sorted(x.labels.values())): x.value for m in text_string_to_metric_families(body.decode()) for x in m.samples}
 
     def health_ms(self):
         t = time.perf_counter()
@@ -61,6 +78,14 @@ def text_of(stream):
 def basics():
     s = Server()
     assert [m.id for m in s.ai.models.list()] == ["fake"]
+    assert s.ai.models.retrieve("fake").id == "fake"
+    for call in (lambda: s.ai.models.retrieve("a b"), lambda: s.ai.completions.create(model="a b", prompt="x"),
+                 lambda: s.ai.chat.completions.create(model="a b", messages=[{"role": "user", "content": "x"}], stream=True)):
+        try:
+            call()
+            raise SystemExit("a model that isn't there answered")
+        except openai.NotFoundError as e:
+            assert e.code == "model_not_found" and "'a b'" in e.message, e
     r = s.chat("one two three")
     assert r.choices[0].message.content == "one two three" and r.choices[0].finish_reason == "stop"
     assert (r.usage.prompt_tokens, r.usage.completion_tokens, r.usage.total_tokens) == (3, 3, 6)
@@ -104,6 +129,252 @@ def basics():
         raise SystemExit("a broken job succeeded")
     except openai.InternalServerError as e:
         assert "broke" in e.message
+    s.stop()
+
+
+def choices():
+    s = Server(delay_ms=5, slots=3, max_queue=3)
+    r = s.chat("one two three", n=3)
+    assert [(c.index, c.message.content, c.finish_reason) for c in r.choices] == [(i, "one two three", "stop") for i in range(3)]
+    assert (r.usage.prompt_tokens, r.usage.completion_tokens) == (3, 9)
+    # Each choice draws its own samples, and all of them again for the same seed.
+    seeds = [c.message.content.split("seed: ")[1].split(",")[0] for c in s.chat("!job", n=3, seed=2**64 - 2).choices]
+    assert seeds == [str(2**64 - 2), str(2**64 - 1), "0"], seeds
+
+    # Six choices over three slots, so half of them start late.
+    text, ends, usage = [""] * 6, [None] * 6, None
+    for c in s.chat("a b c", n=6, stream=True, stream_options={"include_usage": True}):
+        usage = c.usage or usage
+        for x in c.choices:
+            assert ends[x.index] is None
+            text[x.index] += x.delta.content or ""
+            ends[x.index] = x.finish_reason
+    assert text == ["a b c"] * 6 and ends == ["stop"] * 6 and (usage.prompt_tokens, usage.completion_tokens) == (3, 18), (text, ends, usage)
+    r = s.ai.completions.create(model="fake", prompt="!count 5", n=2, max_tokens=2)
+    assert [(c.text, c.finish_reason) for c in r.choices] == [("0 1", "length")] * 2
+
+    def idle():
+        t = time.perf_counter()
+        while s.metrics()[("bie_completions_running",)]: assert time.perf_counter() - t < 1
+
+    # One failure ends the request, and hanging up frees every slot.
+    for stream in (True, False):
+        try:
+            r = s.chat("!fail a b", n=6, stream=stream)
+            for _ in r: pass
+            raise SystemExit("a broken job succeeded")
+        except openai.APIError as e:
+            assert "broke" in e.message
+        idle()
+    r = s.chat("!count 2000", n=6, stream=True)
+    next(iter(r))
+    try:
+        s.chat("x", n=1)
+        raise SystemExit("a full queue took another request")
+    except openai.RateLimitError:
+        pass
+    r.close()
+    idle()
+    assert len(s.chat("x", n=6).choices) == 6
+    s.stop()
+
+
+def auth():
+    s = Server(key="sk-Key.1")
+    assert s.chat("hi").choices[0].message.content == "hi"
+    post = ["-d", json.dumps({"messages": [{"role": "user", "content": "hi"}]})]
+    for path, args in (("/v1/models", []), ("/metrics", []), ("/v1/chat/completions", post), ("/nowhere", [])):
+        for key in (None, "", "sk-Key.", "sk-Key.12", "sk-key.1", "x" * 7000, "\xff"):
+            status, head, body = s.curl(path, *args, *([] if key is None else ["-H", f"Authorization: Bearer {key}"]))
+            assert status == 401 and json.loads(body)["error"]["code"] == "invalid_api_key" and head["www-authenticate"] == "Bearer", (path, key, body)
+        assert s.curl(path, *args, "-H", "Authorization: Basic sk-Key.1")[0] == 401
+        assert s.curl(path, *args, "-H", "authorization: bearer sk-Key.1")[0] == (404 if path == "/nowhere" else 200)
+    s.health_ms()
+    try:
+        s.ai.with_options(api_key="other").models.list()
+        raise SystemExit("a wrong key was let in")
+    except openai.AuthenticationError as e:
+        assert e.code == "invalid_api_key"
+    # Turned away on its head, before the body comes.
+    k = s.raw(b"POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000\r\n\r\n")
+    assert b" 401 " in k.recv(4096)
+    s.stop()
+
+
+def cors():
+    origin, allow = "https://app.example", "access-control-allow-origin"
+    ask = ["-H", f"Origin: {origin}", "-H", "Access-Control-Request-Method: POST", "-H", "Access-Control-Request-Headers: authorization,x-stainless-os"]
+    post = ["-H", f"Origin: {origin}", "-H", "Authorization: Bearer k", "-d"]
+    s = Server(cors=origin, key="k")
+    # A preflight carries no key.
+    status, head, body = s.curl("/v1/chat/completions", "-X", "OPTIONS", *ask)
+    assert status == 204 and body == b"" and head[allow] == origin and "POST" in head["access-control-allow-methods"], head
+    assert head["access-control-allow-headers"] == "Authorization, *"
+    for data, want in (({"messages": [{"role": "user", "content": "hi"}]}, 200), ({"messages": [{"role": "user", "content": "hi"}], "stream": True}, 200), ({}, 400)):
+        status, head, _ = s.curl("/v1/chat/completions", *post, json.dumps(data))
+        assert (status, head[allow]) == (want, origin), (status, head)
+    assert s.curl("/v1/models")[1][allow] == origin  # a 401, which a page wants to read too
+    assert f"Access-Control-Allow-Origin: {origin}".encode() in s.raw(b"GET\r\n\r\n").recv(4096)
+    s.stop()
+    s = Server()
+    status, head, _ = s.curl("/v1/chat/completions", "-X", "OPTIONS", *ask)
+    assert status == 405 and allow not in head
+    assert allow not in s.curl("/health", "-H", f"Origin: {origin}")[1]
+    s.stop()
+
+
+def read_all(k):
+    got = b""
+    while piece := k.recv(65536): got += piece
+    return got
+
+
+def refusals():
+    """What the HTTP package refuses by itself comes as JSON too."""
+    s = Server(delay_ms=0, max_body=3_000_000)
+    post = b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+    big = b"".join(b"10000\r\n" + b" " * 65536 + b"\r\n" for _ in range(50))
+    for data, status, code in (
+        (b"\0" * 5000, 400, "bad_request"), (b"GET\r\n\r\n", 400, "bad_request"), (post + b"Content-Length: -1\r\n\r\n", 400, "bad_request"),
+        (post + b"Transfer-Encoding: chunked\r\n\r\nzz\r\n", 400, "bad_request"), (b"GET /%zz HTTP/1.1\r\nHost: x\r\n\r\n", 400, "bad_request"),
+        (b"GET /" + b"a" * 100_000 + b" HTTP/1.1\r\n\r\n", 414, "uri_too_long"), (b"GET / HTTP/1.1\r\nHost: x\r\nX: " + b"a" * 9000 + b"\r\n\r\n", 431, "headers_too_large"),
+        (b"GET / HTTP/1.1\r\nHost: x\r\n" + b"X: 1\r\n" * 99 + b"\r\n", 431, "headers_too_large"),
+        (b"CONNECT a:1 HTTP/1.1\r\nHost: a:1\r\n\r\n", 501, "not_implemented"),
+        (post + b"Transfer-Encoding: chunked\r\n\r\n" + big, 413, "request_too_large"),
+        (post + b"Content-Length: 3000001\r\n\r\n", 413, "request_too_large"),
+        (b"GET /health HTTP/1.1\r\nHost: x\r\n\r\nGET\r\n\r\n", 200, None),
+    ):
+        k = s.raw(b"")
+        try: k.sendall(data)
+        except ConnectionError: pass
+        k.shutdown(socket.SHUT_WR)
+        got = read_all(k)
+        if code is None:
+            first, got = got.split(b'{"status":"ok"}')
+            assert b" 200 OK" in first, first
+            status, code = 400, "bad_request"
+        head, _, body = got.partition(b"\r\n\r\n")
+        assert head.startswith(b"HTTP/1.1 %d " % status) and b"Content-Type: application/json" in head and b"Connection: close" in head, (data[:60], got)
+        assert b"Content-Length: %d" % len(body) in head and json.loads(body)["error"]["code"] == code, (data[:60], got)
+    # A larger limit lets a larger body through. The fake's context is what stops it.
+    ok = b'{"messages":[{"role":"user","content":"' + b"x" * 2_500_000 + b'"}]}'
+    assert s.post(ok)[0] == 200
+    s.stop()
+
+
+def timeout():
+    s = Server()
+    k = s.raw(b"POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 50\r\n\r\n{", wait=70)
+    got = read_all(k)
+    assert b" 408 " in got and json.loads(got.split(b"\r\n\r\n")[1])["error"]["code"] == "request_timeout", got
+    s.stop()
+
+
+def metrics():
+    s = Server(delay_ms=20, slots=2)
+    s.chat("one two three")
+    s.chat("one two", n=2)
+    text_of(s.chat("one", stream=True))
+    for _ in range(2): s.post(b"{")
+    s.curl("/nowhere/%22%0a")
+    held = [s.chat("!count 500", stream=True) for _ in range(3)]
+    m = s.metrics()
+    chat = "/v1/chat/completions"
+    assert m[("bie_slots",)] == 2 and m[("bie_completions_running",)] == 2 and m[("bie_completions_waiting",)] == 1, m
+    assert m[("bie_prompt_tokens_total",)] == 3 + 2 * 2 + 1 and m[("bie_completion_tokens_total",)] == 3 + 2 * 2 + 1, m
+    assert m[("bie_http_responses_total", chat, "200")[:1] + tuple(sorted((chat, "200")))] == 6 and m[("bie_http_responses_total", chat, "400")[:1] + tuple(sorted((chat, "400")))] == 2, m
+    assert m[("bie_http_responses_total", "404", "other")] == 1, m
+    assert m[("bie_request_duration_seconds_count",)] == 3 and 0.1 < m[("bie_request_duration_seconds_sum",)] < 1, m
+    [h.close() for h in held]
+    time.sleep(0.3)
+    m = s.metrics()
+    assert m[("bie_requests_cancelled_total",)] == 3 and m[("bie_completions_running",)] == 0 == m[("bie_completions_waiting",)], m
+    s.stop()
+
+
+def connections():
+    """Which replies leave the connection open. `http` ends every stream with it, see `exchange_write_pull_head`."""
+    s = Server()
+    c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=10)
+    c.connect()
+    local = c.sock.getsockname()
+    for body, status in ((b'{"messages":[{"role":"user","content":"a b"}]}', 200), (b"{", 400), (b'{"model":"x"}', 404)) * 3:
+        c.request("POST", "/v1/chat/completions", body)
+        r = c.getresponse()
+        r.read()
+        assert r.status == status and c.sock and c.sock.getsockname() == local
+    c.request("POST", "/v1/chat/completions", b'{"messages":[{"role":"user","content":"a b"}],"stream":true}')
+    r = c.getresponse()
+    assert r.headers["connection"] == "close" and r.read().endswith(b"data: [DONE]\n\n")
+    s.stop()
+
+
+def hostile():
+    """A stream's pace while others stall, trickle, flood and hang up."""
+    s = Server(delay_ms=5, slots=8)
+    body = lambda text, **kw: json.dumps({"messages": [{"role": "user", "content": text}], **kw}).encode()
+    head = b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n"
+    on = True
+
+    def gaps(n=300):
+        out, last = [], None
+        for _ in s.chat(f"!count {n}", stream=True):
+            now = time.perf_counter()
+            if last: out.append((now - last) * 1000)
+            last = now
+        assert len(out) == n + 1, len(out)
+        return sorted(out)
+
+    calm = gaps()
+    # Streams nobody reads, with the smallest window, and bodies that never end.
+    held = []
+    for _ in range(4):
+        k = socket.socket()
+        k.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1)
+        k.connect(("127.0.0.1", s.port))
+        k.sendall(head % len(body("!count 2040", stream=True)) + body("!count 2040", stream=True))
+        held.append(k)
+    held += [s.raw(head % 1_000_000 + b"{") for _ in range(50)]
+
+    def trickle():
+        while on:
+            for k in held[4:]: k.sendall(b" ")
+            time.sleep(0.05)
+
+    def flood():
+        while on: s.raw(b"").close(); s.post(b"[" * 10_000); s.raw(b"\0" * 5000).close()
+
+    ts = [threading.Thread(target=f) for f in (trickle, flood)]
+    [t.start() for t in ts]
+    busy = gaps()
+    on = False
+    [t.join() for t in ts]
+    print(f"    gap between tokens, median and worst: {calm[150]:.1f} and {calm[-1]:.1f} ms alone, {busy[150]:.1f} and {busy[-1]:.1f} ms under attack")
+    assert busy[150] < calm[150] * 2 and busy[-1] < 100
+    [k.close() for k in held]
+    s.stop()
+
+
+def overhead(n=32, tokens=2000):
+    """CPU time per token of the server alone: the fake engine does next to nothing."""
+    s = Server(delay_ms=3, slots=n)
+    data = json.dumps({"messages": [{"role": "user", "content": f"!count {tokens}"}], "stream": True}).encode()
+    req = b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(data) + data
+    # One process per eight streams, reading raw bytes, so that the client keeps up.
+    drain = ("import socket,sys,select\n"
+             "ks=[socket.create_connection(('127.0.0.1',int(sys.argv[1]))) for _ in range(8)]\n"
+             "[k.sendall(sys.argv[2].encode()) for k in ks]\n"
+             "while ks:\n for k in select.select(ks,[],[])[0]:\n  if not k.recv(1<<16): ks.remove(k)\n")
+    cpu = lambda: {t: int(open(t).read().split()[0]) for t in glob.glob(f"/proc/{s.p.pid}/task/*/schedstat")}
+    for _ in range(3):
+        before, t = cpu(), time.perf_counter()
+        ps = [subprocess.Popen([sys.executable, "-c", drain, str(s.port), req.decode()]) for _ in range(n // 8)]
+        [p.wait() for p in ps]
+        wall, after = time.perf_counter() - t, cpu()
+        used = sorted((after[k] - before.get(k, 0) for k in after), reverse=True)
+        total = n * tokens
+        print(f"    {total} tokens in {wall:.2f} s ({total / wall:.0f}/s, {tokens / wall:.0f} rounds/s): "
+              f"{sum(used) / total / 1000:.2f} us CPU per token, by thread {[round(u / total / 1000, 2) for u in used if u > total * 10]}")
     s.stop()
 
 
@@ -235,7 +506,7 @@ BAD = [
     '"temperature":-1e999', '"temperature":"1"', '"temperature":NaN', '"temperature":Infinity', '"temperature":[]', '"top_p":1.01',
     '"top_p":-1', '"top_k":-1', '"top_k":4294967296', '"top_k":0.5', '"seed":1.5', '"seed":"x"', '"seed":1e40', '"seed":99999999999999999999',
     '"stop":1', '"stop":""', '"stop":["a","b","c","d","e"]', '"stop":["a",1]', '"stop":[""]', '"stop":{}', '"stream":1', '"stream":"true"',
-    '"n":2', '"n":0', '"n":"1"', '"n":1e99', '"model":"other"', '"model":1', '"stream_options":{"include_usage":true}',
+    '"n":0', '"n":"1"', '"n":1e99', '"model":1', '"stream_options":{"include_usage":true}',
     '"stream":true,"stream_options":1', '"stream":true,"stream_options":{"include_usage":1}', '"stream":true,"stream_options":{"x":1}',
     '"logprobs":true', '"tools":[{"type":"function"}]', '"tool_choice":"auto"', '"response_format":{"type":"json_object"}',
     '"response_format":1', '"presence_penalty":0.5', '"frequency_penalty":-1', '"logit_bias":{"1":1}', '"nonsense":1', '"":1',
@@ -244,7 +515,7 @@ BAD = [
 GOOD = [("{" + M + "," + x + "}").encode() for x in [
     '"max_tokens":18446744073709551615', '"max_tokens":null,"stop":null,"temperature":null,"tools":null,"n":null,"stream":null', '"temperature":0',
     '"temperature":2', '"temperature":1e-300', '"temperature":-0.0', '"top_p":0', '"top_k":0', '"seed":-9223372036854775808', '"stop":[]', '"user":"u"',
-    '"n":1', '"model":"fake"', '"model":null', '"logprobs":false', '"presence_penalty":0', '"response_format":{"type":"text"}', '"tools":[]',
+    '"n":1', '"n":2', '"model":"fake"', '"model":null', '"logprobs":false', '"presence_penalty":0', '"response_format":{"type":"text"}', '"tools":[]',
     '"max_completion_tokens":5',
 ]] + [b'{"messages":[{"role":"user","content":"\\ud800 x \\udc00"}]}', b'{"messages":[{"role":"developer","content":"a"},{"role":"user","content":"b"},{"role":"assistant","content":"c","refusal":null,"tool_calls":[]},{"role":"user","content":"d"}]}']
 
@@ -316,16 +587,17 @@ def malformed():
         r = c.getresponse()
         out = r.read()
         codes[r.status] = codes.get(r.status, 0) + 1
-        assert r.status in (200, 400), (b, r.status, out)
-        if r.status == 400: json.loads(out)["error"]["message"]
+        assert r.status in (200, 400, 404), (b, r.status, out)
+        if r.status != 200: json.loads(out)["error"]["message"]
         if i in (5_000, 19_999): codes[f"MB at {i}"] = rss_mb(s.p.pid)
     print(f"    20000 mutated bodies in {time.perf_counter() - t:.1f} s: {codes}")
     s.stop()
 
 
 if __name__ == "__main__":
-    for test in (basics, concurrent, disconnects, overload, shutdown, stalled, malformed):
-        if len(sys.argv) > 2 and test.__name__ not in sys.argv[2:]: continue
+    tests = [basics, choices, auth, cors, refusals, metrics, connections, concurrent, hostile, disconnects, overload, shutdown, stalled, malformed, timeout, overhead]
+    for test in tests:
+        if test.__name__ not in (sys.argv[2:] or [t.__name__ for t in tests[:-2]]): continue
         t = time.perf_counter()
         print(test.__name__, flush=True)
         test()

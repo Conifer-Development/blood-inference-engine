@@ -22,6 +22,18 @@ fn ApiError.busy() -> ApiError {
     }
 }
 
+fn ApiError.no_key() -> ApiError {
+    ApiError {
+        status: 401
+        message: "This server needs its API key, sent as 'Authorization: Bearer KEY'."
+        code: "invalid_api_key"
+    }
+}
+
+fn ApiError.body_too_large(max: u64) -> ApiError {
+    ApiError { status: 413, message: "The body is over $max bytes.", code: "request_too_large" }
+}
+
 fn ApiError.refused(why: Refusal, chat: bool) -> ApiError {
     let param = if chat { "messages" } else { "prompt" }
     match why {
@@ -65,5 +77,9 @@ fn ApiError.response(e: ApiError) -> http.Response {
     let out = std.bytes.Bytes.new()
     e.push(mut out)
     let r = json_response(e.status, move out)
-    if e.status == 429 { r.with_header("Retry-After", "1") } else { r }
+    match e.status {
+        429 => r.with_header("Retry-After", "1")
+        401 => r.with_header("WWW-Authenticate", "Bearer")
+        _ => r
+    }
 }

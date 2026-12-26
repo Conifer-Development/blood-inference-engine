@@ -20,6 +20,15 @@ pub struct Options {
     pub max_queue: u64 = 64
     /// How long open requests may keep running after `SIGINT` or `SIGTERM`.
     pub drain_ms: u64 = 30_000
+    /// Clients must send it as `Authorization: Bearer KEY` to anything but `/health`.
+    pub api_key: Option<str> = .None
+    /// The web origin whose pages may read replies, or `*` for any. Empty is none.
+    pub cors: str = ""
+    /// The largest request body in bytes. Every connection can hold one, so it also bounds memory.
+    pub max_body: u64 = 1_048_576
+    /// A prompt with more bytes can't fit the context, so it is refused before the engine spends time
+    /// on it.
+    pub max_prompt: u64 = std.u64.MAX
 }
 
 @derive(Eq, Show)
@@ -36,7 +45,8 @@ pub enum Input {
     Text(str)
 }
 
-/// One request for the engine, checked: every number is finite and in range.
+/// One completion for the engine, checked: every number is finite and in range. A request with `n`
+/// above 1 becomes that many jobs.
 @derive(Eq, Show)
 pub struct Job {
     pub id: u64
@@ -47,9 +57,9 @@ pub struct Job {
     pub top_p: f32
     /// `0` keeps every token.
     pub top_k: u32
-    /// What the client sent, or a random one.
+    /// What the client sent, or a random one. It differs between the jobs of one request.
     pub seed: u64
-    /// At most 4, none empty.
+    /// At most 4, none empty or over 1024 bytes.
     pub stops: Vec<str>
 }
 

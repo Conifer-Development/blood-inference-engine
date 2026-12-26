@@ -7,18 +7,27 @@ struct Flight {
     stream: bool
     /// Send a last chunk with token counts.
     usage: bool
-    /// `chatcmpl-..` or `cmpl-..`
-    name: str
-    /// Unix seconds.
-    created: i64
-    model: str
-    /// The whole reply so far, when not streaming.
-    text: str = ""
+    /// Its JSON up to what `choices` holds, which every chunk of a stream repeats.
+    head: str
+    choices: Vec<Choice>
+    counts: Counts = Counts { prompt: 0, completion: 0 }
+    /// When the request came, on the monotonic clock.
+    born_ns: u64 = 0
+    /// Whether any choice has text yet.
+    spoke: bool = false
     /// SSE bytes the reactor hasn't taken yet.
     out: std.bytes.Bytes = std.bytes.Bytes.new()
     /// The `200` head of a stream is out, so an error can't have its own status any more.
     started: bool = false
     done: bool = false
+}
+
+/// One of the `n` replies a client asked for.
+struct Choice {
+    job: u64
+    /// All of it so far, when not streaming.
+    text: str = ""
+    finish: Option<Finish> = .None
 }
 
 @derive(Copy)
@@ -38,17 +47,23 @@ fn Counts.push(c: Counts, mut out: std.bytes.Bytes) {
     out.push_str("}")
 }
 
-/// Everything before the contents of `choices`.
-fn Flight.push_head(f: Flight, mut out: std.bytes.Bytes) {
+/// A reply's JSON up to what `choices` holds. `name` is `chatcmpl-..` or `cmpl-..`, `created` is in
+/// Unix seconds.
+priv fn head_json(chat: bool, stream: bool, name: str, created: i64, model: str) -> str {
+    let kind = if !chat { "text_completion" } else if stream { "chat.completion.chunk" } else { "chat.completion" }
+    let out = std.bytes.Bytes.new()
     out.push_str("{\"id\":")
-    std.json.push_str(mut out, f.name)
-    out.push_str(",\"object\":\"")
-    out.push_str(if !f.chat { "text_completion" } else if f.stream { "chat.completion.chunk" } else { "chat.completion" })
-    out.push_str("\",\"created\":")
-    out.push_i64(f.created)
-    out.push_str(",\"model\":")
-    std.json.push_str(mut out, f.model)
+    std.json.push_str(mut out, name)
+    out.push_str(",\"object\":\"$kind\",\"created\":$created,\"model\":")
+    std.json.push_str(mut out, model)
     out.push_str(",\"choices\":[")
+    out.to_str() ?? ""
+}
+
+priv fn push_index(mut out: std.bytes.Bytes, index: u64) {
+    out.push_str("{\"index\":")
+    out.push_u64(index)
+    out.push_str(",")
 }
 
 priv fn push_finish(mut out: std.bytes.Bytes, finish: Option<Finish>) {
@@ -57,12 +72,13 @@ priv fn push_finish(mut out: std.bytes.Bytes, finish: Option<Finish>) {
     out.push_str("}")
 }
 
-/// Appends one stream chunk. `role` opens a chat, `text` continues the reply, `finish` ends it.
-fn Flight.push_chunk(mut f: Flight, role: bool, text: str, finish: Option<Finish>) {
+/// Appends one stream chunk for choice `index`. `role` opens a chat, `text` continues the reply, `finish`
+/// ends it.
+fn Flight.push_chunk(mut f: Flight, index: u64, role: bool, text: str, finish: Option<Finish>) {
     let out = std.mem.take(mut f.out)
     out.push_str("data: ")
-    f.push_head(mut out)
-    out.push_str("{\"index\":0,")
+    out.push_str(f.head)
+    push_index(mut out, index)
     if f.chat {
         out.push_str("\"delta\":{")
         if role { out.push_str("\"role\":\"assistant\",") }
@@ -82,19 +98,25 @@ fn Flight.push_chunk(mut f: Flight, role: bool, text: str, finish: Option<Finish
     f.out = move out
 }
 
-fn Flight.push_end(mut f: Flight, finish: Finish, counts: Counts) {
-    f.push_chunk(false, "", .Some(finish))
-    let out = std.mem.take(mut f.out)
-    if f.usage {
-        out.push_str("data: ")
-        f.push_head(mut out)
-        out.push_str("],\"usage\":")
-        counts.push(mut out)
-        out.push_str("}\n\n")
+/// Ends choice `index`. Answers whether it was the last one, which leaves a stream complete.
+fn Flight.end_choice(mut f: Flight, index: u64, finish: Finish, counts: Counts) -> bool {
+    f.choices[index].finish = .Some(finish)
+    // Every choice has the same prompt, and clients pay for it once.
+    f.counts = Counts { prompt: counts.prompt, completion: f.counts.completion + counts.completion }
+    if f.stream { f.push_chunk(index, false, "", .Some(finish)) }
+    if f.choices.any({ c => c.finish is .None }) { return false }
+    if f.stream {
+        if f.usage {
+            f.out.push_str("data: ")
+            f.out.push_str(f.head)
+            f.out.push_str("],\"usage\":")
+            f.counts.push(mut f.out)
+            f.out.push_str("}\n\n")
+        }
+        f.out.push_str("data: [DONE]\n\n")
+        f.done = true
     }
-    out.push_str("data: [DONE]\n\n")
-    f.out = move out
-    f.done = true
+    true
 }
 
 /// Ends a stream that already started with an error event, which OpenAI's clients raise.
@@ -106,21 +128,24 @@ fn Flight.push_error(mut f: Flight, e: ApiError) {
 }
 
 /// The whole reply, when not streaming.
-fn Flight.body(f: Flight, finish: Finish, counts: Counts) -> std.bytes.Bytes {
+fn Flight.body(f: Flight) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
-    f.push_head(mut out)
-    out.push_str("{\"index\":0,")
-    if f.chat {
-        out.push_str("\"message\":{\"role\":\"assistant\",\"content\":")
-        std.json.push_str(mut out, f.text)
-        out.push_str(",\"refusal\":null}")
-    } else {
-        out.push_str("\"text\":")
-        std.json.push_str(mut out, f.text)
+    out.push_str(f.head)
+    for i in 0..f.choices.len() {
+        if i > 0 { out.push_str(",") }
+        push_index(mut out, i)
+        if f.chat {
+            out.push_str("\"message\":{\"role\":\"assistant\",\"content\":")
+            std.json.push_str(mut out, f.choices[i].text)
+            out.push_str(",\"refusal\":null}")
+        } else {
+            out.push_str("\"text\":")
+            std.json.push_str(mut out, f.choices[i].text)
+        }
+        push_finish(mut out, f.choices[i].finish)
     }
-    push_finish(mut out, .Some(finish))
     out.push_str("],\"usage\":")
-    counts.push(mut out)
+    f.counts.push(mut out)
     out.push_str("}")
     out
 }

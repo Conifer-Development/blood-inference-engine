@@ -1,7 +1,7 @@
 /// A stand-in for the real engine, so the server can be tested without a model: one word is one
 /// token, and every running job gets one per round.
 ///
-///     blood run bie.server.fake.main -- PORT [DELAY_MS] [SLOTS] [MAX_QUEUE] [DRAIN_MS]
+///     blood run bie.server.fake.main -- PORT [DELAY_MS] [SLOTS] [MAX_QUEUE] [DRAIN_MS] [MAX_BODY] [API_KEY] [CORS]
 namespace bie.server.fake
 
 priv struct Run {
@@ -119,6 +119,9 @@ pub fn main() -> u8 {
             slots: arg(args, 2, 4)
             max_queue: arg(args, 3, 64)
             drain_ms: arg(args, 4, 30_000)
+            max_body: arg(args, 5, 1_048_576)
+            api_key: if args.len() > 6 && args[6] != "" { .Some(args[6].clone()) } else { .None }
+            cors: if args.len() > 7 { args[7].clone() } else { "" }
             model_id: "fake"
         }
         let f = Fake { slots: o.slots, ctx: o.ctx, delay_ms: arg(args, 1, 5) }
