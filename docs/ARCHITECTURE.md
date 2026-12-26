@@ -8,7 +8,7 @@ beside it and are never needed to build or run it.
 |---|---|---|---|
 | Kernels | `bie.kernel` | `src/kernel/` | Block formats, SIMD dot products, threaded matmul, norms, softmax |
 | GGUF | `bie.gguf` | `src/gguf/` | Parse metadata and tensor tables from a mapped file |
-| Tokenizer | `bie.tok` | `src/tok/` | Byte-level BPE, special tokens, streaming UTF-8, chat templates |
+| Tokenizer | `bie.tok` | `src/tok/` | Byte-level and SentencePiece BPE, special tokens, streaming UTF-8, chat templates |
 | Model | `bie.model` | `src/model/` | Qwen2 and Llama forward pass: GQA, RoPE, KV cache |
 | Sampling | `bie.sample` | `src/sample/` | Greedy, temperature, top-k, top-p, seeded |
 | Scheduler | `bie.sched` | `src/sched/` | Continuous batching over KV cache slots |
@@ -86,7 +86,7 @@ pub fn Tokenizer.from_gguf(f: bie.gguf.File) -> Tokenizer fails { Error }
 pub fn Tokenizer.encode(t: Tokenizer, text: str, parse_special: bool) -> Vec<u32>
 pub fn Tokenizer.piece(t: Tokenizer, id: u32) -> [u8]          // decoded bytes, empty for control tokens
 pub fn Tokenizer.is_eog(t: Tokenizer, id: u32) -> bool         // end of turn or end of text
-pub fn Tokenizer.bos(t: Tokenizer) -> Option<u32>              // set only when add_bos_token is true
+pub fn Tokenizer.bos(t: Tokenizer) -> Option<u32>              // for raw prompts, if the model wants one
 pub fn Tokenizer.vocab_size(t: Tokenizer) -> u64
 
 /// Holds back an incomplete UTF-8 sequence until its last byte arrives.
@@ -99,7 +99,14 @@ pub struct ChatMessage { pub role: str, pub content: str }
 /// Token ids for a chat, ending with the assistant header. Message text is encoded without
 /// `parse_special`, so a user can't inject control tokens.
 pub fn Tokenizer.encode_chat(t: Tokenizer, messages: [ChatMessage]) -> Vec<u32> fails { Error }
+/// `thinking` turns the thoughts of Qwen3 and SmolLM3 on or off, and `date` is for templates that print it.
+pub struct ChatOptions { pub thinking: bool = true, pub date: Option<Date> = .None }
+pub struct Date { pub year: u32, pub month: u32, pub day: u32 }
+pub fn Tokenizer.encode_chat_with(t: Tokenizer, messages: [ChatMessage], o: ChatOptions) -> Vec<u32> fails { Error }
 ```
+
+The chat format comes from the file's own template. `bie.tok` has no Jinja interpreter: it knows ChatML, Qwen3,
+SmolLM3, Llama 3, Mistral and Zephyr templates by the expressions in them, and refuses a chat for any other.
 
 ### `bie.model`
 
