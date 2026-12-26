@@ -1,0 +1,43 @@
+-- What a block's integer dot product is, over the unbounded integers.
+--
+-- A block has 32 weights. Q8_0 keeps each as a signed byte. Q4_0 keeps two in a byte, offset by 8:
+-- weight j is the low half of byte j, and weight j + 16 is its high half.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from Rattle.core.specs.Numbers.Int use signed
+from RattleIntegers.Integer use neg_ℤ, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌
+from native.Bool use ltb
+from native.List use get_or, length
+from std.Bool use cond
+from std.List use List
+from std.Path use ◌≡◌
+
+-- f 0 + f 1 + .. + f (n - 1)
+unfoldable pub sum_to : (f : ℕ → ℤ) (n : ℕ) → ℤ
+sum_to f zero = pos 0
+sum_to f (suc n) = sum_to f n +ℤ f n
+
+abbrev pub q8_weight : List ℕ → ℕ → ℤ
+q8_weight bytes j = signed 8 (get_or bytes j 0)
+
+abbrev pub q4_weight : List ℕ → ℕ → ℤ
+q4_weight bytes j =
+    pos (cond (ltb j 16) (get_or bytes j 0 % 16) (get_or bytes (j - 16) 0 / 16)) -ℤ pos 8
+
+abbrev pub input : List ℤ → ℕ → ℤ
+input x j = get_or x j (pos 0)
+
+abbrev pub dot : (weight : ℕ → ℤ) (x : List ℤ) → ℤ
+dot weight x = sum_to (λ j. weight j *ℤ input x j) 32
+
+-- What undoes adding `offset` to each weight.
+abbrev pub correction : (offset : ℕ) (x : List ℤ) → ℤ
+correction offset x = neg_ℤ (pos offset *ℤ sum_to (input x) 32)
+
+-- The first lanes of a vector, one by one.
+abbrev pub Lanes : (count : ℕ) (lanes : List ℤ) (value : ℕ → ℤ) → Type 0
+Lanes count lanes value = (i : ℕ) → i < count → get_or lanes i (pos 0) ≡ value i
+
+-- -low ≤ n ≤ high
+abbrev pub Between : (low high : ℕ) → ℤ → Type 0
+Between low high n = neg_ℤ (pos low) ≤ℤ n × n ≤ℤ pos high

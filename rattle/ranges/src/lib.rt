@@ -1,0 +1,309 @@
+//! Where the tensors of a GGUF file are, with the checks of `src/gguf/gguf.blood`.
+//!
+//! Whatever the bytes are, every range that [`tensors`] gives is inside the file. `+` and `*` are checked by
+//! proof, so no size can wrap around and pass a check.
+
+#![targets("x86_64-linux")]
+#![total]
+
+const MAGIC: u64 = 0x4655_4747;
+const STRING: u64 = 8;
+const ARRAY: u64 = 9;
+const MAX_ALIGN: u64 = 1 << 31;
+
+/// A tensor's bytes, counted from the start of the file.
+#[derive(Copy)]
+pub struct Tensor {
+    pub start: u64,
+    pub bytes: u64,
+}
+
+// ---- The arithmetic, with an exact claim
+
+/// A tensor's size, or `None` if its type is unknown, its rows aren't whole blocks, it is empty or the size
+/// doesn't fit 64 bits.
+pub fn tensor_bytes(id: u64, dims: &[u64]) -> Option<u64>
+    ensures { result ≡ specs.if_so (ltb 0 (specs.size id dims.now) && ltb (specs.size id dims.now) (2 ^ 64)) (specs.size id dims.now) }
+{
+    match id {
+        0 => size_in_blocks(1, 4, dims),
+        1 => size_in_blocks(1, 2, dims),
+        2 => size_in_blocks(32, 18, dims),
+        8 => size_in_blocks(32, 34, dims),
+        _ => None,
+    }
+}
+
+fn size_in_blocks(len: u64, bytes: u64, dims: &[u64]) -> Option<u64>
+    requires { (0 < len) × (0 < bytes) }
+    ensures {
+        result
+        ≡ specs.if_so (ltb 0 (specs.blocks_size len bytes dims.now) && ltb (specs.blocks_size len bytes dims.now) (2 ^ 64))
+            (specs.blocks_size len bytes dims.now)
+    }
+{
+    if dims.is_empty() || dims[0] % len != 0 {
+        return None;
+    }
+    let mut n = dims[0] / len;
+    if n == 0 || n > u64::MAX / bytes {
+        return None;
+    }
+    n *= bytes;
+    for &d in &dims[1..] {
+        if d == 0 || n > u64::MAX / d {
+            return None;
+        }
+        n *= d;
+    }
+    Some(n)
+}
+
+/// Where the data starts, if the tables end at `at`.
+pub fn data_start(at: u64, align: u64) -> u64
+    requires { (at < 2 ^ 63) × (0 < align) × (align ≤ 2 ^ 31) }
+    ensures value { result ≡ specs.aligned at align }
+    ensures aligned { result % align ≡ 0 }
+    ensures after { at ≤ result }
+{
+    (at + align - 1) / align * align
+}
+
+/// The start of `bytes` bytes at `offset` in the data, or `None` if they aren't aligned or aren't all there.
+pub fn place(offset: u64, bytes: u64, data: u64, align: u64, size: u64) -> Option<u64>
+    requires { (0 < bytes) × (0 < align) }
+    ensures {
+        result
+        ≡ specs.if_so (eqb (offset % align) 0 && leb (data + offset + bytes) size) (data + offset)
+    }
+{
+    if offset % align != 0 || data > size {
+        return None;
+    }
+    let room = size - data;
+    if offset > room || bytes > room - offset {
+        return None;
+    }
+    Some(data + offset)
+}
+
+// ---- A whole file
+
+/// The range of each tensor, in the file's order. `None` if the file isn't one that we read.
+pub fn tensors(bytes: &[u8]) -> Option<Vec<Tensor>>
+    ensures inside { (found : List types.Tensor) → result ≡ Some found → specs.AllInside (length bytes.now) found }
+{
+    let (magic, at) = number(bytes, 0, 4)?;
+    let (version, at) = number(bytes, at, 4)?;
+    if magic != MAGIC || version != 2 && version != 3 {
+        return None;
+    }
+    let (tensor_count, at) = number(bytes, at, 8)?;
+    let (key_count, at) = number(bytes, at, 8)?;
+    if !can_hold(bytes, at, key_count, 13) || !can_hold(bytes, at, tensor_count, 32) {
+        return None;
+    }
+    let (align, at) = metadata(bytes, at, key_count)?;
+    let (listed, at) = table(bytes, at, tensor_count)?;
+
+    let size = bytes.len() as u64;
+    let data = data_start(at as u64, align);
+    let mut found = Vec::new();
+    for t in &listed {
+        let start = place(t.start, t.bytes, data, align, size)?;
+        found.push(Tensor { start, bytes: t.bytes });
+    }
+    Some(found)
+}
+
+/// The next `width` bytes, lowest first, and where they end.
+fn number(bytes: &[u8], at: usize, width: usize) -> Option<(u64, usize)>
+    requires { (at ≤ length bytes.now) × (width ≤ 8) }
+    ensures { (v end : ℕ) → result ≡ Some (v , end) → (end ≡ at + width) × (end ≤ length bytes.now) }
+{
+    if width > bytes.len() - at {
+        return None;
+    }
+    let (mut value, mut i) = (0u64, 0);
+    while i < width {
+        value |= (bytes[at + i] as u64) << (8 * i);
+        i += 1;
+    }
+    Some((value, at + width))
+}
+
+/// Whether the rest of the file has room for `count` entries of `least` bytes.
+fn can_hold(bytes: &[u8], at: usize, count: u64, least: u64) -> bool
+    requires { (at ≤ length bytes.now) × (0 < least) }
+    ensures { result ≡ true → count * least ≤ length bytes.now - at }
+{
+    count <= (bytes.len() - at) as u64 / least
+}
+
+/// The end of a length and that many bytes, and where those bytes start.
+fn text(bytes: &[u8], at: usize) -> Option<(usize, usize)>
+    requires { at ≤ length bytes.now }
+    ensures { (from end : ℕ) → result ≡ Some (from , end) → (at < from) × (from ≤ end) × (end ≤ length bytes.now) }
+{
+    let (len, from) = number(bytes, at, 8)?;
+    if !can_hold(bytes, from, len, 1) {
+        return None;
+    }
+    Some((from, from + len as usize))
+}
+
+/// Bytes in one number of a metadata type, or 0 for any other type.
+fn width_of(kind: u64) -> usize
+    ensures { result ≤ 8 }
+{
+    match kind {
+        0 | 1 | 7 => 1,
+        2 | 3 => 2,
+        4 | 5 | 6 => 4,
+        10 | 11 | 12 => 8,
+        _ => 0,
+    }
+}
+
+/// Skips the metadata, and gives its `general.alignment` or else 32.
+fn metadata(bytes: &[u8], at: usize, count: u64) -> Option<(u64, usize)>
+    requires { at ≤ length bytes.now }
+    ensures {
+        (align end : ℕ)
+        → result ≡ Some (align , end)
+        → (0 < align) × (align ≤ 2 ^ 31) × (end ≤ length bytes.now)
+    }
+{
+    let (mut align, mut at, mut i) = (32, at, 0);
+    while i < count {
+        let (from, end) = text(bytes, at)?;
+        let (kind, start) = number(bytes, end, 4)?;
+        if is_alignment(&bytes[from..end]) {
+            align = alignment(bytes, start, kind)?;
+        }
+        at = skip_value(bytes, start, kind)?;
+        i += 1;
+    }
+    Some((align, at))
+}
+
+fn is_alignment(key: &[u8]) -> bool {
+    let name = b"general.alignment";
+    if key.len() != name.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < name.len() {
+        if key[i] != name[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// A power of two up to 2^31, from an integer of any width.
+fn alignment(bytes: &[u8], at: usize, kind: u64) -> Option<u64>
+    requires { at ≤ length bytes.now }
+    ensures { (align : ℕ) → result ≡ Some align → (0 < align) × (align ≤ 2 ^ 31) }
+{
+    if kind == 6 || kind == 7 || kind == 12 {
+        return None;
+    }
+    let width = width_of(kind);
+    let (value, _) = number(bytes, at, width)?;
+    // A negative number of 1, 2 or 4 bytes would pass for a power of two.
+    let is_negative = (kind == 1 && value >= 1 << 7) || (kind == 3 && value >= 1 << 15) || (kind == 5 && value >= 1 << 31);
+    if is_negative || value == 0 || value > MAX_ALIGN || value & (value - 1) != 0 {
+        return None;
+    }
+    Some(value)
+}
+
+fn skip_value(bytes: &[u8], at: usize, kind: u64) -> Option<usize>
+    requires { at ≤ length bytes.now }
+    ensures { (end : ℕ) → result ≡ Some end → end ≤ length bytes.now }
+{
+    if kind == STRING {
+        let (_, end) = text(bytes, at)?;
+        return Some(end);
+    }
+    if kind == ARRAY {
+        let (kind, at) = number(bytes, at, 4)?;
+        let (count, at) = number(bytes, at, 8)?;
+        if kind == STRING {
+            return skip_texts(bytes, at, count);
+        }
+        return skip_numbers(bytes, at, kind, count);
+    }
+    skip_numbers(bytes, at, kind, 1)
+}
+
+fn skip_numbers(bytes: &[u8], at: usize, kind: u64, count: u64) -> Option<usize>
+    requires { at ≤ length bytes.now }
+    ensures { (end : ℕ) → result ≡ Some end → end ≤ length bytes.now }
+{
+    let width = width_of(kind) as u64;
+    if width == 0 || !can_hold(bytes, at, count, width) {
+        return None;
+    }
+    Some(at + (count * width) as usize)
+}
+
+fn skip_texts(bytes: &[u8], at: usize, count: u64) -> Option<usize>
+    requires { at ≤ length bytes.now }
+    ensures { (end : ℕ) → result ≡ Some end → end ≤ length bytes.now }
+{
+    let (mut at, mut i) = (at, 0);
+    while i < count {
+        let (_, end) = text(bytes, at)?;
+        at = end;
+        i += 1;
+    }
+    Some(at)
+}
+
+/// The tensor table. Each `start` still counts from the start of the data.
+fn table(bytes: &[u8], at: usize, count: u64) -> Option<(Vec<Tensor>, usize)>
+    requires { at ≤ length bytes.now }
+    ensures {
+        (listed : List types.Tensor) (end : ℕ)
+        → result ≡ Some (listed , end)
+        → specs.NoneEmpty listed × (end ≤ length bytes.now)
+    }
+{
+    let (mut listed, mut at, mut i) = (Vec::new(), at, 0);
+    while i < count {
+        let (tensor, end) = entry(bytes, at)?;
+        listed.push(tensor);
+        at = end;
+        i += 1;
+    }
+    Some((listed, at))
+}
+
+fn entry(bytes: &[u8], at: usize) -> Option<(Tensor, usize)>
+    requires { at ≤ length bytes.now }
+    ensures {
+        (tensor : types.Tensor) (end : ℕ)
+        → result ≡ Some (tensor , end)
+        → (0 < tensor.bytes) × (end ≤ length bytes.now)
+    }
+{
+    let (_, at) = text(bytes, at)?;
+    let (rank, at) = number(bytes, at, 4)?;
+    if rank == 0 || rank > 4 {
+        return None;
+    }
+    let (mut dims, mut at, mut i) = ([1u64; 4], at, 0);
+    while i < rank as usize {
+        let (dim, end) = number(bytes, at, 8)?;
+        dims[i] = dim;
+        at = end;
+        i += 1;
+    }
+    let (id, at) = number(bytes, at, 4)?;
+    let (start, at) = number(bytes, at, 8)?;
+    let size = tensor_bytes(id, &dims)?;
+    Some((Tensor { start, bytes: size }, at))
+}

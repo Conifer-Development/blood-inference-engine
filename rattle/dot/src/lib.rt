@@ -1,0 +1,181 @@
+//! The integer dot product of one block, for Q8_0 and Q4_0, and vector code that gives the same number.
+//!
+//! These have the shapes of the Blood kernels in `src/kernel/unit.blood`. `_madd` is its `Unit.Madd`, which
+//! multiplies `i16` by `i16`. `_offset` is its `Unit.Dot`, which makes the weights unsigned and corrects for it.
+//!
+//! `+`, `*` and `as` are checked by proof, so none here can overflow. On vectors the plain operators wrap, so
+//! this uses `unchecked_add` and `unchecked_mul`, which ask for a proof that no lane does.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use core::simd::prelude::*;
+
+type Words = Simd<i16, 16>;
+
+// ---- One weight at a time
+
+pub fn q8_scalar(w: &[u8], x: &[i8]) -> i32
+    requires weights { length w.now ≡ 32 }
+    requires inputs { length x.now ≡ 32 }
+    ensures { result ≡ specs.dot (specs.q8_weight w.now) x.now }
+{
+    let (mut sum, mut j) = (0i32, 0);
+    while j < 32 {
+        sum += w[j].cast_signed() as i32 * x[j] as i32;
+        j += 1;
+    }
+    sum
+}
+
+pub fn q4_scalar(w: &[u8], x: &[i8]) -> i32
+    requires weights { length w.now ≡ 16 }
+    requires inputs { length x.now ≡ 32 }
+    ensures { result ≡ specs.dot (specs.q4_weight w.now) x.now }
+{
+    let (mut sum, mut j) = (0i32, 0);
+    while j < 32 {
+        let nibble = if j < 16 { w[j] % 16 } else { w[j - 16] / 16 };
+        sum += (nibble as i32 - 8) * x[j] as i32;
+        j += 1;
+    }
+    sum
+}
+
+// ---- 16 lanes at a time
+
+pub fn q8_madd(w: &[u8], x: &[i8]) -> i32
+    requires weights { length w.now ≡ 32 }
+    requires inputs { length x.now ≡ 32 }
+    ensures { result ≡ specs.dot (specs.q8_weight w.now) x.now }
+{
+    let low = multiply(signed_weights(w, 0), inputs(x, 0));
+    let high = multiply(signed_weights(w, 16), inputs(x, 16));
+    add_up(low, high)
+}
+
+/// `fix` is [`correction`]`(x, 128)`, which the engine works out once for each input row.
+pub fn q8_offset(w: &[u8], x: &[i8], fix: i32) -> i32
+    requires weights { length w.now ≡ 32 }
+    requires inputs { length x.now ≡ 32 }
+    requires fixes { fix ≡ specs.correction 128 x.now }
+    ensures { result ≡ specs.dot (specs.q8_weight w.now) x.now }
+{
+    let low = multiply(offset_weights(w, 0), inputs(x, 0));
+    let high = multiply(offset_weights(w, 16), inputs(x, 16));
+    add_up(low, high) + fix
+}
+
+/// `fix` is [`correction`]`(x, 8)`.
+pub fn q4_offset(w: &[u8], x: &[i8], fix: i32) -> i32
+    requires weights { length w.now ≡ 16 }
+    requires inputs { length x.now ≡ 32 }
+    requires fixes { fix ≡ specs.correction 8 x.now }
+    ensures { result ≡ specs.dot (specs.q4_weight w.now) x.now }
+{
+    let bytes = u8x16::from_slice(w);
+    let low = multiply(low_halves(bytes), inputs(x, 0));
+    let high = multiply(high_halves(bytes), inputs(x, 16));
+    add_up(low, high) + fix
+}
+
+/// `-offset * sum(x)`.
+pub fn correction(x: &[i8], offset: u8) -> i32
+    requires inputs { length x.now ≡ 32 }
+    requires offset { offset ≤ 128 }
+    ensures { result ≡ specs.correction offset x.now }
+{
+    let (mut sum, mut j) = (0i32, 0);
+    while j < 32 {
+        sum += x[j] as i32;
+        j += 1;
+    }
+    -(offset as i32 * sum)
+}
+
+// ---- All of them on one block
+
+/// Each kernel run on one Q8_0 block. That they agree is proved, so nothing needs to look at the answer.
+pub fn q8_all(w: &[u8], x: &[i8]) -> (i32, i32, i32)
+    requires weights { length w.now ≡ 32 }
+    requires inputs { length x.now ≡ 32 }
+    ensures exact { result.0 ≡ specs.dot (specs.q8_weight w.now) x.now }
+    ensures same { (result.1 ≡ result.0) × (result.2 ≡ result.0) }
+{
+    (q8_scalar(w, x), q8_madd(w, x), q8_offset(w, x, correction(x, 128)))
+}
+
+pub fn q4_all(w: &[u8], x: &[i8]) -> (i32, i32)
+    requires weights { length w.now ≡ 16 }
+    requires inputs { length x.now ≡ 32 }
+    ensures exact { result.0 ≡ specs.dot (specs.q4_weight w.now) x.now }
+    ensures same { result.1 ≡ result.0 }
+{
+    (q4_scalar(w, x), q4_offset(w, x, correction(x, 8)))
+}
+
+// ---- The pieces of the vector code
+
+#[inline(always)]
+fn signed_weights(w: &[u8], at: usize) -> Words
+    requires { at + 16 ≤ length w.now }
+    ensures { specs.Lanes 16 result λ i. specs.q8_weight w.now (at + i) }
+{
+    u8x16::from_slice(&w[at..]).cast_signed().cast::<i16>()
+}
+
+/// Flipping the top bit adds 128 to the signed value.
+#[inline(always)]
+fn offset_weights(w: &[u8], at: usize) -> Words
+    requires { at + 16 ≤ length w.now }
+    ensures { specs.Lanes 16 result λ i. specs.q8_weight w.now (at + i) +ℤ pos 128 }
+{
+    (u8x16::from_slice(&w[at..]) ^ u8x16::splat(128)).cast::<i16>()
+}
+
+#[inline(always)]
+fn low_halves(bytes: u8x16) -> Words
+    ensures { specs.Lanes 16 result λ i. pos (get_or bytes i 0 % 16) }
+{
+    (bytes & u8x16::splat(15)).cast::<i16>()
+}
+
+#[inline(always)]
+fn high_halves(bytes: u8x16) -> Words
+    ensures { specs.Lanes 16 result λ i. pos (get_or bytes i 0 / 16) }
+{
+    (bytes >> u8x16::splat(4)).cast::<i16>()
+}
+
+#[inline(always)]
+fn inputs(x: &[i8], at: usize) -> Words
+    requires { at + 16 ≤ length x.now }
+    ensures { specs.Lanes 16 result λ i. specs.input x.now (at + i) }
+{
+    i8x16::from_slice(&x[at..]).cast::<i16>()
+}
+
+/// The largest product is `255 * 128`, so 16 bits hold each one.
+#[inline(always)]
+fn multiply(w: Words, x: Words) -> Simd<i32, 16>
+    requires weights { (i : ℕ) → i < 16 → specs.Between 128 255 (specs.input w i) }
+    requires inputs { (i : ℕ) → i < 16 → specs.Between 128 127 (specs.input x i) }
+    ensures { specs.Lanes 16 result λ i. specs.input w i *ℤ specs.input x i }
+{
+    unsafe { w.unchecked_mul(x) }.cast::<i32>()
+}
+
+#[inline(always)]
+fn add_up(low: Simd<i32, 16>, high: Simd<i32, 16>) -> i32
+    requires low { (i : ℕ) → i < 16 → specs.Between 32768 32768 (specs.input low i) }
+    requires high { (i : ℕ) → i < 16 → specs.Between 32768 32768 (specs.input high i) }
+    ensures { result ≡ specs.sum_to (specs.input low) 16 +ℤ specs.sum_to (specs.input high) 16 }
+{
+    let lanes = unsafe { low.unchecked_add(high) }.to_array();
+    let (mut sum, mut i) = (0i32, 0);
+    while i < 16 {
+        sum += lanes[i];
+        i += 1;
+    }
+    sum
+}
