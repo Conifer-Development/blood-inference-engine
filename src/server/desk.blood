@@ -1,25 +1,35 @@
 /// The reactor thread's side: which clients wait for which jobs, and what to send them next.
 namespace bie.server
 
+/// What the reactor asks for. [[run_reader]] is first to see it.
 priv enum Command {
+    /// The jobs of one request. They get their prompt from `input`.
+    Submit { input: Input, jobs: Vec<Job> }
+    Cancel(u64)
+}
+
+/// What the engine is asked for.
+priv enum Order {
     Submit(Job)
     Cancel(u64)
 }
 
-/// What the engine thread sends back.
-priv enum Note {
-    /// The engine took the job, so a stream can start before its first token.
-    Admitted(u64)
-    /// The engine has forgotten a cancelled job.
-    Gone(u64)
-    Said(Reply)
+/// What one engine round came to, or what the reader found. One message, however many jobs run, so the threads share a lock once
+/// a round.
+priv struct Report {
+    /// Cancelled jobs the engine has forgotten.
+    gone: Vec<u64> = []
+    /// Jobs the engine took, so their streams can start before the first token.
+    admitted: Vec<u64> = []
+    replies: Vec<Reply> = []
 }
 
-/// What the two threads share. The channels are unbounded, so a send never waits: [[Desk]] bounds the
+/// What the threads share. The channels are unbounded, so a send never waits: [[Desk]] bounds the
 /// jobs in them, and the context bounds each job's text.
 priv struct Pipes {
     commands: std.sync.Channel<Command>
-    notes: std.sync.Channel<Note>
+    orders: std.sync.Channel<Order>
+    reports: std.sync.Channel<Report>
     /// Carries the bound server to the reactor's task, which can't take ownership of a local.
     server: std.sync.Mutex<Option<http.BoundServer>>
 }
@@ -30,7 +40,8 @@ fn Link.new(move server: http.BoundServer) -> Link {
     Link {
         pipes: std.sync.Shared.new(Pipes {
             commands: std.sync.Channel.unbounded()
-            notes: std.sync.Channel.unbounded()
+            orders: std.sync.Channel.unbounded()
+            reports: std.sync.Channel.unbounded()
             server: std.sync.Mutex.new(Option.Some(move server))
         })
     }
@@ -43,20 +54,26 @@ priv fn send_from<T: std.Portable + std.Storable>(ch: std.sync.Channel<T>, mut s
     ch.try_send(move x) is .Ok(_)
 }
 
-/// Answers whether the engine is still there to read it.
-fn Link.tell_engine(link: Link, move c: Command) -> bool {
+/// Answers whether the reader is still there to take it.
+fn Link.ask(link: Link, move c: Command) -> bool {
     let slot = Option.Some(move c)
     std.sync.Shared.with(link.pipes, { p => send_from(p.commands, mut slot) })
 }
 
-/// Does nothing once the reactor is gone, since nobody is left to tell.
-fn Link.tell_reactor(link: Link, move n: Note) {
-    let slot = Option.Some(move n)
-    let _ = std.sync.Shared.with(link.pipes, { p => send_from(p.notes, mut slot) })
+/// Passes an order on to the engine, which outlives the reader.
+fn Link.order(link: Link, move x: Order) {
+    let slot = Option.Some(move x)
+    let _ = std.sync.Shared.with(link.pipes, { p => send_from(p.orders, mut slot) })
 }
 
-fn Link.next_note(link: Link) -> Option<Note> {
-    std.sync.Shared.with(link.pipes, { p => p.notes.try_recv() }).ok()
+/// Does nothing once the reactor is gone, since nobody is left to tell.
+fn Link.tell_reactor(link: Link, move r: Report) {
+    let slot = Option.Some(move r)
+    let _ = std.sync.Shared.with(link.pipes, { p => send_from(p.reports, mut slot) })
+}
+
+fn Link.next_report(link: Link) -> Option<Report> {
+    std.sync.Shared.with(link.pipes, { p => p.reports.try_recv() }).ok()
 }
 
 /// The next command. With `wait`, blocks until there is one, or until the reactor is gone.
@@ -66,7 +83,17 @@ fn Link.next_command(link: Link, wait: bool) -> Option<Command> {
     })
 }
 
-/// The reactor is done, so the engine should stop.
+/// The next order. With `wait`, blocks until there is one, or until the reader is gone.
+fn Link.next_order(link: Link, wait: bool) -> Option<Order> {
+    std.sync.Shared.with(link.pipes, { p =>
+        if wait { (try p.orders.recv()).ok() } else { p.orders.try_recv().ok() }
+    })
+}
+
+/// The reader is done, so an idle engine should wake up and stop.
+fn Link.end_orders(link: Link) { std.sync.Shared.with(link.pipes, { p => p.orders.close() }) }
+
+/// The reactor is done, so the reader and the engine should stop.
 fn Link.hang_up(link: Link) { std.sync.Shared.with(link.pipes, { p => p.commands.close() }) }
 
 fn Link.is_down(link: Link) -> bool {
@@ -83,9 +110,10 @@ fn Link.take_server(link: Link) -> Option<http.BoundServer> {
 fn Link.release(move link: Link) needs { std.sys.Net } {
     let Link { pipes } = move link
     std.sync.Shared.release_with(move pipes) { move p =>
-        let Pipes { commands, notes, server } = move p
+        let Pipes { commands, orders, reports, server } = move p
         commands.release()
-        notes.release()
+        orders.release()
+        reports.release()
         if std.sync.Mutex.into_inner(move server) is .Some(s) { s.close() }
     }
 }
@@ -93,51 +121,89 @@ fn Link.release(move link: Link) needs { std.sys.Net } {
 /// Bytes of SSE handed to the reactor at a time, well under the 256 KiB it queues for a client.
 priv const PULL_BYTES: u64 = 32_768
 
+/// Which reply a job writes.
+@derive(Copy)
+priv struct Seat { flight: u64, choice: u64 }
+
 struct Desk {
-    /// Jobs sent to the engine and not yet finished there, counted against `slots + max_queue`. A
+    /// Jobs sent off and not yet finished, counted against `slots + max_queue`. A
     /// cancelled job stays until the engine lets go, so clients that hang up can't flood it.
-    held: Set<u64> = Set.new()
+    held: Map<u64, Seat> = Map.new()
+    next_job: u64 = 1
+    /// By request.
     flights: Map<u64, Flight> = Map.new()
     /// Answers for the reactor to pick up at the end of this turn.
     ready: Vec<http.OffloadResult<http.Outcome>> = []
+    stats: Stats = Stats {}
 }
+
+/// Tells requests apart, and draws their samples.
+@derive(Copy)
+struct Dice { seed: u64, salt: u64 }
+
+/// When a request came: Unix seconds for the client, monotonic nanoseconds to measure with.
+@derive(Copy)
+struct Arrival { unix: i64, ns: u64 }
 
 fn Desk.answer(mut d: Desk, conn: http.ConnId, move r: http.Response) {
     d.ready.push(http.OffloadResult { conn, value: .Reply(move r) })
 }
 
 /// Checks `body` and sends it to the engine, or queues the error it deserves.
-fn Desk.submit(mut d: Desk, link: Link, o: Options, chat: bool, conn: http.ConnId, id: u64, body: [u8], seed: u64, salt: u64, now: i64) {
+fn Desk.submit(mut d: Desk, link: Link, o: Options, chat: bool, conn: http.ConnId, id: u64, body: [u8], dice: Dice, at: Arrival) {
+    // It may have let go of some jobs since.
+    d.catch_up(link)
+    let room = std.u64.saturating_add(o.slots, o.max_queue) - d.held.len()
     // First, so a full server doesn't parse.
-    if d.held.len() >= std.u64.saturating_add(o.slots, o.max_queue) {
+    if room == 0 {
         d.answer(conn, ApiError.busy().response())
         return
     }
-    let ask = try { read_ask(chat, id, body, o, seed)? } catch {
+    let ask = try { read_ask(chat, body, o, dice.seed)? } catch {
         e => {
             d.answer(conn, e.response())
             return
         }
     }
-    let Ask { job, stream, usage } = move ask
+    if ask.n > room {
+        d.answer(conn, ApiError.busy().response())
+        return
+    }
+    let Ask { input, job, n, stream, usage } = move ask
     let name = std.bytes.Bytes.new()
     name.push_str(if chat { "chatcmpl-" } else { "cmpl-" })
     // Unique within a run by `id`, and between runs by the rest.
-    name.push_hex(salt, 16, .Lower)
+    name.push_hex(dice.salt, 16, .Lower)
     name.push_hex(id, 8, .Lower)
-    let name = name.to_str() ?? ""
-    d.flights.insert(id, Flight { conn, chat, stream, usage, name, created: now, model: o.model_id.clone() })
-    d.held.insert(id)
-    if !link.tell_engine(.Submit(move job)) {
+    let head = head_json(chat, stream, name.to_str() ?? "", at.unix, o.model_id)
+    let choices = [Choice { job: d.next_job + i } for i in 0..n]
+    d.next_job += n
+    d.flights.insert(id, Flight { conn, chat, stream, usage, head, choices, born_ns: at.ns })
+    let jobs: Vec<Job> = []
+    for i in 0..n {
+        let one = job.clone()
+        one.id = d.next_job - n + i
+        one.seed = std.u64.wrapping_add(job.seed, i)
+        d.held.insert(one.id, Seat { flight: id, choice: i })
+        jobs.push(move one)
+    }
+    if !link.ask(.Submit { input, jobs }) {
         // The engine stopped, which only happens while the server shuts down.
-        d.settle(id, .Failed("The server is shutting down."))
+        d.fail_request(link, id, .Failed("The server is shutting down."))
     }
 }
 
-/// Ends job `id` with an error.
-fn Desk.settle(mut d: Desk, id: u64, why: Refusal) {
-    d.held.remove(id)
+/// Stops what still runs for `f`.
+fn Desk.cancel_jobs(d: Desk, link: Link, f: Flight) {
+    for c in f.choices {
+        if c.finish is .None && d.held.contains(c.job) { let _ = link.ask(.Cancel(c.job)) }
+    }
+}
+
+/// Ends request `id` with an error, for all its choices.
+fn Desk.fail_request(mut d: Desk, link: Link, id: u64, why: Refusal) {
     let .Some(f) = d.flights.remove(id) else { return }
+    d.cancel_jobs(link, f)
     let e = ApiError.refused(why, f.chat)
     if f.started {
         f.push_error(e)
@@ -147,42 +213,58 @@ fn Desk.settle(mut d: Desk, id: u64, why: Refusal) {
     }
 }
 
-fn Desk.note(mut d: Desk, move n: Note) {
-    match move n {
-        .Gone(id) => { let _ = d.held.remove(id) }
-        .Admitted(id) => {
-            let .Some(f) = d.flights.remove(id) else { return }
-            if f.stream {
-                f.started = true
-                if f.chat { f.push_chunk(true, "", .None) }
-                let head = http.ResponseHead.sse()
-                d.ready.push(http.OffloadResult { conn: f.conn, value: .Pull { head, flight: http.FlightId.new(id) } })
-            }
-            d.flights.insert(id, move f)
-        }
-        .Said(.Text { id, text }) => {
-            let .Some(f) = d.flights.remove(id) else { return }
-            if f.stream { f.push_chunk(false, text, .None) } else { f.text.push(text) }
-            d.flights.insert(id, move f)
-        }
-        .Said(.Done { id, finish, prompt_tokens, completion_tokens }) => {
-            d.held.remove(id)
-            let .Some(f) = d.flights.remove(id) else { return }
-            let counts = Counts { prompt: prompt_tokens, completion: completion_tokens }
-            if f.stream {
-                f.push_end(finish, counts)
-                d.flights.insert(id, move f)
-            } else {
-                d.answer(f.conn, json_response(200, f.body(finish, counts)))
+/// Opens the stream of `job`'s request, if it is one and this is its first job to be let in.
+fn Desk.open_stream(mut d: Desk, job: u64) {
+    let .Some(seat) = d.held.lookup(job) else { return }
+    let conn: Option<http.ConnId> = .None
+    d.flights.modify(seat.flight) { mut f =>
+        if f.stream && !f.started {
+            f.started = true
+            conn = .Some(f.conn)
+            if f.chat {
+                for i in 0..f.choices.len() { f.push_chunk(i, true, "", .None) }
             }
         }
-        .Said(.Refused { id, why }) => d.settle(id, why)
+    }
+    let .Some(conn) = conn else { return }
+    d.ready.push(http.OffloadResult { conn, value: .Pull { head: http.ResponseHead.sse(), flight: http.FlightId.new(seat.flight) } })
+}
+
+fn Desk.hear(mut d: Desk, link: Link, reply: Reply, now_ns: u64) {
+    match reply {
+        .Text { id, text } => {
+            let .Some(seat) = d.held.lookup(id) else { return }
+            let first: Option<u64> = .None
+            d.flights.modify(seat.flight) { mut f =>
+                if !f.spoke {
+                    f.spoke = true
+                    first = .Some(f.born_ns)
+                }
+                if f.stream { f.push_chunk(seat.choice, false, text, .None) } else { f.choices[seat.choice].text.push(text) }
+            }
+            if first is .Some(born) { d.stats.first_text.add(std.u64.saturating_sub(now_ns, born)) }
+        }
+        .Done { id, finish, prompt_tokens, completion_tokens } => {
+            d.stats.prompt_tokens += prompt_tokens
+            d.stats.completion_tokens += completion_tokens
+            let .Some(seat) = d.held.remove(id) else { return }
+            let .Some(f) = d.flights.remove(seat.flight) else { return }
+            let last = f.end_choice(seat.choice, finish, Counts { prompt: prompt_tokens, completion: completion_tokens })
+            if last { d.stats.duration.add(std.u64.saturating_sub(now_ns, f.born_ns)) }
+            if last && !f.stream { d.answer(f.conn, json_response(200, f.body())) } else { d.flights.insert(seat.flight, move f) }
+        }
+        .Refused { id, why } => if d.held.remove(id) is .Some(seat) { d.fail_request(link, seat.flight, why) }
     }
 }
 
 /// Takes in everything the engine has said so far. Never waits.
 fn Desk.catch_up(mut d: Desk, link: Link) {
-    while link.next_note() is .Some(n) { d.note(move n) }
+    while link.next_report() is .Some(r) {
+        let now_ns = std.perf.now_ns()
+        for id in r.gone { let _ = d.held.remove(id) }
+        for id in r.admitted { d.open_stream(id) }
+        for reply in r.replies { d.hear(link, reply, now_ns) }
+    }
 }
 
 /// Takes the next piece of stream `id`.
@@ -202,8 +284,10 @@ fn Desk.pull(mut d: Desk, id: u64) -> (http.PullStep, std.bytes.Bytes) {
     (step, piece)
 }
 
-/// The connection of request `id` ended. Stops the job if it was still running.
+/// The connection of request `id` ended. Stops its jobs if they still run.
 fn Desk.hang_up(mut d: Desk, link: Link, id: u64) {
-    if d.flights.remove(id) is .None { return }
-    if d.held.contains(id) { let _ = link.tell_engine(.Cancel(id)) }
+    let .Some(f) = d.flights.remove(id) else { return }
+    if f.done { return }
+    d.stats.cancelled += 1
+    d.cancel_jobs(link, f)
 }

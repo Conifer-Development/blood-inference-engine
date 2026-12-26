@@ -77,11 +77,28 @@ priv fn generate(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.Tas
     let r = Runner.new(f, o, 1)?
     let talk = Talk.new(o.system)
     talk.add("user", text)
-    let prompt = if o.raw { r.encode_raw(text) } else { r.encode_talk(talk.messages)? }
+    let prompt = if o.raw { encode_raw(r.tok, text) } else { r.encode_talk(talk.messages)? }
     let a = r.begin(move prompt, o)?
     while r.engine.has_work() { a.round(mut r, data, o)? }
     if a.cut != "" { note(a.cut) }
     note(a.stats)
+}
+
+/// The key in the file at `path`, or nothing for an empty path.
+priv fn read_key(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, Usage } {
+    if path == "" { return .None }
+    let bytes = std.sys.Fs.read(path)?
+    let .Ok(text) = try std.text.from_utf8(bytes) else { fail Usage { message: "$path isn't text" } }
+    .Some(text.trim())
+}
+
+/// More bytes than any prompt of `ctx` tokens has, so that a longer one is refused without tokenizing it.
+priv fn prompt_bytes(tok: bie.tok.Tokenizer, ctx: u64) -> u64 {
+    // Control tokens have no bytes of their own, but their names take up to this many in a prompt.
+    let longest: u64 = 64
+    for id in 0..tok.vocab_size() { longest = std.num.max(longest, tok.piece(id.to_u32()).len()) }
+    // Qwen's tokenizer normalizes to NFC first, which can shrink text to a third.
+    longest * ctx * 3
 }
 
 priv fn serve(f: bie.gguf.File, data: [u8], o: Options) needs {
@@ -98,8 +115,15 @@ priv fn serve(f: bie.gguf.File, data: [u8], o: Options) needs {
         ctx: r.ctx
         model_id: if o.id == "" { file_stem(o.model) } else { o.id.clone() }
         max_queue: o.queue
+        api_key: read_key(o.key_file)?
+        cors: o.cors.clone()
+        max_body: o.max_body << 20
+        max_prompt: prompt_bytes(r.tok, r.ctx)
     }
-    bie.server.serve(options, { mut t => r.turn(data, mut t) })?
+    // Prompts are read on another thread while a round has `r`.
+    let tok = r.tok.clone()
+    let ctx = r.ctx
+    bie.server.serve(options, { input => read_input(tok, ctx, input) }, { mut t => r.turn(data, mut t) })?
 }
 
 /// `a/b.gguf` as `b`.

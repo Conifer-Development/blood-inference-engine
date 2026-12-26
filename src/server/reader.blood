@@ -1,0 +1,63 @@
+/// The reader's side: turns text into tokens before the engine sees it.
+namespace bie.server
+
+/// A request that still needs its tokens.
+priv struct Unread { input: Input, jobs: Vec<Job> }
+
+struct Pile { unread: Vec<Unread> = [] }
+
+/// Takes in `c`, or answers what the engine has to hear.
+fn Pile.take(mut p: Pile, link: Link, move c: Command) {
+    match move c {
+        .Submit { input, jobs } => p.unread.push(Unread { input, jobs })
+        .Cancel(id) => {
+            let waiting = p.unread.any({ u => u.jobs.any({ j => j.id == id }) })
+            if waiting {
+                // A request's jobs are cancelled together.
+                p.unread.retain { u => !u.jobs.any({ j => j.id == id }) }
+                link.tell_reactor(Report { gone: [id] })
+            } else {
+                link.order(.Cancel(id))
+            }
+        }
+    }
+}
+
+/// The shortest of what waits, the oldest among equals. A few long prompts then can't keep the many short
+/// ones waiting.
+fn Pile.next(mut p: Pile) -> Option<Unread> {
+    let best: u64 = 0
+    for i in 1..p.unread.len() {
+        if p.unread[i].input.bytes() < p.unread[best].input.bytes() { best = i }
+    }
+    p.unread.try_remove(best)
+}
+
+/// Runs `tokenize` on every request until the reactor closes the command channel. Waits only while there
+/// is nothing to read.
+priv fn run_reader(link: Link, wake: () -> (), tokenize: (Input) -> Result<Vec<u32>, Refusal>) {
+    defer link.end_orders()
+    let pile = Pile {}
+    loop {
+        if pile.unread.is_empty() {
+            let .Some(first) = link.next_command(true) else { return }
+            pile.take(link, move first)
+        }
+        while link.next_command(false) is .Some(c) { pile.take(link, move c) }
+        if link.is_down() { return }
+        let .Some(u) = pile.next() else { continue }
+        let Unread { input, jobs } = move u
+        match tokenize(input) {
+            .Ok(prompt) => {
+                for job in move jobs {
+                    job.prompt = prompt.clone()
+                    link.order(.Submit(move job))
+                }
+            }
+            .Err(why) => {
+                link.tell_reactor(Report { gone: [j.id for j in jobs[1..]], replies: [.Refused { id: jobs[0].id, why }] })
+                wake()
+            }
+        }
+    }
+}

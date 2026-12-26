@@ -1,14 +1,16 @@
 namespace bie.server
 
-priv fn flight(chat: bool, stream: bool) -> Flight {
-    Flight { conn: http.ConnId { slot: 0, gen: 1 }, chat, stream, usage: true, name: "id-1", created: 5, model: "m\"" }
+priv fn flight(chat: bool, stream: bool, n: u64) -> Flight {
+    let conn = http.ConnId { slot: 0, gen: 1 }
+    let choices = [Choice { job: 10 + i } for i in 0..n]
+    Flight { conn, chat, stream, usage: true, head: head_json(chat, stream, "id-1", 5, "m\""), choices }
 }
 
 test "a stream is a role, text, a finish reason, the usage and DONE" {
-    let f = flight(true, true)
-    f.push_chunk(true, "", .None)
-    f.push_chunk(false, "a\n", .None)
-    f.push_end(.Length, Counts { prompt: 2, completion: 1 })
+    let f = flight(true, true, 1)
+    f.push_chunk(0, true, "", .None)
+    f.push_chunk(0, false, "a\n", .None)
+    assert f.end_choice(0, .Length, Counts { prompt: 2, completion: 1 })
     let lines = f.out.to_str()?.split("\n\n")
     let head = r#"data: {"id":"id-1","object":"chat.completion.chunk","created":5,"model":"m\"","choices":["#
     assert lines[0] == "$head${r#"{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}],"usage":null}"#}"
@@ -18,20 +20,35 @@ test "a stream is a role, text, a finish reason, the usage and DONE" {
     assert lines[4] == "data: [DONE]"
 }
 
-test "a completion's body is valid JSON with its text" {
-    let f = flight(false, false)
-    f.text = "say \"hi\""
-    let body = f.body(.Stop, Counts { prompt: 1, completion: 2 }).to_str()?
+test "a stream of two choices ends when both have, and counts the prompt once" {
+    let f = flight(false, true, 2)
+    assert !f.end_choice(1, .Stop, Counts { prompt: 7, completion: 2 })
+    assert !f.done
+    assert f.end_choice(0, .Length, Counts { prompt: 7, completion: 3 })
+    assert f.done
+    let all = f.out.to_str()?
+    assert all.contains(r#""usage":{"prompt_tokens":7,"completion_tokens":5,"total_tokens":12}"#)
+    assert all.split("[DONE]").len() == 2
+}
+
+test "a completion's body is valid JSON with its texts in order" {
+    let f = flight(false, false, 2)
+    f.choices[0].text = "say \"hi\""
+    f.choices[1].text = "two"
+    assert !f.end_choice(1, .Length, Counts { prompt: 1, completion: 2 })
+    assert f.end_choice(0, .Stop, Counts { prompt: 1, completion: 4 })
+    let body = f.body().to_str()?
     let root = std.json.Cursor.new(body)
-    let choice = root.field("choices")?.index(0)?
-    assert choice.field("text")?.as_str()? == "say \"hi\""
-    assert choice.field("finish_reason")?.as_str()? == "stop"
-    assert root.field("usage")?.field("total_tokens")?.as_u64()? == 3
+    let first = root.field("choices")?.index(0)?
+    assert first.field("text")?.as_str()? == "say \"hi\"" && first.field("finish_reason")?.as_str()? == "stop"
+    let second = root.field("choices")?.index(1)?
+    assert second.field("index")?.as_u64()? == 1 && second.field("text")?.as_str()? == "two"
+    assert root.field("usage")?.field("total_tokens")?.as_u64()? == 7
 }
 
 test "a long backlog reaches the reactor in pieces" {
     let d = Desk {}
-    let f = flight(true, true)
+    let f = flight(true, true, 1)
     for _ in 0..PULL_BYTES + 10 { f.out.push_byte('x') }
     f.done = true
     d.flights.insert(1, move f)
@@ -40,6 +57,84 @@ test "a long backlog reaches the reactor in pieces" {
     let (last, rest) = d.pull(1)
     assert last == .Done && rest.len() == 10
     assert d.pull(1).0 == .Abort
+}
+
+priv fn job(id: u64) -> Job {
+    Job { id, prompt: [], max_tokens: 1, temperature: 0.0, top_p: 1.0, top_k: 0, seed: 0, stops: [] }
+}
+
+test "the reader takes short prompts first and forgets cancelled ones" {
+    provide { std.sys.Net.Live } {
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+        defer handle.release()
+        let link = Link.new(move server)
+        defer link.release()
+        let p = Pile {}
+        for (id, text) in [(1u64, "long one"), (2u64, "ab"), (3u64, "gone"), (4u64, "cd")] {
+            p.take(link, .Submit { input: .Text(text.clone()), jobs: [job(id)] })
+        }
+        p.take(link, .Cancel(3))
+        // Not here, so the engine has it.
+        p.take(link, .Cancel(99))
+        assert link.next_order(false) is .Some(.Cancel(99)) && link.next_order(false) is .None
+        assert link.next_report() is .Some(r) && r.gone == [3]
+        let order: Vec<u64> = []
+        while p.next() is .Some(u) { order.push(u.jobs[0].id) }
+        assert order == [2, 4, 1]
+    }
+}
+
+test "a job cancelled in the round that brings it never reaches the engine" {
+    let t = Turn {}
+    let gone: Vec<u64> = []
+    t.take(mut gone, .Submit(job(1)))
+    t.take(mut gone, .Submit(job(2)))
+    t.take(mut gone, .Cancel(1))
+    t.take(mut gone, .Cancel(9))
+    assert [j.id for j in t.jobs] == [2] && gone == [1] && t.cancels == [9]
+}
+
+priv const REFUSAL: str = "HTTP/1.1 431 Request Header Fields Too Large\r\nDate: x\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: 32\r\n\r\nRequest Header Fields Too Large\n"
+
+test "a refusal of the package is found, alone or behind another reply" {
+    assert refusal_at(REFUSAL) == .Some(0)
+    let ours = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+    assert refusal_at("$ours$REFUSAL") == .Some(ours.len())
+    assert refusal_at(ours) == .None
+    // Text we send ourselves, and a page of metrics that ends the same way.
+    assert refusal_at("data: {}\n\n") == .None && refusal_at("2\r\nab\r\n") == .None && refusal_at("") == .None
+    assert refusal_at("HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\n\r\nbie_slots 4\n") == .None
+    let out = refusal_as_json(REFUSAL, "https://a.example", 9).to_str()?
+    assert out.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Type: application/json\r\n")
+    assert out.contains("\r\nAccess-Control-Allow-Origin: https://a.example\r\n")
+    let body = out.split("\r\n\r\n")[1]
+    assert out.contains("Content-Length: ${body.len()}\r\n")
+    assert std.json.Cursor.new(body).field("error")?.field("code")?.as_str()? == "headers_too_large"
+}
+
+test "metrics put a time in its bucket and add buckets up" {
+    let s = Stats {}
+    s.first_text.add(10_000_000)
+    s.first_text.add(10_000_001)
+    s.first_text.add(std.u64.MAX)
+    s.count_reply("/v1/completions", 200)
+    s.count_reply("/v1/completions", 200)
+    let text = s.render(5, 4).to_str()?
+    assert text.contains("bie_time_to_first_text_seconds_bucket{le=\"0.01\"} 1\n")
+    assert text.contains("bie_time_to_first_text_seconds_bucket{le=\"0.025\"} 2\n")
+    assert text.contains("bie_time_to_first_text_seconds_bucket{le=\"300.0\"} 2\n")
+    assert text.contains("bie_time_to_first_text_seconds_bucket{le=\"+Inf\"} 3\n")
+    assert text.contains("bie_completions_running 4\n") && text.contains("bie_completions_waiting 1\n")
+    assert text.contains("bie_http_responses_total{path=\"/v1/completions\",code=\"200\"} 2\n")
+}
+
+test "a key or an origin that could never work is refused at the start" {
+    assert (try check_options(Options { model_id: "m", api_key: .Some("sk-a.B_~+/=9") })) is .Ok(_)
+    for key in ["", "a b", "a\n", "ключ"] {
+        assert (try check_options(Options { model_id: "m", api_key: .Some(key.clone()) })) is .Err(_)
+    }
+    assert (try check_options(Options { model_id: "m", cors: "*" })) is .Ok(_)
+    assert (try check_options(Options { model_id: "m", cors: "https://a\r\nX: y" })) is .Err(_)
 }
 
 /// Sends one request and reads until the server closes.
@@ -68,7 +163,7 @@ test "the server answers over a socket until a signal arrives" {
                 "${exchange(port, "/health", "")?}${exchange(port, "/v1/chat/completions", chat)?}${exchange(port, "/v1/completions", "{")?}"
             }
             let f = bie.server.fake.Fake { slots: 2, ctx: 100, delay_ms: 1 }
-            let served = try run(Options { model_id: "m" }, move server, handle, { mut t => f.round(mut t) })
+            let served = try run(Options { model_id: "m" }, move server, handle, bie.server.fake.tokenize, { mut t => f.round(mut t) })
             let got = std.tasks.Task.join(move client)?
             assert served is .Ok(_)
             got

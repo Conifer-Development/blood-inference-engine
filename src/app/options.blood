@@ -41,6 +41,12 @@ pub struct Options {
     /// The name clients ask for. Empty is the file's name.
     pub id: str = ""
     pub queue: u64 = 64
+    /// A file with the key clients must send. Empty is none. A key given as an argument would show in `ps`.
+    pub key_file: str = ""
+    /// The web origin whose pages may use the API, or `*`. Empty is none.
+    pub cors: str = ""
+    /// The largest request body, in MiB.
+    pub max_body: u64 = 1
     /// `bench`: tokens in the prompt, sequences at once, and how often to measure.
     pub prompt_tokens: u64 = 512
     pub parallel: u64 = 1
@@ -93,6 +99,9 @@ serve
   --queue N         requests that may wait (64)
   --isolate         don't reuse cached prompts between requests, so response times give nothing away
   --id NAME         the model's name in the API (the file's name)
+  --api-key-file F  clients must send the key in this file (no key)
+  --cors ORIGIN     let web pages of this origin use the API, * for all (none)
+  --max-body N      largest request in MiB (1)
 
 inspect
   --all             list every key and tensor too
@@ -109,7 +118,7 @@ In a chat, Ctrl-C stops the answer, and at the prompt it leaves. So does Ctrl-D,
 priv const COMMANDS: [str; 6] = ["chat", "generate", "serve", "bench", "inspect", "tokenize"]
 
 /// Each option, and the commands that take it.
-priv const TAKERS: [(str, str); 25] = [
+priv const TAKERS: [(str, str); 28] = [
     ("--file", "generate tokenize")
     ("-n", "chat generate bench")
     ("--system", "chat generate")
@@ -134,6 +143,9 @@ priv const TAKERS: [(str, str); 25] = [
     ("--batch", "chat generate serve bench")
     ("--threads", "chat generate serve bench")
     ("--isolate", "serve")
+    ("--api-key-file", "serve")
+    ("--cors", "serve")
+    ("--max-body", "serve")
     ("--lookup", "chat generate serve bench")
 ]
 
@@ -248,6 +260,13 @@ pub fn parse_args(args: [str]) -> Options fails { Usage } {
             }
             "--id" => { o.id = some_text(name, value)? }
             "--queue" => { o.queue = count(name, value, 0)? }
+            "--api-key-file" => { o.key_file = some_text(name, value)? }
+            "--cors" => { o.cors = some_text(name, value)? }
+            "--max-body" => {
+                o.max_body = count(name, value, 1)?
+                // Offsets into a request are 32 bits.
+                if o.max_body > 2048 { fail Usage { message: "--max-body needs a number from 1 to 2048, not \"$value\"" } }
+            }
             "--prompt" => { o.prompt_tokens = count(name, value, 1)? }
             "--parallel" => { o.parallel = count(name, value, 1)? }
             _ => { o.repeat = count(name, value, 1)? }

@@ -4,7 +4,11 @@ namespace bie.server
 
 /// A checked request, with what the reply needs to know.
 priv struct Ask {
+    input: Input
+    /// The first choice. Its id and its prompt are still to come.
     job: Job
+    /// How many choices the client wants.
+    n: u64
     stream: bool
     /// `stream_options.include_usage`
     usage: bool
@@ -14,6 +18,13 @@ priv struct Ask {
 priv const TEXT_MAX_TOKENS: u64 = 16
 
 priv const MAX_STOPS: u64 = 4
+
+/// The engine holds text back for as long as it could be the start of a stop, and compares it with
+/// every stop at each token.
+priv const MAX_STOP_BYTES: u64 = 1024
+
+/// The most choices one request may ask for, as in OpenAI's API.
+priv const MAX_N: u64 = 128
 
 priv fn want_bool(v: std.json.DocNode, name: str) -> bool fails { ApiError } {
     v.as_bool() ?? fail bad(name, "'$name' must be true or false.")
@@ -53,6 +64,7 @@ priv fn read_stops(v: std.json.DocNode) -> Vec<str> fails { ApiError } {
     }
     for s in stops {
         if s.is_empty() { fail bad("stop", "'stop' can't contain an empty string.") }
+        if s.len() > MAX_STOP_BYTES { fail bad("stop", "'stop' can't contain a string over $MAX_STOP_BYTES bytes.") }
     }
     stops
 }
@@ -127,12 +139,26 @@ priv fn unsupported(name: str) -> ApiError {
     }
 }
 
+/// Takes `{"type":"text"}`, which asks for nothing, and says why the others are refused: a client that
+/// expects JSON would break on what an unconstrained model writes.
+priv fn check_response_format(v: std.json.DocNode) fails { ApiError } {
+    let .Some(t) = v.get("type") else { fail bad("response_format", "'response_format' must be an object with a 'type'.") }
+    let kind = want_str(t, "response_format.type")?
+    if kind == "text" { return }
+    fail ApiError {
+        message: "'response_format' of type '$kind' isn't supported. This server can't hold the model to a format, only 'text' works."
+        param: "response_format"
+        code: "unsupported_parameter"
+    }
+}
+
 /// Accepts a field this server doesn't implement only when its value asks for nothing.
 priv fn check_neutral(key: str, v: std.json.DocNode) fails { ApiError } {
     let ok = match key {
         // Labels that don't change the reply.
         "user" | "metadata" | "store" | "service_tier" | "safety_identifier" | "prompt_cache_key" => true
         "logprobs" | "echo" => (v.as_bool() ?? true) == false
+        "top_logprobs" => (v.as_u64() ?? 1) == 0
         "presence_penalty" | "frequency_penalty" => (v.as_f64() ?? 1.0) == 0.0
         "best_of" => (v.as_u64() ?? 0) == 1
         "suffix" => (v.as_str() ?? "x").is_empty()
@@ -140,7 +166,6 @@ priv fn check_neutral(key: str, v: std.json.DocNode) fails { ApiError } {
         "tools" | "functions" => v.is_array() && v.len() == 0
         "tool_choice" | "function_call" => (v.as_str() ?? "") == "none"
         "parallel_tool_calls" => v.is_bool()
-        "response_format" => v.get("type") is .Some(t) && (t.as_str() ?? "") == "text"
         "modalities" => v.len() == 1 && v.at(0) is .Some(m) && (m.as_str() ?? "") == "text"
         _ => false
     }
@@ -155,6 +180,8 @@ priv fn read_stream_options(v: std.json.DocNode) -> bool fails { ApiError } {
     while it.next(v) is .Some(f) {
         let key = f.key_str()
         if f.value.is_null() { continue }
+        // Padding that hides token lengths. Clients that don't want it say so.
+        if key == "include_obfuscation" && f.value.as_bool() == .Some(false) { continue }
         if key != "include_usage" { fail unsupported("stream_options.$key") }
         usage = want_bool(f.value, "stream_options.include_usage")?
     }
@@ -167,15 +194,37 @@ priv fn parse_body(body: [u8]) -> std.json.Doc fails { ApiError } {
     }
 }
 
+priv fn no_such_model(name: str, o: Options) -> ApiError {
+    ApiError {
+        status: 404
+        message: "The model '$name' does not exist. This server has '${o.model_id}'."
+        param: "model"
+        code: "model_not_found"
+    }
+}
+
+/// The text in `input`, in bytes.
+fn Input.bytes(input: Input) -> u64 {
+    match input {
+        .Text(s) => s.len()
+        .Chat(messages) => {
+            let n: u64 = 0
+            for m in messages { n += m.content.len() }
+            n
+        }
+    }
+}
+
 /// Reads the body of a chat completion (`chat`) or a completion. `seed` is used when the client
 /// sends none.
-priv fn read_ask(chat: bool, id: u64, body: [u8], o: Options, seed: u64) -> Ask fails { ApiError } {
+priv fn read_ask(chat: bool, body: [u8], o: Options, seed: u64) -> Ask fails { ApiError } {
     let doc = parse_body(body)?
     let root = doc.root()
     if !root.is_object() { fail ApiError { message: "The body must be a JSON object." } }
     let input: Option<Input> = .None
     let limit: Option<u64> = .None
-    let job = Job { id, input: .Text(""), max_tokens: 0, temperature: 1.0, top_p: 1.0, top_k: 0, seed, stops: [] }
+    let job = Job { id: 0, prompt: [], max_tokens: 0, temperature: 1.0, top_p: 1.0, top_k: 0, seed, stops: [] }
+    let n: u64 = 1
     let stream = false
     let usage: Option<bool> = .None
     let it = root.fields()
@@ -189,13 +238,7 @@ priv fn read_ask(chat: bool, id: u64, body: [u8], o: Options, seed: u64) -> Ask 
             "prompt" if !chat => input = .Some(.Text(read_prompt(v)?))
             "model" => {
                 let name = want_str(v, "model")?
-                if name != o.model_id {
-                    fail ApiError {
-                        message: "The model '$name' does not exist. This server has '${o.model_id}'."
-                        param: "model"
-                        code: "model_not_found"
-                    }
-                }
+                if name != o.model_id { fail no_such_model(name, o) }
             }
             "max_tokens" => if limit is .None { limit = .Some(want_uint(v, key, 1, std.u64.MAX)?) } else { let _ = want_uint(v, key, 1, std.u64.MAX)? }
             // The newer name wins when both are there.
@@ -207,7 +250,9 @@ priv fn read_ask(chat: bool, id: u64, body: [u8], o: Options, seed: u64) -> Ask 
             "stop" => job.stops = read_stops(v)?
             "stream" => stream = want_bool(v, key)?
             "stream_options" => usage = .Some(read_stream_options(v)?)
-            "n" => if v.as_u64() != .Some(1) { fail bad("n", "'n' must be 1.") }
+            // More than the server can hold at once would never be let in.
+            "n" => n = want_uint(v, key, 1, std.num.min(MAX_N, std.u64.saturating_add(o.slots, o.max_queue)))?
+            "response_format" => check_response_format(v)?
             _ => check_neutral(key, v)?
         }
     }
@@ -215,7 +260,14 @@ priv fn read_ask(chat: bool, id: u64, body: [u8], o: Options, seed: u64) -> Ask 
         fail bad("stream_options", "'stream_options' needs 'stream' to be true.")
     }
     let missing = if chat { "messages" } else { "prompt" }
-    job.input = input ?? fail ApiError { message: "'$missing' is missing.", param: missing, code: "missing_required_parameter" }
+    let input = input ?? fail ApiError { message: "'$missing' is missing.", param: missing, code: "missing_required_parameter" }
+    if input.bytes() > o.max_prompt {
+        fail ApiError {
+            message: "This model's context is ${o.ctx} tokens, too few for a prompt of ${input.bytes()} bytes."
+            param: missing
+            code: "context_length_exceeded"
+        }
+    }
     job.max_tokens = std.num.min(limit ?? (if chat { o.ctx } else { TEXT_MAX_TOKENS }), o.ctx)
-    Ask { job, stream, usage: usage ?? false }
+    Ask { input, job, n, stream, usage: usage ?? false }
 }

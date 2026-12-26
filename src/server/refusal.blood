@@ -1,0 +1,71 @@
+/// The errors Blood's `http` package raises by itself, such as a `400` for a malformed head or a `408`
+/// for a request that never ends. The package writes them as plain text and offers no hook, but it
+/// writes them through `std.sys.Net`. So a layer over that swaps in the JSON clients expect.
+namespace bie.server
+
+/// Longer than any refusal of the package.
+priv const REFUSAL_MAX: u64 = 512
+
+/// Where in `out` a plain-text refusal of the package starts. It's always the last thing on a connection.
+/// Nothing a client sends can look like one, since our replies are JSON, where a line break is escaped.
+priv fn refusal_at(out: [u8]) -> Option<u64> {
+    let n = out.len()
+    // Its text ends in one line feed. Our bodies end in `}`, a chunk in `\r\n`. So this is the fast way out.
+    if n < 16 || out[n - 1] != '\n' || out[n - 2] == '\r' || out[n - 2] == '\n' { return .None }
+    let from = n - std.num.min(n, REFUSAL_MAX)
+    let tail = out[from..]
+    let at = std.bytes.rfind(tail, b"HTTP/1.1 ") ?? return .None
+    let head = tail[at..]
+    if head.len() < 12 || (head[9] != '4' && head[9] != '5') { return .None }
+    if std.bytes.rfind(head, b"\r\nContent-Type: text/plain") is .None { return .None }
+    .Some(from + at)
+}
+
+priv fn refusal_error(status: u16, max_body: u64) -> ApiError {
+    let (message, code) = match status {
+        408 => ("The request took too long to arrive.", "request_timeout")
+        413 => return ApiError.body_too_large(max_body)
+        414 => ("The URL is too long.", "uri_too_long")
+        431 => ("The request's headers are too large.", "headers_too_large")
+        501 => ("The server doesn't implement what this request asks for.", "not_implemented")
+        _ => ("The request isn't valid HTTP.", "bad_request")
+    }
+    ApiError { status, message, code, kind: if status < 500 { "invalid_request_error" } else { "server_error" } }
+}
+
+/// `text`, a refusal of the package, with a JSON body. Keeps its status line.
+priv fn refusal_as_json(text: [u8], cors: str, max_body: u64) -> std.bytes.Bytes {
+    let status = (text[9] - '0').to_u16() * 100 + (text[10] - '0').to_u16() * 10 + (text[11] - '0').to_u16()
+    let body = std.bytes.Bytes.new()
+    refusal_error(status, max_body).push(mut body)
+    let out = std.bytes.Bytes.new()
+    let line = std.bytes.find(text, 0, text.len(), b"\r\n")
+    out.push_bytes(text[..line])
+    out.push_str("\r\nContent-Type: application/json\r\nConnection: close\r\n")
+    if cors != "" { out.push_str("Access-Control-Allow-Origin: $cors\r\n") }
+    out.push_str("Content-Length: ${body.len()}\r\n\r\n")
+    out.push_bytes(body)
+    out
+}
+
+/// Sends the package's refusals as JSON and everything else as it is.
+priv layer JsonRefusals(cors: str, max_body: u64): std.sys.Net needs { std.sys.Net } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        if from > tx.len() { return std.sys.Net.send_from(fd, tx, from)? }
+        let rest = tx.view_of()[from..]
+        let .Some(at) = refusal_at(rest) else { return std.sys.Net.send_from(fd, tx, from)? }
+        let out = std.bytes.Bytes.new()
+        if at > 0 {
+            // Replies to earlier requests come first. The caller comes back with what is left.
+            out.push_bytes(rest[..at])
+            return std.sys.Net.send_from(fd, out, 0)?
+        }
+        out.push_bytes(refusal_as_json(rest, cors, max_body))
+        let sent = std.sys.Net.send_from(fd, out, 0)?
+        // The caller counts in bytes of the text, so there is no way to come back for the rest. That takes
+        // a client that isn't reading, and its connection was about to close.
+        if sent < out.len() { fail std.sys.io(.BrokenPipe, "") }
+        rest.len()
+    }
+    ..
+}

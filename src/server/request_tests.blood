@@ -1,8 +1,8 @@
 namespace bie.server
 
-priv fn options() -> Options { Options { model_id: "m", ctx: 100 } }
+priv fn options() -> Options { Options { model_id: "m", ctx: 100, slots: 2, max_queue: 3, max_prompt: 60 } }
 
-priv fn ask(chat: bool, body: str) -> Ask fails { ApiError } { read_ask(chat, 7, body, options(), 42)? }
+priv fn ask(chat: bool, body: str) -> Ask fails { ApiError } { read_ask(chat, body, options(), 42)? }
 
 /// The status and `param` a chat body is refused with, or `ok`.
 priv fn verdict(fields: str) -> str {
@@ -14,8 +14,8 @@ priv fn verdict(fields: str) -> str {
 
 test "a chat gets OpenAI's defaults" {
     let a = ask(true, r#"{"messages":[{"role":"developer","content":"a"},{"role":"user","content":[{"type":"text","text":"b"},{"type":"text","text":"c"}]}]}"#)?
-    assert a.job.input == .Chat([Message { role: "system", content: "a" }, Message { role: "user", content: "bc" }])
-    assert a.job.id == 7 && a.job.seed == 42
+    assert a.input == .Chat([Message { role: "system", content: "a" }, Message { role: "user", content: "bc" }])
+    assert a.n == 1 && a.job.seed == 42
     assert a.job.temperature == 1.0 && a.job.top_p == 1.0 && a.job.top_k == 0
     assert a.job.max_tokens == 100
     assert !a.stream && !a.usage
@@ -23,7 +23,7 @@ test "a chat gets OpenAI's defaults" {
 
 test "a completion generates 16 tokens unless told otherwise" {
     assert ask(false, r#"{"prompt":"x"}"#)?.job.max_tokens == 16
-    assert ask(false, r#"{"prompt":["x"],"max_tokens":3}"#)?.job.input == .Text("x")
+    assert ask(false, r#"{"prompt":["x"],"max_tokens":3}"#)?.input == .Text("x")
     assert (try ask(false, r#"{"prompt":["x","y"]}"#)) is .Err(_)
     assert (try ask(false, r#"{"prompt":[1,2]}"#)) is .Err(_)
 }
@@ -51,8 +51,15 @@ test "wrong values name the field" {
     assert verdict(",\"seed\":1.5") == "400 seed"
     assert verdict(",\"stop\":[\"a\",\"b\",\"c\",\"d\",\"e\"]") == "400 stop"
     assert verdict(",\"stop\":\"\"") == "400 stop"
-    assert verdict(",\"n\":2") == "400 n"
-    assert verdict(",\"model\":\"other\"") == "400 model"
+    assert verdict(",\"n\":0") == "400 n"
+    assert verdict(",\"n\":5") == "ok"
+    // `slots + max_queue` is 5, so a sixth choice would wait for ever.
+    assert verdict(",\"n\":6") == "400 n"
+    assert verdict(",\"model\":\"other\"") == "404 model"
+    assert verdict(",\"response_format\":{\"type\":\"json_object\"}") == "400 response_format"
+    assert verdict(",\"response_format\":\"text\"") == "400 response_format"
+    assert verdict(",\"stream\":true,\"stream_options\":{\"include_obfuscation\":true}") == "400 stream_options.include_obfuscation"
+    assert verdict(",\"stream\":true,\"stream_options\":{\"include_obfuscation\":false}") == "ok"
     assert verdict(",\"stream_options\":{\"include_usage\":true}") == "400 stream_options"
     assert verdict(",\"logprobs\":true") == "400 logprobs"
     assert verdict(",\"nonsense\":1") == "400 nonsense"
@@ -70,10 +77,25 @@ test "hostile JSON is refused, not fatal" {
     assert (try ask(true, "{\"messages\":$deep")) is .Err(ApiError { code: "invalid_json", .. })
     assert (try ask(true, "")) is .Err(_)
     assert (try ask(true, "[]")) is .Err(_)
-    assert (try read_ask(true, 1, b"{\"messages\":\"\xff\"}", options(), 0)) is .Err(ApiError { code: "invalid_json", .. })
+    assert (try read_ask(true, b"{\"messages\":\"\xff\"}", options(), 0)) is .Err(ApiError { code: "invalid_json", .. })
 }
 
 test "a lone surrogate becomes U+FFFD" {
     let a = ask(true, r#"{"messages":[{"role":"user","content":"\ud800!"}]}"#)?
-    assert a.job.input == .Chat([Message { role: "user", content: "\u{fffd}!" }])
+    assert a.input == .Chat([Message { role: "user", content: "\u{fffd}!" }])
+}
+
+test "a prompt or a stop the engine would choke on never reaches it" {
+    let long = ""
+    for _ in 0..61 { long.push("x") }
+    assert ask(false, "{\"prompt\":\"${long[..60]}\"}")?.input.bytes() == 60
+    assert (try ask(false, "{\"prompt\":\"$long\"}")) is .Err(ApiError { code: "context_length_exceeded", status: 400, .. })
+    // Every message counts.
+    let half = long[..31]
+    let two = "{\"messages\":[{\"role\":\"user\",\"content\":\"$half\"},{\"role\":\"user\",\"content\":\"$half\"}]}"
+    assert (try ask(true, two)) is .Err(ApiError { code: "context_length_exceeded", .. })
+    let stop = ""
+    for _ in 0..MAX_STOP_BYTES { stop.push("s") }
+    assert verdict(",\"stop\":\"$stop\"") == "ok"
+    assert verdict(",\"stop\":[\"a\",\"${stop}s\"]") == "400 stop"
 }

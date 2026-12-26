@@ -54,6 +54,7 @@ test "bad command lines say what is wrong" {
     assert refused(["serve", "m", "--port", "65536"]).contains("65535")
     assert refused(["serve", "m", "--slots", "0"]).contains("from 1")
     assert refused(["generate", "m", "--top-p", "NaN"]).contains("from 0 to 1")
+    assert refused(["serve", "m", "--max-body", "2049"]).contains("2048")
     assert refused(["generate", "m", "--seed", "x"]).contains("--seed")
     assert refused(["generate", "m", "--threads", "0"]).contains("from 1")
     assert refused(["generate", "m", "--raw=yes"]) == "--raw takes no value"

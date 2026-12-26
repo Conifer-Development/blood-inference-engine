@@ -161,18 +161,25 @@ pub fn Engine.step(mut e: Engine, t: bie.tok.Tokenizer, mut events: Vec<Event>, 
 ### `bie.server`
 
 ```blood
-pub struct Options { host, port, slots, ctx, model_id, max_queue, drain_ms }
+pub struct Options { host, port, slots, ctx, model_id, max_queue, drain_ms, api_key, cors, max_body, max_prompt }
 /// Serves until SIGINT or SIGTERM. `engine` runs on the calling thread, once per scheduling round.
-pub fn serve(o: Options, engine: (mut Turn) -> ()) fails { std.sys.IoError }
+/// `tokenize` runs on a thread of its own.
+pub fn serve(o: Options, tokenize: (Input) -> Result<Vec<u32>, Refusal>, engine: (mut Turn) -> ()) fails { std.sys.IoError }
 pub struct Turn { pub cancels: Vec<u64>, pub jobs: Vec<Job>, pub replies: Vec<Reply>, pub busy: bool }
 ```
 
-The server knows nothing about tokens or models. `bie.app` gives it the closure that does.
+The server knows nothing about tokenizers or models. `bie.app` gives it the closures that do.
 
-`GET /health`, `GET /v1/models`, `POST /v1/chat/completions` and `POST /v1/completions`, with and
-without `"stream": true`. Errors use OpenAI's `{"error": {"message", "type", "param", "code"}}` shape.
-One thread owns the engine. The HTTP reactor hands it requests over a channel and never blocks on it.
-A client that disconnects cancels its request and frees the slot.
+`GET /health`, `GET /metrics`, `GET /v1/models`, `GET /v1/models/{id}`, `POST /v1/chat/completions` and
+`POST /v1/completions`, with and without `"stream": true`. Errors use OpenAI's
+`{"error": {"message", "type", "param", "code"}}` shape. The `http` package refuses malformed requests by
+itself in plain text, so a layer over `std.sys.Net` turns those into the same JSON. With an API key set,
+everything but `/health` needs it.
+
+Requests go from the HTTP reactor to a reader thread, which tokenizes, and on to the one thread that owns
+the engine, all over channels. The reactor never blocks on the engine, and no client can make the engine
+wait. A request for `n` choices becomes `n` jobs. A client that disconnects cancels its jobs and frees
+their slots. `http` closes the connection after a stream. Other replies keep it open.
 
 ## Platforms
 

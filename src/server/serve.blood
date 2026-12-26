@@ -5,23 +5,61 @@ priv const HEALTH: u32 = 1
 priv const MODELS: u32 = 2
 priv const CHAT: u32 = 3
 priv const TEXT: u32 = 4
-
-/// The largest request body.
-priv const MAX_BODY: u64 = 1_048_576
+priv const MODEL: u32 = 5
+priv const METRICS: u32 = 6
+priv const MODEL_PATH: u32 = 7
 
 /// Each connection can hold a body, so this also bounds memory. More are closed on arrival.
 priv fn max_conns(o: Options) -> u64 {
     std.num.max(256, std.u64.saturating_mul(std.u64.saturating_add(o.slots, o.max_queue), 2))
 }
 
+priv fn push_model(mut out: std.bytes.Bytes, o: Options, created: i64) {
+    out.push_str("{\"id\":")
+    std.json.push_str(mut out, o.model_id)
+    out.push_str(",\"object\":\"model\",\"created\":$created,\"owned_by\":\"bie\"}")
+}
+
 priv fn models_response(o: Options, created: i64) -> http.Response {
     let out = std.bytes.Bytes.new()
-    out.push_str("{\"object\":\"list\",\"data\":[{\"id\":")
-    std.json.push_str(mut out, o.model_id)
-    out.push_str(",\"object\":\"model\",\"created\":")
-    out.push_i64(created)
-    out.push_str(",\"owned_by\":\"bie\"}]}")
+    out.push_str("{\"object\":\"list\",\"data\":[")
+    push_model(mut out, o, created)
+    out.push_str("]}")
     json_response(200, move out)
+}
+
+priv fn model_response(o: Options, created: i64, raw: str) -> http.Response {
+    let name = ""
+    if (try std.url.decode_segment(raw, mut name)) is .Err(_) { name = raw.clone() }
+    if name != o.model_id { return no_such_model(name, o).response() }
+    let out = std.bytes.Bytes.new()
+    push_model(mut out, o, created)
+    json_response(200, move out)
+}
+
+/// What a browser asks before it lets a page of another origin send a request. [[Site]] adds the origin.
+priv fn preflight() -> http.Response {
+    http.Response.no_content()
+        .with_header("Access-Control-Allow-Methods", "GET, POST")
+        // The `*` doesn't cover `Authorization`.
+        .with_header("Access-Control-Allow-Headers", "Authorization, *")
+        .with_header("Access-Control-Max-Age", "7200")
+}
+
+/// Compares hashes, so the time it takes says nothing about the key or its length.
+priv fn has_key(req: http.Request, key: [u8; 32]) -> bool {
+    std.crypto.ct_eq_fixed(std.hash.blake3(req.bearer() ?? return false), key)
+}
+
+priv fn route_name(route: u32) -> str {
+    match route {
+        HEALTH => "/health"
+        MODELS | MODEL | MODEL_PATH => "/v1/models"
+        CHAT => "/v1/chat/completions"
+        TEXT => "/v1/completions"
+        METRICS => "/metrics"
+        _ => "other"
+    }
 }
 
 priv fn unmatched(req: http.Request) -> http.Response {
@@ -33,26 +71,48 @@ priv fn unmatched(req: http.Request) -> http.Response {
     ApiError { status: 404, message: "Unknown URL: $path", code: "unknown_url" }.response()
 }
 
-/// Routes. Completions go to [[EngineLane]], and everything else is answered on the spot.
-priv layer Site(o: view Options, desk: view std.sync.Mutex<Desk>, link: view Link, created: i64): http.Exchange {
+/// Routes. Completions go to [[EngineLane]], and everything else is answered on the spot. `key` is the
+/// hash of the API key.
+priv layer Site(o: view Options, desk: view std.sync.Mutex<Desk>, link: view Link, created: i64, key: Option<[u8; 32]>): http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", HEALTH)?
+        b.add(.Get, "/metrics", METRICS)?
         b.add(.Get, "/v1/models", MODELS)?
+        // A model's name may have a slash. Some clients escape it and some don't.
+        b.add(.Get, "/v1/models/{name}", MODEL, http.RoutePolicy { encoding: .Encoded })?
+        b.add(.Get, "/v1/models/*name", MODEL_PATH)?
         b.add_with_plan(.Post, "/v1/chat/completions", CHAT, .Worker {})?
         b.add_with_plan(.Post, "/v1/completions", TEXT, .Worker {})?
     }
 
     fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        if req.head.content_length <= MAX_BODY { return .Proceed }
-        .Reply(ApiError { status: 413, message: "The body is over $MAX_BODY bytes.", code: "request_too_large" }.response())
+        // A browser's preflight can't carry a key, and an `OPTIONS` never gets further than `handle`.
+        let open = req.route_id == HEALTH || req.method() is .Options
+        if !open && key is .Some(k) && !has_key(req, k) { return .Reply(ApiError.no_key().response()) }
+        if req.head.content_length > o.max_body { return .Reply(ApiError.body_too_large(o.max_body).response()) }
+        .Proceed
     }
 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         .Reply(match req.route_id {
             HEALTH => json_response(200, std.bytes.Bytes.from_vec(b"{\"status\":\"ok\"}"))
             MODELS => models_response(o, created)
-            _ => unmatched(req)
+            MODEL | MODEL_PATH => model_response(o, created, req.param(0) ?? "")
+            METRICS => {
+                let text = std.sync.Mutex.with(desk) { mut d =>
+                    d.catch_up(link)
+                    d.stats.render(d.held.len(), o.slots)
+                }
+                http.Response { status: 200, content_type: "text/plain; version=0.0.4", headers: "", body: .Bytes(std.bytes.Bytes.into_vec(move text)) }
+            }
+            _ => if o.cors != "" && req.method() is .Options && req.header("Origin") is .Some(_) { preflight() } else { unmatched(req) }
         })
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        // `serve` checked that the value can stand in a header.
+        if o.cors != "" { head.headers.set("Access-Control-Allow-Origin", o.cors) ?? () }
+        std.sync.Mutex.with(desk) { mut d => d.stats.count_reply(route_name(meta.route_id), head.status) }
     }
 
     fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
@@ -89,11 +149,10 @@ priv layer EngineLane(o: view Options, desk: view std.sync.Mutex<Desk>, link: vi
     }
     fn release_reactor(_reactor_id: u64) {}
     fn try_submit(_reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move _body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
-        let seed = random_u64()
-        let salt = random_u64()
-        let now = std.time.wall_ns() / 1_000_000_000
+        let dice = Dice { seed: random_u64(), salt: random_u64() }
+        let at = Arrival { unix: std.time.wall_ns() / 1_000_000_000, ns: std.perf.now_ns() }
         std.sync.Mutex.with(desk) { mut d =>
-            d.submit(link, o, req.route_id == CHAT, conn, meta.request_id, req.body_bytes(), seed, salt, now)
+            d.submit(link, o, req.route_id == CHAT, conn, meta.request_id, req.body_bytes(), dice, at)
         }
         .Ok(())
     }
@@ -109,40 +168,38 @@ priv layer EngineLane(o: view Options, desk: view std.sync.Mutex<Desk>, link: vi
     fn in_flight() -> u64 { std.sync.Mutex.with(desk) { mut d => d.held.len() } }
 }
 
-fn Turn.take(mut t: Turn, link: Link, move c: Command) {
-    match move c {
+/// Adds `x` to `t`, or to `gone` a job cancelled before the engine saw it.
+fn Turn.take(mut t: Turn, mut gone: Vec<u64>, move x: Order) {
+    match move x {
         .Submit(job) => t.jobs.push(move job)
         .Cancel(id) => {
-            // Submitted and cancelled in the same round: the engine never sees it.
             let before = t.jobs.len()
             t.jobs.retain { j => j.id != id }
-            if t.jobs.len() < before { link.tell_reactor(.Gone(id)) } else { t.cancels.push(id) }
+            if t.jobs.len() < before { gone.push(id) } else { t.cancels.push(id) }
         }
     }
 }
 
-/// Runs `engine` until the reactor closes the command channel. Waits only while there is no work.
+/// Runs `engine` until the reactor is done. Waits only while there is no work.
 priv fn run_engine(link: Link, wake: () -> (), engine: (mut Turn) -> ()) {
     let turn = Turn {}
     loop {
+        let gone: Vec<u64> = []
         if !turn.busy {
-            let .Some(first) = link.next_command(true) else { return }
-            turn.take(link, move first)
+            let .Some(first) = link.next_order(true) else { return }
+            turn.take(mut gone, move first)
         }
-        while link.next_command(false) is .Some(c) { turn.take(link, move c) }
+        while link.next_order(false) is .Some(x) { turn.take(mut gone, move x) }
         if link.is_down() { return }
-        let gone = turn.cancels.clone()
+        gone.append_copy(turn.cancels)
         let fresh = [j.id for j in turn.jobs]
         engine(mut turn)
-        for id in gone { link.tell_reactor(.Gone(id)) }
-        for id in fresh {
-            let refused = turn.replies.any({ r => r is .Refused { id: x, .. } && x == id })
-            if !refused { link.tell_reactor(.Admitted(id)) }
-        }
         let replies = std.mem.take(mut turn.replies)
-        for r in move replies { link.tell_reactor(.Said(move r)) }
+        fresh.retain { id => !replies.any({ r => r is .Refused { id: x, .. } && x == id }) }
         turn.cancels.clear()
         turn.jobs.clear()
+        if gone.is_empty() && fresh.is_empty() && replies.is_empty() { continue }
+        link.tell_reactor(Report { gone, admitted: fresh, replies })
         wake()
     }
 }
@@ -151,6 +208,23 @@ priv fn address(host: str) -> u32 fails { std.sys.IoError } {
     if host == "localhost" { return 0x7f00_0001 }
     if http.parse_ip(host) is .Some(.V4 { addr }) { return addr }
     fail std.sys.io(.Invalid, "'$host' isn't an IPv4 address")
+}
+
+/// Refuses options that would leave the server open or unreachable without a word.
+priv fn check_options(o: Options) fails { std.sys.IoError } {
+    if o.api_key is .Some(k) {
+        // What `http` accepts as a bearer token. Any other key could never match.
+        let ok = k.len() > 0
+        for i in 0..k.len() {
+            let c = k.byte(i)
+            let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            ok = ok && (plain || std.bytes.find_byte_opt("-._~+/=", c) is .Some(_))
+        }
+        if !ok { fail std.sys.io(.Invalid, "the API key must be letters, digits and -._~+/=") }
+    }
+    if o.cors != "" && (try http.ResponseHead.ok().with_header("Access-Control-Allow-Origin", o.cors)) is .Err(_) {
+        fail std.sys.io(.Invalid, "'${o.cors}' isn't a web origin")
+    }
 }
 
 /// The reactor's task. However it ends, the engine loop ends with it.
@@ -165,8 +239,10 @@ priv fn run_reactor(o: Options, link: Link) needs {
     let desk = std.sync.Mutex.new(Desk {})
     defer drop_desk(move desk)
     let created = std.time.wall_ns() / 1_000_000_000
+    let key: Option<[u8; 32]> = if o.api_key is .Some(k) { .Some(std.hash.blake3(k)) } else { .None }
     provide {
-        Site(o, desk, link, created), EngineLane(o, desk, link), http.Ticker.None, http.SseHub.None, http.PipeLane.None
+        JsonRefusals(o.cors.clone(), o.max_body), Site(o, desk, link, created, key), EngineLane(o, desk, link)
+        http.Ticker.None, http.SseHub.None, http.PipeLane.None
     } {
         try { server.run_on_signals(signals)? } catch {
             std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
@@ -183,38 +259,42 @@ priv fn drop_desk(move desk: std.sync.Mutex<Desk>) {
 /// Serves until `SIGINT` or `SIGTERM`, then stops accepting, lets open requests finish for up to
 /// `Options.drain_ms`, and returns.
 ///
-/// `engine` runs on the calling thread, once per scheduling round, and the reactor runs on a task.
+/// `engine` runs on the calling thread, once per scheduling round. The reactor and `tokenize` each run on
+/// a task of their own.
 ///
 /// If the program uses `Tasks` before this, it must first open `std.sys.Signals.open([.Int, .Term])`
 /// and hold it. Linux blocks signals per thread, so a thread that is already running would otherwise
 /// still die of a `Ctrl-C`, and the process with it.
-pub fn serve(o: Options, engine: (mut Turn) -> ()) needs {
+pub fn serve(o: Options, tokenize: (Input) -> Result<Vec<u32>, Refusal>, engine: (mut Turn) -> ()) needs {
     std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio
 } fails { std.sys.IoError } {
+    check_options(o)?
     // Before the fork, so that threads started from here on have the signals blocked.
     let mask = std.sys.Signals.open([.Int, .Term])?
     defer mask.close() ?? ()
     let (server, handle) = http.BoundServer.bind(http.ServerConfig {
         addr: address(o.host)?
         port: o.port
-        config: http.Config { max_body: MAX_BODY }
+        config: http.Config { max_body: o.max_body }
         max_conns: max_conns(o)
         drain_ms: o.drain_ms
     })?
     defer handle.release()
     std.sys.Stdio.eprintln("Listening on http://${o.host}:${handle.port()}")
-    run(o, move server, handle, engine)?
+    run(o, move server, handle, tokenize, engine)?
 }
 
 /// Runs a bound server until a signal arrives.
-priv fn run(o: Options, move server: http.BoundServer, handle: http.ServerHandle, engine: (mut Turn) -> ()) needs {
+priv fn run(o: Options, move server: http.BoundServer, handle: http.ServerHandle, tokenize: (Input) -> Result<Vec<u32>, Refusal>, engine: (mut Turn) -> ()) needs {
     std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random
 } fails { std.sys.IoError } {
     let link = Link.new(move server)
     defer link.release()
     scope {
         let reactor = fork { run_reactor(o, link)? }
+        let reader = fork { run_reader(link, { => handle.wake() }, tokenize) }
         run_engine(link, { => handle.wake() }, engine)
+        std.tasks.Task.join_ok(move reader)
         std.tasks.Task.join(move reactor)?
     }
 }
