@@ -1,0 +1,321 @@
+/// Tests for the GGUF parser: layouts, limits, and hostile files.
+namespace bie.gguf
+
+/// Builds small GGUF files field by field, valid or not.
+struct Builder { out: std.bytes.Bytes }
+
+priv fn start(version: u32, tensors: u64, entries: u64) -> Builder {
+    let b = Builder { out: std.bytes.Bytes.new() }
+    b.out.push_str("GGUF")
+    b.out.push_u32_le(version)
+    b.out.push_u64_le(tensors)
+    b.out.push_u64_le(entries)
+    b
+}
+
+priv fn put_str(mut b: Builder, s: [u8]) {
+    b.out.push_u64_le(s.len())
+    b.out.push_bytes(s)
+}
+
+priv fn put_key(mut b: Builder, key: str, kind: u32) {
+    put_str(mut b, key)
+    b.out.push_u32_le(kind)
+}
+
+priv fn put_array(mut b: Builder, key: str, elem: u32, len: u64) {
+    put_key(mut b, key, T_ARR)
+    b.out.push_u32_le(elem)
+    b.out.push_u64_le(len)
+}
+
+priv fn put_tensor(mut b: Builder, name: str, dims: [u64], kind: u32, offset: u64) {
+    put_str(mut b, name)
+    b.out.push_u32_le(dims.len().to_u32())
+    for d in dims { b.out.push_u64_le(d) }
+    b.out.push_u32_le(kind)
+    b.out.push_u64_le(offset)
+}
+
+/// Pads to `alignment`, then appends `n` data bytes.
+priv fn put_data(mut b: Builder, alignment: u64, n: u64) {
+    while b.out.len() % alignment != 0 { b.out.push_byte(0) }
+    for i in 0..n { b.out.push_byte(i.to_u8()) }
+}
+
+/// A valid file with one entry of every metadata type and three tensors.
+priv fn sample(version: u32) -> Vec<u8> {
+    let b = start(version, 3, 18)
+    put_key(mut b, "general.alignment", T_U32)
+    b.out.push_u32_le(64)
+    put_key(mut b, "u8", T_U8)
+    b.out.push_byte(200)
+    put_key(mut b, "i8", T_I8)
+    b.out.push_byte(0xff)
+    put_key(mut b, "u16", T_U16)
+    b.out.push_u16_le(60000)
+    put_key(mut b, "i16", T_I16)
+    b.out.push_u16_le(300)
+    put_key(mut b, "i32", T_I32)
+    b.out.push_u32_le(0xfffffffe)
+    put_key(mut b, "u64", T_U64)
+    b.out.push_u64_le(std.u64.MAX)
+    put_key(mut b, "i64", T_I64)
+    b.out.push_u64_le(1 << 40)
+    put_key(mut b, "f32", T_F32)
+    b.out.push_u32_le(0x3fc00000)
+    put_key(mut b, "f64", T_F64)
+    b.out.push_u64_le(0x4004000000000000)
+    put_key(mut b, "yes", T_BOOL)
+    b.out.push_byte(1)
+    put_key(mut b, "name", T_STR)
+    put_str(mut b, "héllo")
+    put_key(mut b, "bad utf8", T_STR)
+    put_str(mut b, b"a\xffb")
+    put_array(mut b, "strs", T_STR, 3)
+    put_str(mut b, b"one")
+    put_str(mut b, b"")
+    put_str(mut b, b"\xff\xfe")
+    put_array(mut b, "i32s", T_I32, 2)
+    b.out.push_u32_le(7)
+    b.out.push_u32_le(0xffffffff)
+    put_array(mut b, "u32s", T_U32, 2)
+    b.out.push_u32_le(7)
+    b.out.push_u32_le(9)
+    put_array(mut b, "wide", T_U32, 1)
+    b.out.push_u32_le(0xffffffff)
+    put_array(mut b, "f32s", T_F32, 2)
+    b.out.push_u64_le(0)
+    put_tensor(mut b, "b.weight", [32, 3], 8, 0)
+    put_tensor(mut b, "a.weight", [5, 2], 1, 128)
+    put_tensor(mut b, "c.weight", [64], 2, 192)
+    put_data(mut b, 64, 192 + 36)
+    std.bytes.Bytes.into_vec(move b.out)
+}
+
+/// The message `parse` fails with, or "" if it accepts the file.
+priv fn refusal(bytes: [u8]) -> str {
+    try {
+        let _ = parse(bytes)?
+        ""
+    } catch {
+        Error { message, .. } => message.clone()
+    }
+}
+
+/// Whether every tensor of an accepted file is inside it and correctly described.
+priv fn ranges_hold(f: File, size: u64) -> bool {
+    for t in f.tensors() {
+        if t.offset > size || t.bytes > size - t.offset || t.bytes == 0 || t.offset % f.alignment != 0 { return false }
+        if tensor_bytes(t.dtype, t.dims) != .Some(t.bytes) { return false }
+    }
+    true
+}
+
+test "parse reads every metadata type in v2 and v3" {
+    for version in [2u32, 3u32] {
+        let f = parse(sample(version))?
+        assert f.version == version
+        assert f.alignment == 64
+        assert f.get_u64("u8") == .Some(200)
+        assert f.get_u64("i8") == .None
+        assert f.get_u64("u16") == .Some(60000)
+        assert f.get_u64("i16") == .Some(300)
+        assert f.get_u64("i32") == .None
+        assert f.describe("i32") == .Some("-2")
+        assert f.get_u64("u64") == .Some(std.u64.MAX)
+        assert f.get_u64("i64") == .Some(1 << 40)
+        assert f.get_f32("f32") == .Some(1.5)
+        assert f.get_f32("f64") == .Some(2.5)
+        assert f.get_bool("yes") == .Some(true)
+        assert f.get_str("name") is .Some(s) && s == "héllo"
+        assert f.get_str("bad utf8") is .Some(s) && s == "a\u{fffd}b"
+        assert f.get_i32s("i32s") is .Some(v) && v.len() == 2 && v[0] == 7 && v[1] == -1
+        assert f.get_i32s("u32s") is .Some(v) && v.len() == 2 && v[1] == 9
+        assert f.get_i32s("wide").is_none()
+        assert f.describe("f32s") == .Some("[2 values]")
+        assert f.get_strs("strs") is .Some(v) && v.len() == 3 && v[1].len() == 0 && v[2][0] == 0xff
+        assert f.metadata_keys().len() == 18
+    }
+}
+
+test "a key of another type or an absent key is None" {
+    let f = parse(sample(3))?
+    assert f.get_u64("name").is_none()
+    assert f.get_f32("u8").is_none()
+    assert f.get_bool("u8").is_none()
+    assert f.get_str("strs").is_none()
+    assert f.get_strs("i32s").is_none()
+    assert f.get_i32s("strs").is_none()
+    assert f.get_u64("missing").is_none()
+    assert f.tensor("missing").is_none()
+}
+
+test "tensor offsets are absolute and dims innermost first" {
+    let bytes = sample(3)
+    let f = parse(bytes)?
+    assert f.tensors().len() == 3
+    let data = bytes.len() - (192 + 36)
+    let .Some(a) = f.tensor("a.weight") else { fail NotFound {} }
+    assert a.offset == data + 128 && a.bytes == 20 && a.dims.len() == 2 && a.dims[0] == 5
+    let .Some(b) = f.tensor("b.weight") else { fail NotFound {} }
+    assert b.offset == data && b.bytes == 102 && b.dtype == .Q8_0
+    let .Some(c) = f.tensor("c.weight") else { fail NotFound {} }
+    assert c.offset == data + 192 && c.bytes == 36 && c.offset + c.bytes == bytes.len()
+    assert bytes[a.offset] == 128
+}
+
+test "every truncation is refused" {
+    let bytes = sample(3)
+    let view: [u8] = bytes
+    let accepted: u64 = 0
+    for n in 0..bytes.len() {
+        if refusal(view[..n]) == "" { accepted += 1 }
+    }
+    assert accepted == 0
+    assert refusal(bytes) == ""
+}
+
+test "headers that are not GGUF v2 or v3 are refused" {
+    assert refusal(b"") == "the file ends inside the magic"
+    assert refusal(b"GGML\x03\x00\x00\x00") == "not a GGUF file"
+    assert refusal(b"GGUF\x01\x00\x00\x00") == "GGUF version 1 is not supported, only 2 and 3"
+    assert refusal(b"GGUF\x00\x00\x00\x03") == "GGUF version 50331648 is not supported, only 2 and 3 (big-endian files are not supported)"
+}
+
+test "counts and lengths larger than the file are refused before allocating" {
+    let huge: [u64; 3] = [std.u64.MAX, 1 << 60, 1 << 32]
+    for n in huge {
+        assert refusal(start(3, n, 0).out).contains("too short")
+        assert refusal(start(3, 0, n).out).contains("too short")
+        let s = start(3, 0, 1)
+        s.out.push_u64_le(n)
+        s.out.push_u64_le(0)
+        assert refusal(s.out).contains("ends inside a metadata key")
+        for elem in 0..13u32 {
+            let a = start(3, 0, 1)
+            put_array(mut a, "k", elem, n)
+            assert refusal(a.out) != ""
+        }
+    }
+}
+
+test "malformed metadata is refused" {
+    let twice = start(3, 0, 2)
+    for _i in 0..2 {
+        put_key(mut twice, "k", T_U8)
+        twice.out.push_byte(1)
+    }
+    assert refusal(twice.out) == "metadata key k is repeated"
+    let unknown = start(3, 0, 1)
+    put_key(mut unknown, "k", 13)
+    unknown.out.push_u64_le(0)
+    assert refusal(unknown.out) == "k: unknown value type 13"
+    let nested = start(3, 0, 1)
+    put_array(mut nested, "k", T_ARR, 0)
+    assert refusal(nested.out) == "k: nested arrays are not supported"
+    let flag = start(3, 0, 1)
+    put_key(mut flag, "k", T_BOOL)
+    flag.out.push_byte(2)
+    assert refusal(flag.out) == "k: a bool must be 0 or 1"
+    let name = start(3, 0, 1)
+    put_str(mut name, b"\xff")
+    name.out.push_u64_le(0)
+    assert refusal(name.out) == "a metadata key is not UTF-8"
+    for a in [0u32, 3u32, 0xffffffffu32] {
+        let align = start(3, 0, 1)
+        put_key(mut align, "general.alignment", T_U32)
+        align.out.push_u32_le(a)
+        assert refusal(align.out) == "general.alignment must be a power of two"
+    }
+}
+
+/// The refusal for a file with one tensor and 256 bytes of data.
+priv fn one_tensor(dims: [u64], kind: u32, offset: u64) -> str {
+    let b = start(3, 1, 0)
+    put_tensor(mut b, "t", dims, kind, offset)
+    put_data(mut b, 32, 256)
+    refusal(b.out)
+}
+
+test "tensor shapes, types and ranges are checked" {
+    assert one_tensor([64], 0, 0) == ""
+    assert one_tensor([64], 0, 32).contains("past the end")
+    assert one_tensor([65], 0, 0).contains("past the end")
+    assert one_tensor([1], 0, 16).contains("not a multiple of 32")
+    assert one_tensor([1], 0, 256).contains("past the end")
+    assert one_tensor([1], 0, std.u64.MAX - 31).contains("past the end")
+    assert one_tensor([1], 30, 0) == "tensor t: type 30 is not supported"
+    assert one_tensor([33], 8, 0).contains("not whole blocks")
+    assert one_tensor([0], 0, 0).contains("zero or too large")
+    assert one_tensor([4, 0], 0, 0).contains("zero or too large")
+    assert one_tensor([1 << 32, 1 << 32], 0, 0).contains("zero or too large")
+    assert one_tensor([1 << 63], 0, 0).contains("zero or too large")
+    assert one_tensor([1 << 31, 1 << 31, 1 << 31, 1 << 31], 0, 0).contains("zero or too large")
+    assert one_tensor([], 0, 0).contains("0 dimensions")
+    assert one_tensor([1, 1, 1, 1, 1], 0, 0).contains("5 dimensions")
+    let twice = start(3, 2, 0)
+    for _i in 0..2 { put_tensor(mut twice, "t", [1], 0, 0) }
+    put_data(mut twice, 32, 32)
+    assert refusal(twice.out) == "tensor t is repeated"
+}
+
+test "mutated files never trap, and accepted ones keep every tensor in range" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let original = sample(3)
+    let accepted: u64 = 0
+    let edges: [u8; 6] = [0, 1, 0x7f, 0x80, 0xfe, 0xff]
+    for _round in 0..1500 {
+        let bytes = original.clone()
+        for _k in 0..1 + rng.below(3) {
+            let at = rng.below(bytes.len())
+            match rng.below(4) {
+                0 => { bytes[at] = rng.next().to_u8() }
+                1 => { bytes[at] = edges[rng.below(6)] }
+                2 => { bytes[at] = bytes[at] ^ (1u8 << rng.below(8).to_u8()) }
+                _ => {
+                    // A whole length or offset field set to an extreme value.
+                    let v = if rng.below(2) == 0 { std.u64.MAX - rng.below(64) } else { 1u64 << rng.below(64) }
+                    for i in 0..8 {
+                        if at + i < bytes.len() { bytes[at + i] = (v >> (8 * i)).to_u8() }
+                    }
+                }
+            }
+        }
+        if rng.below(4) == 0 { bytes.truncate(rng.below(bytes.len() + 1)) }
+        if (try parse(bytes)).ok() is .Some(f) {
+            accepted += 1
+            assert ranges_hold(f, bytes.len())
+        }
+    }
+    // Many flips only touch values or data, so a fuzzer that never gets past the header would show here.
+    assert accepted > 100
+}
+
+/// Checks a real model against facts read with the reference `gguf` Python package. Passes without
+/// checking anything if the file is absent.
+priv fn check_model(file: str, arch: str, entries: u64, tensors: u64, last: str, end: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno, Error } {
+    let dir = std.sys.Env.var("BIE_MODELS") ?? "${std.sys.Env.var("HOME") ?? ""}/models"
+    let path = "$dir/$file"
+    if !std.sys.Fs.exists(path)? {
+        std.sys.Stdio.eprintln("skipped: $path is absent")
+        return
+    }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    defer std.ReadMap.close(move map)?
+    let f = parse(map.view_of())?
+    assert f.version == 3
+    assert f.get_str("general.architecture") is .Some(a) && a == arch
+    assert f.metadata_keys().len() == entries
+    assert f.tensors().len() == tensors
+    assert ranges_hold(f, map.len())
+    assert f.tensor(last) is .Some(t) && t.offset + t.bytes == end && end == map.len()
+}
+
+test "real models parse" {
+    provide { std.sys.Host } {
+        check_model("SmolLM2-135M-Instruct-Q8_0.gguf", "llama", 34, 272, "output_norm.weight", 144811360)?
+        check_model("qwen2.5-0.5b-instruct-q8_0.gguf", "qwen2", 26, 291, "output_norm.weight", 675710816)?
+        check_model("qwen2.5-0.5b-instruct-q4_0.gguf", "qwen2", 26, 291, "output_norm.weight", 428730208)?
+    }
+}

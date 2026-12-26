@@ -1,0 +1,407 @@
+/// GGUF v2 and v3 metadata and tensor tables.
+///
+/// The input is untrusted. Every count is capped by the bytes left before anything is allocated, every
+/// sum is checked, and names are found by binary search, so no file can force hash collisions.
+namespace bie.gguf
+
+/// Why a file was refused, and the byte offset where the problem was found.
+@derive(Eq, Show)
+pub struct Error { pub message: str, pub at: u64 }
+
+/// One tensor. `dims` are innermost first. `offset` counts from the start of the file, and
+/// `offset + bytes` is inside it.
+pub struct TensorInfo {
+    pub name: str
+    pub dims: Vec<u64>
+    pub dtype: bie.kernel.DType
+    pub offset: u64
+    pub bytes: u64
+}
+
+/// The metadata and tensor table of one file. It holds no views of the input.
+pub struct File {
+    /// Format version, 2 or 3.
+    pub version: u32
+    /// Alignment of tensor data, from `general.alignment` (default 32).
+    pub alignment: u64
+    priv keys: Vec<str>
+    priv values: Vec<Value>
+    /// Indices into `keys`, sorted by key.
+    priv key_order: Vec<u32>
+    priv infos: Vec<TensorInfo>
+    /// Indices into `infos`, sorted by name.
+    priv info_order: Vec<u32>
+}
+
+priv enum Value {
+    Unsigned(u64)
+    Signed(i64)
+    F32(f32)
+    F64(f64)
+    Bool(bool)
+    Str(str)
+    Strs(Vec<Vec<u8>>)
+    I32s(Vec<i32>)
+    /// An array no module reads. Its bytes were checked and skipped.
+    Skipped { elem: u32, len: u64 }
+}
+
+priv const DEFAULT_ALIGNMENT: u64 = 32
+priv const MAX_DIMS: u32 = 4
+/// The smallest entry of each table: an empty name, plus the fixed fields.
+priv const MIN_KV_BYTES: u64 = 13
+priv const MIN_TENSOR_BYTES: u64 = 32
+
+priv const T_U8: u32 = 0
+priv const T_I8: u32 = 1
+priv const T_U16: u32 = 2
+priv const T_I16: u32 = 3
+priv const T_U32: u32 = 4
+priv const T_I32: u32 = 5
+priv const T_F32: u32 = 6
+priv const T_BOOL: u32 = 7
+priv const T_STR: u32 = 8
+priv const T_ARR: u32 = 9
+priv const T_U64: u32 = 10
+priv const T_I64: u32 = 11
+priv const T_F64: u32 = 12
+
+/// Reads the header, metadata and tensor table of a whole GGUF file. Tensor data is checked to be in
+/// range but never read or copied.
+pub fn parse(bytes: [u8]) -> File fails { Error } {
+    let at: u64 = 0
+    if take(bytes, mut at, 4, "the magic")? != 0x46554747 {
+        fail Error { message: "not a GGUF file", at: 0 }
+    }
+    let version = take(bytes, mut at, 4, "the version")?.to_u32()
+    if version != 2 && version != 3 {
+        let hint = if version & 0xffff == 0 && version != 0 { " (big-endian files are not supported)" } else { "" }
+        fail Error { message: "GGUF version $version is not supported, only 2 and 3$hint", at: 4 }
+    }
+    let tensor_count = take(bytes, mut at, 8, "the tensor count")?
+    let kv_count = take(bytes, mut at, 8, "the metadata count")?
+    check_count(bytes, at, kv_count, MIN_KV_BYTES, "metadata entries")?
+    check_count(bytes, at, tensor_count, MIN_TENSOR_BYTES, "tensors")?
+
+    let keys: Vec<str> = Vec.with_capacity(kv_count)
+    let values: Vec<Value> = Vec.with_capacity(kv_count)
+    for _i in 0..kv_count {
+        let start = at
+        keys.push(take_name(bytes, mut at, "a metadata key")?)
+        let kind = take(bytes, mut at, 4, "a value type")?.to_u32()
+        values.push(take_value(bytes, mut at, kind) catch {
+            Error { message, at: where_ } => fail Error { message: "${keys[keys.len() - 1]}: $message", at: where_ }
+        })
+        if at <= start { fail Error { message: "metadata did not advance", at } }
+    }
+    let key_order = sorted_by_name(kv_count) { i => keys[i] }
+    if first_repeat(key_order, { i => keys[i] }) is .Some(i) {
+        fail Error { message: "metadata key ${keys[i]} is repeated", at: 0 }
+    }
+
+    let f = File {
+        version
+        alignment: DEFAULT_ALIGNMENT
+        keys: move keys
+        values: move values
+        key_order: move key_order
+        infos: Vec.with_capacity(tensor_count)
+        info_order: []
+    }
+    if find_key(f, "general.alignment") is .Some(_) {
+        let a = f.get_u64("general.alignment") ?? 0
+        if a == 0 || a & (a - 1) != 0 || a > 0x80000000 {
+            fail Error { message: "general.alignment must be a power of two", at: 0 }
+        }
+        f.alignment = a
+    }
+
+    for _i in 0..tensor_count {
+        f.infos.push(take_tensor(bytes, mut at)?)
+    }
+    // `at` is at most the file size and the alignment at most 2^31, so this can't overflow.
+    let data = (at + f.alignment - 1) / f.alignment * f.alignment
+    for t in mut f.infos {
+        if t.offset % f.alignment != 0 {
+            fail Error { message: "tensor ${t.name}: offset ${t.offset} is not a multiple of ${f.alignment}", at }
+        }
+        let room = if data <= bytes.len() { bytes.len() - data } else { 0 }
+        if t.offset > room || t.bytes > room - t.offset {
+            fail Error { message: "tensor ${t.name}: its data runs past the end of the file", at }
+        }
+        t.offset += data
+    }
+    let info_order = sorted_by_name(tensor_count) { i => f.infos[i].name }
+    if first_repeat(info_order, { i => f.infos[i].name }) is .Some(i) {
+        fail Error { message: "tensor ${f.infos[i].name} is repeated", at }
+    }
+    f.info_order = move info_order
+    f
+}
+
+/// The value of an integer key of any width, or `.None` if it is absent, negative or not an integer.
+pub fn File.get_u64(f: File, key: str) -> Option<u64> {
+    let .Some(i) = find_key(f, key) else { return .None }
+    match f.values[i] {
+        .Unsigned(v) => .Some(v)
+        .Signed(v) => if v >= 0 { .Some(v.to_u64()) } else { .None }
+        _ => .None
+    }
+}
+
+/// The value of an `f32` or `f64` key.
+pub fn File.get_f32(f: File, key: str) -> Option<f32> {
+    let .Some(i) = find_key(f, key) else { return .None }
+    match f.values[i] {
+        .F32(v) => .Some(v)
+        .F64(v) => .Some(v.to_f32())
+        _ => .None
+    }
+}
+
+pub fn File.get_bool(f: File, key: str) -> Option<bool> {
+    let .Some(i) = find_key(f, key) else { return .None }
+    if f.values[i] is .Bool(v) { .Some(v) } else { .None }
+}
+
+/// The value of a string key. Bytes that are not UTF-8 were replaced with U+FFFD.
+pub fn File.get_str(f: File, key: str) -> Option<view str> {
+    let .Some(i) = find_key(f, key) else { return .None }
+    match f.values[i] {
+        .Str(v) => .Some(v)
+        _ => .None
+    }
+}
+
+/// The value of a string array, as raw bytes: token text isn't always UTF-8.
+pub fn File.get_strs(f: File, key: str) -> Option<view Vec<Vec<u8>>> {
+    let .Some(i) = find_key(f, key) else { return .None }
+    match f.values[i] {
+        .Strs(v) => .Some(v)
+        _ => .None
+    }
+}
+
+/// The value of an integer array whose elements all fit `i32`.
+pub fn File.get_i32s(f: File, key: str) -> Option<view Vec<i32>> {
+    let .Some(i) = find_key(f, key) else { return .None }
+    match f.values[i] {
+        .I32s(v) => .Some(v)
+        _ => .None
+    }
+}
+
+pub fn File.tensor(f: File, name: str) -> Option<view TensorInfo> {
+    let .Some(i) = search(f.info_order, name, { i => f.infos[i].name }) else { return .None }
+    f.infos.get_view(i)
+}
+
+/// Every tensor, in file order.
+pub fn File.tensors(f: File) -> [TensorInfo] { f.infos.view_of() }
+
+/// Every metadata key, in file order.
+pub fn File.metadata_keys(f: File) -> [str] { f.keys.view_of() }
+
+/// The value of `key` as text for people, with arrays shown by length only.
+pub fn File.describe(f: File, key: str) -> Option<str> {
+    let .Some(i) = find_key(f, key) else { return .None }
+    .Some(match f.values[i] {
+        .Unsigned(v) => "$v"
+        .Signed(v) => "$v"
+        .F32(v) => "$v"
+        .F64(v) => "$v"
+        .Bool(v) => "$v"
+        .Str(v) => v.clone()
+        .Strs(v) => "[${v.len()} strings]"
+        .I32s(v) => "[${v.len()} integers]"
+        .Skipped { len, .. } => "[$len values]"
+    })
+}
+
+priv fn find_key(f: File, key: str) -> Option<u64> { search(f.key_order, key, { i => f.keys[i] }) }
+
+/// Fails unless `width` bytes are left at `at`, for the field `what`.
+priv fn need(bytes: [u8], at: u64, width: u64, what: str) fails { Error } {
+    if at > bytes.len() || width > bytes.len() - at {
+        fail Error { message: "the file ends inside $what", at }
+    }
+}
+
+/// The next `width` (1, 2, 4 or 8) bytes as a little-endian integer.
+priv fn take(bytes: [u8], mut at: u64, width: u64, what: str) -> u64 fails { Error } {
+    need(bytes, at, width, what)?
+    let v: u64 = 0
+    for i in 0..width { v |= bytes[at + i].to_u64() << (8 * i) }
+    at += width
+    v
+}
+
+/// Fails if `count` entries of at least `min` bytes can't fit in what is left.
+priv fn check_count(bytes: [u8], at: u64, count: u64, min: u64, what: str) fails { Error } {
+    if count > (bytes.len() - at) / min {
+        fail Error { message: "the file is too short for $count $what", at }
+    }
+}
+
+/// The byte range of the next length-prefixed string.
+priv fn take_range(bytes: [u8], mut at: u64, what: str) -> (u64, u64) fails { Error } {
+    let len = take(bytes, mut at, 8, what)?
+    need(bytes, at, len, what)?
+    let from = at
+    at += len
+    (from, at)
+}
+
+priv fn take_name(bytes: [u8], mut at: u64, what: str) -> str fails { Error } {
+    let start = at
+    let r = take_range(bytes, mut at, what)?
+    std.text.from_utf8_slice(bytes[r.0..r.1]) catch {
+        std.Malformed { .. } => fail Error { message: "$what is not UTF-8", at: start }
+    }
+}
+
+/// Bytes in one scalar of a metadata type, or 0 for strings, arrays and unknown types.
+priv fn scalar_width(kind: u32) -> u64 {
+    match kind {
+        T_U8 | T_I8 | T_BOOL => 1
+        T_U16 | T_I16 => 2
+        T_U32 | T_I32 | T_F32 => 4
+        T_U64 | T_I64 | T_F64 => 8
+        _ => 0
+    }
+}
+
+priv fn take_value(bytes: [u8], mut at: u64, kind: u32) -> Value fails { Error } {
+    if kind == T_STR {
+        let r = take_range(bytes, mut at, "a string")?
+        return .Str(std.text.from_utf8_lossy(bytes[r.0..r.1]))
+    }
+    if kind == T_ARR { return take_array(bytes, mut at)? }
+    let start = at
+    let width = scalar_width(kind)
+    if width == 0 { fail Error { message: "unknown value type $kind", at } }
+    let raw = take(bytes, mut at, width, "a value")?
+    match kind {
+        T_F32 => .F32(std.f32.from_bits(raw.to_u32()))
+        T_F64 => .F64(std.f64.from_bits(raw))
+        T_BOOL => {
+            if raw > 1 { fail Error { message: "a bool must be 0 or 1", at: start } }
+            .Bool(raw == 1)
+        }
+        T_I8 | T_I16 | T_I32 | T_I64 => .Signed(sign_extend(raw, width))
+        _ => .Unsigned(raw)
+    }
+}
+
+priv fn sign_extend(raw: u64, width: u64) -> i64 {
+    match width {
+        1 => raw.to_i8().to_i64()
+        2 => raw.to_i16().to_i64()
+        4 => raw.to_i32().to_i64()
+        _ => raw.to_i64()
+    }
+}
+
+priv fn take_array(bytes: [u8], mut at: u64) -> Value fails { Error } {
+    let elem = take(bytes, mut at, 4, "an array type")?.to_u32()
+    let len = take(bytes, mut at, 8, "an array length")?
+    if elem == T_ARR { fail Error { message: "nested arrays are not supported", at } }
+    if elem == T_STR {
+        check_count(bytes, at, len, 8, "strings")?
+        let out: Vec<Vec<u8>> = Vec.with_capacity(len)
+        for _i in 0..len {
+            let r = take_range(bytes, mut at, "a string")?
+            out.push(bytes[r.0..r.1].to_vec())
+        }
+        return .Strs(move out)
+    }
+    let width = scalar_width(elem)
+    if width == 0 { fail Error { message: "unknown array type $elem", at } }
+    check_count(bytes, at, len, width, "array elements")?
+    let from = at
+    at += len * width
+    if elem == T_F32 || elem == T_F64 || elem == T_BOOL { return .Skipped { elem, len } }
+    let signed = elem == T_I8 || elem == T_I16 || elem == T_I32 || elem == T_I64
+    let out: Vec<i32> = []
+    if len <= (bytes.len() - from) / width { out.reserve(len) }
+    let p = from
+    for _i in 0..len {
+        let raw = take(bytes, mut p, width, "an array")?
+        let fits = if signed {
+            let v = sign_extend(raw, width)
+            v >= -2147483648 && v <= 2147483647
+        } else {
+            raw <= 2147483647
+        }
+        if !fits { return .Skipped { elem, len } }
+        out.push(if signed { sign_extend(raw, width).to_i32() } else { raw.to_i32() })
+    }
+    .I32s(move out)
+}
+
+/// The next tensor entry, with `offset` still counted from the start of the data section.
+priv fn take_tensor(bytes: [u8], mut at: u64) -> TensorInfo fails { Error } {
+    let start = at
+    let name = take_name(bytes, mut at, "a tensor name")?
+    let rank = take(bytes, mut at, 4, "a tensor's rank")?.to_u32()
+    if rank == 0 || rank > MAX_DIMS {
+        fail Error { message: "tensor $name: $rank dimensions, expected 1 to $MAX_DIMS", at: start }
+    }
+    let dims: Vec<u64> = Vec.with_capacity(rank.to_u64())
+    for _i in 0..rank { dims.push(take(bytes, mut at, 8, "a tensor's dimensions")?) }
+    let id = take(bytes, mut at, 4, "a tensor's type")?.to_u32()
+    let offset = take(bytes, mut at, 8, "a tensor's offset")?
+    let .Some(dtype) = bie.kernel.DType.from_ggml(id) else {
+        fail Error { message: "tensor $name: type $id is not supported", at: start }
+    }
+    if dims[0] % dtype.block_len() != 0 {
+        fail Error { message: "tensor $name: rows of ${dims[0]} are not whole blocks", at: start }
+    }
+    let .Some(size) = tensor_bytes(dtype, dims) else {
+        fail Error { message: "tensor $name: its dimensions are zero or too large", at: start }
+    }
+    TensorInfo { name: move name, dims: move dims, dtype, offset, bytes: size }
+}
+
+/// Bytes in a tensor, or `.None` if a dimension is zero or the size overflows.
+priv fn tensor_bytes(t: bie.kernel.DType, dims: [u64]) -> Option<u64> {
+    let n = dims[0] / t.block_len()
+    if n == 0 || n > std.u64.MAX / t.block_bytes() { return .None }
+    n *= t.block_bytes()
+    for d in dims[1..] {
+        if d == 0 || n > std.u64.MAX / d { return .None }
+        n *= d
+    }
+    .Some(n)
+}
+
+/// The indices `0..n`, sorted by the name each one has.
+priv fn sorted_by_name(n: u64, name: u64 -> view str) -> Vec<u32> {
+    let order: Vec<u32> = [i.to_u32() for i in 0..n]
+    order.sort_by { a, b => name(a.to_u64()).cmp(name(b.to_u64())) }
+    order
+}
+
+/// An index whose name equals the one before it in `order`.
+priv fn first_repeat(order: [u32], name: u64 -> view str) -> Option<u64> {
+    for k in 1..order.len() {
+        if name(order[k].to_u64()) == name(order[k - 1].to_u64()) { return .Some(order[k].to_u64()) }
+    }
+    .None
+}
+
+/// The index named `want`, by binary search.
+priv fn search(order: [u32], want: str, name: u64 -> view str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = order.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let i = order[mid].to_u64()
+        match name(i).cmp(want) {
+            .Less => { lo = mid + 1 }
+            .Greater => { hi = mid }
+            .Equal => { return .Some(i) }
+        }
+    }
+    .None
+}
