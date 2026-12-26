@@ -132,7 +132,7 @@ priv fn pack_as(u: Unit, q4: bool, w: [u8], row: u64, blocks: u64, mut weights: 
 @inline(never)
 priv fn pack_tile(u: Unit, q4: bool, w: [u8], row: u64, blocks: u64, mut weights: [u8], mut scales: [f32]) {
     match u {
-        .Dot => if q4 { pack_as(.Dot, true, w, row, blocks, mut weights, mut scales) } else { pack_as(.Dot, false, w, row, blocks, mut weights, mut scales) }
+        .Dot | .Pairs => if q4 { pack_as(.Dot, true, w, row, blocks, mut weights, mut scales) } else { pack_as(.Dot, false, w, row, blocks, mut weights, mut scales) }
         .Madd => if q4 { pack_as(.Madd, true, w, row, blocks, mut weights, mut scales) } else { pack_as(.Madd, false, w, row, blocks, mut weights, mut scales) }
     }
 }
@@ -342,6 +342,7 @@ priv fn tile_run(u: Unit, weights: [u8], scales: [f32], x: [u8], stride: u64, n:
     while k + 4 <= n {
         let xs = x[k * stride..(k + 4) * stride]
         match u {
+            .Pairs => tile4_pairs(weights, scales, xs, stride, blocks, mut out[k * step..], step)
             .Dot => tile4_dot(weights, scales, xs, stride, blocks, mut out[k * step..], step)
             .Madd => tile4_madd(weights, scales, xs, stride, blocks, mut out[k * step..], step)
         }
@@ -350,9 +351,115 @@ priv fn tile_run(u: Unit, weights: [u8], scales: [f32], x: [u8], stride: u64, n:
     while k < n {
         let xs = x[k * stride..(k + 1) * stride]
         match u {
-            .Dot => tile1_dot(weights, scales, xs, blocks, mut out[k * step..])
+            .Dot | .Pairs => tile1_dot(weights, scales, xs, blocks, mut out[k * step..])
             .Madd => tile1_madd(weights, scales, xs, blocks, mut out[k * step..])
         }
         k += 1
     }
+}
+
+priv fn tile_unit(u: Unit, q4: bool) -> Unit {
+    if q4 && u is .Madd { .Pairs } else { u }
+}
+
+@inline(always)
+priv fn clamp_pair(x: i32) -> i16 { std.num.clamp(x, -32768, 32767).to_i16() }
+
+// LLVM matches vpmaddubsw on a clamped i32 sum truncated to i16, not on i16 sat_add.
+// Eight pairs fit without saturation or wrap: 8 * 2 * 15 * 127 = 30480.
+@inline(always)
+@overflow(wrap)
+priv fn byte_pairs(x: simd<i8, 32>, w: simd<u8, 32>) -> simd<i16, 16> {
+    let a = x.to_array()
+    let b = w.to_array()
+    let a0 = std.simd.i32x16.from_array([
+        a[0].to_i32(), a[2].to_i32(), a[4].to_i32(), a[6].to_i32(),
+        a[8].to_i32(), a[10].to_i32(), a[12].to_i32(), a[14].to_i32(),
+        a[16].to_i32(), a[18].to_i32(), a[20].to_i32(), a[22].to_i32(),
+        a[24].to_i32(), a[26].to_i32(), a[28].to_i32(), a[30].to_i32(),
+    ])
+    let a1 = std.simd.i32x16.from_array([
+        a[1].to_i32(), a[3].to_i32(), a[5].to_i32(), a[7].to_i32(),
+        a[9].to_i32(), a[11].to_i32(), a[13].to_i32(), a[15].to_i32(),
+        a[17].to_i32(), a[19].to_i32(), a[21].to_i32(), a[23].to_i32(),
+        a[25].to_i32(), a[27].to_i32(), a[29].to_i32(), a[31].to_i32(),
+    ])
+    let b0 = std.simd.i32x16.from_array([
+        b[0].to_i32(), b[2].to_i32(), b[4].to_i32(), b[6].to_i32(),
+        b[8].to_i32(), b[10].to_i32(), b[12].to_i32(), b[14].to_i32(),
+        b[16].to_i32(), b[18].to_i32(), b[20].to_i32(), b[22].to_i32(),
+        b[24].to_i32(), b[26].to_i32(), b[28].to_i32(), b[30].to_i32(),
+    ])
+    let b1 = std.simd.i32x16.from_array([
+        b[1].to_i32(), b[3].to_i32(), b[5].to_i32(), b[7].to_i32(),
+        b[9].to_i32(), b[11].to_i32(), b[13].to_i32(), b[15].to_i32(),
+        b[17].to_i32(), b[19].to_i32(), b[21].to_i32(), b[23].to_i32(),
+        b[25].to_i32(), b[27].to_i32(), b[29].to_i32(), b[31].to_i32(),
+    ])
+    let v = (a0 * b0 + a1 * b1).to_array()
+    std.simd.i16x16.from_array([
+        clamp_pair(v[0]), clamp_pair(v[1]), clamp_pair(v[2]), clamp_pair(v[3]),
+        clamp_pair(v[4]), clamp_pair(v[5]), clamp_pair(v[6]), clamp_pair(v[7]),
+        clamp_pair(v[8]), clamp_pair(v[9]), clamp_pair(v[10]), clamp_pair(v[11]),
+        clamp_pair(v[12]), clamp_pair(v[13]), clamp_pair(v[14]), clamp_pair(v[15]),
+    ])
+}
+
+/// Q4_0 only. The compact copy before the broadcasts serves single inputs and partial tiles.
+@inline(never)
+@overflow(wrap)
+priv fn tile4_pairs(weights: [u8], scales: [f32], x: [u8], stride: u64, blocks: u64, mut out: [f32], step: u64) {
+    let fix = blocks * 4
+    let q = blocks * 40
+    let x0 = x[0..stride]
+    let x1 = x[stride..2 * stride]
+    let x2 = x[2 * stride..3 * stride]
+    let x3 = x[3 * stride..4 * stride]
+    let l0 = Lanes16.zero()
+    let l1 = Lanes16.zero()
+    let l2 = Lanes16.zero()
+    let l3 = Lanes16.zero()
+    for b in 0..blocks {
+        let wb = weights[b * 512..b * 512 + 512]
+        let z = std.simd.i16x16.splat(0)
+        let (s0, s1, s2, s3) = (z, z, z, z)
+        let (t0, t1, t2, t3) = (s0, s1, s2, s3)
+        let from = q + b * 256
+        let q0 = x0[from..from + 256]
+        let q1 = x1[from..from + 256]
+        let q2 = x2[from..from + 256]
+        let q3 = x3[from..from + 256]
+        for g in 0..8 {
+            let v = std.simd.u8x32.load(wb, g * 64)
+            let w = std.simd.u8x32.load(wb, g * 64 + 32)
+            let p0 = std.simd.i8x32.load(q0, g * 32)
+            s0 = s0 + byte_pairs(p0, v)
+            t0 = t0 + byte_pairs(p0, w)
+            let p1 = std.simd.i8x32.load(q1, g * 32)
+            s1 = s1 + byte_pairs(p1, v)
+            t1 = t1 + byte_pairs(p1, w)
+            let p2 = std.simd.i8x32.load(q2, g * 32)
+            s2 = s2 + byte_pairs(p2, v)
+            t2 = t2 + byte_pairs(p2, w)
+            let p3 = std.simd.i8x32.load(q3, g * 32)
+            s3 = s3 + byte_pairs(p3, v)
+            t3 = t3 + byte_pairs(p3, w)
+        }
+        let ones = std.simd.i16x16.splat(1)
+        let sb = scales[b * 16..b * 16 + 16]
+        let sw0 = std.simd.f32x8.load_slice(sb, 0)
+        let sw1 = std.simd.f32x8.load_slice(sb, 8)
+        let c0 = std.simd.i32x8.splat(std.simd.i32x4.load(x0, fix + b * 4).to_array()[0])
+        l0 = l0.add(c0 + std.simd.i16x16.madd(s0, ones), c0 + std.simd.i16x16.madd(t0, ones), sw0, sw1, spread_f32(x0, b * 4))
+        let c1 = std.simd.i32x8.splat(std.simd.i32x4.load(x1, fix + b * 4).to_array()[0])
+        l1 = l1.add(c1 + std.simd.i16x16.madd(s1, ones), c1 + std.simd.i16x16.madd(t1, ones), sw0, sw1, spread_f32(x1, b * 4))
+        let c2 = std.simd.i32x8.splat(std.simd.i32x4.load(x2, fix + b * 4).to_array()[0])
+        l2 = l2.add(c2 + std.simd.i16x16.madd(s2, ones), c2 + std.simd.i16x16.madd(t2, ones), sw0, sw1, spread_f32(x2, b * 4))
+        let c3 = std.simd.i32x8.splat(std.simd.i32x4.load(x3, fix + b * 4).to_array()[0])
+        l3 = l3.add(c3 + std.simd.i16x16.madd(s3, ones), c3 + std.simd.i16x16.madd(t3, ones), sw0, sw1, spread_f32(x3, b * 4))
+    }
+    l0.put(mut out, 0)
+    l1.put(mut out, step)
+    l2.put(mut out, 2 * step)
+    l3.put(mut out, 3 * step)
 }
