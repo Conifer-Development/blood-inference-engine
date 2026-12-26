@@ -1,14 +1,18 @@
 /// A loaded model with its cache, its scheduler and its tokenizer.
 namespace bie.app
 
-/// Everything `forward` needs besides the bytes of the file.
 pub struct Runner {
-    pub model: bie.model.Model
     pub tok: bie.tok.Tokenizer
     pub engine: bie.sched.Engine
+    pub net: Net
     pub ctx: u64
-    cache: bie.model.Cache
-    work: bie.model.Workspace
+}
+
+/// What a forward pass needs besides the bytes of the file.
+pub struct Net {
+    pub model: bie.model.Model
+    priv cache: bie.model.Cache
+    priv work: bie.model.Workspace
 }
 
 priv const DEFAULT_CTX: u64 = 4096
@@ -29,25 +33,27 @@ pub fn Runner.new(f: bie.gguf.File, o: Options, slots: u64) -> Runner fails { Us
     let vocab = c.vocab
     let cache = bie.model.Cache.new(c, slots, ctx)
     Runner {
-        model
         tok
         engine: bie.sched.Engine.new(slots, ctx, std.num.max(o.batch, slots), vocab)
+        net: Net { model, cache, work: bie.model.Workspace.new() }
         ctx
-        cache
-        work: bie.model.Workspace.new()
     }
 }
 
 /// One scheduling round over the model in `data`.
 pub fn Runner.step(mut r: Runner, data: [u8], mut events: Vec<bie.sched.Event>) needs { std.tasks.Tasks } {
-    r.engine.step(r.tok, mut events) { batch, mut logits =>
-        r.model.forward(data, mut r.cache, mut r.work, batch, mut logits)
-    }
+    round(mut r.engine, r.tok, mut r.net, data, mut events)
 }
 
-/// One forward pass without the scheduler, for `bench`.
-pub fn Runner.forward(mut r: Runner, data: [u8], batch: [bie.model.Step], mut logits: Vec<f32>) needs { std.tasks.Tasks } {
-    r.model.forward(data, mut r.cache, mut r.work, batch, mut logits)
+// Apart from `step`, so that the closure borrows `net` alone.
+priv fn round(mut e: bie.sched.Engine, tok: bie.tok.Tokenizer, mut net: Net, data: [u8], mut events: Vec<bie.sched.Event>)
+    needs { std.tasks.Tasks }
+{
+    e.step(tok, mut events) { batch, mut logits => net.forward(data, batch, mut logits) }
+}
+
+pub fn Net.forward(mut n: Net, data: [u8], batch: [bie.model.Step], mut logits: Vec<f32>) needs { std.tasks.Tasks } {
+    n.model.forward(data, mut n.cache, mut n.work, batch, mut logits)
 }
 
 /// The tokens of a raw prompt, after BOS if the model wants one.

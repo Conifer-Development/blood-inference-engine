@@ -34,7 +34,7 @@ priv fn inspect(f: bie.gguf.File) needs { std.sys.Stdio } fails { std.sys.IoErro
 }
 
 priv fn tokenize(f: bie.gguf.File, o: Options) needs { std.sys.Stdio } fails { std.sys.IoError, bie.tok.Error } {
-    let ids = bie.tok.Tokenizer.from_gguf(f)?.encode(o.text.view_of().join(" "), true)
+    let ids = bie.tok.Tokenizer.from_gguf(f)?.encode(std.text.join(o.text, " "), true)
     say("$ids")?
 }
 
@@ -44,7 +44,7 @@ priv fn generate(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.Tas
     std.sys.IoError, bie.model.Error, bie.tok.Error, Usage
 } {
     let r = Runner.new(f, o, 1)?
-    let text = o.text.view_of().join(" ")
+    let text = std.text.join(o.text, " ")
     let prompt = if o.raw { r.encode_raw(text) } else { r.tok.encode_chat([bie.tok.ChatMessage { role: "user", content: text }])? }
     let request = bie.sched.Request {
         id: 0
@@ -55,7 +55,7 @@ priv fn generate(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.Tas
     }
     try { r.engine.submit(move request)? } catch { e => fail Usage { message: e.text() } }
     let start = std.perf.now_ns()
-    let first = 0.0
+    let first: f64 = 0.0
     let events: Vec<bie.sched.Event> = []
     while r.engine.has_work() {
         events.clear()
@@ -90,7 +90,7 @@ priv fn bench(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.Tasks,
 } {
     let r = Runner.new(f, o, o.parallel)?
     if o.prompt_tokens > r.ctx || o.max_tokens > r.ctx { fail Usage { message: "--prompt and -n must fit --ctx ${r.ctx}" } }
-    let vocab = r.model.config.vocab
+    let vocab = r.net.model.config.vocab
     let rng = std.rand.seeded(o.seed)
     let logits: Vec<f32> = []
     let batch: Vec<bie.model.Step> = []
@@ -103,21 +103,21 @@ priv fn bench(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.Tasks,
         while at < o.prompt_tokens {
             batch.clear()
             for pos in at..std.num.min(at + o.batch, o.prompt_tokens) {
-                let token = (rng.next_u64() % vocab).to_u32()
+                let token = rng.below(vocab).to_u32()
                 batch.push(bie.model.Step { token, pos: pos.to_u32(), slot: 0, logits: pos + 1 == o.prompt_tokens })
             }
             at += batch.len()
-            r.forward(data, batch, mut logits)
+            r.net.forward(data, batch, mut logits)
         }
         if round > 0 { prompt.push(o.prompt_tokens.to_f64() / seconds(start)) }
         start = std.perf.now_ns()
         for pos in 0..o.max_tokens {
             batch.clear()
             for slot in 0..o.parallel {
-                let token = (rng.next_u64() % vocab).to_u32()
+                let token = rng.below(vocab).to_u32()
                 batch.push(bie.model.Step { token, pos: pos.to_u32(), slot: slot.to_u32(), logits: true })
             }
-            r.forward(data, batch, mut logits)
+            r.net.forward(data, batch, mut logits)
         }
         if round > 0 { decode.push((o.max_tokens * o.parallel).to_f64() / seconds(start)) }
     }
@@ -146,6 +146,6 @@ priv fn serve(f: bie.gguf.File, data: [u8], o: Options) needs {
 
 /// `a/b.gguf` as `b`.
 priv fn file_stem(path: str) -> str {
-    let name: view str = path.split("/").last() ?? path
-    if name.ends_with(".gguf") { name[..name.len() - 5].to_owned() } else { name.to_owned() }
+    let name = std.path.file_name(path) ?? path.clone()
+    if name.ends_with(".gguf") { name[..name.len() - 5].clone() } else { name }
 }

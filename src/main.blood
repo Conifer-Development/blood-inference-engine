@@ -19,8 +19,32 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("bie: $message")
                 1
             }
-            e => {
-                std.sys.Stdio.eprintln("bie: $e")
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("bie: $path: $kind")
+                1
+            }
+            std.os.Errno { code } => {
+                std.sys.Stdio.eprintln("bie: system error $code")
+                1
+            }
+            bie.model.Error.MissingKey { key } => {
+                std.sys.Stdio.eprintln("bie: the file lacks the key $key")
+                1
+            }
+            bie.model.Error.BadValue { key } => {
+                std.sys.Stdio.eprintln("bie: the file has a bad value for $key")
+                1
+            }
+            bie.model.Error.MissingTensor { name } => {
+                std.sys.Stdio.eprintln("bie: the file lacks the tensor $name")
+                1
+            }
+            bie.model.Error.BadTensor { name } => {
+                std.sys.Stdio.eprintln("bie: the tensor $name has the wrong shape")
+                1
+            }
+            bie.model.Error.Unsupported { what } => {
+                std.sys.Stdio.eprintln("bie: not supported: $what")
                 1
             }
         }

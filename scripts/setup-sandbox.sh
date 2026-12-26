@@ -39,6 +39,7 @@ for pid in "${pids[@]}"; do wait "$pid"; done
 line='export PATH="$HOME/.blood/bin:$PATH"'
 grep -qxF "$line" "$HOME/.profile" 2>/dev/null || echo "$line" >> "$HOME/.profile"
 export PATH="$HOME/.blood/bin:$PATH"
+(cd "$(dirname "$0")/.." && [ -f package.lock ] && blood pkg fetch >/dev/null) || true
 clang --version | head -1
 blood --version
 ls -lh "$MODELS"

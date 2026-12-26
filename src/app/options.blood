@@ -89,8 +89,9 @@ priv fn real(name: str, value: str, most: f32) -> f32 fails { Usage } {
 pub fn parse_args(args: [str]) -> Options fails { Usage } {
     if args.len() == 0 { fail Usage { message: "no command" } }
     let command: view str = args[0]
-    if !["inspect", "tokenize", "generate", "bench", "serve"].contains(command) {
-        fail Usage { message: "unknown command \"$command\"" }
+    match command {
+        "inspect" | "tokenize" | "generate" | "bench" | "serve" => {}
+        _ => fail Usage { message: "unknown command \"$command\"" }
     }
     let o = Options { command: command.to_owned(), model: "" }
     let words: Vec<str> = []
