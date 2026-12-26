@@ -25,7 +25,7 @@ fn scalar_k(t: DType, w: [u8], i: u64) -> (i32, f32, f32) {
     (q.to_i32(), twin_half(w, 0) * s.to_f32(), twin_half(w, 2) * m.to_f32())
 }
 
-test "K layouts and threaded products agree exactly across pass and row tails" {
+test "K layouts and threaded products agree exactly across input and row tails" {
     provide { std.tasks.PoolTasks } {
 
         let rows: u64 = 67
@@ -99,4 +99,31 @@ fn scalar_k_dot(t: DType, w: [u8], x: [f32]) -> f32 {
         }
     }
     a + b
+}
+
+test "Q5_0 odd groups and rounding ties on direct and packed rows" {
+    provide { std.tasks.PoolTasks } {
+        let cols: u64 = 7 * 32
+        let rows: u64 = 17
+        let x = values(17, cols * 5, 0.1)
+        for j in 0..cols { x[j] = if j % 32 == 0 { -127.0 } else { (j % 32).to_f32() - 15.5 } }
+        let row = DType.Q5_0.row_bytes(cols)
+        let w: Vec<u8> = Vec.filled(row * rows, 0xff)
+        for b in 0..rows * 7 {
+            w[b * 22 + 1] = 0xb8
+            w[b * 22 + 2] = b.to_u8()
+        }
+        for u in UNITS {
+            let scratch = scratch_for(u)
+            let y: Vec<f32> = Vec.filled(rows * 5, 0.0)
+            for n in [5u64, 1] {
+                matmul(.Q5_0, w, rows, cols, x[0..n * cols], n, mut y[0..n * rows], mut scratch)
+                for i in 0..n * rows {
+                    let p = i % rows * row
+                    let q = i / rows * cols
+                    assert y[i].to_bits() == scalar_k_dot(.Q5_0, w[p..p + row], x[q..q + cols]).to_bits()
+                }
+            }
+        }
+    }
 }

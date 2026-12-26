@@ -126,25 +126,54 @@ priv fn logical_k(t: DType, w: [u8], b: u64) -> (simd<u8, 32>, f32) {
 @inline(always)
 @overflow(wrap)
 priv fn direct_k(t: DType, u: Unit, w: [u8], x: [u8], blocks: u64) -> f32 {
-    let a: f32 = 0.0
-    let c: f32 = 0.0
-    for b in 0..blocks {
-        let (q, d) = logical_k(t, w, b)
-        let at = blocks * 8 + b * (if u is .Dot { 32u64 } else { 64 })
-        let sums = if u is .Dot {
-            std.simd.u8x32.usdot(std.simd.i32x8.splat(0), q, std.simd.i8x32.load(x, at))
-        } else {
-            let tmp: [u8; 32] = [0; 32]
-            std.simd.u8x32.store(q, mut tmp, 0)
-            std.simd.i16x16.madd(std.simd.i16x16.widen_u8(std.simd.u8x16.load(tmp, 0)), std.simd.i16x16.load(x, at))
-                + std.simd.i16x16.madd(std.simd.i16x16.widen_u8(std.simd.u8x16.load(tmp, 16)), std.simd.i16x16.load(x, at + 32))
-        }
-        let sum = sums.reduce_add() + word_at(x, (blocks + b) * 4).to_i32()
-        let next = (d * std.f32.from_bits(word_at(x, b * 4))).fma(sum.to_f32(), a)
-        a = c
-        c = next
+    let size: u64 = 22
+    let step: u64 = if u is .Dot { 32 } else { 64 }
+    let fix = blocks * 4
+    let q = blocks * 8
+    let acc = std.simd.f32x2.splat(0.0)
+    let b: u64 = 0
+    while t is .Q5_0 && b + 4 <= blocks {
+        // Slices of a known length: one check each here, none per load.
+        let wb = w[b * size..b * size + 4 * size]
+        let xb = x[q + b * step..q + b * step + 4 * step]
+        let sums = sum4(
+            products_k(u, nibbles(wb, 4) | fifth(wb, 2), xb, 0),
+            products_k(u, nibbles(wb, size + 4) | fifth(wb, size + 2), xb, step),
+            products_k(u, nibbles(wb, 2 * size + 4) | fifth(wb, 2 * size + 2), xb, 2 * step),
+            products_k(u, nibbles(wb, 3 * size + 4) | fifth(wb, 3 * size + 2), xb, 3 * step),
+        ) + std.simd.i32x4.load(x, fix + b * 4)
+        let sw = std.simd.f32x4.from_array([
+            half_at(wb, 0).to_f32(), half_at(wb, size).to_f32(),
+            half_at(wb, 2 * size).to_f32(), half_at(wb, 3 * size).to_f32(),
+        ])
+        let s = (sw * std.simd.f32x4.load(x, b * 4)).to_array()
+        let v = sums.to_f32().to_array()
+        acc = std.simd.f32x2.fma(low_pair(s), low_pair(v), acc)
+        acc = std.simd.f32x2.fma(high_pair(s), high_pair(v), acc)
+        b += 4
     }
-    a + c
+    let lanes = acc.to_array()
+    while b < blocks {
+        let (v, d) = logical_k(t, w, b)
+        let sum = products_k(u, v, x, q + b * step).reduce_add() + word_at(x, fix + b * 4).to_i32()
+        let scale = d * std.f32.from_bits(word_at(x, b * 4))
+        lanes[b % 2] = scale.fma(sum.to_f32(), lanes[b % 2])
+        b += 1
+    }
+    lanes[0] + lanes[1]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn products_k(u: Unit, q: simd<u8, 32>, x: [u8], at: u64) -> simd<i32, 8> {
+    if u is .Dot {
+        std.simd.u8x32.usdot(std.simd.i32x8.splat(0), q, std.simd.i8x32.load(x, at))
+    } else {
+        let tmp: [u8; 32] = [0; 32]
+        std.simd.u8x32.store(q, mut tmp, 0)
+        std.simd.i16x16.madd(std.simd.i16x16.widen_u8(std.simd.u8x16.load(tmp, 0)), std.simd.i16x16.load(x, at))
+            + std.simd.i16x16.madd(std.simd.i16x16.widen_u8(std.simd.u8x16.load(tmp, 16)), std.simd.i16x16.load(x, at + 32))
+    }
 }
 
 priv fn pack_k(t: DType, u: Unit, w: [u8], row: u64, blocks: u64, mut l: Lane) {
@@ -220,7 +249,7 @@ priv fn matmul_k(t: DType, w: [u8], rows: u64, cols: u64, x: [f32], n: u64, mut 
             for j in 0..out.len() {
                 let r = tail + c * step + j
                 let v = w[r * row..(r + 1) * row]
-                out[j] = if t is .Q5_0 { direct_k(.Q5_0, u, v, xs, blocks) } else { direct_k(t, u, v, xs, blocks) }
+                out[j] = if t is .Q5_0 && u is .Dot { direct_k(.Q5_0, .Dot, v, xs, blocks) } else { direct_k(t, u, v, xs, blocks) }
             }
         }
     }
