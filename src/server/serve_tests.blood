@@ -59,30 +59,39 @@ test "a long backlog reaches the reactor in pieces" {
     assert d.pull(1).0 == .Abort
 }
 
-priv fn job(id: u64, bytes: u64) -> Job {
-    let text = ""
-    for _ in 0..bytes { text.push("x") }
-    Job { id, input: .Text(text), max_tokens: 1, temperature: 0.0, top_p: 1.0, top_k: 0, seed: 0, stops: [] }
+priv fn job(id: u64) -> Job {
+    Job { id, prompt: [], max_tokens: 1, temperature: 0.0, top_p: 1.0, top_k: 0, seed: 0, stops: [] }
 }
 
-test "long prompts are spread over rounds, in order" {
-    let b = Inbox {}
-    for i in 0..3 { b.take(.Submit(job(i, ROUND_BYTES))) }
-    b.take(.Submit(job(3, 1)))
-    b.take(.Submit(job(4, 1)))
-    // Still waiting here, so the engine must not hear of it.
-    b.take(.Cancel(1))
-    b.take(.Cancel(99))
-    assert b.dropped == [1] && b.cancels == [99]
+test "the reader takes short prompts first and forgets cancelled ones" {
+    provide { std.sys.Net.Live } {
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+        defer handle.release()
+        let link = Link.new(move server)
+        defer link.release()
+        let p = Pile {}
+        for (id, text) in [(1u64, "long one"), (2u64, "ab"), (3u64, "gone"), (4u64, "cd")] {
+            p.take(link, .Submit { input: .Text(text.clone()), jobs: [job(id)] })
+        }
+        p.take(link, .Cancel(3))
+        // Not here, so the engine has it.
+        p.take(link, .Cancel(99))
+        assert link.next_order(false) is .Some(.Cancel(99)) && link.next_order(false) is .None
+        assert link.next_report() is .Some(r) && r.gone == [3]
+        let order: Vec<u64> = []
+        while p.next() is .Some(u) { order.push(u.jobs[0].id) }
+        assert order == [2, 4, 1]
+    }
+}
+
+test "a job cancelled in the round that brings it never reaches the engine" {
     let t = Turn {}
-    b.fill(mut t)
-    assert [j.id for j in t.jobs] == [0] && t.cancels == [99]
-    t = Turn {}
-    b.fill(mut t)
-    assert [j.id for j in t.jobs] == [2] && t.cancels.is_empty()
-    t = Turn {}
-    b.fill(mut t)
-    assert [j.id for j in t.jobs] == [3, 4] && b.jobs.is_empty()
+    let gone: Vec<u64> = []
+    t.take(mut gone, .Submit(job(1)))
+    t.take(mut gone, .Submit(job(2)))
+    t.take(mut gone, .Cancel(1))
+    t.take(mut gone, .Cancel(9))
+    assert [j.id for j in t.jobs] == [2] && gone == [1] && t.cancels == [9]
 }
 
 priv const REFUSAL: str = "HTTP/1.1 431 Request Header Fields Too Large\r\nDate: x\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: 32\r\n\r\nRequest Header Fields Too Large\n"
@@ -154,7 +163,7 @@ test "the server answers over a socket until a signal arrives" {
                 "${exchange(port, "/health", "")?}${exchange(port, "/v1/chat/completions", chat)?}${exchange(port, "/v1/completions", "{")?}"
             }
             let f = bie.server.fake.Fake { slots: 2, ctx: 100, delay_ms: 1 }
-            let served = try run(Options { model_id: "m" }, move server, handle, { mut t => f.round(mut t) })
+            let served = try run(Options { model_id: "m" }, move server, handle, bie.server.fake.tokenize, { mut t => f.round(mut t) })
             let got = std.tasks.Task.join(move client)?
             assert served is .Ok(_)
             got

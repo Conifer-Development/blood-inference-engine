@@ -9,10 +9,6 @@ priv const MODEL: u32 = 5
 priv const METRICS: u32 = 6
 priv const MODEL_PATH: u32 = 7
 
-/// Prompt text one engine round takes in, unless a single prompt has more. Tokenizing holds up every
-/// running reply, so a burst of long prompts is spread over rounds.
-priv const ROUND_BYTES: u64 = 65_536
-
 /// Each connection can hold a body, so this also bounds memory. More are closed on arrival.
 priv fn max_conns(o: Options) -> u64 {
     std.num.max(256, std.u64.saturating_mul(std.u64.saturating_add(o.slots, o.max_queue), 2))
@@ -172,54 +168,29 @@ priv layer EngineLane(o: view Options, desk: view std.sync.Mutex<Desk>, link: vi
     fn in_flight() -> u64 { std.sync.Mutex.with(desk) { mut d => d.held.len() } }
 }
 
-/// What clients asked for, on its way into a [[Turn]].
-struct Inbox {
-    jobs: Vec<Job> = []
-    cancels: Vec<u64> = []
-    /// Cancelled before the engine saw them.
-    dropped: Vec<u64> = []
-}
-
-fn Inbox.take(mut b: Inbox, move c: Command) {
-    match move c {
-        .Submit(job) => b.jobs.push(move job)
+/// Adds `x` to `t`, or to `gone` a job cancelled before the engine saw it.
+fn Turn.take(mut t: Turn, mut gone: Vec<u64>, move x: Order) {
+    match move x {
+        .Submit(job) => t.jobs.push(move job)
         .Cancel(id) => {
-            let before = b.jobs.len()
-            b.jobs.retain { j => j.id != id }
-            if b.jobs.len() < before { b.dropped.push(id) } else { b.cancels.push(id) }
+            let before = t.jobs.len()
+            t.jobs.retain { j => j.id != id }
+            if t.jobs.len() < before { gone.push(id) } else { t.cancels.push(id) }
         }
     }
 }
 
-/// Moves the oldest jobs into `t`, at least one and up to about [[ROUND_BYTES]] of prompt.
-fn Inbox.fill(mut b: Inbox, mut t: Turn) {
-    t.cancels = std.mem.take(mut b.cancels)
-    let spent: u64 = 0
-    let later: Vec<Job> = []
-    for job in move std.mem.take(mut b.jobs) {
-        if spent >= ROUND_BYTES {
-            later.push(move job)
-            continue
-        }
-        spent += job.input.bytes()
-        t.jobs.push(move job)
-    }
-    b.jobs = move later
-}
-
-/// Runs `engine` until the reactor closes the command channel. Waits only while there is no work.
+/// Runs `engine` until the reactor is done. Waits only while there is no work.
 priv fn run_engine(link: Link, wake: () -> (), engine: (mut Turn) -> ()) {
     let turn = Turn {}
-    let inbox = Inbox {}
     loop {
-        if !turn.busy && inbox.jobs.is_empty() {
-            let .Some(first) = link.next_command(true) else { return }
-            inbox.take(move first)
+        let gone: Vec<u64> = []
+        if !turn.busy {
+            let .Some(first) = link.next_order(true) else { return }
+            turn.take(mut gone, move first)
         }
-        while link.next_command(false) is .Some(c) { inbox.take(move c) }
+        while link.next_order(false) is .Some(x) { turn.take(mut gone, move x) }
         if link.is_down() { return }
-        inbox.fill(mut turn)
-        let gone = std.mem.take(mut inbox.dropped)
         gone.append_copy(turn.cancels)
         let fresh = [j.id for j in turn.jobs]
         engine(mut turn)
@@ -288,12 +259,13 @@ priv fn drop_desk(move desk: std.sync.Mutex<Desk>) {
 /// Serves until `SIGINT` or `SIGTERM`, then stops accepting, lets open requests finish for up to
 /// `Options.drain_ms`, and returns.
 ///
-/// `engine` runs on the calling thread, once per scheduling round, and the reactor runs on a task.
+/// `engine` runs on the calling thread, once per scheduling round. The reactor and `tokenize` each run on
+/// a task of their own.
 ///
 /// If the program uses `Tasks` before this, it must first open `std.sys.Signals.open([.Int, .Term])`
 /// and hold it. Linux blocks signals per thread, so a thread that is already running would otherwise
 /// still die of a `Ctrl-C`, and the process with it.
-pub fn serve(o: Options, engine: (mut Turn) -> ()) needs {
+pub fn serve(o: Options, tokenize: (Input) -> Result<Vec<u32>, Refusal>, engine: (mut Turn) -> ()) needs {
     std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio
 } fails { std.sys.IoError } {
     check_options(o)?
@@ -309,18 +281,20 @@ pub fn serve(o: Options, engine: (mut Turn) -> ()) needs {
     })?
     defer handle.release()
     std.sys.Stdio.eprintln("Listening on http://${o.host}:${handle.port()}")
-    run(o, move server, handle, engine)?
+    run(o, move server, handle, tokenize, engine)?
 }
 
 /// Runs a bound server until a signal arrives.
-priv fn run(o: Options, move server: http.BoundServer, handle: http.ServerHandle, engine: (mut Turn) -> ()) needs {
+priv fn run(o: Options, move server: http.BoundServer, handle: http.ServerHandle, tokenize: (Input) -> Result<Vec<u32>, Refusal>, engine: (mut Turn) -> ()) needs {
     std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random
 } fails { std.sys.IoError } {
     let link = Link.new(move server)
     defer link.release()
     scope {
         let reactor = fork { run_reactor(o, link)? }
+        let reader = fork { run_reader(link, { => handle.wake() }, tokenize) }
         run_engine(link, { => handle.wake() }, engine)
+        std.tasks.Task.join_ok(move reader)
         std.tasks.Task.join(move reactor)?
     }
 }

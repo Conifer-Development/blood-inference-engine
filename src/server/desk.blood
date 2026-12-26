@@ -1,12 +1,20 @@
 /// The reactor thread's side: which clients wait for which jobs, and what to send them next.
 namespace bie.server
 
+/// What the reactor asks for. [[run_reader]] is first to see it.
 priv enum Command {
+    /// The jobs of one request. They get their prompt from `input`.
+    Submit { input: Input, jobs: Vec<Job> }
+    Cancel(u64)
+}
+
+/// What the engine is asked for.
+priv enum Order {
     Submit(Job)
     Cancel(u64)
 }
 
-/// What one engine round came to. One message, however many jobs run, so the threads share a lock once
+/// What one engine round came to, or what the reader found. One message, however many jobs run, so the threads share a lock once
 /// a round.
 priv struct Report {
     /// Cancelled jobs the engine has forgotten.
@@ -16,10 +24,11 @@ priv struct Report {
     replies: Vec<Reply> = []
 }
 
-/// What the two threads share. The channels are unbounded, so a send never waits: [[Desk]] bounds the
+/// What the threads share. The channels are unbounded, so a send never waits: [[Desk]] bounds the
 /// jobs in them, and the context bounds each job's text.
 priv struct Pipes {
     commands: std.sync.Channel<Command>
+    orders: std.sync.Channel<Order>
     reports: std.sync.Channel<Report>
     /// Carries the bound server to the reactor's task, which can't take ownership of a local.
     server: std.sync.Mutex<Option<http.BoundServer>>
@@ -31,6 +40,7 @@ fn Link.new(move server: http.BoundServer) -> Link {
     Link {
         pipes: std.sync.Shared.new(Pipes {
             commands: std.sync.Channel.unbounded()
+            orders: std.sync.Channel.unbounded()
             reports: std.sync.Channel.unbounded()
             server: std.sync.Mutex.new(Option.Some(move server))
         })
@@ -44,10 +54,16 @@ priv fn send_from<T: std.Portable + std.Storable>(ch: std.sync.Channel<T>, mut s
     ch.try_send(move x) is .Ok(_)
 }
 
-/// Answers whether the engine is still there to read it.
-fn Link.tell_engine(link: Link, move c: Command) -> bool {
+/// Answers whether the reader is still there to take it.
+fn Link.ask(link: Link, move c: Command) -> bool {
     let slot = Option.Some(move c)
     std.sync.Shared.with(link.pipes, { p => send_from(p.commands, mut slot) })
+}
+
+/// Passes an order on to the engine, which outlives the reader.
+fn Link.order(link: Link, move x: Order) {
+    let slot = Option.Some(move x)
+    let _ = std.sync.Shared.with(link.pipes, { p => send_from(p.orders, mut slot) })
 }
 
 /// Does nothing once the reactor is gone, since nobody is left to tell.
@@ -67,7 +83,17 @@ fn Link.next_command(link: Link, wait: bool) -> Option<Command> {
     })
 }
 
-/// The reactor is done, so the engine should stop.
+/// The next order. With `wait`, blocks until there is one, or until the reader is gone.
+fn Link.next_order(link: Link, wait: bool) -> Option<Order> {
+    std.sync.Shared.with(link.pipes, { p =>
+        if wait { (try p.orders.recv()).ok() } else { p.orders.try_recv().ok() }
+    })
+}
+
+/// The reader is done, so an idle engine should wake up and stop.
+fn Link.end_orders(link: Link) { std.sync.Shared.with(link.pipes, { p => p.orders.close() }) }
+
+/// The reactor is done, so the reader and the engine should stop.
 fn Link.hang_up(link: Link) { std.sync.Shared.with(link.pipes, { p => p.commands.close() }) }
 
 fn Link.is_down(link: Link) -> bool {
@@ -84,8 +110,9 @@ fn Link.take_server(link: Link) -> Option<http.BoundServer> {
 fn Link.release(move link: Link) needs { std.sys.Net } {
     let Link { pipes } = move link
     std.sync.Shared.release_with(move pipes) { move p =>
-        let Pipes { commands, reports, server } = move p
+        let Pipes { commands, orders, reports, server } = move p
         commands.release()
+        orders.release()
         reports.release()
         if std.sync.Mutex.into_inner(move server) is .Some(s) { s.close() }
     }
@@ -99,7 +126,7 @@ priv const PULL_BYTES: u64 = 32_768
 priv struct Seat { flight: u64, choice: u64 }
 
 struct Desk {
-    /// Jobs sent to the engine and not yet finished there, counted against `slots + max_queue`. A
+    /// Jobs sent off and not yet finished, counted against `slots + max_queue`. A
     /// cancelled job stays until the engine lets go, so clients that hang up can't flood it.
     held: Map<u64, Seat> = Map.new()
     next_job: u64 = 1
@@ -124,6 +151,8 @@ fn Desk.answer(mut d: Desk, conn: http.ConnId, move r: http.Response) {
 
 /// Checks `body` and sends it to the engine, or queues the error it deserves.
 fn Desk.submit(mut d: Desk, link: Link, o: Options, chat: bool, conn: http.ConnId, id: u64, body: [u8], dice: Dice, at: Arrival) {
+    // It may have let go of some jobs since.
+    d.catch_up(link)
     let room = std.u64.saturating_add(o.slots, o.max_queue) - d.held.len()
     // First, so a full server doesn't parse.
     if room == 0 {
@@ -140,7 +169,7 @@ fn Desk.submit(mut d: Desk, link: Link, o: Options, chat: bool, conn: http.ConnI
         d.answer(conn, ApiError.busy().response())
         return
     }
-    let Ask { job, n, stream, usage } = move ask
+    let Ask { input, job, n, stream, usage } = move ask
     let name = std.bytes.Bytes.new()
     name.push_str(if chat { "chatcmpl-" } else { "cmpl-" })
     // Unique within a run by `id`, and between runs by the rest.
@@ -150,23 +179,24 @@ fn Desk.submit(mut d: Desk, link: Link, o: Options, chat: bool, conn: http.ConnI
     let choices = [Choice { job: d.next_job + i } for i in 0..n]
     d.next_job += n
     d.flights.insert(id, Flight { conn, chat, stream, usage, head, choices, born_ns: at.ns })
+    let jobs: Vec<Job> = []
     for i in 0..n {
         let one = job.clone()
         one.id = d.next_job - n + i
         one.seed = std.u64.wrapping_add(job.seed, i)
         d.held.insert(one.id, Seat { flight: id, choice: i })
-        if !link.tell_engine(.Submit(move one)) {
-            // The engine stopped, which only happens while the server shuts down.
-            d.fail_request(link, id, .Failed("The server is shutting down."))
-            return
-        }
+        jobs.push(move one)
+    }
+    if !link.ask(.Submit { input, jobs }) {
+        // The engine stopped, which only happens while the server shuts down.
+        d.fail_request(link, id, .Failed("The server is shutting down."))
     }
 }
 
 /// Stops what still runs for `f`.
 fn Desk.cancel_jobs(d: Desk, link: Link, f: Flight) {
     for c in f.choices {
-        if c.finish is .None && d.held.contains(c.job) { let _ = link.tell_engine(.Cancel(c.job)) }
+        if c.finish is .None && d.held.contains(c.job) { let _ = link.ask(.Cancel(c.job)) }
     }
 }
 

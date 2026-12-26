@@ -4,7 +4,8 @@ namespace bie.server
 
 /// A checked request, with what the reply needs to know.
 priv struct Ask {
-    /// The first choice. Its id is for the caller to set.
+    input: Input
+    /// The first choice. Its id and its prompt are still to come.
     job: Job
     /// How many choices the client wants.
     n: u64
@@ -222,7 +223,7 @@ priv fn read_ask(chat: bool, body: [u8], o: Options, seed: u64) -> Ask fails { A
     if !root.is_object() { fail ApiError { message: "The body must be a JSON object." } }
     let input: Option<Input> = .None
     let limit: Option<u64> = .None
-    let job = Job { id: 0, input: .Text(""), max_tokens: 0, temperature: 1.0, top_p: 1.0, top_k: 0, seed, stops: [] }
+    let job = Job { id: 0, prompt: [], max_tokens: 0, temperature: 1.0, top_p: 1.0, top_k: 0, seed, stops: [] }
     let n: u64 = 1
     let stream = false
     let usage: Option<bool> = .None
@@ -259,14 +260,14 @@ priv fn read_ask(chat: bool, body: [u8], o: Options, seed: u64) -> Ask fails { A
         fail bad("stream_options", "'stream_options' needs 'stream' to be true.")
     }
     let missing = if chat { "messages" } else { "prompt" }
-    job.input = input ?? fail ApiError { message: "'$missing' is missing.", param: missing, code: "missing_required_parameter" }
-    if job.input.bytes() > o.max_prompt {
+    let input = input ?? fail ApiError { message: "'$missing' is missing.", param: missing, code: "missing_required_parameter" }
+    if input.bytes() > o.max_prompt {
         fail ApiError {
-            message: "This model's context is ${o.ctx} tokens, too few for a prompt of ${job.input.bytes()} bytes."
+            message: "This model's context is ${o.ctx} tokens, too few for a prompt of ${input.bytes()} bytes."
             param: missing
             code: "context_length_exceeded"
         }
     }
     job.max_tokens = std.num.min(limit ?? (if chat { o.ctx } else { TEXT_MAX_TOKENS }), o.ctx)
-    Ask { job, n, stream, usage: usage ?? false }
+    Ask { input, job, n, stream, usage: usage ?? false }
 }

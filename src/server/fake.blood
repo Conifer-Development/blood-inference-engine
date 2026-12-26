@@ -20,21 +20,40 @@ pub struct Fake {
     running: Vec<Run> = []
 }
 
-/// The words a job answers with. `!count N` counts, `!job` shows the job, `!fail` breaks after
-/// two words, and anything else is repeated back.
-priv fn script(job: bie.server.Job) -> (Vec<str>, u64) {
-    let last = match job.input {
-        .Chat(ms) => ms[ms.len() - 1].content.clone()
-        .Text(s) => s.clone()
-    }
-    let all = match job.input {
+/// Marks the first byte of a word, and every byte of the last message.
+priv const WORD: u32 = 1 << 8
+priv const LAST: u32 = 1 << 9
+
+/// A "token" is a byte with marks, so that the engine can say the words back.
+pub fn tokenize(input: bie.server.Input) -> Result<Vec<u32>, bie.server.Refusal> {
+    let out: Vec<u32> = []
+    match input {
+        .Text(s) => push_words(mut out, s, LAST)
         .Chat(ms) => {
-            let n: u64 = 0
-            for m in ms { n += words(m.content).len() }
-            n
+            for i in 0..ms.len() { push_words(mut out, ms[i].content, if i + 1 == ms.len() { LAST } else { 0 }) }
         }
-        .Text(s) => words(s).len()
     }
+    .Ok(out)
+}
+
+priv fn push_words(mut out: Vec<u32>, text: str, mark: u32) {
+    for w in words(text) {
+        for i in 0..w.len() { out.push(w.byte(i).to_u32() | mark | (if i == 0 { WORD } else { 0 })) }
+    }
+}
+
+/// The words a job answers with, and how many its prompt has. `!count N` counts, `!job` shows the job,
+/// `!fail` breaks after two words, and anything else is repeated back.
+priv fn script(job: bie.server.Job) -> (Vec<str>, u64) {
+    let all: u64 = 0
+    let text = std.bytes.Bytes.new()
+    for t in job.prompt {
+        if t & WORD != 0 { all += 1 }
+        if t & LAST == 0 { continue }
+        if t & WORD != 0 && !text.is_empty() { text.push_byte(' ') }
+        text.push_byte((t & 0xff).to_u8())
+    }
+    let last = text.to_str() ?? ""
     if last.starts_with("!count ") {
         let n = std.num.parse_u64(last[7..]) ?? 0
         return (["$i" for i in 0..n], all)
@@ -126,7 +145,7 @@ pub fn main() -> u8 {
         }
         let f = Fake { slots: o.slots, ctx: o.ctx, delay_ms: arg(args, 1, 5) }
         try {
-            bie.server.serve(o, { mut t => f.round(mut t) })?
+            bie.server.serve(o, tokenize, { mut t => f.round(mut t) })?
             0
         } catch {
             e => {
