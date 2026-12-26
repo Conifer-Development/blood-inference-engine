@@ -1,0 +1,25 @@
+/// Drives the public `Engine.step` with the `bie.tok` stand-in. Delete with it at integration.
+namespace bie.sched
+
+priv fn pooled_forward(mut f: Fake, batch: [bie.model.Step], mut out: Vec<f32>) needs { std.tasks.Tasks } {
+    assert std.tasks.Tasks.width() > 0
+    fake_forward(mut f, batch, mut out)
+}
+
+priv fn drive(mut e: Engine, mut f: Fake, mut events: Vec<Event>) needs { std.tasks.Tasks } {
+    let t = bie.tok.Tokenizer { pieces: toy().pieces, eog: EOG }
+    while e.has_work() {
+        e.step(t, mut events, { batch, mut out => pooled_forward(mut f, batch, mut out) })
+    }
+}
+
+test "Engine.step runs a forward that needs Tasks" {
+    let e = Engine.new(2, 32, 8, TOY_VOCAB)
+    let f = fake(2, 32, 8)
+    let events: Vec<Event> = []
+    let r = request(1, [0, 1], 12, [])
+    let alone = oracle(r, 32)
+    e.submit(move r)?
+    provide { std.tasks.Tasks.Deterministic } { drive(mut e, mut f, mut events) }
+    assert outcome(events, 1) == .Some(alone)
+}
