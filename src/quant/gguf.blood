@@ -1,0 +1,425 @@
+/// Streaming GGUF v2/v3 header scanner and tensor conversion planner.
+///
+/// Validates untrusted files without reading tensor data or buffering metadata values in memory.
+/// Supports unknown metadata keys and nested arrays so untouched metadata can be copied byte-for-byte.
+namespace bie.quant
+
+/// Why quantization failed, with an optional byte offset in the input file.
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str
+    pub at: Option<u64> = .None
+}
+
+priv const DEFAULT_ALIGNMENT: u64 = 32
+priv const MAX_DIMS: u32 = 4
+priv const MIN_KV_BYTES: u64 = 13
+priv const MIN_TENSOR_BYTES: u64 = 32
+priv const MAX_ARRAY_DEPTH: u64 = 32
+/// Cap on a single metadata key or tensor name, preventing OOM on hostile sparse files.
+priv const MAX_NAME_BYTES: u64 = 1 << 20
+priv const READ_BUF_BYTES: u64 = 65536
+
+priv const T_U8: u32 = 0
+priv const T_I8: u32 = 1
+priv const T_U16: u32 = 2
+priv const T_I16: u32 = 3
+priv const T_U32: u32 = 4
+priv const T_I32: u32 = 5
+priv const T_F32: u32 = 6
+priv const T_BOOL: u32 = 7
+priv const T_STR: u32 = 8
+priv const T_ARR: u32 = 9
+priv const T_U64: u32 = 10
+priv const T_I64: u32 = 11
+priv const T_F64: u32 = 12
+
+/// Where `general.file_type`'s type tag and value sit in the input file.
+@derive(Copy)
+priv struct FileTypeSpan {
+    kind_at: u64
+    val_end: u64
+}
+
+/// One tensor's input layout and planned output layout.
+priv struct TensorPlan {
+    name: str
+    dims: Vec<u64>
+    in_dtype: bie.kernel.DType
+    out_dtype: bie.kernel.DType
+    in_abs_offset: u64
+    in_bytes: u64
+    out_rel_offset: u64
+    out_bytes: u64
+    quantize: bool
+}
+
+/// Everything needed to stream-write the output GGUF file.
+priv struct Plan {
+    version: u32
+    alignment: u64
+    kv_count: u64
+    meta_start: u64
+    meta_end: u64
+    file_type: Option<FileTypeSpan>
+    tensors: Vec<TensorPlan>
+    changed: u64
+}
+
+/// Forward buffered reader over an open file descriptor's known size.
+priv struct Reader {
+    size: u64
+    pos: u64
+    buf: std.bytes.Bytes
+    buf_at: u64
+}
+
+priv fn Reader.new(size: u64) -> Reader {
+    Reader { size, pos: 0, buf: std.bytes.Bytes.with_capacity(std.num.min(READ_BUF_BYTES, size)), buf_at: 0 }
+}
+
+/// Ensures at least `n` bytes starting at `r.pos` are loaded into `r.buf`, returning their offset in `r.buf`.
+priv fn Reader.ensure(mut r: Reader, fd: std.os.Fd, n: u64, what: str) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if r.pos > r.size || n > r.size - r.pos {
+        fail Error { message: "the file ends inside $what", at: .Some(r.pos) }
+    }
+    let buf_end = r.buf_at + r.buf.len()
+    if r.pos >= r.buf_at && r.pos + n <= buf_end {
+        return r.pos - r.buf_at
+    }
+    r.buf.clear()
+    r.buf_at = r.pos
+    let want = std.num.min(std.num.max(n, READ_BUF_BYTES), r.size - r.pos)
+    while r.buf.len() < n {
+        let got = std.sys.Fs.read_at(fd, r.pos + r.buf.len(), want - r.buf.len(), mut r.buf)?
+        if got == 0 {
+            fail Error { message: "the file ends inside $what", at: .Some(r.pos + r.buf.len()) }
+        }
+    }
+    0
+}
+
+priv fn Reader.take_int(mut r: Reader, fd: std.os.Fd, width: u64, what: str) -> u64 needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let off = r.ensure(fd, width, what)?
+    let slice = r.buf.view_of()
+    let v: u64 = 0
+    for i in 0..width { v |= slice[off + i].to_u64() << (8 * i) }
+    r.pos += width
+    v
+}
+
+priv fn Reader.skip(mut r: Reader, len: u64, what: str) fails { Error } {
+    if r.pos > r.size || len > r.size - r.pos {
+        fail Error { message: "the file ends inside $what", at: .Some(r.pos) }
+    }
+    r.pos += len
+}
+
+priv fn Reader.check_count(r: Reader, count: u64, min: u64, what: str) fails { Error } {
+    let left = if r.pos <= r.size { r.size - r.pos } else { 0 }
+    if count > left / min {
+        fail Error { message: "the file is too short for $count $what", at: .Some(r.pos) }
+    }
+}
+
+priv fn Reader.take_name(mut r: Reader, fd: std.os.Fd, what: str) -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let start = r.pos
+    let len = r.take_int(fd, 8, what)?
+    if r.pos > r.size || len > r.size - r.pos {
+        fail Error { message: "the file ends inside $what", at: .Some(r.pos) }
+    }
+    if len > MAX_NAME_BYTES {
+        fail Error { message: "$what is too long ($len bytes)", at: .Some(start) }
+    }
+    let off = r.ensure(fd, len, what)?
+    let name = std.text.from_utf8_slice(r.buf.view_of()[off..off + len]) catch {
+        std.Malformed { .. } => fail Error { message: "$what is not UTF-8", at: .Some(start) }
+    }
+    r.pos += len
+    name
+}
+
+priv fn scalar_width(kind: u32) -> u64 {
+    match kind {
+        T_U8 | T_I8 | T_BOOL => 1
+        T_U16 | T_I16 => 2
+        T_U32 | T_I32 | T_F32 => 4
+        T_U64 | T_I64 | T_F64 => 8
+        _ => 0
+    }
+}
+
+priv fn sign_extend(raw: u64, width: u64) -> i64 {
+    match width {
+        1 => raw.to_i8().to_i64()
+        2 => raw.to_i16().to_i64()
+        4 => raw.to_i32().to_i64()
+        _ => raw.to_i64()
+    }
+}
+
+priv fn skip_value(mut r: Reader, fd: std.os.Fd, kind: u32) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if kind == T_STR {
+        let len = r.take_int(fd, 8, "a string")?
+        r.skip(len, "a string")?
+        return
+    }
+    if kind == T_ARR {
+        skip_array(mut r, fd, 0)?
+        return
+    }
+    let start = r.pos
+    let width = scalar_width(kind)
+    if width == 0 { fail Error { message: "unknown value type $kind", at: .Some(start) } }
+    if kind == T_BOOL {
+        let raw = r.take_int(fd, 1, "a value")?
+        if raw > 1 { fail Error { message: "a bool must be 0 or 1", at: .Some(start) } }
+    } else {
+        r.skip(width, "a value")?
+    }
+}
+
+priv fn skip_array(mut r: Reader, fd: std.os.Fd, depth: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if depth > MAX_ARRAY_DEPTH {
+        fail Error { message: "nested arrays exceed depth $MAX_ARRAY_DEPTH", at: .Some(r.pos) }
+    }
+    let elem = r.take_int(fd, 4, "an array type")?.to_u32()
+    let len = r.take_int(fd, 8, "an array length")?
+    if elem == T_ARR {
+        r.check_count(len, 12, "nested arrays")?
+        for _i in 0..len { skip_array(mut r, fd, depth + 1)? }
+        return
+    }
+    if elem == T_STR {
+        r.check_count(len, 8, "strings")?
+        for _i in 0..len {
+            let slen = r.take_int(fd, 8, "a string")?
+            r.skip(slen, "a string")?
+        }
+        return
+    }
+    let width = scalar_width(elem)
+    if width == 0 { fail Error { message: "unknown array type $elem", at: .Some(r.pos) } }
+    r.check_count(len, width, "array elements")?
+    r.skip(len * width, "array elements")?
+}
+
+/// Reads an integer scalar value (unsigned or non-negative signed) for `general.alignment`.
+priv fn read_alignment_value(mut r: Reader, fd: std.os.Fd, kind: u32) -> Option<u64> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let width = scalar_width(kind)
+    if kind == T_U8 || kind == T_U16 || kind == T_U32 || kind == T_U64 {
+        return .Some(r.take_int(fd, width, "a value")?)
+    }
+    if kind == T_I8 || kind == T_I16 || kind == T_I32 || kind == T_I64 {
+        let v = sign_extend(r.take_int(fd, width, "a value")?, width)
+        return if v >= 0 { .Some(v.to_u64()) } else { .None }
+    }
+    skip_value(mut r, fd, kind)?
+    .None
+}
+
+/// The GGUF `ggml_type` id for `t`.
+priv fn ggml_id(t: bie.kernel.DType) -> u32 {
+    match t {
+        .F32 => 0
+        .F16 => 1
+        .Q4_0 => 2
+        .Q5_0 => 6
+        .Q8_0 => 8
+        .Q4_K => 12
+        .Q5_K => 13
+        .Q6_K => 14
+    }
+}
+
+priv fn type_name(id: u32) -> str {
+    match id {
+        3 => "Q4_1", 7 => "Q5_1", 10 => "Q2_K", 11 => "Q3_K", 16 => "IQ2_XXS", 17 => "IQ2_XS", 18 => "IQ3_XXS", 19 => "IQ1_S"
+        20 => "IQ4_NL", 21 => "IQ3_S", 22 => "IQ3_M", 23 => "IQ4_XS", 28 => "F64", 29 => "IQ1_M", 30 => "BF16", 34 => "TQ1_0", 35 => "TQ2_0"
+        _ => "number $id"
+    }
+}
+
+priv fn tensor_bytes(t: bie.kernel.DType, dims: [u64]) -> Option<u64> {
+    let n = dims[0] / t.block_len()
+    if n == 0 || n > std.u64.MAX / t.block_bytes() { return .None }
+    n *= t.block_bytes()
+    for d in dims[1..] {
+        if d == 0 || n > std.u64.MAX / d { return .None }
+        n *= d
+    }
+    .Some(n)
+}
+
+/// Whether a tensor name identifies an embedding table, codebook, or output head whose rows are
+/// looked up or directly decide tokens. Dot-delimited so `blk.0.attn_output.weight` is not excluded.
+priv fn is_kept_by_name(name: str) -> bool {
+    for part in name.split(".") {
+        if part == "output" || part == "embd" || part == "embed" || part == "head" || part == "codebook" {
+            return true
+        }
+        if part.ends_with("_embd") || part.ends_with("_embed") || part.ends_with("_head") {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a tensor with `name`, `dims`, and `dtype` should be converted to Q4_0 under `only`.
+priv fn should_quantize(name: str, dims: [u64], dtype: bie.kernel.DType, only: str) -> bool {
+    if only != "" && !name.contains(only) { return false }
+    if dims.len() != 2 { return false }
+    if dims[0] % BLOCK != 0 { return false }
+    if dtype is .Q4_0 || dtype is .Q4_K { return false }
+    if is_kept_by_name(name) { return false }
+    true
+}
+
+priv fn sorted_by_name(n: u64, name: u64 -> view str) -> Vec<u32> {
+    let order: Vec<u32> = [i.to_u32() for i in 0..n]
+    order.sort_by { a, b => name(a.to_u64()).cmp(name(b.to_u64())) }
+    order
+}
+
+priv fn first_repeat(order: [u32], name: u64 -> view str) -> Option<u64> {
+    for k in 1..order.len() {
+        if name(order[k].to_u64()) == name(order[k - 1].to_u64()) { return .Some(order[k].to_u64()) }
+    }
+    .None
+}
+
+priv fn align_up(at: u64, alignment: u64) -> Option<u64> {
+    let rem = at % alignment
+    if rem == 0 { return .Some(at) }
+    let pad = alignment - rem
+    if at > std.u64.MAX - pad { return .None }
+    .Some(at + pad)
+}
+
+/// Scans and validates the GGUF header, metadata and tensor table from `fd` (of length `size`),
+/// returning the exact write plan without buffering metadata values or tensor payloads.
+priv fn scan_plan(fd: std.os.Fd, size: u64, only: str) -> Plan needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let r = Reader.new(size)
+    if r.take_int(fd, 4, "the magic")? != 0x46554747 {
+        fail Error { message: "not a GGUF file", at: .Some(0) }
+    }
+    let version = r.take_int(fd, 4, "the version")?.to_u32()
+    if version != 2 && version != 3 {
+        let hint = if version & 0xffff == 0 && version != 0 { " (big-endian files are not supported)" } else { "" }
+        fail Error { message: "GGUF version $version is not supported, only 2 and 3$hint", at: .Some(4) }
+    }
+    let tensor_count = r.take_int(fd, 8, "the tensor count")?
+    let kv_count = r.take_int(fd, 8, "the metadata count")?
+    r.check_count(kv_count, MIN_KV_BYTES, "metadata entries")?
+    r.check_count(tensor_count, MIN_TENSOR_BYTES, "tensors")?
+
+    let meta_start = r.pos
+    let keys: Vec<str> = Vec.with_capacity(kv_count)
+    let alignment: u64 = DEFAULT_ALIGNMENT
+    let file_type: Option<FileTypeSpan> = .None
+
+    for _i in 0..kv_count {
+        let entry_start = r.pos
+        let key = r.take_name(fd, "a metadata key")?
+        let kind_at = r.pos
+        let kind = r.take_int(fd, 4, "a value type")?.to_u32()
+        if key == "general.alignment" {
+            let a = (read_alignment_value(mut r, fd, kind) catch {
+                Error { message, at } => fail Error { message: "$key: $message", at }
+                std.sys.IoError { path, kind: k } => fail std.sys.IoError { path, kind: k }
+            }) ?? 0
+            if a == 0 || a & (a - 1) != 0 || a > 0x80000000 {
+                fail Error { message: "general.alignment must be a power of two", at: .Some(0) }
+            }
+            alignment = a
+        } else {
+            skip_value(mut r, fd, kind) catch {
+                Error { message, at } => fail Error { message: "$key: $message", at }
+                std.sys.IoError { path, kind: k } => fail std.sys.IoError { path, kind: k }
+            }
+            if key == "general.file_type" {
+                file_type = .Some(FileTypeSpan { kind_at, val_end: r.pos })
+            }
+        }
+        if r.pos <= entry_start { fail Error { message: "metadata did not advance", at: .Some(r.pos) } }
+        keys.push(move key)
+    }
+    let meta_end = r.pos
+
+    let key_order = sorted_by_name(kv_count) { i => keys[i] }
+    if first_repeat(key_order, { i => keys[i] }) is .Some(i) {
+        fail Error { message: "metadata key ${keys[i]} is repeated", at: .Some(0) }
+    }
+
+    let tensors: Vec<TensorPlan> = Vec.with_capacity(tensor_count)
+    let changed: u64 = 0
+    let out_cursor: u64 = 0
+
+    for _i in 0..tensor_count {
+        let start = r.pos
+        let name = r.take_name(fd, "a tensor name")?
+        let rank = r.take_int(fd, 4, "a tensor's rank")?.to_u32()
+        if rank == 0 || rank > MAX_DIMS {
+            fail Error { message: "tensor $name: $rank dimensions, expected 1 to $MAX_DIMS", at: .Some(start) }
+        }
+        let dims: Vec<u64> = Vec.with_capacity(rank.to_u64())
+        for _d in 0..rank { dims.push(r.take_int(fd, 8, "a tensor's dimensions")?) }
+        let id = r.take_int(fd, 4, "a tensor's type")?.to_u32()
+        let in_rel_offset = r.take_int(fd, 8, "a tensor's offset")?
+        let .Some(in_dtype) = bie.kernel.DType.from_ggml(id) else {
+            fail Error { message: "tensor $name: type ${type_name(id)} is not supported", at: .Some(start) }
+        }
+        if dims[0] % in_dtype.block_len() != 0 {
+            fail Error { message: "tensor $name: rows of ${dims[0]} are not whole blocks", at: .Some(start) }
+        }
+        let .Some(in_bytes) = tensor_bytes(in_dtype, dims) else {
+            fail Error { message: "tensor $name: its dimensions are zero or too large", at: .Some(start) }
+        }
+        let q = should_quantize(name, dims, in_dtype, only)
+        let out_dtype: bie.kernel.DType = if q { .Q4_0 } else { in_dtype }
+        let .Some(out_bytes) = tensor_bytes(out_dtype, dims) else {
+            fail Error { message: "tensor $name: output size overflows", at: .Some(start) }
+        }
+        let .Some(aligned_out) = align_up(out_cursor, alignment) else {
+            fail Error { message: "tensor $name: output offset overflows", at: .Some(start) }
+        }
+        if aligned_out > std.u64.MAX - out_bytes {
+            fail Error { message: "tensor $name: output size overflows", at: .Some(start) }
+        }
+        out_cursor = aligned_out + out_bytes
+        if q { changed += 1 }
+        tensors.push(TensorPlan {
+            name: move name
+            dims: move dims
+            in_dtype
+            out_dtype
+            in_abs_offset: in_rel_offset
+            in_bytes
+            out_rel_offset: aligned_out
+            out_bytes
+            quantize: q
+        })
+    }
+
+    let table_end = r.pos
+    let .Some(in_data) = align_up(table_end, alignment) else {
+        fail Error { message: "data section offset overflows", at: .Some(table_end) }
+    }
+    let room = if in_data <= size { size - in_data } else { 0 }
+    for t in mut tensors {
+        if t.in_abs_offset % alignment != 0 {
+            fail Error { message: "tensor ${t.name}: offset ${t.in_abs_offset} is not a multiple of $alignment", at: .Some(table_end) }
+        }
+        if t.in_abs_offset > room || t.in_bytes > room - t.in_abs_offset {
+            fail Error { message: "tensor ${t.name}: its data runs past the end of the file", at: .Some(table_end) }
+        }
+        t.in_abs_offset += in_data
+    }
+
+    let info_order = sorted_by_name(tensor_count) { i => tensors[i].name }
+    if first_repeat(info_order, { i => tensors[i].name }) is .Some(i) {
+        fail Error { message: "tensor ${tensors[i].name} is repeated", at: .Some(table_end) }
+    }
+
+    Plan { version, alignment, kv_count, meta_start, meta_end, file_type, tensors: move tensors, changed }
+}

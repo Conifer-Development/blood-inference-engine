@@ -84,6 +84,15 @@ test "voice models come in pairs" {
     assert s.text == ["Hello", "there"] && s.output == "x.wav" && s.voice == "ryan"
 }
 
+test "quantize takes input, output, and optional --only and --threads" {
+    assert refused(["quantize", "in.gguf"]).contains("input file and an output file")
+    assert refused(["quantize", "in.gguf", "out.gguf", "extra"]).contains("input file and an output file")
+    assert refused(["quantize", "in.gguf", "out.gguf", "--only", ""]).contains("needs some text")
+    assert refused(["generate", "m", "--only", "x"]).contains("has no option --only")
+    let q = parse_args(["quantize", "in.gguf", "out.gguf", "--only", "code_pred.", "--threads", "4"])?
+    assert q.command == "quantize" && q.model == "in.gguf" && q.text == ["out.gguf"] && q.only == "code_pred." && q.threads == 4
+}
+
 test "the help names every option and every command" {
     // The long form of `-o`.
     for (option, _) in TAKERS { assert HELP.contains("\n  $option ") || option == "--output" }
@@ -101,6 +110,7 @@ test "every option in the table is one the parser reads" {
         // What a voice command or a voice option can't go without.
         if command == "speak" && option != "--codec" { args.append_move(["--codec", "c"]) }
         if command == "transcribe" { args.append_move(["x.wav", "--mmproj", "e"]) }
+        if command == "quantize" { args.push("out.gguf") }
         if option == "--asr" { args.append_move(["--mmproj", "e"]) }
         if option == "--tts" { args.append_move(["--codec", "c"]) }
         assert parse_args(args)?.repeat == 5

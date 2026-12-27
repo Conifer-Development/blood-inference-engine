@@ -1,0 +1,320 @@
+/// Streaming, parallel GGUF Q4_0 quantizer with safe atomic output.
+namespace bie.quant
+
+/// Options for [[quantize]].
+@derive(Eq, Show)
+pub struct Options {
+    /// When non-empty, only quantize tensors whose name contains this text.
+    pub only: str = ""
+}
+
+/// Summary of one completed quantization run.
+@derive(Copy, Eq, Show)
+pub struct Report {
+    pub in_bytes: u64
+    pub out_bytes: u64
+    pub changed: u64
+    pub total: u64
+}
+
+/// Copy buffer size for streaming metadata and untouched tensors (4 MiB).
+priv const COPY_CHUNK: u64 = 4 * 1024 * 1024
+/// Target input chunk size per parallel quantization batch (8 MiB).
+priv const QUANT_CHUNK: u64 = 8 * 1024 * 1024
+/// Below this many super-blocks, run on the calling thread without pool overhead.
+priv const INLINE_SUPERS: u64 = 128
+
+/// Writes `bytes` in full to `fd`, counting total bytes written.
+priv fn write_counted(fd: std.os.Fd, bytes: [u8], mut written: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if bytes.is_empty() { return }
+    std.sys.Fs.write_all(fd, bytes)?
+    written += bytes.len()
+}
+
+/// Writes `n` zero bytes using `zeros` as a scratch buffer.
+priv fn write_zeros(fd: std.os.Fd, n: u64, zeros: [u8], mut written: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let left = n
+    while left > 0 {
+        let step = std.num.min(left, zeros.len())
+        write_counted(fd, zeros[0..step], mut written)?
+        left -= step
+    }
+}
+
+/// Reads exactly `len` bytes from `fd` at `at` into `buf` (replacing its contents).
+priv fn read_exact(fd: std.os.Fd, at: u64, len: u64, mut buf: std.bytes.Bytes) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    buf.clear()
+    while buf.len() < len {
+        let got = std.sys.Fs.read_at(fd, at + buf.len(), len - buf.len(), mut buf)?
+        if got == 0 {
+            fail Error { message: "input file ended unexpectedly", at: .Some(at + buf.len()) }
+        }
+    }
+}
+
+/// Copies `[from..to)` from `in_fd` to `out_fd` in bounded chunks.
+priv fn copy_span(in_fd: std.os.Fd, out_fd: std.os.Fd, from: u64, to: u64, mut buf: std.bytes.Bytes, mut written: u64)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError }
+{
+    let at = from
+    while at < to {
+        let step = std.num.min(to - at, COPY_CHUNK)
+        read_exact(in_fd, at, step, mut buf)?
+        write_counted(out_fd, buf.view_of(), mut written)?
+        at += step
+    }
+}
+
+priv fn chunk_items(n: u64, threads: u64) -> u64 {
+    if threads <= 1 || n < INLINE_SUPERS { n } else { (n + threads * 4 - 1) / (threads * 4) }
+}
+
+/// Quantizes one tensor from `in_fd` into `out_fd`, streaming in bounded chunks and using `Tasks`
+/// for the block arithmetic. Bytes are identical for any thread count.
+priv fn quantize_tensor(
+    in_fd: std.os.Fd, out_fd: std.os.Fd, t: TensorPlan,
+    mut in_buf: std.bytes.Bytes, mut out_buf: Vec<u8>, mut written: u64,
+) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    let slen = super_len(t.in_dtype)
+    let in_step = t.in_dtype.row_bytes(slen)
+    let out_step = slen / BLOCK * Q4_0_BYTES
+    let total_supers = t.in_bytes / in_step
+    assert total_supers * in_step == t.in_bytes
+    assert total_supers * out_step == t.out_bytes
+    let max_supers = std.num.max(QUANT_CHUNK / in_step, 1)
+    let threads = std.tasks.Tasks.width()
+    let done: u64 = 0
+    while done < total_supers {
+        let batch = std.num.min(total_supers - done, max_supers)
+        let in_len = batch * in_step
+        let out_len = batch * out_step
+        read_exact(in_fd, t.in_abs_offset + done * in_step, in_len, mut in_buf)?
+        if out_buf.len() < out_len {
+            out_buf.reserve(out_len - out_buf.len())
+            while out_buf.len() < out_len { out_buf.push(0) }
+        }
+        let src = in_buf.view_of()
+        let step = chunk_items(batch, threads)
+        let dtype = t.in_dtype
+        std.tasks.par_for_chunks_mut(mut out_buf[0..out_len], step * out_step) { c, mut dst =>
+            let count = dst.len() / out_step
+            let from = c * step * in_step
+            convert_to_q4_0(dtype, src[from..from + count * in_step], mut dst)
+        }
+        write_counted(out_fd, out_buf[0..out_len], mut written)?
+        done += batch
+    }
+}
+
+/// Streams the planned GGUF file into `out_fd`, returning total bytes written.
+priv fn write_plan(in_fd: std.os.Fd, out_fd: std.os.Fd, plan: Plan) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Error, std.sys.IoError }
+{
+    let written: u64 = 0
+    let buf = std.bytes.Bytes.with_capacity(std.num.min(COPY_CHUNK, 65536))
+    let out_buf: Vec<u8> = []
+    let zeros: Vec<u8> = Vec.filled(4096, 0)
+
+    // Header: magic, version, tensor_count, kv_count.
+    let head = std.bytes.Bytes.with_capacity(24)
+    head.push_str("GGUF")
+    head.push_u32_le(plan.version)
+    head.push_u64_le(plan.tensors.len())
+    head.push_u64_le(plan.kv_count)
+    write_counted(out_fd, head.view_of(), mut written)?
+
+    // Metadata: byte-for-byte copy, patching only `general.file_type` to u32(2) when tensors changed.
+    if plan.changed > 0 && plan.file_type is .Some(ft) {
+        copy_span(in_fd, out_fd, plan.meta_start, ft.kind_at, mut buf, mut written)?
+        let patch = std.bytes.Bytes.with_capacity(8)
+        patch.push_u32_le(T_U32)
+        patch.push_u32_le(2)
+        write_counted(out_fd, patch.view_of(), mut written)?
+        copy_span(in_fd, out_fd, ft.val_end, plan.meta_end, mut buf, mut written)?
+    } else {
+        copy_span(in_fd, out_fd, plan.meta_start, plan.meta_end, mut buf, mut written)?
+    }
+
+    // Tensor info table.
+    let table = std.bytes.Bytes.with_capacity(plan.tensors.len() * 64)
+    for t in plan.tensors {
+        table.push_u64_le(t.name.len())
+        table.push_str(t.name)
+        table.push_u32_le(t.dims.len().to_u32())
+        for d in t.dims { table.push_u64_le(d) }
+        table.push_u32_le(ggml_id(t.out_dtype))
+        table.push_u64_le(t.out_rel_offset)
+    }
+    write_counted(out_fd, table.view_of(), mut written)?
+
+    // Align to data section start.
+    let .Some(data_start) = align_up(written, plan.alignment) else {
+        fail Error { message: "output data section offset overflows" }
+    }
+    write_zeros(out_fd, data_start - written, zeros, mut written)?
+
+    // Stream tensor payloads.
+    for t in plan.tensors {
+        let target = data_start + t.out_rel_offset
+        if target > written {
+            write_zeros(out_fd, target - written, zeros, mut written)?
+        }
+        if t.quantize {
+            quantize_tensor(in_fd, out_fd, t, mut buf, mut out_buf, mut written)?
+        } else {
+            copy_span(in_fd, out_fd, t.in_abs_offset, t.in_abs_offset + t.in_bytes, mut buf, mut written)?
+        }
+    }
+    written
+}
+
+/// Checks whether `in_path` (with `in_stat`) and `out_path` refer to the same file, including
+/// through symlinks, hard links, or alternate path spellings.
+priv fn check_not_same_file(in_path: str, in_stat: std.sys.Stat, out_path: str) needs { std.sys.Fs } fails { Error } {
+    if out_path == "" { fail Error { message: "output path is empty" } }
+    if out_path.ends_with("/") { fail Error { message: "$out_path is a directory, not a file" } }
+    let out_os = std.path.OsPath.from_str(out_path)
+    // Check lstat first so trailing slashes or directory targets fail cleanly.
+    if (try std.sys.Fs.stat_follow_os(out_os)).ok() is .Some(out_stat) {
+        if out_stat.kind is .Dir {
+            fail Error { message: "$out_path is a directory, not a file" }
+        }
+        if in_stat.file_id() is .Some(a) && out_stat.file_id() is .Some(b) && a == b {
+            fail Error { message: "refusing to overwrite input $in_path through $out_path" }
+        }
+    }
+    // Fallback when a virtual filesystem doesn't assign file_ids (inode == 0).
+    let in_res = (try std.sys.Fs.resolve(in_path)).ok() ?? in_path.clone()
+    let out_res = (try std.sys.Fs.resolve(out_path)).ok() ?? out_path.clone()
+    if in_res == out_res {
+        fail Error { message: "refusing to overwrite input $in_path through $out_path" }
+    }
+}
+
+/// Creates a unique temporary file beside `out_path` with `O_CREAT | O_EXCL`.
+priv fn create_sibling_temp(out_path: str) -> (str, std.os.Fd) needs { std.sys.Fs } fails { Error } {
+    let dir: str = match std.path.parent_view(out_path) {
+        .Some(p) => if p == "" { "." } else { p.to_owned() }
+        .None => "."
+    }
+    let leaf: str = match std.path.file_name_view(out_path) {
+        .Some(n) => n.to_owned()
+        .None => fail Error { message: "$out_path is not a file path" }
+    }
+    if leaf == "" || leaf == "." || leaf == ".." {
+        fail Error { message: "$out_path is not a file path" }
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
+    for attempt in 0..64u64 {
+        let name = ".$leaf.bie-tmp-$pid-$nonce-$attempt"
+        let tmp = if dir == "." { name } else { std.path.join(dir, name) }
+        let res = try std.sys.Fs.open_os(std.path.OsPath.from_str(tmp), .CreateNew)
+        match move res {
+            .Ok(fd) => return (move tmp, move fd)
+            .Err(std.sys.IoError { kind: .Exists, .. }) => {}
+            .Err(std.sys.IoError { kind, .. }) => fail Error { message: "can't create $out_path: ${kind.message()}" }
+        }
+    }
+    fail Error { message: "can't create temporary file beside $out_path" }
+}
+
+/// Opens `in_path` after checking it is a non-empty regular file.
+priv fn open_input(in_path: str) -> (std.os.Fd, std.sys.Stat) needs { std.sys.Fs } fails { Error } {
+    let in_os = std.path.OsPath.from_str(in_path)
+    let st = std.sys.Fs.stat_follow_os(in_os) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail Error { message: "there is no file $in_path" }
+        std.sys.IoError { kind, .. } => fail Error { message: "can't open $in_path: ${kind.message()}" }
+    }
+    match st.kind {
+        .Dir => fail Error { message: "$in_path is a directory, not a GGUF file" }
+        .File => {}
+        _ => fail Error { message: "$in_path is not a regular file" }
+    }
+    if st.len == 0 { fail Error { message: "$in_path is empty" } }
+    let fd = std.sys.Fs.open_os(in_os, .Read) catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "can't open $in_path: ${kind.message()}" }
+    }
+    let fst = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail Error { message: "can't open $in_path: ${kind.message()}" }
+        }
+    }
+    if !(fst.kind is .File) {
+        std.sys.Fs.close_quiet(move fd)
+        fail Error { message: "$in_path is not a regular file" }
+    }
+    if fst.len == 0 {
+        std.sys.Fs.close_quiet(move fd)
+        fail Error { message: "$in_path is empty" }
+    }
+    (move fd, fst)
+}
+
+/// Quantizes `in_path` into `out_path`, streaming through a sibling temporary file and atomically
+/// renaming it into place on success. Never overwrites `in_path` and never leaves partial output.
+pub fn quantize(in_path: str, out_path: str, opts: Options) -> Report
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Error }
+{
+    let (in_fd, in_stat) = open_input(in_path)?
+    defer std.sys.Fs.close_quiet(move in_fd)
+
+    // Check same-file before doing work.
+    check_not_same_file(in_path, in_stat, out_path)?
+
+    // Fast magic check so non-GGUF files report the same clean message as other commands.
+    let head = std.bytes.Bytes.with_capacity(4)
+    while head.len() < 4 {
+        let got = std.sys.Fs.read_at(in_fd, head.len(), 4 - head.len(), mut head) catch {
+            std.sys.IoError { kind, .. } => fail Error { message: "can't read $in_path: ${kind.message()}" }
+        }
+        if got == 0 { break }
+    }
+    let magic: [u8] = "GGUF"
+    if head.len() < 4 || head.view_of()[..4] != magic {
+        fail Error { message: "$in_path is not a GGUF file" }
+    }
+
+    let plan = scan_plan(in_fd, in_stat.len, opts.only) catch {
+        Error { message, at } => fail Error { message, at }
+        std.sys.IoError { kind, .. } => fail Error { message: "can't read $in_path: ${kind.message()}" }
+    }
+
+    let (tmp_path, out_fd) = create_sibling_temp(out_path)?
+    let out_bytes = write_plan(in_fd, out_fd, plan) catch {
+        Error { message, at } => {
+            std.sys.Fs.close_quiet(move out_fd)
+            std.sys.Fs.remove(tmp_path) ?? ()
+            fail Error { message, at }
+        }
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.close_quiet(move out_fd)
+            std.sys.Fs.remove(tmp_path) ?? ()
+            fail Error { message: "can't write $out_path: ${kind.message()}" }
+        }
+    }
+
+    std.sys.Fs.close(move out_fd) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.remove(tmp_path) ?? ()
+            fail Error { message: "can't finish writing $out_path: ${kind.message()}" }
+        }
+    }
+
+    // Re-check right before rename in case the path changed while streaming.
+    check_not_same_file(in_path, in_stat, out_path) catch {
+        e => {
+            std.sys.Fs.remove(tmp_path) ?? ()
+            fail e
+        }
+    }
+
+    std.sys.Fs.rename(tmp_path, out_path) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.remove(tmp_path) ?? ()
+            fail Error { message: "can't place $out_path: ${kind.message()}" }
+        }
+    }
+
+    Report { in_bytes: in_stat.len, out_bytes, changed: plan.changed, total: plan.tensors.len() }
+}
