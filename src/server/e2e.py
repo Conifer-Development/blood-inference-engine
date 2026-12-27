@@ -76,7 +76,7 @@ def text_of(stream):
 
 def basics():
     s = Server()
-    assert [m.id for m in s.ai.models.list()] == ["fake", "fake-ears", "fake-mouth"]
+    assert [m.id for m in s.ai.models.list()] == ["fake"]
     assert s.ai.models.retrieve("fake").id == "fake"
     for call in (lambda: s.ai.models.retrieve("a/b c"), lambda: s.ai.completions.create(model="a/b c", prompt="x"),
                  lambda: s.ai.chat.completions.create(model="a/b c", messages=[{"role": "user", "content": "x"}], stream=True)):

@@ -158,9 +158,6 @@ pub fn main() -> u8 {
             api_key: if args.len() > 6 && args[6] != "" { .Some(args[6].clone()) } else { .None }
             cors: if args.len() > 7 { args[7].clone() } else { "" }
             model_id: "fake"
-            listener_id: "fake-ears"
-            speaker_id: "fake-mouth"
-            wav_head: std.bytes.of_str("RIFFfake")
         }
         let f = Fake { slots: o.slots, ctx: o.ctx, delay_ms: arg(args, 1, 5) }
         try {

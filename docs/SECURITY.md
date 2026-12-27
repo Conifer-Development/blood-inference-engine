@@ -20,7 +20,7 @@ tree at `4c27b30`, and the fixes came after it. The audio endpoints are newer: t
 ### A few hundred slow connections can fill the server
 
 The server holds at most 256 connections by default (more with many slots) and resets the rest. A client has 10 seconds
-to send a request and may start again at once, so somebody who keeps 256 connections open can keep others out. Memory
+to send a request, or 60 on a server with `--asr`, and may start again at once, so somebody who keeps 256 connections open can keep others out. Memory
 stays bounded. A limit per address needs a proxy or a change to the `http` package.
 
 ### Shortening the model file kills the server
