@@ -97,19 +97,78 @@ priv fn keep_wanted(batch: [Step], mut rows: Vec<f32>, width: u64) {
 pub fn Model.forward(m: Model, data: [u8], mut c: Cache, mut w: Workspace, batch: [Step], mut out: Vec<f32>)
     needs { std.tasks.Tasks }
 {
+    m.forward_mixed(data, mut c, mut w, batch, [], mut out)
+}
+
+/// [[Model.forward]] for prompts that hold more than text. Token `vocab + i` stands for row `i` of `rows`, which
+/// takes the place of an embedding.
+pub fn Model.forward_mixed(m: Model, data: [u8], mut c: Cache, mut w: Workspace, batch: [Step], rows: [f32], mut out: Vec<f32>)
+    needs { std.tasks.Tasks }
+{
+    let d = m.config.dim
+    assert rows.len() % d == 0
+    grow(mut w.x, batch.len() * d)
+    for i in 0..batch.len() {
+        let token = batch[i].token.to_u64()
+        let into = w.x.slice_mut(i * d, (i + 1) * d)
+        if token < m.config.vocab {
+            m.embed(data, batch[i].token, mut into)
+        } else {
+            let _ = std.slice.copy_from(mut into, rows[(token - m.config.vocab) * d..(token - m.config.vocab + 1) * d])
+        }
+    }
+    let n = m.layers_over(data, mut c, mut w, batch)
+    out.truncate(n * m.config.vocab)
+    grow(mut out, n * m.config.vocab)
+    if n > 0 { project(m.output, .None, data, w.normed[0..n * d], n, mut out.view_of_mut(), mut w.vector, mut w.kernel) }
+}
+
+/// Runs the layers over `rows`, `dim` floats a step, in place of embeddings, and ignores each step's token. Replaces `out` with the `dim`
+/// floats after the last norm for each step with `logits` set.
+pub fn Model.hidden(m: Model, data: [u8], mut c: Cache, mut w: Workspace, batch: [Step], rows: [f32], mut out: Vec<f32>)
+    needs { std.tasks.Tasks }
+{
+    let d = m.config.dim
+    assert rows.len() == batch.len() * d
+    grow(mut w.x, rows.len())
+    let _ = std.slice.copy_from(mut w.x.slice_mut(0, rows.len()), rows)
+    let n = m.layers_over(data, mut c, mut w, batch)
+    out.truncate(n * d)
+    grow(mut out, n * d)
+    let _ = std.slice.copy_from(mut out.view_of_mut(), w.normed[0..n * d])
+}
+
+/// The logits for rows that [[Model.hidden]] gave.
+pub fn Model.logits(m: Model, data: [u8], mut w: Workspace, hidden: [f32], mut out: Vec<f32>) needs { std.tasks.Tasks } {
+    let n = hidden.len() / m.config.dim
+    out.truncate(n * m.config.vocab)
+    grow(mut out, n * m.config.vocab)
+    if n > 0 { project(m.output, .None, data, hidden, n, mut out.view_of_mut(), mut w.vector, mut w.kernel) }
+}
+
+/// The embedding of `token`, `dim` floats.
+pub fn Model.embed(m: Model, data: [u8], token: u32, mut out: [f32]) {
+    assert token.to_u64() < m.config.vocab
+    let row = m.embd.t.row_bytes(m.config.dim)
+    let at = m.embd.at + token.to_u64() * row
+    bie.kernel.dequantize(m.embd.t, data[at..at + row], mut out)
+}
+
+/// Runs the layers over the residual stream in `w.x`. Leaves the normalized rows of the steps with `logits` set at
+/// the start of `w.normed`, and answers how many there are.
+priv fn Model.layers_over(m: Model, data: [u8], mut c: Cache, mut w: Workspace, batch: [Step]) -> u64
+    needs { std.tasks.Tasks }
+{
     let cfg = m.config
     let n = batch.len()
     assert c.shape == cfg
     let wanted: u64 = 0
     for s in batch {
-        assert s.token.to_u64() < cfg.vocab
         assert s.slot.to_u64() < c.slots
         assert s.pos.to_u64() < c.ctx
         if s.logits { wanted += 1 }
     }
-    out.truncate(wanted * cfg.vocab)
-    grow(mut out, wanted * cfg.vocab)
-    if n == 0 { return }
+    if n == 0 { return 0 }
     w.live.clear()
     for s in batch { w.live.push(s) }
 
@@ -117,7 +176,6 @@ pub fn Model.forward(m: Model, data: [u8], mut c: Cache, mut w: Workspace, batch
     let qdim = cfg.heads * cfg.head_dim
     let kvdim = cfg.kv_heads * cfg.head_dim
     let ffn = cfg.ffn_dim
-    grow(mut w.x, n * d)
     grow(mut w.normed, n * d)
     grow(mut w.q, n * qdim)
     grow(mut w.k, n * kvdim)
@@ -128,16 +186,10 @@ pub fn Model.forward(m: Model, data: [u8], mut c: Cache, mut w: Workspace, batch
     grow(mut w.vector, std.num.max(d, std.num.max(qdim, kvdim)))
     m.angles(data, batch, mut w)
 
-    let row = m.embd.t.row_bytes(d)
-    for i in 0..n {
-        let at = m.embd.at + batch[i].token.to_u64() * row
-        bie.kernel.dequantize(m.embd.t, data[at..at + row], mut w.x.slice_mut(i * d, (i + 1) * d))
-    }
     if n == 1 && wanted == 1 && std.tasks.Tasks.width() > 1 {
         m.solo(data, mut c, batch[0], w.cos, w.sin, w.kernel.unit(), mut w.x, mut w.solo)
         normalize(m.norm, data, cfg.rms_eps, w.x, 1, mut w.normed.slice_mut(0, d), mut w.vector)
-        project(m.output, .None, data, w.normed[0..d], 1, mut out.view_of_mut(), mut w.vector, mut w.kernel)
-        return
+        return 1
     }
     for l in 0..cfg.layers {
         let layer = m.layers[l]
@@ -154,7 +206,7 @@ pub fn Model.forward(m: Model, data: [u8], mut c: Cache, mut w: Workspace, batch
             keep_wanted(batch, mut w.sin, cfg.head_dim / 2)
             w.live.retain { s => s.logits }
             n = wanted
-            if n == 0 { return }
+            if n == 0 { return 0 }
         }
         project(layer.q, layer.q_bias, data, w.normed[0..n * d], n, mut w.q.slice_mut(0, n * qdim), mut w.vector, mut w.kernel)
         if layer.q_norm is .Some(norm) { normalize_heads(norm, data, cfg.rms_eps, mut w.q.slice_mut(0, n * qdim), mut w.vector) }
@@ -170,5 +222,5 @@ pub fn Model.forward(m: Model, data: [u8], mut c: Cache, mut w: Workspace, batch
         bie.kernel.axpy(1.0, w.normed[0..n * d], mut w.x.slice_mut(0, n * d))
     }
     normalize(m.norm, data, cfg.rms_eps, w.x, n, mut w.normed.slice_mut(0, n * d), mut w.vector)
-    project(m.output, .None, data, w.normed[0..n * d], n, mut out.view_of_mut(), mut w.vector, mut w.kernel)
+    n
 }

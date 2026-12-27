@@ -13,13 +13,31 @@ pub enum Arch {
     Llama
 }
 
-/// The GGUF name of the family, which starts its metadata keys.
-priv fn Arch.key(a: Arch) -> str {
-    match a {
-        .Qwen2 => "qwen2"
-        .Qwen3 => "qwen3"
-        .Llama => "llama"
+/// Which network in a file to load, by what its names start with. A voice model keeps several in one file.
+pub struct Part {
+    pub arch: Arch
+    /// Before `.block_count` and the other metadata keys.
+    pub keys: str
+    /// Before `blk.0.` and `output_norm.weight`. Empty, or ends in a dot.
+    pub tensors: str = ""
+    pub embd: str = "token_embd.weight"
+    pub output: str = "output.weight"
+}
+
+/// The language model that `general.architecture` names.
+priv fn main_part(f: bie.gguf.File) -> Part fails { Error } {
+    let .Some(name) = f.get_str("general.architecture") else { fail .MissingKey { key: "general.architecture" } }
+    let arch: Arch = if name == "qwen2" {
+        .Qwen2
+    } else if name == "qwen3" || name == "qwen3vl" {
+        // Qwen3-VL and Qwen3-ASR split rotary positions into three axes, which text and sound move along together.
+        .Qwen3
+    } else if name == "llama" {
+        .Llama
+    } else {
+        fail .Unsupported { what: "architecture $name" }
     }
+    Part { arch, keys: name.to_owned() }
 }
 
 @derive(Eq, Show)
@@ -120,17 +138,8 @@ priv fn dim(f: bie.gguf.File, key: str, fallback: Option<u64>) -> u64 fails { Er
     n
 }
 
-priv fn read_config(f: bie.gguf.File) -> Config fails { Error } {
-    let .Some(name) = f.get_str("general.architecture") else { fail .MissingKey { key: "general.architecture" } }
-    let arch: Arch = if name == "qwen2" {
-        .Qwen2
-    } else if name == "qwen3" {
-        .Qwen3
-    } else if name == "llama" {
-        .Llama
-    } else {
-        fail .Unsupported { what: "architecture $name" }
-    }
+priv fn read_config(f: bie.gguf.File, part: Part) -> Config fails { Error } {
+    let name = part.keys
     if (f.get_u64("$name.expert_count") ?? 0) > 0 { fail .Unsupported { what: "mixture of experts" } }
     let layers = dim(f, "$name.block_count", .None)?
     let width = dim(f, "$name.embedding_length", .None)?
@@ -150,12 +159,12 @@ priv fn read_config(f: bie.gguf.File) -> Config fails { Error } {
     let eps_key = "$name.attention.layer_norm_rms_epsilon"
     let .Some(rms_eps) = f.get_f32(eps_key) else { fail .MissingKey { key: move eps_key } }
     if !(rms_eps >= 0.0 && rms_eps < 1.0) { fail .BadValue { key: move eps_key } }
-    let .Some(embd) = f.tensor("token_embd.weight") else { fail .MissingTensor { name: "token_embd.weight" } }
+    let .Some(embd) = f.tensor(part.embd) else { fail .MissingTensor { name: part.embd.clone() } }
     if embd.dims.len() != 2 || embd.dims[1] == 0 || embd.dims[1] > MAX_DIM {
-        fail .BadTensor { name: "token_embd.weight" }
+        fail .BadTensor { name: part.embd.clone() }
     }
     Config {
-        arch
+        arch: part.arch
         vocab: embd.dims[1]
         dim: width
         layers
@@ -182,15 +191,18 @@ priv fn rope_stretch(f: bie.gguf.File, arch: str) -> f64 fails { Error } {
 }
 
 /// Reads the configuration and finds every tensor, checking its shape.
-pub fn Model.load(f: bie.gguf.File) -> Model fails { Error } {
-    let c = read_config(f)?
-    let stretch = rope_stretch(f, c.arch.key())?
+pub fn Model.load(f: bie.gguf.File) -> Model fails { Error } { Model.load_part(f, main_part(f)?)? }
+
+/// [[Model.load]] for one of several networks in a file.
+pub fn Model.load_part(f: bie.gguf.File, part: Part) -> Model fails { Error } {
+    let c = read_config(f, part)?
+    let stretch = rope_stretch(f, part.keys)?
     let qdim = c.heads * c.head_dim
     let kvdim = c.kv_heads * c.head_dim
     let layers: Vec<Layer> = []
     // Every layer must exist in the file, so a huge `block_count` fails before it can fill memory.
     for i in 0..c.layers {
-        let b = "blk.$i"
+        let b = "${part.tensors}blk.$i"
         let layer = Layer {
             attn_norm: weight(f, "$b.attn_norm.weight", c.dim, 1)?
             q: weight(f, "$b.attn_q.weight", c.dim, qdim)?
@@ -216,15 +228,15 @@ pub fn Model.load(f: bie.gguf.File) -> Model fails { Error } {
         }
         layers.push(move layer)
     }
-    let embd = weight(f, "token_embd.weight", c.dim, c.vocab)?
+    let embd = weight(f, part.embd, c.dim, c.vocab)?
     let half = c.head_dim / 2
     let step = -2.0 / c.head_dim.to_f64()
     let freqs = [std.f64.pow(c.rope_base.to_f64(), step * i.to_f64()) / stretch for i in 0..half]
     Model {
         config: move c
         embd
-        norm: weight(f, "output_norm.weight", c.dim, 1)?
-        output: find(f, "output.weight", c.dim, c.vocab)? ?? embd
+        norm: weight(f, "${part.tensors}output_norm.weight", c.dim, 1)?
+        output: find(f, part.output, c.dim, c.vocab)? ?? embd
         layers: move layers
         freqs: move freqs
         freq_factors: find(f, "rope_freqs.weight", half, 1)?
