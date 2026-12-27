@@ -1,0 +1,153 @@
+/// Band-limited (Kaiser-windowed sinc) audio resampler.
+namespace bie.audio
+
+priv const MIN_RATE: u32 = 4000
+priv const MAX_RATE: u32 = 768000
+
+/// Zero-crossings on each side of the sinc kernel (on the lower-rate grid).
+priv const SINC_HALF_ZEROES: u64 = 24
+/// Kaiser beta (~80 dB stopband attenuation).
+priv const KAISER_BETA: f64 = 8.0
+/// Slight cutoff margin below Nyquist to place the stopband edge at Nyquist.
+priv const ROLLOFF: f64 = 0.945
+/// Maximum number of exact polyphase rows before switching to direct evaluation.
+priv const MAX_POLYPHASE: u64 = 512
+
+priv fn gcd_u64(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    x
+}
+
+/// Modified Bessel function of the first kind, order 0.
+priv fn bessel_i0(x: f64) -> f64 {
+    let half = x * 0.5
+    let sq = half * half
+    let sum: f64 = 1.0
+    let term: f64 = 1.0
+    for k in 1..32u64 {
+        let kf = k.to_f64()
+        term = term * sq / (kf * kf)
+        sum += term
+        if term < sum * 1.0e-16 { break }
+    }
+    sum
+}
+
+priv fn sinc(x: f64) -> f64 {
+    if std.f64.abs(x) < 1.0e-12 { return 1.0 }
+    let px = std.f64.PI * x
+    std.f64.sin(px) / px
+}
+
+/// Output sample count `ceil(len * to / from)` without intermediate overflow.
+priv fn resampled_len(len: u64, from: u64, to: u64) -> u64 {
+    let q = len / from
+    let r = len % from
+    q * to + (r * to + from - 1) / from
+}
+
+/// Computes normalized Kaiser-windowed sinc tap weights for fractional offset `frac` in `[0, 1)`,
+/// covering input offsets `[-half ..= half]` relative to `floor(pos)`.
+priv fn fill_taps(frac: f64, scale: f64, half: u64, inv_i0: f64, mut taps: [f32]) {
+    let width = half.to_f64()
+    let sum: f64 = 0.0
+    let taps_len = 2 * half + 1
+    let tmp: Vec<f64> = Vec.with_capacity(taps_len)
+    for k in 0..taps_len {
+        let d = (k.to_i64() - half.to_i64()).to_f64() - frac
+        let u = d / width
+        let w = if std.f64.abs(u) < 1.0 {
+            let arg = KAISER_BETA * std.f64.sqrt(1.0 - u * u)
+            bessel_i0(arg) * inv_i0 * sinc(d * scale)
+        } else {
+            0.0
+        }
+        tmp.push(w)
+        sum += w
+    }
+    let norm = if std.f64.abs(sum) > 1.0e-15 { 1.0 / sum } else { 1.0 }
+    for k in 0..taps_len {
+        taps[k] = (tmp[k] * norm).to_f32()
+    }
+}
+
+/// Band-limited (windowed sinc) resampling. Returns a copy when the rates are equal.
+/// Refuses rates outside 4,000 to 768,000 Hz.
+pub fn resample(x: [f32], from: u32, to: u32) -> Vec<f32> fails { Error } {
+    if from < MIN_RATE || from > MAX_RATE { fail .BadRate { rate: from } }
+    if to < MIN_RATE || to > MAX_RATE { fail .BadRate { rate: to } }
+    if from == to { return x.to_vec() }
+    if x.is_empty() { return [] }
+
+    let from64 = from.to_u64()
+    let to64 = to.to_u64()
+    let out_len = resampled_len(x.len(), from64, to64)
+    let g = gcd_u64(from64, to64)
+    let step_num = from64 / g
+    let step_den = to64 / g
+    let ratio = from64.to_f64() / to64.to_f64()
+    let scale = (if to < from { to64.to_f64() / from64.to_f64() } else { 1.0 }) * ROLLOFF
+    let half = std.f64.ceil(SINC_HALF_ZEROES.to_f64() / scale).to_u64()
+    let taps_len = 2 * half + 1
+    let inv_i0 = 1.0 / bessel_i0(KAISER_BETA)
+    let out: Vec<f32> = Vec.with_capacity(out_len)
+    let n = x.len()
+
+    if step_den <= MAX_POLYPHASE {
+        // Precompute exact polyphase rows so every sample is a single SIMD dot product.
+        let bank: Vec<f32> = Vec.filled(step_den * taps_len, 0.0)
+        for p in 0..step_den {
+            let frac = p.to_f64() / step_den.to_f64()
+            fill_taps(frac, scale, half, inv_i0, mut bank.slice_mut(p * taps_len, (p + 1) * taps_len))
+        }
+        for i in 0..out_len {
+            let q = i / step_den
+            let r = i % step_den
+            let prod = r * step_num
+            let center = q * step_num + prod / step_den
+            let phase = prod % step_den
+            let taps = bank[phase * taps_len..(phase + 1) * taps_len]
+            if center >= half && center + half < n {
+                let base = center - half
+                out.push(bie.kernel.dot(x[base..base + taps_len], taps))
+            } else {
+                let lo = if center >= half { 0 } else { half - center }
+                let hi = if center + half < n { taps_len } else { taps_len - (center + half + 1 - n) }
+                if lo < hi {
+                    let base = center + lo - half
+                    out.push(bie.kernel.dot(x[base..base + (hi - lo)], taps[lo..hi]))
+                } else {
+                    out.push(0.0)
+                }
+            }
+        }
+    } else {
+        let taps: Vec<f32> = Vec.filled(taps_len, 0.0)
+        for i in 0..out_len {
+            let pos = i.to_f64() * ratio
+            let center = std.f64.floor(pos).to_u64()
+            let frac = pos - center.to_f64()
+            fill_taps(frac, scale, half, inv_i0, mut taps.view_of_mut())
+            if center >= half && center + half < n {
+                let base = center - half
+                out.push(bie.kernel.dot(x[base..base + taps_len], taps))
+            } else {
+                let lo = if center >= half { 0 } else { half - center }
+                let hi = if center + half < n { taps_len } else { taps_len - (center + half + 1 - n) }
+                if lo < hi {
+                    let base = center + lo - half
+                    out.push(bie.kernel.dot(x[base..base + (hi - lo)], taps[lo..hi]))
+                } else {
+                    out.push(0.0)
+                }
+            }
+        }
+    }
+    out
+}

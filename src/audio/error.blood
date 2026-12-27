@@ -1,0 +1,26 @@
+/// Error and audio sample types for `bie.audio`.
+namespace bie.audio
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The input bytes are not a supported, well-formed WAV file.
+    BadWav { message: str }
+    /// A sample rate is outside the supported range (4,000 to 768,000 Hz).
+    BadRate { rate: u32 }
+    /// A required GGUF metadata key is absent or has the wrong type.
+    MissingKey { key: str }
+    /// A GGUF metadata value is out of range or inconsistent.
+    BadValue { key: str }
+    /// A required weight tensor is missing from the GGUF file.
+    MissingTensor { name: str }
+    /// A weight tensor's shape or dtype disagrees with the metadata.
+    BadTensor { name: str }
+    /// The GGUF file requests an architecture or feature this encoder does not implement.
+    Unsupported { what: str }
+}
+
+/// Mono samples in `[-1.0, 1.0]`. Multi-channel inputs are averaged to mono.
+pub struct Sound {
+    pub rate: u32
+    pub samples: Vec<f32>
+}
