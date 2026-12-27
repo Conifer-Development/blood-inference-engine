@@ -74,7 +74,7 @@ priv fn on_model(o: Options) -> u8 needs {
 }
 
 /// Ctrl-C keeps its usual meaning here and ends the process at once.
-priv fn generate(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails {
+priv fn generate(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails {
     std.sys.IoError, bie.model.Error, bie.tok.Error, Usage, Failure
 } {
     let text = read_prompt(o)?

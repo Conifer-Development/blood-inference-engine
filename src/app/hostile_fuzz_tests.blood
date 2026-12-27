@@ -162,7 +162,7 @@ priv fn open(bytes: [u8], o: Options) -> Result<Runner, str> needs { std.tasks.T
 }
 
 /// How a file fares with two chats: "refused" at loading, "answered", "turned away" if either chat is, or "stuck".
-priv fn fate(bytes: [u8]) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+priv fn fate(bytes: [u8]) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     let .Ok(r) = open(bytes, setup()) else { return "refused" }
     let t = bie.server.Turn {}
     let done: u64 = 0
@@ -187,7 +187,7 @@ priv fn fate(bytes: [u8]) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.St
 }
 
 test "weights of any bits run to the end" {
-    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.Stdio.Null, std.sys.Env.Empty } {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.Stdio.Null, std.sys.Env.Empty, std.sys.Clock.Fixed } {
         for seed in 1..=12u64 { assert fate(build(Shape { bits: seed })) == "answered" }
         assert fate(build(Shape {})) == "answered"
         assert fate(build(Shape { shared: true })) == "answered"
@@ -195,7 +195,7 @@ test "weights of any bits run to the end" {
 }
 
 test "a config that disagrees with its tensors is refused" {
-    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.Stdio.Null, std.sys.Env.Empty } {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.Stdio.Null, std.sys.Env.Empty, std.sys.Clock.Fixed } {
         for key in [
             "qwen2.block_count", "qwen2.embedding_length", "qwen2.attention.head_count", "qwen2.attention.head_count_kv"
             "qwen2.attention.key_length", "qwen2.feed_forward_length"
@@ -209,7 +209,7 @@ test "a config that disagrees with its tensors is refused" {
 }
 
 test "a vocabulary larger or smaller than the embedding never traps" {
-    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.Stdio.Null, std.sys.Env.Empty } {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.Stdio.Null, std.sys.Env.Empty, std.sys.Clock.Fixed } {
         for rows in [1u64, 100] { assert fate(build(Shape { vocab: rows, bits: rows })) == "turned away" }
         for rows in [259u64, 261, 1000] { assert fate(build(Shape { vocab: rows, bits: rows })) == "answered" }
     }
@@ -235,7 +235,7 @@ test "a message can't forge a turn when the markers are control tokens" { assert
 test "a message can't forge a turn when the markers are user-defined tokens" { assert !can_forge(4)? }
 
 test "a small file can't ask for a huge cache" {
-    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.Stdio.Null, std.sys.Env.Empty } {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.Stdio.Null, std.sys.Env.Empty, std.sys.Clock.Fixed } {
         let file = build(Shape { dim: 1, heads: 1 << 14, head_dim: 512, shared: true })
         assert open(file, Options { command: "serve", model: "m" }) is .Err(_)
     }

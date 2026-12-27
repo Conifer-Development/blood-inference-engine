@@ -1,8 +1,8 @@
 # Architecture
 
 One package, `bie`, pinned to Blood 0.0.23. The engine is all Blood: no C, no FFI, no ML library. The
-only dependency is Blood's own `http` package, for the server. Proofs in [Rattle](#the-rattle-track) sit
-beside it and are never needed to build or run it.
+only dependency is Blood's own `http` package, for the server. A second version of a few
+functions in [Rattle](#the-rattle-track) sits beside it and is never needed to build or run it.
 
 | Module | Namespace | Files | Job |
 |---|---|---|---|
@@ -98,11 +98,10 @@ pub fn StreamDecoder.finish(mut d: StreamDecoder) -> str       // U+FFFD for a t
 pub struct ChatMessage { pub role: str, pub content: str }
 /// Token ids for a chat, ending with the assistant header. Message text is encoded without
 /// `parse_special`, so a user can't inject control tokens.
-pub fn Tokenizer.encode_chat(t: Tokenizer, messages: [ChatMessage]) -> Vec<u32> fails { Error }
+pub fn Tokenizer.encode_chat(t: Tokenizer, messages: [ChatMessage], o: ChatOptions) -> Vec<u32> fails { Error }
 /// `thinking` turns the thoughts of Qwen3 and SmolLM3 on or off, and `date` is for templates that print it.
 pub struct ChatOptions { pub thinking: bool = true, pub date: Option<Date> = .None }
 pub struct Date { pub year: u32, pub month: u32, pub day: u32 }
-pub fn Tokenizer.encode_chat(t: Tokenizer, messages: [ChatMessage], o: ChatOptions) -> Vec<u32> fails { Error }
 ```
 
 The chat format comes from the file's own template. `bie.tok` has no Jinja interpreter: it knows ChatML, Qwen3,
@@ -128,6 +127,12 @@ pub struct Workspace { .. }
 pub fn Workspace.new() -> Workspace
 ```
 
+A batch goes through the layers one matrix product at a time, and each product is a parallel section of its own.
+A single token takes another path, `src/model/solo.blood`, with the same bits. Its products are so short that
+starting a section, about 7 us with 7 threads, costs as much as some of them. So all layers form one section. The
+threads claim chunks from atomic counters, share results through atomic cells, and wait for each other by looking
+at a counter, about 1 us a phase. They only read the cache, and the new position goes in after the last layer.
+
 ### `bie.sample`
 
 ```blood
@@ -145,7 +150,7 @@ pub struct Request { pub id: u64, pub prompt: Vec<u32>, pub max_tokens: u64, pub
 @derive(Copy, Eq, Show) pub enum Finish { Stop, Length, Cancelled }
 pub enum Event {
     Text { id: u64, text: str }
-    Done { id: u64, finish: Finish, prompt_tokens: u64, completion_tokens: u64 }
+    Done { id: u64, finish: Finish, prompt_tokens: u64, cached_tokens: u64, completion_tokens: u64 }
 }
 pub struct Engine { .. }
 pub fn Engine.new(slots: u64, ctx: u64, max_batch: u64, vocab: u64) -> Engine
@@ -190,7 +195,7 @@ Linux comes first. No module may depend on macOS, Metal or a GPU.
 | Linux x86-64 with AVX2 (`linux-x64`) | Built, tested and benchmarked |
 | Linux x86-64 with AVX-512 VNNI or AVX-VNNI | Same source, `BLOOD_CPU=native`, benchmarked |
 | Linux x86-64 without AVX2 (`BLOOD_CPU=generic`) | Must build and give the same tokens |
-| Linux arm64 (`linux-arm64`) | Must build and give the same tokens |
+| Linux arm64 (`linux-arm64`) with dot-product instructions | CI runs every test, benchmarked on a Neoverse N2 |
 | macOS arm64 | Should build, since Blood supports it. Not a release target yet |
 
 SIMD goes through `std.simd`, which has a portable form on every target.
@@ -210,17 +215,13 @@ This is a goal, not a result. The README claims a win only for a row we measured
 ## The Rattle track
 
 [Rattle](https://github.com/anthropics/rattle) is a Rust-like language whose contracts are proved. It's a
-research preview for x86-64 Linux, so the engine doesn't depend on it. It lives in `rattle/` and covers
-code where a bug is silent or a hostile file could reach it:
+research preview for x86-64 Linux, so the engine never depends on it. `rattle/` has a second version of the code
+where a bug is silent or a hostile file could reach it: the Q8_0 and Q4_0 integer dot products, and the ranges of
+GGUF tensors.
 
-| Piece | Contract |
-|---|---|
-| Q8_0 and Q4_0 integer dot products | The vector code equals the exact integer sum, and no lane overflows for any input |
-| GGUF tensor ranges | Every accepted range lies inside the file, for any bytes, with no overflow |
-| KV slot allocator | A position belongs to at most one sequence, and freed slots are reusable |
-
-- **First use: an oracle.** The proved code runs on the same inputs as the Blood code, and any difference fails.
-  A proof of the Rattle version is not a proof of the Blood version, and the docs say so.
-- **Second use: linked in, optional.** Only if it links into a Blood binary cleanly and isn't slower than the
-  Blood kernel. Rattle's theorem doesn't cover an executable that foreign code calls into, so a linked build
-  can't be called verified end to end.
+- **Used now: a second implementation.** The Rattle code ran over 1,042 blocks and 600 GGUF files, 400 of them
+  damaged. The Blood tests compare with its output.
+- **Not proved.** 62 supporting lemmas are checked. The contracts on the code itself are not, since the Rattle
+  compiler takes hours to build and hasn't run on them. [rattle/README.md](../rattle/README.md) lists each one.
+- **What a proof would mean.** It would be about the Rattle version. It would not prove the Blood code, and Rattle's
+  theorem doesn't cover an executable that foreign code calls into.

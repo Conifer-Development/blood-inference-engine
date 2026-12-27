@@ -1,0 +1,178 @@
+-- What each vector step of `src/lib.rt` leaves in a lane, from what the library's contracts say of whole lists.
+
+from Prim.Native.Nat use bit_and, bit_xor, min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Numbers.Simd use get_or-zip_with
+from Rattle.core.specs.Numbers.Int use signed
+from Rattle.dot.crate.proofs.Bytes use flipped, low_half, signed_between, wrap16, wrap32
+from Rattle.dot.specs use Between, Lanes, input, q8_weight
+from RattleIntegers.Integer use magnitude, negsuc, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌
+from RattleIntegers.Proofs.Integer use integers
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Syntax use IntTy
+from native.List use
+    drop, get_elem?, get_elem?-eq-get_or, get_or, get_or-drop, get_or-map_of_lt, get_or-replicate,
+    get_or-take, length, length-drop, length-map, length-replicate, length-take_of_le, length-zip_with,
+    replicate, take
+from native.Nat use mul-le-mul
+from std.List use List, map, zip_with
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- What the compiler knows of a list's elements from their type.
+abbrev pub Items : {A : Type 0} → (A → Type 0) → List A → Type 0
+Items {A} P list = (i : ℕ) (x : A) → get_elem? list i ≡ some x → P x
+
+pub item : {A : Type 0} {P : A → Type 0} (list : List A) (i : ℕ) (d : A)
+    → Items P list
+    → i < length list
+    → P (get_or list i d)
+item list i d each below = each i (get_or list i d) (get_elem?-eq-get_or list d below)
+
+-- The lanes that are loaded from `at` on.
+loaded : {A : Type 0} (list : List A) (at i : ℕ) (d : A)
+    → i < 16
+    → get_or (take 16 (drop at list)) i d ≡ get_or list (at + i) d
+loaded list at i d below = get_or-take 16 (drop at list) i d below ∙ get_or-drop at list i d
+
+length-loaded : {A : Type 0} (list : List A) (at : ℕ)
+    → at + 16 ≤ length list
+    → length (take 16 (drop at list)) ≡ 16
+length-loaded list at fits = length-take_of_le 16 (drop at list) (omega only (length-drop at list, fits))
+
+-- ---- One operation with the same number in each lane
+
+length-zipped : (f : ℕ → ℕ → ℕ) (list : List ℕ) (y : ℕ)
+    → length list ≡ 16
+    → length (zip_with f list (replicate 16 y)) ≡ 16
+length-zipped f list y long =
+    length-zip_with f list (replicate 16 y) ∙ (λ j. min (long j) (length-replicate 16 y j))
+
+zipped : (f : ℕ → ℕ → ℕ) (list : List ℕ) (y i : ℕ)
+    → length list ≡ 16
+    → i < 16
+    → get_or (zip_with f list (replicate 16 y)) i 0 ≡ f (get_or list i 0) y
+zipped f list y i long below =
+    get_or-zip_with f list (replicate 16 y) i 0 0 0 (omega only (long, below))
+      (omega only (length-replicate 16 y, below))
+    ∙ ap (f (get_or list i 0)) (get_or-replicate y 0 16 below)
+
+-- A byte made from another byte and a constant, widened.
+from_bytes : (f : ℕ → ℕ → ℕ) (list : List ℕ) (y i : ℕ)
+    → length list ≡ 16
+    → i < 16
+    → get_or (map (λ x. wrap IntTy.i16 (pos x)) (zip_with f list (replicate 16 y))) i (pos 0)
+      ≡ wrap IntTy.i16 (pos (f (get_or list i 0) y))
+from_bytes f list y i long below =
+    get_or-map_of_lt (zip_with f list (replicate 16 y)) 0 (pos 0) i (λ x. wrap IntTy.i16 (pos x))
+      (omega only (length-zipped f list y long, below))
+    ∙ ap (λ x. wrap IntTy.i16 (pos x)) (zipped f list y i long below)
+
+-- ---- Loads
+
+pub signed_lanes : (w : List ℕ) (at : ℕ)
+    → at + 16 ≤ length w
+    → Items (λ b. b < 256) w
+    → Lanes 16 (map (wrap IntTy.i16) (map (signed 8) (take 16 (drop at w)))) λ i. q8_weight w (at + i)
+signed_lanes w at fits bytes i below =
+    let list = take 16 (drop at w) in
+    let long = length-loaded w at fits in
+    let byte : get_or w (at + i) 0 < 256 = item {P = λ b. b < 256} w (at + i) 0 bytes (omega only (fits, below)) in
+    let small = signed_between (get_or w (at + i) 0) byte in
+    get_or-map_of_lt (map (signed 8) list) (pos 0) (pos 0) i (wrap IntTy.i16)
+      (omega only (length-map list (signed 8), long, below))
+    ∙ ap (wrap IntTy.i16) (
+      get_or-map_of_lt list 0 (pos 0) i (signed 8) (omega only (long, below))
+      ∙ ap (signed 8) (loaded w at i 0 below))
+    ∙ wrap16 _ (omega (integers, small), omega (integers, small))
+
+pub offset_lanes : (w : List ℕ) (at : ℕ)
+    → at + 16 ≤ length w
+    → Items (λ b. b < 256) w
+    → Lanes 16 (map (λ x. wrap IntTy.i16 (pos x)) (zip_with bit_xor (take 16 (drop at w)) (replicate 16 128)))
+        λ i. q8_weight w (at + i) +ℤ pos 128
+offset_lanes w at fits bytes i below =
+    let list = take 16 (drop at w) in
+    let long = length-loaded w at fits in
+    let b = get_or w (at + i) 0 in
+    let byte : b < 256 = item {P = λ b. b < 256} w (at + i) 0 bytes (omega only (fits, below)) in
+    let small = signed_between b byte in
+    from_bytes bit_xor list 128 i long below
+    ∙ ap (λ x. wrap IntTy.i16 (pos (bit_xor x 128))) (loaded w at i 0 below)
+    ∙ ap (wrap IntTy.i16) (flipped b byte)
+    ∙ wrap16 _ (omega (integers, small), omega (integers, small))
+
+pub low_lanes : (bytes : List ℕ)
+    → length bytes ≡ 16
+    → Items (λ b. b < 256) bytes
+    → Lanes 16 (map (λ x. wrap IntTy.i16 (pos x)) (zip_with bit_and bytes (replicate 16 15)))
+        λ i. pos (get_or bytes i 0 % 16)
+low_lanes bytes long each i below =
+    let b = get_or bytes i 0 in
+    let byte : b < 256 = item {P = λ b. b < 256} bytes i 0 each (omega only (long, below)) in
+    from_bytes bit_and bytes 15 i long below
+    ∙ ap (λ x. wrap IntTy.i16 (pos x)) (low_half b byte)
+    ∙ wrap16 _ (omega integers, omega integers)
+
+pub high_lanes : (bytes : List ℕ)
+    → length bytes ≡ 16
+    → Items (λ b. b < 256) bytes
+    → Lanes 16 (map (λ x. wrap IntTy.i16 (pos x)) (zip_with (λ x y. x / 2 ^ (y % 8)) bytes (replicate 16 4)))
+        λ i. pos (get_or bytes i 0 / 16)
+high_lanes bytes long each i below =
+    let b = get_or bytes i 0 in
+    let byte : b < 256 = item {P = λ b. b < 256} bytes i 0 each (omega only (long, below)) in
+    from_bytes (λ x y. x / 2 ^ (y % 8)) bytes 4 i long below
+    ∙ wrap16 _ (omega integers, omega integers)
+
+pub input_lanes : (x : List ℤ) (at : ℕ)
+    → at + 16 ≤ length x
+    → Items (Between 128 127) x
+    → Lanes 16 (map (wrap IntTy.i16) (take 16 (drop at x))) λ i. input x (at + i)
+input_lanes x at fits items i below =
+    let list = take 16 (drop at x) in
+    let long = length-loaded x at fits in
+    let small : Between 128 127 (get_or x (at + i) (pos 0)) =
+      item {P = Between 128 127} x (at + i) (pos 0) items (omega only (fits, below)) in
+    get_or-map_of_lt list (pos 0) (pos 0) i (wrap IntTy.i16) (omega only (long, below))
+    ∙ ap (wrap IntTy.i16) (loaded x at i (pos 0) below)
+    ∙ wrap16 _ (omega (integers, small), omega (integers, small))
+
+-- ---- Products
+
+magnitude-mul : (a b : ℤ) → magnitude (a *ℤ b) ≡ magnitude a * magnitude b
+magnitude-mul (pos m) (pos n) = refl
+magnitude-mul (pos m) (negsuc n) = grind integers
+magnitude-mul (negsuc m) (pos n) = grind integers
+magnitude-mul (negsuc m) (negsuc n) = refl
+
+pub small_product : (a b : ℤ) (m n : ℕ)
+    → magnitude a ≤ m
+    → magnitude b ≤ n
+    → Between (m * n) (m * n) (a *ℤ b)
+small_product a b m n in_a in_b =
+    let most = mul-le-mul in_a in_b in
+    let is = magnitude-mul a b in
+    (omega (integers, most, is), omega (integers, most, is))
+
+pub product_between : (a b : ℤ)
+    → Between 128 255 a
+    → Between 128 127 b
+    → Between 32640 32640 (a *ℤ b)
+product_between a b in_a in_b =
+    small_product a b 255 128 (omega (integers, in_a)) (omega (integers, in_b))
+
+pub product_lanes : (w x : List ℤ)
+    → length w ≡ 16
+    → length x ≡ 16
+    → ((i : ℕ) → i < 16 → Between 128 255 (input w i))
+    → ((i : ℕ) → i < 16 → Between 128 127 (input x i))
+    → Lanes 16 (map (wrap IntTy.i32) (zip_with ◌*ℤ◌ w x)) λ i. input w i *ℤ input x i
+product_lanes w x long_w long_x in_w in_x i below =
+    let small = product_between (input w i) (input x i) (in_w i below) (in_x i below) in
+    let long : i < length (zip_with ◌*ℤ◌ w x) =
+      grind only (length-zip_with ◌*ℤ◌ w x, long_w, long_x, below) in
+    get_or-map_of_lt (zip_with ◌*ℤ◌ w x) (pos 0) (pos 0) i (wrap IntTy.i32) long
+    ∙ ap (wrap IntTy.i32) (
+      get_or-zip_with ◌*ℤ◌ w x i (pos 0) (pos 0) (pos 0) (omega only (long_w, below))
+        (omega only (long_x, below)))
+    ∙ wrap32 _ (omega (integers, small), omega (integers, small))

@@ -82,6 +82,7 @@ PATH=${PATH#"$fake:"}
 mkdir "$tmp/x"
 tar -xzf "$archive" -C "$tmp/x"
 "$tmp/x/$(ls "$tmp/x")/install.sh" "$tmp/real" > /dev/null
-said=$("$tmp/real/bin/bie" 2>&1) || true
-grep -q "usage: bie" <<<"$said" || fail "the real binary said: $said"
+said=$("$tmp/real/bin/bie" version 2>&1) || true
+version=${archive##*/bie-}
+[ "$said" = "bie ${version%-linux.tar.gz}" ] || fail "the real binary said: $said"
 echo "ok: ${archive##*/} installs and runs here"

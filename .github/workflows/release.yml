@@ -34,7 +34,7 @@ jobs:
       - run: scripts/setup.sh --small
       - run: sudo apt-get install -y -qq musl-dev
       - run: echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - run: blood test
+      - run: blood test --timeout 120
       - name: Compare with llama.cpp's logits
         run: BIE_ORACLE=full blood test --release src/model/oracle_tests.blood --show-output
       - name: Build

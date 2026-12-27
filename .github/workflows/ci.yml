@@ -33,7 +33,8 @@ jobs:
         run: scripts/release/test.sh
       - run: blood check
       - run: blood lint
-      - run: blood test
+      # The real-model test takes about 30 s on arm64 without optimization, which is the default limit.
+      - run: blood test --timeout 120
       - name: Compare with llama.cpp's logits
         run: BIE_ORACLE=full blood test --release src/model/oracle_tests.blood --show-output
       - run: blood build --release --lto full -o /tmp/bie

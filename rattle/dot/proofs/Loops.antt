@@ -1,0 +1,34 @@
+-- One turn of a loop that adds up terms, each of them at most `most` from 0.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌<◌, ◌≤◌
+from Rattle.dot.specs use Between, sum_to
+from RattleIntegers.Integer use pos, ℤ, ◌+ℤ◌
+from RattleIntegers.Proofs.Integer use integers
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- The sum of the first `n` terms, out of `end`.
+abbrev pub SoFar : (sum : ℤ) (term : ℕ → ℤ) (most n end : ℕ) → Type 0
+SoFar sum term most n end = (n ≤ end) × (sum ≡ sum_to term n) × Between (most * n) (most * n) sum
+
+pub none_yet : (term : ℕ → ℤ) (most end : ℕ) → SoFar (pos 0) term most 0 end
+unfolding sum_to
+none_yet term most end = (omega, refl, (omega integers, omega integers))
+
+pub one_more : (sum : ℤ) (term : ℕ → ℤ) (most n end : ℕ) (next : ℤ)
+    → SoFar sum term most n end
+    → n < end
+    → next ≡ term n
+    → Between most most next
+    → SoFar (sum +ℤ next) term most (suc n) end
+unfolding sum_to
+one_more sum term most n end next (_, is, in_sum) below is_next in_next =
+    (omega only below, (λ j. is j +ℤ is_next j),
+      (omega (integers, in_sum, in_next), omega (integers, in_sum, in_next)))
+
+-- With all of the terms added, `n` has reached the end.
+pub finished : (sum : ℤ) (term : ℕ → ℤ) (most n end : ℕ)
+    → SoFar sum term most n end
+    → end ≤ n
+    → sum ≡ sum_to term end
+finished sum term most n end (within, is, _) reached =
+    is ∙ ap (sum_to term) (omega only (within, reached))

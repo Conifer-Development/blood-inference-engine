@@ -1,0 +1,59 @@
+-- UNCHECKED: this needs the Rattle compiler, which hasn't run on it. See `rattle/README.md`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ranges.crate.given use
+    entry-given, is_alignment-given, metadata-given, number-given, size_in_blocks-given,
+    skip_texts-given, table-given, tensors-given
+from Rattle.ranges.specs use AllInside, NoneEmpty, blocks_size, product
+from native.List use length
+from std.Path use ◌≡◌
+
+abbrev pub size_in_blocks {𝓁} : size_in_blocks-given {𝓁, _}
+size_in_blocks = record {
+  loop-d = λ now.
+    (0 < now.n) × (now.n * product now.d-iterator ≡ blocks_size now.len now.bytes now.dims.now);
+}
+
+abbrev pub number {𝓁} : number-given {𝓁, _}
+number = record {
+  loop-i = λ now. now.i ≤ now.width;
+  loop-i-measure = λ now. now.width - now.i;
+}
+
+abbrev pub is_alignment {𝓁} : is_alignment-given {𝓁, _}
+is_alignment = record {
+  loop-i = λ now. now.i ≤ length now.name.now;
+  loop-i-measure = λ now. length now.name - now.i;
+}
+
+abbrev pub metadata {𝓁} : metadata-given {𝓁, _}
+metadata = record {
+  loop-i = λ now. (0 < now.align) × (now.align ≤ 2 ^ 31) × (now.next ≤ length now.bytes.now);
+  loop-i-measure = λ now. now.count - now.i;
+}
+
+abbrev pub skip_texts {𝓁} : skip_texts-given {𝓁, _}
+skip_texts = record {
+  loop-i = λ now. now.next ≤ length now.bytes.now;
+  loop-i-measure = λ now. now.count - now.i;
+}
+
+abbrev pub table {𝓁} : table-given {𝓁, _}
+table = record {
+  loop-i = λ now. NoneEmpty now.listed × (now.next ≤ length now.bytes.now);
+  loop-i-measure = λ now. now.count - now.i;
+}
+
+abbrev pub entry {𝓁} : entry-given {𝓁, _}
+entry = record {
+  loop-i = λ now. now.next ≤ length now.bytes.now;
+  loop-i-measure = λ now. now.rank - now.i;
+}
+
+abbrev pub tensors {𝓁} : tensors-given {𝓁, _}
+tensors = record {
+  loop-t = λ now. AllInside (length now.bytes.now) now.found × NoneEmpty now.t-iterator;
+}

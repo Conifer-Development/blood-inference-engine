@@ -1,0 +1,47 @@
+-- Facts about one byte and one lane. A byte has 256 values, so the claims about bits are run on all of them.
+
+from Prim.Native.Nat use bit_and, bit_xor, suc, zero, ℕ, ◌%◌, ◌<◌
+from Rattle.core.specs.Numbers.Int use signed
+from Rattle.dot.specs use Between
+from RattleIntegers.Integer use eqb_ℤ, negsuc, pos, ℤ, ◌+ℤ◌
+from RattleIntegers.Proofs.Integer use integers
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Syntax use IntTy
+from native.Bool use eqb
+from std.Bool use Bool, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+all_below : (ℕ → Bool) → ℕ → Bool
+all_below test zero = true
+all_below test (suc n) = test n && all_below test n
+
+each_below : (test : ℕ → Bool) (n i : ℕ) → all_below test n ≡ true → i < n → test i ≡ true
+unfolding all_below
+each_below _ zero _ _ below = absurd (omega only below)
+each_below test (suc n) i all below =
+    let cases : (i ≡ n) ⊎ (i < n) = omega only below in
+    let here : test n ≡ true = grind_qf only all in
+    let rest : all_below test n ≡ true = grind_qf only all in
+    elim cases [ inl same ↦ ap test same ∙ here | inr less ↦ each_below test n i rest less ]
+
+pub flipped : (b : ℕ) → b < 256 → pos (bit_xor b 128) ≡ signed 8 b +ℤ pos 128
+unfolding all_below
+flipped b below =
+    grind (integers,
+      each_below (λ b. eqb_ℤ (pos (bit_xor b 128)) (signed 8 b +ℤ pos 128)) 256 b refl below)
+
+pub low_half : (b : ℕ) → b < 256 → bit_and b 15 ≡ b % 16
+unfolding all_below
+low_half b below = grind (each_below (λ b. eqb (bit_and b 15) (b % 16)) 256 b refl below)
+
+pub signed_between : (b : ℕ) → b < 256 → Between 128 127 (signed 8 b)
+signed_between b below = (grind integers, grind integers)
+
+pub wrap16 : (n : ℤ) → Between 32768 32767 n → wrap IntTy.i16 n ≡ n
+wrap16 (pos n) fits = grind integers
+wrap16 (negsuc n) fits = grind integers
+
+pub wrap32 : (n : ℤ) → Between 2147483648 2147483647 n → wrap IntTy.i32 n ≡ n
+wrap32 (pos n) fits = grind integers
+wrap32 (negsuc n) fits = grind integers

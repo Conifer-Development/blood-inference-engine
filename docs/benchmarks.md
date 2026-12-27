@@ -20,21 +20,23 @@ HTTP:
 ./bie bench ~/models/qwen2.5-0.5b-instruct-q8_0.gguf --prompt 512 -n 128 --repeat 5
 ```
 
-## One reply at a time is limited by memory
+## Threads and memory
 
-Generating one token reads every weight once, so a few cores already use all the memory bandwidth there is. More
-threads, or faster kernels, don't help after that. Median tokens per second with Qwen2.5-0.5B Q8_0 on 8 vCPUs of an
-AMD Ryzen 9 9950X, commit `1ba78d5` and llama.cpp v1.2.0, `--prompt 256 -n 48`, 2 alternating rounds:
+Generating one token reads every weight once, so the speed of a single reply depends on how fast memory is. On the
+server-class EPYC of the README, 7 threads read about 180 GB/s, and more threads keep helping. Qwen2.5-0.5B Q8_0,
+commit `04793da`, `--prompt 512 -n 64`, median tokens per second of 5 alternating rounds:
 
 | Threads | bie prompt | llama.cpp prompt | bie generation | llama.cpp generation |
 |---|---|---|---|---|
-| 1 | 563 | 220 | 61 | 62 |
-| 2 | 1029 | 442 | 70 | 71 |
-| 4 | 1620 | 855 | 62 | 73 |
-| 8 | 2133 | 1220 | 62 | 69 |
+| 1 | 484 | 190 | 71 | 55 |
+| 2 | 853 | 359 | 125 | 75 |
+| 4 | 1,384 | 675 | 169 | 131 |
+| 7 | 1,876 | 935 | 237 | 179 |
 
-Both engines stop near 70 tokens/s at 2 threads. A prompt, or several replies at once, uses each weight many times
-per read, and there the kernels decide.
+On a desktop-class CPU a few cores already use all the memory bandwidth. There, both engines stop gaining at about
+2 threads for a single reply, and the difference between them is small. A prompt, or several replies at once, uses
+each weight many times per read, so there the kernels decide on any machine. The `epyc-desktop` files in
+[bench/results](../bench/results) are from such a CPU.
 
 ## Build flags
 

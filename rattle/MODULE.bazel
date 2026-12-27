@@ -1,0 +1,5 @@
+"""Proofs beside the engine. `check.sh` says where Rattle's own source is, so no path is written here."""
+
+module(name = "bie_rattle")
+
+bazel_dep(name = "rattle")

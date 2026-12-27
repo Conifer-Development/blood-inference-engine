@@ -1,0 +1,26 @@
+/// The parser against a separate one in Rattle, on the files in `rattle/vectors.txt`. That one isn't proved yet
+/// (`rattle/README.md`).
+namespace bie.gguf
+
+fn ranges(bytes: [u8]) -> Vec<str> {
+    let f = parse(bytes) catch { Error { .. } => return ["none"] }
+    ["${t.offset}+${t.bytes}" for t in f.tensors()]
+}
+
+/// The two agree on each `file` line. A `damaged` one has had bytes changed or cut off, and there Rattle may
+/// accept more, since it skips what has no part in where a tensor is: names that aren't UTF-8 or come twice, and
+/// bools other than 0 and 1. It never refuses what this parser accepts.
+test "every accepted tensor is where the Rattle parser puts it" {
+    provide { std.sys.Host } {
+        let accepted: u64 = 0
+        let refused: u64 = 0
+        for line in std.sys.Fs.read_text("rattle/vectors.txt")?.lines() {
+            let word = line.split(" ")
+            if word[0] != "file" && word[0] != "damaged" { continue }
+            let found = ranges(std.text.from_hex(word[1])?)
+            if found.view_of() == ["none"] { refused += 1 } else { accepted += 1 }
+            assert found.view_of() == word[2..] || (word[0] == "damaged" && found.view_of() == ["none"])
+        }
+        assert accepted >= 100 && refused >= 100
+    }
+}

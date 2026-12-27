@@ -29,6 +29,23 @@ This is real output from a virtual machine with 8 vCPUs (AMD Ryzen 9 9950X). You
 
 ## Install
 
+### Download
+
+One archive holds builds for x86-64 with AVX2, x86-64 with AVX-512 VNNI, and arm64 with dot-product instructions. `bie`
+starts the one that suits your CPU. They are static, so they run on any 64-bit Linux.
+
+```bash
+curl -fLO https://github.com/Conifer-Development/blood-inference-engine/releases/download/v0.1.0/bie-0.1.0-linux.tar.gz
+curl -fLO https://github.com/Conifer-Development/blood-inference-engine/releases/download/v0.1.0/bie-0.1.0-linux.tar.gz.sha256
+sha256sum -c bie-0.1.0-linux.tar.gz.sha256
+tar xzf bie-0.1.0-linux.tar.gz
+bie-0.1.0-linux/install.sh          # into ~/.local, or name another directory
+```
+
+Then go to step 3 below for a model.
+
+### Build from source
+
 You need 64-bit Linux and about 2.5 GB of disk. These steps start from a bare Ubuntu 24.04 with `sudo`.
 
 **1. Install Clang, LLD and Blood 0.0.23.** Blood compiles through Clang, version 16 or newer.
@@ -266,29 +283,55 @@ has the modules and their interfaces.
 
 ## Benchmarks
 
-<!-- BENCHMARKS START: the lead fills this table from measured results. Keep the losses. -->
+Both engines run on the same machine with the same files, threads and requests, taking turns. "Clients" are programs
+that send chat requests over HTTP, each sending the next one when the last is answered. The first number is `bie`,
+the second llama.cpp v1.2.0. **Bold** won in every one of at least four rounds. Without bold, the rounds disagreed.
 
-> **Not filled in yet.** No speed comparison is claimed until this table has measured numbers.
+| bie / llama.cpp | Qwen2.5-0.5B Q8_0 | Qwen2.5-0.5B Q4_0 | Llama-3.2-1B Q8_0 |
+|---|---|---|---|
+| Prompt of 512, tokens/s | **1,903** / 1,077 | **1,776** / 1,641 | **726** / 351 |
+| One reply, tokens/s | **209** / 188 | 243 / 212 | 80 / 93 |
+| 1 client, tokens/s | **127** / 92 | **125** / 113 | **53** / 37 |
+| 4 clients, tokens/s | **141** / 76 | **125** / 116 | **66** / 40 |
+| 16 clients, tokens/s | **213** / 110 | **210** / 139 | **103** / 44 |
+| 32 clients, tokens/s | **258** / 89 | **238** / 119 | **112** / 42 |
+| 1 client, first text, ms | **116** / 188 | 122 / 125 | **299** / 509 |
+| 32 clients, first text, ms | **1,429** / 4,033 | **1,235** / 2,751 | **3,492** / 9,869 |
+| 1 client, peak memory, MB | **657** / 779 | **481** / 734 | 1,479 / **1,471** |
+| 32 clients, peak memory, MB | **1,035** / 1,622 | **853** / 1,578 | **2,374** / 3,542 |
 
-Machine: _to fill_. bie commit: _to fill_. llama.cpp version: _to fill_. Median tokens per second:
+8 vCPUs of a server-class AMD EPYC with AVX-512 VNNI, 7 engine threads, `bie` at `04793da`. Both engines are built for
+that CPU, and llama.cpp has the batch settings that served 16 clients fastest in our trials.
 
-| Model | Threads | Test | bie, native | bie, portable | llama.cpp |
-|---|---|---|---|---|---|
-| Qwen2.5-0.5B Q8_0 | | Prompt, 512 tokens | | | |
-| Qwen2.5-0.5B Q8_0 | | Generation, 1 sequence | | | |
-| Qwen2.5-0.5B Q4_0 | | Prompt, 512 tokens | | | |
-| Qwen2.5-0.5B Q4_0 | | Generation, 1 sequence | | | |
+**A build that runs on any x86-64 CPU with AVX2** can't use VNNI. Against the same llama.cpp, it loses most Q4_0 rows:
 
-<!-- BENCHMARKS END -->
+| Portable bie / llama.cpp for this CPU | Qwen2.5-0.5B Q8_0 | Qwen2.5-0.5B Q4_0 |
+|---|---|---|
+| Prompt of 512, tokens/s | 1,004 / 1,057 | 1,320 / **1,662** |
+| One reply, tokens/s | **197** / 174 | 184 / **234** |
+| 1 client, tokens/s | **92** / 84 | 92 / **111** |
+| 16 clients, tokens/s | **121** / 106 | 135 / **144** |
+| 1 client, first text, ms | 224 / 209 | 201 / **127** |
+| 1 client, peak memory, MB | **664** / 779 | **516** / 734 |
 
-Both engines run on the same machine, with the same file, threads and prompt length, in alternating runs. The
-table includes the rows we lose. [docs/benchmarks.md](docs/benchmarks.md) has the full method and the commands.
+**On arm64**, with 4 cores of a Neoverse N2, `bie` wins except on a single core. Median tokens per second of 5 rounds,
+without a server:
+
+| bie / llama.cpp | Qwen2.5-0.5B Q8_0 | Qwen2.5-0.5B Q4_0 |
+|---|---|---|
+| Prompt of 512, 4 threads | 218 / 162 | 219 / 176 |
+| One reply, 4 threads | 51 / 46 | 51 / 48 |
+| Prompt of 512, 1 thread | 112 / 83 | 111 / 90 |
+| One reply, 1 thread | 28 / 37 | 27 / 39 |
+
+These are small models on a CPU, with temperature 0, and other setups will differ.
+[docs/benchmarks.md](docs/benchmarks.md) says how to repeat them, and [bench/README.md](bench/README.md) what favours
+which side. Every run is in [bench/results](bench/results).
 
 ## Limits
 
 - **CPU only.** There is no GPU support.
-- **Linux only, for now.** We develop on x86-64. CI runs every test on arm64 as well, but its kernels aren't
-  tuned and don't use the dot-product instructions yet. macOS is untested.
+- **Linux only, for now.** CI runs every test on x86-64 and arm64. macOS is untested.
 - **Few models.** See [Models](#models). There is no mixture of experts, and no RoPE scaling except linear and
   the factors stored in the file.
 - **One model per process,** loaded from a local file. `bie` doesn't download models.
