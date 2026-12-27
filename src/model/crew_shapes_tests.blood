@@ -1,4 +1,4 @@
-/// The single-token path against the layer loop, over weight formats and layer shapes that real files have.
+/// The path for a few rows against the layer loop, over weight formats and layer shapes that real files have.
 namespace bie.model
 
 struct Shape { arch: str, dim: u64, heads: u64, kv: u64, hd: u64, ffn: u64, layers: u64, bias: bool, norms: bool }
@@ -114,6 +114,46 @@ fn walk(m: Model, data: [u8], n: u64, mut w: Workspace) -> (Vec<u32>, Vec<u32>, 
     (move seen, [v.to_bits() for v in c.keys], [v.to_bits() for v in c.vals])
 }
 
+/// Every logit, key and value of six slots that take `1 + (slot + round) % 4` tokens a round, some of which want no logits. The
+/// batches have one row to more than a crew takes.
+fn crowd(m: Model, data: [u8], rounds: u64, mut w: Workspace) -> (Vec<u32>, Vec<u32>, Vec<u32>) needs { std.tasks.Tasks } {
+    let c = Cache.new(m.config, 6, 4 * rounds)
+    let out: Vec<f32> = []
+    let seen: Vec<u32> = []
+    let at: [u64; 6] = [0; 6]
+    for r in 0..rounds {
+        let batch: Vec<Step> = []
+        for i in 0..1 + r % 7 {
+            // The seventh batch has all slots, with more rows than fit.
+            let slot = 5 - (i + r) % 6
+            if i == 6 { break }
+            let run = if r % 7 == 6 { 4 } else { 1 + (slot + r) % 4 }
+            for k in 0..run {
+                batch.push(step(((at[slot] * 37 + slot * 11) % 64).to_u32(), at[slot], slot.to_u32(), k + 1 == run && !(i == 1 && r % 3 == 0)))
+                at[slot] += 1
+            }
+        }
+        m.forward(data, mut c, mut w, batch, mut out)
+        for v in out {
+            assert std.f32.abs(v) < std.f32.INFINITY
+            seen.push(v.to_bits())
+        }
+    }
+    (move seen, [v.to_bits() for v in c.keys], [v.to_bits() for v in c.vals])
+}
+
+fn rows(pairs: [(u32, u64)]) -> Vec<Step> { [step(1, pos, slot, true) for (slot, pos) in pairs] }
+
+test "a crew takes few rows, with those of a slot in order" {
+    assert crew_fits(rows([(0, 5)]))
+    assert crew_fits(rows([(3, 5), (3, 6), (0, 0), (1, 6)]))
+    assert !crew_fits(rows([(3, 5), (3, 7)]))
+    assert !crew_fits(rows([(3, 5), (3, 5)]))
+    assert !crew_fits(rows([(3, 5), (0, 0), (3, 6)]))
+    assert crew_fits(rows([(i.to_u32(), 0) for i in 0..CREW_ROWS]))
+    assert !crew_fits(rows([(i.to_u32(), 0) for i in 0..CREW_ROWS + 1]))
+}
+
 fn same_bits(s: Shape, ids: [u32], n: u64, unit: bie.kernel.Unit, mut shared: Workspace) needs { std.tasks.Tasks } fails { bie.gguf.Error, Error } {
     let data = shaped(s, ids)
     let m = Model.load(bie.gguf.parse(data)?)?
@@ -124,6 +164,9 @@ fn same_bits(s: Shape, ids: [u32], n: u64, unit: bie.kernel.Unit, mut shared: Wo
     assert std.tasks.Tasks.width() > 1
     let many = walk(m, data, n, mut shared)
     assert one == many
+    let rounds = std.num.min(n, 14)
+    let slow = provide { std.tasks.Tasks.Deterministic } { crowd(m, data, rounds, mut alone) }
+    assert crowd(m, data, rounds, mut shared) == slow
 }
 
 const FORMATS: [u32; 8] = [0, 1, 8, 2, 6, 12, 13, 14]
@@ -142,13 +185,13 @@ fn each_format(ids: [u32]) needs { std.tasks.Tasks } fails { bie.gguf.Error, Err
     }
 }
 
-test "solo: float and plain block formats" { provide { std.tasks.PoolTasks } { each_format([0, 1, 8, 2, 6])? } }
+test "crew: float and plain block formats" { provide { std.tasks.PoolTasks } { each_format([0, 1, 8, 2, 6])? } }
 
-test "solo: Q4_K" { provide { std.tasks.PoolTasks } { each_format([12])? } }
-test "solo: Q5_K" { provide { std.tasks.PoolTasks } { each_format([13])? } }
-test "solo: Q6_K" { provide { std.tasks.PoolTasks } { each_format([14])? } }
+test "crew: Q4_K" { provide { std.tasks.PoolTasks } { each_format([12])? } }
+test "crew: Q5_K" { provide { std.tasks.PoolTasks } { each_format([13])? } }
+test "crew: Q6_K" { provide { std.tasks.PoolTasks } { each_format([14])? } }
 
-test "solo: formats mixed within a layer" {
+test "crew: formats mixed within a layer" {
     provide { std.tasks.PoolTasks } {
         let w = Workspace.new()
         for unit in [bie.kernel.Unit.Dot, bie.kernel.Unit.Madd, bie.kernel.Unit.Sdot] {
@@ -160,7 +203,7 @@ test "solo: formats mixed within a layer" {
     }
 }
 
-test "solo: shapes with one workspace" {
+test "crew: shapes with one workspace" {
     provide { std.tasks.PoolTasks } {
         let w = Workspace.new()
         // dim, heads, kv heads, head width, ffn, tokens
@@ -185,7 +228,7 @@ test "solo: shapes with one workspace" {
     }
 }
 
-test "solo: in a cancelled scope, and with other tasks running" {
+test "crew: in a cancelled scope, and with other tasks running" {
     provide { std.tasks.PoolTasks } {
         let w = Workspace.new()
         scope {

@@ -1,4 +1,4 @@
-/// The single-token path must give the bits of the layer loop it stands in for.
+/// The path for a few rows must give the bits of the layer loop it stands in for.
 namespace bie.model
 
 priv fn bits(v: [f32]) -> Vec<u32> { [x.to_bits() for x in v] }
@@ -9,7 +9,7 @@ priv fn token_by_token(m: Model, data: [u8], many: bool) -> (Vec<u32>, Vec<u32>,
     let w = Workspace.new()
     let out: Vec<f32> = []
     let seen: Vec<u32> = []
-    // `forward` only takes the single-token path when there are threads to share it.
+    // `forward` only takes that path when there are threads to share it.
     assert (std.tasks.Tasks.width() > 1) == many
     let tokens = long_tokens()
     for i in 0..tokens.len() {

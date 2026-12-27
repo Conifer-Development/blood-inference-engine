@@ -1,25 +1,29 @@
-/// The matrix product for one input in two steps, for a caller that splits the rows itself.
+/// The matrix product for a few inputs in two steps, for a caller that splits the rows itself.
 namespace bie.kernel
 
-/// The kernel one input of format `t` runs on.
-priv fn single_unit(t: DType, u: Unit) -> Unit {
-    // K packing only understands the original two layouts.
-    if u is .Sdot && !(t is .Q4_0 || t is .Q8_0) { .Madd } else { u }
-}
-
-/// Bytes `ready` fills for an input of `cols` floats.
-pub fn ready_bytes(t: DType, u: Unit, cols: u64) -> u64 {
+/// The kernel `n` inputs of format `t` run on.
+priv fn few_unit(t: DType, u: Unit, n: u64) -> Unit {
     match t {
-        .F32 | .F16 => 0
-        // `input_k` writes two logical blocks for every 32 floats.
-        .Q4_K | .Q5_K | .Q6_K => quantized_bytes(single_unit(t, u), 2 * cols)
-        .Q4_0 | .Q8_0 | .Q5_0 => quantized_bytes(single_unit(t, u), cols)
+        .Q4_0 | .Q8_0 => if n < PACK_MIN { u } else { tile_unit(u, t is .Q4_0) }
+        // K packing only understands the original two layouts.
+        _ => if u is .Sdot { .Madd } else { u }
     }
 }
 
-/// Rounds one input to the 8-bit form that `ready_rows` multiplies with weights of format `t`.
-pub fn ready(t: DType, unit: Unit, x: [f32], mut out: [u8]) requires out.len() == ready_bytes(t, unit, x.len()) {
-    let u = single_unit(t, unit)
+/// Blocks of 32 values that an input of `cols` floats becomes.
+priv fn few_blocks(t: DType, cols: u64) -> u64 {
+    // `input_k` writes two logical blocks for every 32 floats.
+    if t is .Q4_K || t is .Q5_K || t is .Q6_K { cols / 16 } else { cols / BLOCK }
+}
+
+/// Bytes `ready` fills for each of `n` inputs of `cols` floats.
+pub fn ready_bytes(t: DType, u: Unit, cols: u64, n: u64) -> u64 {
+    if t is .F32 || t is .F16 { 0 } else { quantized_bytes(few_unit(t, u, n), few_blocks(t, cols) * BLOCK) }
+}
+
+/// Rounds one of `n` inputs to the 8-bit form that `ready_rows` multiplies with weights of format `t`.
+pub fn ready(t: DType, unit: Unit, x: [f32], n: u64, mut out: [u8]) requires out.len() == ready_bytes(t, unit, x.len(), n) {
+    let u = few_unit(t, unit, n)
     match t {
         .F32 | .F16 => {}
         .Q4_0 | .Q8_0 => quantize_row(u, weight_offset(u, t is .Q4_0), x, mut out)
@@ -27,14 +31,50 @@ pub fn ready(t: DType, unit: Unit, x: [f32], mut out: [u8]) requires out.len() =
     }
 }
 
-/// `y[i] = dot(w.row(first + i), x)`, with the bits `matmul` gives for a single input. `bytes` is `x` after `ready`.
-pub fn ready_rows(t: DType, unit: Unit, w: [u8], first: u64, x: [f32], bytes: [u8], mut y: [f32])
-    requires w.len() >= (first + y.len()) * t.row_bytes(x.len()) && bytes.len() == ready_bytes(t, unit, x.len()) {
-    let u = single_unit(t, unit)
-    let row = t.row_bytes(x.len())
+/// One thread's buffers for a packed tile.
+pub struct Pack { priv lane: Lane }
+
+pub fn Pack.new() -> Pack { Pack { lane: Lane { weights: [], scales: [], out: [] } } }
+
+/// `y[i * rows + r] = dot(w.row(first + r), x.row(i))` for `n` inputs of `cols` floats and `rows` rows, with the bits
+/// `matmul` gives. `bytes` holds the inputs one after the other as `ready` left them.
+pub fn ready_rows(t: DType, unit: Unit, w: [u8], first: u64, rows: u64, x: [f32], bytes: [u8], cols: u64, n: u64, mut p: Pack, mut y: [f32])
+    requires w.len() >= (first + rows) * t.row_bytes(cols) && x.len() == n * cols && y.len() == n * rows
+        && bytes.len() == n * ready_bytes(t, unit, cols, n)
+{
+    let u = few_unit(t, unit, n)
+    let row = t.row_bytes(cols)
+    let blocks = few_blocks(t, cols)
+    let stride = ready_bytes(t, unit, cols, n)
+    if n == 1 {
+        one_input(t, u, w, row, first, x, bytes, blocks, mut y)
+        return
+    }
+    let r: u64 = 0
+    if n >= PACK_MIN && !(t is .F32 || t is .F16) {
+        grow(mut p.lane.weights, blocks * tile_block(u), 0)
+        grow(mut p.lane.scales, blocks * TILE, 0.0)
+        while r + TILE <= rows {
+            let part = w[(first + r) * row..(first + r + TILE) * row]
+            read_ahead(part)
+            if t is .Q4_0 || t is .Q8_0 { pack_tile(u, t is .Q4_0, part, row, blocks, mut p.lane.weights, mut p.lane.scales) } else { pack_k(t, u, part, row, blocks, mut p.lane) }
+            tile_run(u, p.lane.weights, p.lane.scales, bytes, stride, n, blocks, mut y[r..], rows)
+            r += TILE
+        }
+    }
+    // One row at a time, so that it is still in L1 for the next input.
+    while r < rows {
+        for i in 0..n {
+            one_input(t, u, w, row, first + r, x[i * cols..(i + 1) * cols], bytes[i * stride..(i + 1) * stride], blocks, mut y[i * rows + r..i * rows + r + 1])
+        }
+        r += 1
+    }
+}
+
+priv fn one_input(t: DType, u: Unit, w: [u8], row: u64, first: u64, x: [f32], bytes: [u8], blocks: u64, mut y: [f32]) {
     match t {
         .F32 | .F16 => float_rows(t is .F16, w, row, first, x, mut y)
-        .Q4_0 | .Q8_0 => rows_direct(u, t is .Q4_0, w, row, first, bytes, x.len() / BLOCK, mut y)
-        .Q5_0 | .Q4_K | .Q5_K | .Q6_K => rows_k(t, u, w, row, first, bytes, if t is .Q5_0 { x.len() / 32 } else { x.len() / 16 }, mut y)
+        .Q4_0 | .Q8_0 => rows_direct(u, t is .Q4_0, w, row, first, bytes, blocks, mut y)
+        .Q5_0 | .Q4_K | .Q5_K | .Q6_K => rows_k(t, u, w, row, first, bytes, blocks, mut y)
     }
 }

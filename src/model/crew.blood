@@ -1,0 +1,368 @@
+/// The layers for a few rows, as one parallel section.
+///
+/// Starting a parallel section costs about 7 us with 7 threads, and a token took over a hundred of them. Here
+/// the threads stay awake from the first layer to the last. Every thread follows the same list of phases and keeps
+/// its own copy of the rows. It claims chunks of a phase from a counter, publishes what it computed on a
+/// board, and goes on once the whole phase is on the board. No phase needs a certain thread to take part, so one
+/// that the system delays holds up at most the chunk it claimed.
+namespace bie.model
+
+/// The most rows a crew takes. Every thread has a copy of all of them, so more rows are cheaper in the layer loop.
+const CREW_ROWS: u64 = 16
+
+/// Whether a crew can take `batch`: few steps, with those of a slot next to each other and in order.
+fn crew_fits(batch: [Step]) -> bool {
+    if batch.len() > CREW_ROWS { return false }
+    for i in 1..batch.len() {
+        if batch[i].slot == batch[i - 1].slot {
+            if batch[i].pos != batch[i - 1].pos + 1 { return false }
+        } else {
+            for s in batch[0..i] { if s.slot == batch[i].slot { return false } }
+        }
+    }
+    true
+}
+
+/// Phases of one layer: the query, key and value products, attention, its output product, the two parallel FFN
+/// products with their activation, and the FFN's output product.
+priv const PHASES: u64 = 5
+
+/// Chunks per thread in one phase, so that a slow thread leaves work to the others.
+priv const SHARE: u64 = 2
+
+/// Rows in a chunk are a multiple of this, which keeps SIMD groups whole and boards' cache lines apart.
+priv const GRAIN: u64 = 32
+
+/// Fewer multiply-adds than this aren't worth another thread's visit.
+priv const SMALL: u64 = 16_384
+
+/// Looks at a counter before the waiting thread starts to sleep between looks. About 50 us.
+priv const PATIENCE: u64 = 100_000
+
+/// Floats that every thread reads and that are written once in a pass, each by the thread that claimed it.
+priv struct Board { cells: Vec<std.sync.Atomic<u32>> }
+
+priv fn Board.fit(mut b: Board, n: u64) {
+    if b.cells.len() < n { b.cells = Vec.zeroed_atomic_u32(n) }
+}
+
+priv fn Board.put(b: Board, at: u64, part: [f32]) {
+    let cells = b.cells.view_of()[at..at + part.len()]
+    for i in 0..part.len() { cells[i].store(part[i].to_bits(), .Relaxed) }
+}
+
+priv fn Board.get(b: Board, at: u64, mut out: [f32]) {
+    let cells = b.cells.view_of()[at..at + out.len()]
+    for i in 0..out.len() { out[i] = std.f32.from_bits(cells[i].load(.Relaxed)) }
+}
+
+/// One thread's own vectors, for all rows.
+priv struct Seat {
+    x: Vec<f32>
+    normed: Vec<f32>
+    /// Queries, then keys, then values.
+    qkv: Vec<f32>
+    /// The input of a product: attention's result or the activated gate.
+    wide: Vec<f32>
+    /// The chunk being computed.
+    part: Vec<f32>
+    up: Vec<f32>
+    /// A head's vector, then its scores.
+    work: Vec<f32>
+    tail: Vec<f32>
+    vector: Vec<f32>
+    bytes: Vec<u8>
+    pack: bie.kernel.Pack
+}
+
+priv struct Crew {
+    /// Per phase, the next chunk to claim and the number of finished ones.
+    claimed: Vec<std.sync.Atomic<u64>>
+    done: Vec<std.sync.Atomic<u64>>
+    board: Board
+    seats: Vec<Seat>
+}
+
+fn Crew.new() -> Crew { Crew { claimed: [], done: [], board: Board { cells: [] }, seats: [] } }
+
+priv fn Seat.new() -> Seat { Seat { x: [], normed: [], qkv: [], wide: [], part: [], up: [], work: [], tail: [], vector: [], bytes: [], pack: bie.kernel.Pack.new() } }
+
+/// Where each phase's results start within a layer's part of the board, for one row. The query, key and value come first.
+/// `kept` is the key and value as the cache stores them.
+@derive(Copy)
+priv struct Places { mixed: u64, o: u64, gate: u64, down: u64, kept: u64, end: u64 }
+
+priv fn places(c: Config) -> Places {
+    let q = c.heads * c.head_dim
+    let mixed = q + 2 * c.kv_heads * c.head_dim
+    let o = mixed + q
+    let gate = o + c.dim
+    let down = gate + c.ffn_dim
+    let kept = down + c.dim
+    Places { mixed, o, gate, down, kept, end: kept + 2 * c.kv_heads * c.head_dim }
+}
+
+priv fn Seat.fit(mut s: Seat, c: Config, n: u64, positions: u64, unit: bie.kernel.Unit) {
+    let q = c.heads * c.head_dim
+    let widest = std.num.max(std.num.max(q + 2 * c.kv_heads * c.head_dim, c.ffn_dim), c.dim)
+    grow(mut s.x, n * c.dim)
+    grow(mut s.normed, n * c.dim)
+    grow(mut s.qkv, n * (q + 2 * c.kv_heads * c.head_dim))
+    grow(mut s.wide, n * widest)
+    grow(mut s.part, n * widest)
+    grow(mut s.up, n * c.ffn_dim)
+    grow(mut s.work, c.head_dim + positions)
+    grow(mut s.tail, (7 + n) * c.head_dim)
+    grow(mut s.vector, widest)
+    // Q6_K inputs are the largest but for Q4_0's in packed tiles, and its blocks have 256 weights.
+    let cols = (widest + 255) / 256 * 256
+    let bytes = n * std.num.max(bie.kernel.ready_bytes(.Q6_K, unit, cols, n), bie.kernel.ready_bytes(.Q4_0, unit, cols, n))
+    if s.bytes.len() < bytes { s.bytes = Vec.filled(bytes, 0) }
+}
+
+/// Waits until `count` chunks are done. The sleeps only matter when there are more busy threads than CPUs.
+priv fn wait_for(done: std.sync.Atomic<u64>, count: u64) needs { std.tasks.Tasks } {
+    let looks: u64 = 0
+    while done.load(.Acquire) < count {
+        looks += 1
+        // A cancelled scope refuses to sleep. The phase still has to end, so keep looking.
+        if looks > PATIENCE { try { std.tasks.sleep(std.time.nanos(50_000))? } catch { std.tasks.Cancelled => { looks = 0 } } }
+    }
+}
+
+/// Splits `items` over `threads`, in whole grains, for `each` multiply-adds an item.
+priv fn chunk_of(items: u64, each: u64, grain: u64, threads: u64) -> u64 {
+    let fair = (items + threads * SHARE - 1) / (threads * SHARE)
+    let least = (SMALL + each - 1) / std.num.max(each, 1)
+    (std.num.max(fair, least) + grain - 1) / grain * grain
+}
+
+/// Computes the layers for `batch`, whose rows are in `x`, and leaves the residual stream there. Gives the same
+/// bits as the layer loop in `forward`. `batch` must pass `crew_fits`.
+fn Model.crew(m: Model, data: [u8], mut c: Cache, batch: [Step], cos: [f32], sin: [f32], unit: bie.kernel.Unit, mut x: Vec<f32>, mut s: Crew)
+    needs { std.tasks.Tasks }
+{
+    let cfg = m.config
+    let n = batch.len()
+    let threads = std.tasks.Tasks.width()
+    let phases = cfg.layers * PHASES + 1
+    if s.claimed.len() < phases {
+        s.claimed = Vec.zeroed_atomic_u64(phases)
+        s.done = Vec.zeroed_atomic_u64(phases)
+    }
+    let layout = places(cfg)
+    s.board.fit(n * (cfg.layers * layout.end + cfg.dim))
+    while s.seats.len() < threads { s.seats.push(Seat.new()) }
+    for i in 0..threads { s.seats[i].fit(cfg, n, c.ctx, unit) }
+
+    let claimed = s.claimed.view_of()
+    let done = s.done.view_of()
+    for i in 0..phases {
+        claimed[i].store(0, .Relaxed)
+        done[i].store(0, .Relaxed)
+    }
+    let board = s.board
+    let start = x.view_of()
+    let cache = c
+    std.tasks.par_for_chunks_mut(mut s.seats[0..threads], 1) { _, mut seat =>
+        // A thread that comes after the last phase has nothing left to do.
+        if done[phases - 1].load(.Acquire) == 0 {
+            m.crew_layers(data, cache, batch, cos, sin, unit, start, claimed, done, board, threads, mut seat[0])
+        }
+    }
+
+    // Every thread was reading the cache until now, so the new positions go in last.
+    let hd = cfg.head_dim
+    for l in 0..cfg.layers {
+        for i in 0..n {
+            for h in 0..cfg.kv_heads {
+                let to = c.head_at(l, batch[i].slot.to_u64(), h) + batch[i].pos.to_u64() * hd
+                let from = n * (l * layout.end + layout.kept) + 2 * (i * cfg.kv_heads + h) * hd
+                s.board.get(from, mut c.keys.slice_mut(to, to + hd))
+                s.board.get(from + hd, mut c.vals.slice_mut(to, to + hd))
+            }
+        }
+    }
+    s.board.get(n * cfg.layers * layout.end, mut x.slice_mut(0, n * cfg.dim))
+}
+
+/// Makes `bytes` the `n` inputs in `x` for weights of format `t`, unless it already is.
+priv fn prime(t: bie.kernel.DType, unit: bie.kernel.Unit, x: [f32], n: u64, mut bytes: Vec<u8>, mut have: Option<bie.kernel.DType>) {
+    if have is .Some(h) { if h == t { return } }
+    let cols = x.len() / n
+    let size = bie.kernel.ready_bytes(t, unit, cols, n)
+    for i in 0..n { bie.kernel.ready(t, unit, x[i * cols..(i + 1) * cols], n, mut bytes.slice_mut(i * size, (i + 1) * size)) }
+    have = .Some(t)
+}
+
+/// `y[i * rows + r] = dot(w.row(first + r), x.row(i))` for the `n` inputs in `x`, which `bytes` holds after `prime`.
+priv fn some_rows(w: Weight, data: [u8], unit: bie.kernel.Unit, first: u64, rows: u64, x: [f32], n: u64, bytes: [u8], mut pack: bie.kernel.Pack, mut y: [f32]) {
+    let size = n * bie.kernel.ready_bytes(w.t, unit, w.cols, n)
+    bie.kernel.ready_rows(w.t, unit, span(w, data), first, rows, x, bytes[0..size], w.cols, n, mut pack, mut y)
+}
+
+/// Adds `b` to each of the rows in `y`, which start `pitch` floats apart.
+priv fn add_bias(b: Option<Weight>, data: [u8], n: u64, pitch: u64, mut y: [f32], mut vector: Vec<f32>) {
+    if b is .Some(w) {
+        bie.kernel.dequantize(w.t, span(w, data), mut vector.slice_mut(0, w.cols))
+        for i in 0..n { bie.kernel.axpy(1.0, vector[0..w.cols], mut y[i * pitch..i * pitch + w.cols]) }
+    }
+}
+
+/// Publishes columns `from..from + width / n` of rows that are `whole` wide and start at `at`.
+priv fn Board.put_rows(b: Board, at: u64, whole: u64, from: u64, n: u64, part: [f32]) {
+    let len = part.len() / n
+    for i in 0..n { b.put(at + i * whole + from, part[i * len..(i + 1) * len]) }
+}
+
+/// Finishes the query, key and value of row `i`: bias, norms and rotation.
+priv fn Model.turn(m: Model, data: [u8], layer: Layer, board: Board, base: u64, i: u64, cos: [f32], sin: [f32], mut s: Seat) needs { std.tasks.Tasks } {
+    let cfg = m.config
+    let hd = cfg.head_dim
+    let q = cfg.heads * hd
+    let kv = cfg.kv_heads * hd
+    let rows = q + 2 * kv
+    let half = hd / 2
+    let at = i * rows
+    board.get(base + at, mut s.qkv.slice_mut(at, at + rows))
+    add_bias(layer.q_bias, data, 1, rows, mut s.qkv.slice_mut(at, at + q), mut s.vector)
+    add_bias(layer.k_bias, data, 1, rows, mut s.qkv.slice_mut(at + q, at + q + kv), mut s.vector)
+    add_bias(layer.v_bias, data, 1, rows, mut s.qkv.slice_mut(at + q + kv, at + rows), mut s.vector)
+    if layer.q_norm is .Some(norm) { normalize_heads(norm, data, cfg.rms_eps, mut s.qkv.slice_mut(at, at + q), mut s.vector) }
+    if layer.k_norm is .Some(norm) { normalize_heads(norm, data, cfg.rms_eps, mut s.qkv.slice_mut(at + q, at + q + kv), mut s.vector) }
+    for h in 0..cfg.heads + cfg.kv_heads {
+        rotate(cfg.arch, mut s.qkv.slice_mut(at + h * hd, at + (h + 1) * hd), cos[i * half..(i + 1) * half], sin[i * half..(i + 1) * half])
+    }
+    // `attend_ahead` wants a head's key and value side by side, and the cache's copy leaves that way too.
+    for h in 0..cfg.kv_heads {
+        let to = 2 * (i * cfg.kv_heads + h) * hd
+        let _ = std.slice.copy_from(mut s.wide.slice_mut(to, to + hd), s.qkv[at + q + h * hd..at + q + (h + 1) * hd])
+        let _ = std.slice.copy_from(mut s.wide.slice_mut(to + hd, to + 2 * hd), s.qkv[at + q + kv + h * hd..at + q + kv + (h + 1) * hd])
+    }
+}
+
+/// One thread's way through all phases.
+priv fn Model.crew_layers(m: Model, data: [u8], c: Cache, batch: [Step], cos: [f32], sin: [f32], unit: bie.kernel.Unit, start: [f32],
+    claimed: [std.sync.Atomic<u64>], done: [std.sync.Atomic<u64>], board: Board, threads: u64, mut s: Seat) needs { std.tasks.Tasks }
+{
+    let cfg = m.config
+    let n = batch.len()
+    let d = cfg.dim
+    let hd = cfg.head_dim
+    let q = cfg.heads * hd
+    let kv = cfg.kv_heads * hd
+    let layout = places(cfg)
+    let longest: u64 = 0
+    for step in batch { longest = std.num.max(longest, step.pos.to_u64() + 1) }
+    let _ = std.slice.copy_from(mut s.x.slice_mut(0, n * d), start[0..n * d])
+    let p: u64 = 0
+    for l in 0..cfg.layers {
+        let layer = m.layers[l]
+        let base = n * l * layout.end
+        normalize(layer.attn_norm, data, cfg.rms_eps, s.x, n, mut s.normed.slice_mut(0, n * d), mut s.vector)
+
+        // One list of columns: the query's, then the key's, then the value's.
+        let have: Option<bie.kernel.DType> = .None
+        let rows = q + 2 * kv
+        let size = chunk_of(rows, n * d, GRAIN, threads)
+        loop {
+            let from = claimed[p].fetch_add(1, .Relaxed) * size
+            if from >= rows { break }
+            let to = std.num.min(from + size, rows)
+            for (w, at) in [(layer.q, 0u64), (layer.k, q), (layer.v, q + kv)] {
+                let a = std.num.max(from, at)
+                let b = std.num.min(to, at + w.rows)
+                if a >= b { continue }
+                prime(w.t, unit, s.normed[0..n * d], n, mut s.bytes, mut have)
+                some_rows(w, data, unit, a - at, b - a, s.normed[0..n * d], n, s.bytes, mut s.pack, mut s.part.slice_mut(0, n * (b - a)))
+                board.put_rows(base, rows, a, n, s.part[0..n * (b - a)])
+            }
+            let _ = done[p].fetch_add(1, .AcqRel)
+        }
+        wait_for(done[p], (rows + size - 1) / size)
+        p += 1
+
+        // Attention, a head of a row at a time. Every thread finishes the queries, keys and values it needs for itself.
+        let units = n * cfg.heads
+        let group = chunk_of(units, 2 * hd * longest, 1, threads)
+        let turned: u64 = 0
+        loop {
+            let first = claimed[p].fetch_add(1, .Relaxed) * group
+            if first >= units { break }
+            for u in first..std.num.min(first + group, units) {
+                let i = u / cfg.heads
+                let h = u % cfg.heads
+                // The first row of the same slot. Those before `i` aren't in the cache yet.
+                let run = i
+                while run > 0 && batch[run - 1].slot == batch[i].slot { run -= 1 }
+                for r in std.num.max(run, turned)..i + 1 { m.turn(data, layer, board, base, r, cos, sin, mut s) }
+                turned = std.num.max(turned, i + 1)
+                if h == 0 { board.put(base + n * layout.kept + 2 * i * kv, s.wide[2 * i * kv..2 * (i + 1) * kv]) }
+                let k = h * cfg.kv_heads / cfg.heads
+                let at = c.head_at(l, batch[i].slot.to_u64(), k)
+                let old = batch[run].pos.to_u64() * hd
+                let from = i * rows + h * hd
+                let _ = std.slice.copy_from(mut s.work.slice_mut(0, hd), s.qkv[from..from + hd])
+                attend_ahead(mut s.work.view_of_mut(), 0, hd, c.keys[at..at + old], c.vals[at..at + old], s.wide[2 * (run * kv + k * hd)..2 * n * kv], 2 * kv, i + 1 - run,
+                    mut s.tail.view_of_mut(), hd)
+                board.put(base + n * layout.mixed + u * hd, s.work[0..hd])
+            }
+            let _ = done[p].fetch_add(1, .AcqRel)
+        }
+        wait_for(done[p], (units + group - 1) / group)
+        p += 1
+
+        board.get(base + n * layout.mixed, mut s.wide.slice_mut(0, n * q))
+        crew_product(layer.o, data, unit, n, claimed[p], done[p], board, base + n * layout.o, threads, mut s)
+        p += 1
+        add_bias(layer.o_bias, data, n, d, mut s.normed.slice_mut(0, n * d), mut s.vector)
+        bie.kernel.axpy(1.0, s.normed[0..n * d], mut s.x.slice_mut(0, n * d))
+        normalize(layer.ffn_norm, data, cfg.rms_eps, s.x, n, mut s.normed.slice_mut(0, n * d), mut s.vector)
+
+        have = .None
+        let ffn = cfg.ffn_dim
+        let some = chunk_of(ffn, 2 * n * d, GRAIN, threads)
+        loop {
+            let from = claimed[p].fetch_add(1, .Relaxed) * some
+            if from >= ffn { break }
+            let len = std.num.min(some, ffn - from)
+            prime(layer.gate.t, unit, s.normed[0..n * d], n, mut s.bytes, mut have)
+            some_rows(layer.gate, data, unit, from, len, s.normed[0..n * d], n, s.bytes, mut s.pack, mut s.part.slice_mut(0, n * len))
+            prime(layer.up.t, unit, s.normed[0..n * d], n, mut s.bytes, mut have)
+            some_rows(layer.up, data, unit, from, len, s.normed[0..n * d], n, s.bytes, mut s.pack, mut s.up.slice_mut(0, n * len))
+            for i in 0..n { bie.kernel.silu_mul(mut s.part.slice_mut(i * len, (i + 1) * len), s.up[i * len..(i + 1) * len]) }
+            board.put_rows(base + n * layout.gate, ffn, from, n, s.part[0..n * len])
+            let _ = done[p].fetch_add(1, .AcqRel)
+        }
+        wait_for(done[p], (ffn + some - 1) / some)
+        p += 1
+
+        board.get(base + n * layout.gate, mut s.wide.slice_mut(0, n * ffn))
+        crew_product(layer.down, data, unit, n, claimed[p], done[p], board, base + n * layout.down, threads, mut s)
+        p += 1
+        bie.kernel.axpy(1.0, s.normed[0..n * d], mut s.x.slice_mut(0, n * d))
+    }
+    if claimed[p].fetch_add(1, .Relaxed) == 0 {
+        board.put(n * cfg.layers * layout.end, s.x[0..n * d])
+        let _ = done[p].fetch_add(1, .AcqRel)
+    }
+}
+
+/// `s.normed[i] = w * s.wide[i]` for `n` rows, shared with the other threads through `board[at..]`.
+priv fn crew_product(w: Weight, data: [u8], unit: bie.kernel.Unit, n: u64, claimed: std.sync.Atomic<u64>, done: std.sync.Atomic<u64>,
+    board: Board, at: u64, threads: u64, mut s: Seat) needs { std.tasks.Tasks }
+{
+    let size = chunk_of(w.rows, n * w.cols, GRAIN, threads)
+    let have: Option<bie.kernel.DType> = .None
+    loop {
+        let from = claimed.fetch_add(1, .Relaxed) * size
+        if from >= w.rows { break }
+        let len = std.num.min(size, w.rows - from)
+        prime(w.t, unit, s.wide[0..n * w.cols], n, mut s.bytes, mut have)
+        some_rows(w, data, unit, from, len, s.wide[0..n * w.cols], n, s.bytes, mut s.pack, mut s.part.slice_mut(0, n * len))
+        board.put_rows(at, w.rows, from, n, s.part[0..n * len])
+        let _ = done.fetch_add(1, .AcqRel)
+    }
+    wait_for(done, (w.rows + size - 1) / size)
+    board.get(at, mut s.normed.slice_mut(0, n * w.rows))
+}

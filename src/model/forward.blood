@@ -31,14 +31,14 @@ pub struct Workspace {
     priv vector: Vec<f32>
     priv cos: Vec<f32>
     priv sin: Vec<f32>
-    priv solo: Solo
+    priv crew: Crew
 }
 
 pub fn Workspace.new() -> Workspace {
     Workspace {
         kernel: bie.kernel.Scratch.new()
         live: [], x: [], normed: [], q: [], k: [], v: [], work: [], mixed: [], gate: [], up: [], vector: [], cos: [], sin: []
-        solo: Solo.new()
+        crew: Crew.new()
     }
 }
 
@@ -186,10 +186,11 @@ priv fn Model.layers_over(m: Model, data: [u8], mut c: Cache, mut w: Workspace, 
     grow(mut w.vector, std.num.max(d, std.num.max(qdim, kvdim)))
     m.angles(data, batch, mut w)
 
-    if n == 1 && wanted == 1 && std.tasks.Tasks.width() > 1 {
-        m.solo(data, mut c, batch[0], w.cos, w.sin, w.kernel.unit(), mut w.x, mut w.solo)
-        normalize(m.norm, data, cfg.rms_eps, w.x, 1, mut w.normed.slice_mut(0, d), mut w.vector)
-        return 1
+    if wanted > 0 && crew_fits(batch) && std.tasks.Tasks.width() > 1 {
+        m.crew(data, mut c, batch, w.cos, w.sin, w.kernel.unit(), mut w.x, mut w.crew)
+        keep_wanted(batch, mut w.x, d)
+        normalize(m.norm, data, cfg.rms_eps, w.x, wanted, mut w.normed.slice_mut(0, wanted * d), mut w.vector)
+        return wanted
     }
     for l in 0..cfg.layers {
         let layer = m.layers[l]
