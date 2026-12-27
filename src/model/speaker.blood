@@ -1,0 +1,313 @@
+/// The language half of Qwen3-TTS: text in, frames of sound codes out.
+///
+/// A frame is 16 codes, one from each codebook, for 80 ms of sound. Two networks share the work. The talker runs once a frame
+/// and gives the first code. The predictor, a much smaller network, runs once for each of the 15 others, and forgets
+/// everything when the frame ends. `bie.codec` turns frames into sound.
+namespace bie.model
+
+/// Codes in a frame.
+pub const BOOKS: u64 = 16
+
+/// Codes in a codebook.
+pub const CODES: u64 = 2048
+
+/// The entry of [[Speaker.first_code]] that ends the speech.
+pub const END: u32 = 2048
+
+pub struct Voice {
+    pub name: str
+    priv id: u32
+    /// What the voice speaks when the text is Chinese, if not Mandarin.
+    priv dialect: Option<u32>
+}
+
+pub struct Language { pub name: str, priv id: u32 }
+
+/// Codes that structure the talker's prompt.
+@derive(Copy)
+priv struct Marks { pad: u32, bos: u32, eos: u32, think: u32, nothink: u32, think_bos: u32, think_eos: u32 }
+
+pub struct Speaker {
+    pub talker: Model
+    priv predictor: Model
+    pub voices: Vec<Voice>
+    pub languages: Vec<Language>
+    /// Whether the model follows directions about how to speak.
+    pub directed: bool
+    priv marks: Marks
+    /// Text tokens that go with codes: nothing to say, the start, and the end of the text.
+    priv text_pad: u32
+    priv text_bos: u32
+    priv text_eos: u32
+    priv text: Weight
+    priv text_in: Weight
+    priv text_in_bias: Weight
+    priv text_out: Weight
+    priv text_out_bias: Weight
+    /// The embeddings and the output matrices of codebooks 1 to 15.
+    priv books: Vec<Weight>
+    priv heads: Vec<Weight>
+    /// From the talker's width to the predictor's, where they differ.
+    priv narrow: Option<(Weight, Weight)>
+}
+
+/// A metadata integer below `limit`.
+priv fn id_below(f: bie.gguf.File, key: str, limit: u64) -> u32 fails { Error } {
+    let .Some(n) = f.get_u64(key) else { fail .MissingKey { key: key.clone() } }
+    if n >= limit { fail .BadValue { key: key.clone() } }
+    n.to_u32()
+}
+
+priv fn names_of(f: bie.gguf.File, key: str) -> Vec<str> fails { Error } {
+    let .Some(raw) = f.get_strs(key) else { fail .MissingKey { key: key.clone() } }
+    let out: Vec<str> = []
+    for i in 0..raw.len() { out.push(std.text.from_utf8_lossy(raw[i])) }
+    out
+}
+
+priv fn ids_of(f: bie.gguf.File, key: str, count: u64, limit: u64) -> Vec<u32> fails { Error } {
+    let .Some(raw) = f.get_i32s(key) else { fail .MissingKey { key: key.clone() } }
+    if raw.len() != count { fail .BadValue { key: key.clone() } }
+    let out: Vec<u32> = []
+    for i in 0..raw.len() {
+        let n = raw[i]
+        if n < 0 || n.to_u64() >= limit { fail .BadValue { key: key.clone() } }
+        out.push(n.to_u32())
+    }
+    out
+}
+
+pub fn Speaker.load(f: bie.gguf.File) -> Speaker fails { Error } {
+    let k = "qwen3-tts"
+    if f.get_str("general.architecture") != .Some(k) { fail .Unsupported { what: "a speech model that is not qwen3-tts" } }
+    if f.get_str("$k.model_type") != .Some("custom_voice") {
+        fail .Unsupported { what: "a Qwen3-TTS model without built-in voices (only CustomVoice files have them)" }
+    }
+    if f.get_u64("$k.num_code_groups") != .Some(BOOKS) { fail .BadValue { key: "$k.num_code_groups" } }
+    let talker = Model.load_part(f, Part {
+        arch: .Qwen3, keys: "$k.talker", tensors: "talker.", embd: "talker.codec_embd.weight", output: "talker.codec_head.weight"
+    })?
+    // The predictor has an embedding and an output matrix per codebook, so the ones named here only give its shape.
+    let predictor = Model.load_part(f, Part {
+        arch: .Qwen3, keys: "$k.code_pred", tensors: "code_pred.", embd: "code_pred.lm_head.0.weight", output: "code_pred.lm_head.0.weight"
+    })?
+    let wide = talker.config.dim
+    let slim = predictor.config.dim
+    let codes = talker.config.vocab
+    if codes <= CODES { fail .BadTensor { name: "talker.codec_embd.weight" } }
+    if predictor.config.vocab != CODES { fail .BadTensor { name: "code_pred.lm_head.0.weight" } }
+    let books: Vec<Weight> = []
+    let heads: Vec<Weight> = []
+    for i in 0..BOOKS - 1 {
+        books.push(weight(f, "code_pred.codec_embd.$i.weight", wide, CODES)?)
+        heads.push(weight(f, "code_pred.lm_head.$i.weight", slim, CODES)?)
+    }
+    let inner = dim(f, "$k.talker.text_hidden_size", .None)?
+    let words = dim(f, "$k.talker.text_vocab_size", .None)?
+
+    let language_names = names_of(f, "$k.codec.language_names")?
+    let language_ids = ids_of(f, "$k.codec.language_ids", language_names.len(), codes)?
+    let languages: Vec<Language> = [Language { name: language_names[i].clone(), id: language_ids[i] } for i in 0..language_ids.len()]
+    let voice_names = names_of(f, "$k.codec.speaker_names")?
+    let voice_ids = ids_of(f, "$k.codec.speaker_ids", voice_names.len(), codes)?
+    let dialects = names_of(f, "$k.codec.speaker_dialects")?
+    if voice_names.is_empty() || dialects.len() != voice_names.len() { fail .BadValue { key: "$k.codec.speaker_dialects" } }
+    let voices: Vec<Voice> = []
+    for i in 0..voice_ids.len() {
+        let dialect: Option<u32> = .None
+        for l in languages {
+            if l.name == dialects[i] { dialect = .Some(l.id) }
+        }
+        voices.push(Voice { name: voice_names[i].clone(), id: voice_ids[i], dialect })
+    }
+    Speaker {
+        talker
+        predictor
+        voices
+        languages
+        // Qwen's own code ignores directions for the small model, which wasn't trained on them.
+        directed: f.get_str("$k.model_size") != .Some("0b6")
+        marks: Marks {
+            pad: id_below(f, "$k.codec.pad_id", codes)?
+            bos: id_below(f, "$k.codec.bos_id", codes)?
+            eos: id_below(f, "$k.codec.eos_id", codes)?
+            think: id_below(f, "$k.codec.think_id", codes)?
+            nothink: id_below(f, "$k.codec.nothink_id", codes)?
+            think_bos: id_below(f, "$k.codec.think_bos_id", codes)?
+            think_eos: id_below(f, "$k.codec.think_eos_id", codes)?
+        }
+        text_pad: id_below(f, "$k.text.tts_pad_id", words)?
+        text_bos: id_below(f, "$k.text.tts_bos_id", words)?
+        text_eos: id_below(f, "$k.text.tts_eos_id", words)?
+        text: weight(f, "talker.text_embd.weight", inner, words)?
+        text_in: weight(f, "talker.text_proj.fc1.weight", inner, inner)?
+        text_in_bias: weight(f, "talker.text_proj.fc1.bias", inner, 1)?
+        text_out: weight(f, "talker.text_proj.fc2.weight", inner, wide)?
+        text_out_bias: weight(f, "talker.text_proj.fc2.bias", wide, 1)?
+        books
+        heads
+        narrow: if wide == slim { .None } else {
+            .Some((weight(f, "code_pred.mtp_proj.weight", wide, slim)?, weight(f, "code_pred.mtp_proj.bias", slim, 1)?))
+        }
+    }
+}
+
+/// Unpacks row `i` of `w`.
+priv fn unpack_row(w: Weight, data: [u8], i: u64, mut out: [f32]) {
+    assert i < w.rows
+    let bytes = w.t.row_bytes(w.cols)
+    let at = w.at + i * bytes
+    bie.kernel.dequantize(w.t, data[at..at + bytes], mut out)
+}
+
+/// Text tokens as rows of the talker's input.
+priv fn Speaker.text_rows(s: Speaker, data: [u8], mut w: Workspace, tokens: [u32], mut out: Vec<f32>) needs { std.tasks.Tasks } {
+    let n = tokens.len()
+    let inner = s.text.cols
+    grow(mut w.gate, n * inner)
+    grow(mut w.up, n * inner)
+    grow(mut w.vector, std.num.max(inner, s.text_out.rows))
+    for i in 0..n { unpack_row(s.text, data, tokens[i].to_u64(), mut w.up.slice_mut(i * inner, (i + 1) * inner)) }
+    project(s.text_in, .Some(s.text_in_bias), data, w.up[0..n * inner], n, mut w.gate.slice_mut(0, n * inner), mut w.vector, mut w.kernel)
+    for i in 0..n * inner { w.up[i] = 1.0 }
+    bie.kernel.silu_mul(mut w.gate.slice_mut(0, n * inner), w.up[0..n * inner])
+    out.truncate(n * s.text_out.rows)
+    grow(mut out, n * s.text_out.rows)
+    project(s.text_out, .Some(s.text_out_bias), data, w.gate[0..n * inner], n, mut out.view_of_mut(), mut w.vector, mut w.kernel)
+}
+
+/// The language code for `name`, or nothing to let the model tell from the text. A voice with a dialect speaks that instead of Mandarin.
+priv fn Speaker.language_code(s: Speaker, voice: u64, name: Option<str>) -> Option<u32> {
+    let code: Option<u32> = .None
+    let mandarin = true
+    if name is .Some(n) {
+        mandarin = n == "chinese"
+        for l in s.languages {
+            if l.name == n { code = .Some(l.id) }
+        }
+    }
+    if mandarin && s.voices[voice].dialect is .Some(d) { .Some(d) } else { code }
+}
+
+/// The talker's input rows for `text`, spoken by `s.voices[voice]`. `opening` is the tokens of the directions, if any, and of
+/// the assistant's header. `language` is a name from `s.languages`.
+///
+/// Each row adds up a text embedding and a code embedding. First come the marks that set the language and the voice, then the whole
+/// text, then the mark after which the talker answers with codes.
+pub fn Speaker.prompt(s: Speaker, data: [u8], mut w: Workspace, opening: [u32], text: [u32], voice: u64, language: Option<str>, mut out: Vec<f32>)
+    needs { std.tasks.Tasks }
+{
+    let m = s.marks
+    let codes: Vec<u32> = if s.language_code(voice, language) is .Some(l) { [m.think, m.think_bos, l, m.think_eos] } else { [m.nothink, m.think_bos, m.think_eos] }
+    codes.push(s.voices[voice].id)
+    let tokens: Vec<u32> = []
+    for t in opening { tokens.push(t) }
+    for _ in codes { tokens.push(s.text_pad) }
+    tokens.push(s.text_bos)
+    for t in text { tokens.push(t) }
+    tokens.push(s.text_eos)
+    tokens.push(s.text_pad)
+    for _ in 0..text.len() + 2 { codes.push(m.pad) }
+    codes.push(m.bos)
+    s.text_rows(data, mut w, tokens, mut out)
+    let d = s.talker.config.dim
+    let row: Vec<f32> = Vec.filled(d, 0.0)
+    for i in 0..codes.len() {
+        s.talker.embed(data, codes[i], mut row.view_of_mut())
+        let at = (opening.len() + i) * d
+        bie.kernel.axpy(1.0, row, mut out.slice_mut(at, at + d))
+    }
+}
+
+/// How many rows [[Speaker.prompt]] makes at most.
+pub fn Speaker.prompt_len(_s: Speaker, opening: u64, text: u64) -> u64 { opening + text + 8 }
+
+/// The row that stands for "no more text" beside each frame.
+pub fn Speaker.silence(s: Speaker, data: [u8], mut w: Workspace, mut out: Vec<f32>) needs { std.tasks.Tasks } {
+    s.text_rows(data, mut w, [s.text_pad], mut out)
+}
+
+/// The talker's input row after a frame: the sum of the embeddings of its codes, plus `silence`.
+pub fn Speaker.frame_row(s: Speaker, data: [u8], frame: [u16], silence: [f32], mut w: Workspace, mut out: [f32]) {
+    let d = s.talker.config.dim
+    grow(mut w.vector, d)
+    s.talker.embed(data, frame[0].to_u32(), mut out)
+    for b in 1..BOOKS {
+        unpack_row(s.books[b - 1], data, frame[b].to_u64(), mut w.vector.slice_mut(0, d))
+        bie.kernel.axpy(1.0, w.vector[0..d], mut out)
+    }
+    bie.kernel.axpy(1.0, silence, mut out)
+}
+
+/// The scores of a frame's first code, for rows that [[Model.hidden]] gave for the talker. `CODES + 1` floats a row, the
+/// last for [[END]].
+pub fn Speaker.first_code(s: Speaker, data: [u8], mut w: Workspace, hidden: [f32], mut out: Vec<f32>) needs { std.tasks.Tasks } {
+    s.talker.logits(data, mut w, hidden, mut out)
+    let vocab = s.talker.config.vocab
+    let n = out.len() / vocab
+    for i in 0..n {
+        let end = out[i * vocab + s.marks.eos.to_u64()]
+        std.slice.copy_within(mut out.view_of_mut(), i * (CODES + 1), i * vocab, CODES)
+        out[i * (CODES + 1) + CODES] = end
+    }
+    out.truncate(n * (CODES + 1))
+}
+
+/// The predictor's buffers, for a number of frames at once.
+pub struct Predictor {
+    priv cache: Cache
+    priv work: Workspace
+    priv batch: Vec<Step>
+    /// Input rows as wide as the talker, and then as wide as the predictor.
+    priv wide: Vec<f32>
+    priv slim: Vec<f32>
+    priv hidden: Vec<f32>
+    priv logits: Vec<f32>
+}
+
+/// Room for `most` frames at once.
+pub fn Speaker.predictor(s: Speaker, most: u64) -> Predictor {
+    Predictor { cache: Cache.new(s.predictor.config, most, BOOKS), work: Workspace.new(), batch: [], wide: [], slim: [], hidden: [], logits: [] }
+}
+
+/// Fills in codes 1 to 15 of the frames in `frames`, whose first codes are there already. `hidden` is the talker's row for each
+/// frame. `pick(i, logits)` chooses the next code of frame `i`.
+pub fn Speaker.finish_frames(s: Speaker, data: [u8], mut p: Predictor, hidden: [f32], mut frames: [u16], pick: (u64, [f32]) -> u32)
+    needs { std.tasks.Tasks }
+{
+    let d = s.talker.config.dim
+    let n = frames.len() / BOOKS
+    assert hidden.len() == n * d
+    if n == 0 { return }
+    grow(mut p.wide, 2 * n * d)
+    p.batch.clear()
+    for i in 0..n {
+        let _ = std.slice.copy_from(mut p.wide.slice_mut(2 * i * d, (2 * i + 1) * d), hidden[i * d..(i + 1) * d])
+        s.talker.embed(data, frames[i * BOOKS].to_u32(), mut p.wide.slice_mut((2 * i + 1) * d, (2 * i + 2) * d))
+        for pos in 0..2u32 { p.batch.push(Step { token: 0, pos, slot: i.to_u32(), logits: pos == 1 }) }
+    }
+    let slim = s.predictor.config.dim
+    for b in 1..BOOKS {
+        let rows = p.batch.len()
+        if s.narrow is .Some((w, bias)) {
+            grow(mut p.slim, rows * slim)
+            grow(mut p.work.vector, slim)
+            project(w, .Some(bias), data, p.wide[0..rows * d], rows, mut p.slim.slice_mut(0, rows * slim), mut p.work.vector, mut p.work.kernel)
+            s.predictor.hidden(data, mut p.cache, mut p.work, p.batch, p.slim[0..rows * slim], mut p.hidden)
+        } else {
+            s.predictor.hidden(data, mut p.cache, mut p.work, p.batch, p.wide[0..rows * d], mut p.hidden)
+        }
+        grow(mut p.logits, n * CODES)
+        project(s.heads[b - 1], .None, data, p.hidden[0..n * slim], n, mut p.logits.slice_mut(0, n * CODES), mut p.work.vector, mut p.work.kernel)
+        for i in 0..n {
+            let code = pick(i, p.logits[i * CODES..(i + 1) * CODES])
+            frames[i * BOOKS + b] = code.to_u16()
+        }
+        if b + 1 == BOOKS { return }
+        p.batch.clear()
+        for i in 0..n {
+            unpack_row(s.books[b - 1], data, frames[i * BOOKS + b].to_u64(), mut p.wide.slice_mut(i * d, (i + 1) * d))
+            p.batch.push(Step { token: 0, pos: b.to_u32() + 1, slot: i.to_u32(), logits: true })
+        }
+    }
+}

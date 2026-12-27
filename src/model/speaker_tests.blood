@@ -1,0 +1,137 @@
+/// Compares speech synthesis with Qwen's own code (the `qwen-tts` package, 32-bit floats, no sampling), whose output is below.
+/// `oracle/speech.py` made it.
+///
+/// With `BIE_ORACLE=full` the test also reads `qwen-talker-0.6b-customvoice-F32.gguf`, whose weights aren't rounded. A test says so
+/// and checks nothing when its file isn't in `$BIE_MODELS` or `~/models`. They are in `Serveurperso/Qwen3-TTS-GGUF` on Hugging Face.
+namespace bie.model
+
+/// The tokens of "Hello there. This is a test of the speech engine.", spoken by Ryan in English.
+priv const SAID: [u32; 12] = [9707, 1052, 13, 1096, 374, 264, 1273, 315, 279, 8806, 4712, 13]
+priv const OPENING: [u32; 3] = [151644, 77091, 198]
+
+/// The likeliest first codes and their scores.
+priv const TOP: [u32; 10] = [1995, 1221, 404, 932, 641, 574, 765, 1138, 9, 505]
+priv const TOP_SCORES: [f32; 10] = [27.0281, 19.1942, 15.7817, 14.7441, 13.8905, 13.6971, 13.4045, 13.1134, 12.9708, 12.9176]
+
+/// The first 4 floats of rows 0, 3, 8, 9 and 22 of the prompt.
+priv const ROWS: [f32; 20] = [-0.00282, 0.00036, -0.00134, 0.00146, -0.00155, 0.00024, 0.00066, 0.0073, 0.00532, -0.00495, 0.004, 0.00693, -0.04267, 0.02094, 0.01208, 0.01593, 0.00289, 0.00042, -0.00164, -0.00148]
+
+/// All frames.
+priv const FRAMES: [u16; 832] = [
+    1995, 117, 1114, 1723, 1443, 1543, 1751, 240, 1242, 329, 293, 1347, 747, 2027, 1900, 786,
+    215, 1782, 519, 1176, 350, 1573, 1636, 145, 883, 455, 743, 1382, 1677, 344, 1008, 803,
+    212, 1009, 519, 677, 1210, 1748, 1052, 1202, 1019, 1333, 223, 796, 896, 781, 82, 803,
+    1181, 1009, 938, 1800, 947, 881, 274, 145, 1611, 38, 1846, 146, 1677, 1838, 812, 803,
+    462, 1043, 1083, 677, 904, 2010, 1085, 240, 1611, 1673, 1042, 1603, 1110, 344, 82, 803,
+    251, 1789, 570, 1612, 1165, 8, 594, 899, 933, 274, 1666, 1954, 524, 762, 1535, 117,
+    530, 236, 1027, 378, 1341, 525, 581, 331, 1244, 1615, 311, 693, 168, 129, 139, 1893,
+    2026, 1263, 1247, 1227, 952, 1880, 757, 509, 882, 1018, 681, 1930, 519, 465, 1250, 75,
+    1724, 1291, 752, 1963, 1385, 452, 163, 11, 460, 1478, 1518, 115, 196, 92, 1057, 333,
+    1574, 918, 1135, 1291, 368, 38, 1879, 372, 642, 213, 249, 1436, 285, 514, 142, 355,
+    836, 758, 1577, 1425, 447, 491, 1170, 1704, 711, 1248, 973, 481, 990, 433, 851, 311,
+    1970, 132, 666, 1161, 1133, 591, 969, 1884, 1350, 352, 234, 1624, 529, 821, 587, 1278,
+    72, 550, 1160, 1769, 840, 7, 2014, 730, 1676, 1336, 1299, 1438, 1540, 1376, 1580, 1337,
+    72, 1851, 1088, 112, 398, 968, 779, 87, 596, 1315, 1318, 1336, 1134, 1909, 1671, 1077,
+    1667, 34, 695, 640, 1111, 1598, 809, 1743, 416, 254, 592, 168, 1755, 1936, 1492, 2046,
+    1107, 126, 472, 1459, 965, 405, 27, 282, 518, 734, 32, 1674, 185, 138, 1209, 567,
+    1389, 255, 235, 342, 788, 1462, 849, 704, 993, 103, 743, 1162, 241, 781, 107, 1978,
+    1859, 1402, 492, 1441, 246, 180, 853, 1736, 1422, 602, 1358, 175, 1384, 159, 1772, 1761,
+    845, 1486, 826, 26, 203, 1650, 1020, 1293, 846, 927, 743, 850, 513, 1908, 264, 1257,
+    1042, 1481, 2045, 1178, 1788, 1768, 991, 50, 1094, 1988, 396, 584, 326, 212, 338, 64,
+    1832, 1700, 1355, 110, 429, 1428, 1911, 1117, 236, 480, 281, 1237, 664, 960, 1472, 959,
+    1504, 1783, 2014, 1487, 263, 879, 671, 1104, 14, 2014, 1605, 235, 83, 705, 1397, 1602,
+    1576, 1271, 1608, 256, 1002, 1539, 296, 1381, 165, 597, 58, 337, 915, 1091, 162, 656,
+    270, 308, 752, 309, 671, 982, 1783, 1394, 1293, 2015, 410, 625, 858, 754, 161, 1466,
+    270, 40, 1774, 85, 360, 452, 1338, 1764, 2008, 35, 691, 1150, 1352, 811, 1654, 780,
+    604, 1956, 1047, 231, 926, 167, 190, 167, 420, 1196, 1285, 755, 1910, 802, 1593, 42,
+    970, 1373, 1930, 154, 429, 265, 177, 646, 1852, 53, 1269, 1842, 242, 1020, 526, 181,
+    1412, 927, 1384, 1071, 813, 1880, 1802, 33, 359, 988, 675, 243, 496, 1478, 145, 1489,
+    1412, 780, 544, 213, 907, 1232, 60, 1664, 1418, 592, 473, 303, 733, 1535, 1442, 743,
+    1099, 422, 896, 564, 235, 1029, 827, 118, 1255, 676, 741, 1334, 684, 1140, 772, 93,
+    575, 1371, 719, 87, 462, 1830, 1896, 1062, 867, 126, 933, 541, 1101, 450, 1263, 640,
+    1514, 535, 949, 142, 1492, 1583, 1564, 225, 1762, 574, 1837, 886, 134, 125, 775, 959,
+    1341, 452, 516, 1019, 1639, 2046, 472, 1780, 915, 389, 34, 361, 1994, 465, 1848, 681,
+    1155, 1412, 869, 321, 191, 197, 1152, 1333, 294, 352, 622, 38, 1253, 1364, 1169, 1259,
+    1959, 1271, 1725, 291, 942, 915, 1269, 31, 1252, 1504, 1031, 32, 1594, 1998, 785, 280,
+    1116, 386, 1158, 811, 1387, 1602, 1606, 943, 45, 78, 264, 961, 1799, 927, 226, 830,
+    187, 1700, 1466, 1207, 196, 1508, 1427, 310, 1852, 931, 1128, 1454, 960, 136, 653, 1558,
+    1062, 1627, 2017, 489, 1649, 1032, 187, 1522, 782, 232, 1030, 1541, 344, 1010, 289, 1872,
+    918, 1915, 1930, 758, 1358, 8, 36, 1136, 1340, 1576, 3, 82, 1147, 151, 799, 147,
+    312, 1586, 2015, 335, 479, 143, 1005, 1945, 697, 1039, 652, 488, 533, 1380, 873, 305,
+    1441, 806, 900, 80, 121, 105, 1040, 606, 1762, 70, 337, 978, 86, 1255, 322, 1700,
+    1441, 1459, 656, 1643, 1054, 776, 660, 1859, 1827, 183, 483, 193, 1057, 117, 15, 192,
+    1835, 96, 1856, 367, 245, 1457, 590, 1654, 37, 938, 586, 319, 1345, 442, 48, 30,
+    1815, 1809, 1528, 32, 1094, 212, 1253, 1686, 417, 1716, 122, 51, 2032, 261, 1687, 797,
+    1897, 1071, 1895, 1477, 1216, 741, 328, 914, 581, 1107, 1308, 329, 923, 331, 154, 1818,
+    201, 365, 1331, 368, 1371, 979, 217, 162, 561, 1232, 1575, 1995, 1243, 1890, 623, 336,
+    1673, 2044, 430, 1670, 788, 326, 725, 1075, 705, 692, 743, 146, 1555, 1759, 82, 1668,
+    892, 506, 467, 238, 350, 1966, 1636, 1163, 1025, 1625, 243, 1158, 914, 1956, 82, 901,
+    444, 1009, 730, 241, 435, 209, 1943, 1544, 930, 1625, 255, 362, 1677, 344, 85, 803,
+    109, 1134, 2025, 1720, 1174, 1506, 1960, 1544, 930, 1786, 1076, 1615, 1108, 889, 85, 803,
+    859, 1009, 1972, 371, 735, 390, 243, 1215, 249, 1360, 1896, 1382, 914, 2027, 1213, 1978,
+    1687, 1746, 199, 1176, 625, 69, 1943, 1215, 1025, 1179, 645, 1615, 896, 1759, 586, 803,
+]
+
+priv fn best_of(xs: [f32]) -> u32 { argmax(xs).to_u32() }
+
+/// Speaks the text, feeding back the expected frames, so that one near tie doesn't hide what follows.
+fn compare_speech(file: str, gap: f32, least: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, bie.gguf.Error, Error } {
+    let .Some(map) = open_model(file)? else { return }
+    defer close_map(move map)
+    let data = map.view_of()
+    let s = Speaker.load(bie.gguf.parse(data)?)?
+    let d = s.talker.config.dim
+    let c = Cache.new(s.talker.config, 1, 128)
+    let w = Workspace.new()
+    let voice: u64 = 0
+    for i in 0..s.voices.len() { if s.voices[i].name == "ryan" { voice = i } }
+    let rows: Vec<f32> = []
+    s.prompt(data, mut w, OPENING, SAID, voice, .Some("english"), mut rows)
+    let n = rows.len() / d
+    assert n == 23
+    let at: [u64; 5] = [0, 3, 8, 9, 22]
+    for i in 0..20 { assert std.f32.abs(rows[at[i / 4] * d + i % 4] - ROWS[i]) < 0.002 }
+
+    let hidden: Vec<f32> = []
+    s.talker.hidden(data, mut c, mut w, prompt_steps([0 for _ in 0..n], 0, false), rows, mut hidden)
+    let scores: Vec<f32> = []
+    s.first_code(data, mut w, hidden, mut scores)
+    let widest: f32 = 0.0
+    for i in 0..10 { widest = std.f32.max(widest, std.f32.abs(scores[TOP[i].to_u64()] - TOP_SCORES[i])) }
+
+    let silence: Vec<f32> = []
+    s.silence(data, mut w, mut silence)
+    let p = s.predictor(1)
+    let total = FRAMES.len() / BOOKS
+    let same: u64 = 0
+    let firsts: u64 = 0
+    let row: Vec<f32> = Vec.filled(d, 0.0)
+    for t in 0..total {
+        let want = FRAMES[t * BOOKS..(t + 1) * BOOKS]
+        if best_of(scores) == want[0].to_u32() { firsts += 1 }
+        let frame: Vec<u16> = Vec.filled(BOOKS, want[0])
+        let b: u64 = 0
+        s.finish_frames(data, mut p, hidden, mut frame.view_of_mut()) { _, logits =>
+            b += 1
+            if best_of(logits) == want[b].to_u32() { same += 1 }
+            want[b].to_u32()
+        }
+        s.frame_row(data, want, silence, mut w, mut row.view_of_mut())
+        s.talker.hidden(data, mut c, mut w, [Step { token: 0, pos: (n + t).to_u32(), slot: 0, logits: true }], row, mut hidden)
+        s.first_code(data, mut w, hidden, mut scores)
+    }
+    std.sys.Stdio.eprintln("$file: first codes $firsts of $total, other codes $same of ${total * 15}, widest gap $widest, then ${best_of(scores)}")
+    assert widest < gap
+    assert firsts + same >= least
+    assert best_of(scores) == END
+}
+
+test "speech matches Qwen's own code, with 8-bit weights" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { compare_speech("qwen-talker-0.6b-customvoice-Q8_0.gguf", 1.0, 700)? }
+}
+
+test "speech matches Qwen's own code, with exact weights" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if std.sys.Env.var("BIE_ORACLE") == .Some("full") { compare_speech("qwen-talker-0.6b-customvoice-F32.gguf", 0.01, 830)? }
+    }
+}
