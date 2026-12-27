@@ -103,6 +103,9 @@ try:
     eight = array.array("h", [int(sum(x[i:i + 3]) / 3) for i in range(0, len(x) - 2, 3)])
     assert words(hear(wav(eight.tobytes(), 8000)).text)[-3:] == ["the", "second", "platform"]
     assert hear(wav(b"\0" * 96000)).text == "" and hear(wav(b"\0" * 200)).text == ""
+    # Also when the language is given, which makes the model want to write something.
+    assert hear(wav(b"\0" * 48000 * 45), language="en").text == ""
+    close(hear(wav(b"\0" * 48000 * 45 + sounds["ryan"]), language="en").text, lines[0][1])
 
     # A text of several pieces.
     long = " ".join(t for _, t in lines) + " " + " ".join(t for _, t in lines)

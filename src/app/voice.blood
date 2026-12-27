@@ -30,8 +30,10 @@ priv const LONGEST_RECORDING: u64 = 1200
 fn read_sound(bytes: [u8]) -> Vec<f32> fails { Failure } {
     let sound = bie.audio.parse_wav(bytes) catch { e => fail Failure { message: "only WAV files can be read: ${sound_error(e)}" } }
     if sound.samples.is_empty() { fail Failure { message: "the recording is empty" } }
-    let seconds = sound.samples.len() / std.num.max(sound.rate.to_u64(), 1)
-    if seconds > LONGEST_RECORDING { fail Failure { message: "the recording is ${seconds / 60} minutes long, and at most ${LONGEST_RECORDING / 60} fit in one go" } }
+    if sound.samples.len() > LONGEST_RECORDING * sound.rate.to_u64() {
+        let long = sound.samples.len().to_f64() / sound.rate.to_f64()
+        fail Failure { message: "the recording is ${fixed(long)} seconds long, and at most $LONGEST_RECORDING fit in one go" }
+    }
     bie.audio.resample(sound.samples, sound.rate, bie.listen.RATE) catch { e => fail Failure { message: sound_error(e) } }
 }
 
@@ -148,12 +150,23 @@ fn sample_bytes(samples: [f32]) -> Vec<u8> {
 
 fn sound_seconds(samples: u64) -> f64 { samples.to_f64() / bie.codec.RATE.to_f64() }
 
+/// Fails if writing to `output` would destroy one of `inputs`, also through a link.
+priv fn keep_inputs(output: str, inputs: [str]) needs { std.sys.Fs } fails { Failure } {
+    let .Ok(out) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(output)) else { return }
+    for path in inputs {
+        if path == "" { continue }
+        let .Ok(input) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) else { continue }
+        if input.file_id() is .Some(a) && out.file_id() is .Some(b) && a == b { fail Failure { message: "-o $output would overwrite $path" } }
+    }
+}
+
 /// `speak`: says a text into a file, or to standard output as it comes.
 priv fn speak(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails {
     std.sys.IoError, bie.model.Error, bie.tok.Error, Usage, Failure
 } {
     let to_file = o.output != "" && o.output != "-"
     if o.output == "" && std.sys.Stdio.is_tty(1) { fail Usage { message: "speak needs -o FILE.wav, or a program to pipe the sound to" } }
+    if to_file { keep_inputs(o.output, [o.model.clone(), o.codec.clone(), o.file.clone()])? }
     let text = read_prompt(o)?
     let map = open_model(o.codec)?
     defer std.ReadMap.close(move map) ?? ()

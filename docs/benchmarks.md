@@ -45,7 +45,7 @@ bench/speak.py --tts qwen-talker-0.6b-customvoice-Q8_0.gguf --codec qwen-tokeniz
 
 ### Smaller speech models
 
-`bie quantize IN.gguf OUT.gguf` makes a Q4_0 file. For the 0.6B speech model it saves memory but hardly any time:
+`bie quantize IN.gguf OUT.gguf` makes a Q4_0 file of any model but the speech decoder (`--codec`). For the 0.6B speech model it saves memory but hardly any time:
 
 | 0.6B speech model, 1 client | Q8_0 | Predictor in Q4_0 | All in Q4_0 |
 |---|---|---|---|

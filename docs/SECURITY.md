@@ -81,6 +81,9 @@ The formats of Qwen, Llama 3 and SmolLM have them, and there it can't.
 | Control tokens in chat messages, for files that mark them as control | Encoded as plain text |
 | 1 MB of combining marks, Hangul, spaces, digits or near misses of `<tool_call>` | 0.02 to 0.28 s |
 | One client getting another's text through a reused slot | Not found. `any interleaving gives each request what it would get alone` checks it |
+| 1,500 mutated upload forms, 1,150 WAV headers with odd rates, channels and sizes, 50 odd texts and fields, on a real voice server | `200`, `400` or `404`, and the server stays up |
+| 40 clients that never read their speech, 60 that hang up in the middle of an upload, 40 that send 20 minutes at 4 kHz | Later requests are answered. Memory grew by 1.8 GB for the last |
+| The encoder, talker and speech decoder with 310 damaged headers, and with NaN, infinite and random weights | Refused, or runs to the end |
 | Secrets in errors | They repeat the client's own input and the model's id. No paths, no other request's text |
 
 One oddity: a client that closes its sending side before the reply gets no completion, because the server takes it for a

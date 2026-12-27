@@ -295,3 +295,10 @@ test "quantize prints one summary line to stderr and refuses overwriting input" 
         assert std.sys.Fs.exists("/m/copy.gguf")?
     }
 }
+
+test "a recording may last 20 minutes and not a sample more" {
+    let at = bie.listen.RATE
+    let most = LONGEST_RECORDING * at.to_u64()
+    assert (try read_sound(bie.audio.write_wav(Vec.filled<f32>(most, 0.0), at))) is .Ok(x) && x.len() == most
+    assert (try read_sound(bie.audio.write_wav(Vec.filled<f32>(most + 1, 0.0), at))) is .Err(_)
+}

@@ -332,12 +332,18 @@ priv fn scan_plan(fd: std.os.Fd, size: u64, only: str) -> Plan needs { std.sys.F
                 fail Error { message: "general.alignment must be a power of two", at: .Some(0) }
             }
             alignment = a
+        } else if key == "general.architecture" && kind == T_STR {
+            // Its decoder reads only F32, F16 and Q8_0.
+            if r.take_name(fd, "the architecture")? == "qwen3-tts-tokenizer" {
+                fail Error { message: "a speech decoder can't be made smaller: only the model that goes with it" }
+            }
         } else {
             skip_value(mut r, fd, kind) catch {
                 Error { message, at } => fail Error { message: "$key: $message", at }
                 std.sys.IoError { path, kind: k } => fail std.sys.IoError { path, kind: k }
             }
-            if key == "general.file_type" {
+            // With `only`, most weights keep their type, and so does the file.
+            if key == "general.file_type" && only == "" {
                 file_type = .Some(FileTypeSpan { kind_at, val_end: r.pos })
             }
         }

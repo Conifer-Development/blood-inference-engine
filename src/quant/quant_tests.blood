@@ -289,6 +289,20 @@ test "should_quantize classifies LLM, talker, encoder, and codec tensors" {
     assert !should_quantize("blk.0.attn_q.weight", [48, 32], .F32, "")
 }
 
+test "a speech decoder is refused, since nothing could read the result" {
+    provide { std.tasks.PoolTasks } {
+        let b = start(3, 1, 1)
+        put_key(mut b, "general.architecture", T_STR)
+        put_str(mut b, "qwen3-tts-tokenizer")
+        put_tensor(mut b, "tok_dec.pre_tfm.blk.0.attn_q.weight", [64, 2], 0, 0)
+        pad_to(mut b, 32)
+        b.out.push_bytes(f32_bytes(ramp_floats(128, 12)))
+        let inp = std.bytes.Bytes.into_vec(move b.out)
+        let made: Option<(Vec<u8>, Report)> = try quantize_mem(inp, "")
+        assert made is .None
+    }
+}
+
 test "GGUF v2 round trip preserves version and converts eligible matrices" {
     provide { std.tasks.PoolTasks } {
         let b = start(2, 1, 1)
@@ -370,7 +384,9 @@ test "--only limits quantization to matching eligible tensors and leaves others 
             assert out[to.offset..to.offset + to.bytes] == inp[ti.offset..ti.offset + ti.bytes]
         }
 
-        // When nothing matches, even general.file_type stays untouched.
+        // Most of the file keeps its type, and so does its name for it.
+        assert fout.get_u64("general.file_type") == .Some(7)
+
         let (same_out, rep0) = quantize_mem(inp, "does_not_exist.")?
         assert rep0.changed == 0
         let fsame = bie.gguf.parse(same_out)?

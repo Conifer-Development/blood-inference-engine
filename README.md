@@ -300,7 +300,7 @@ quantize IN.gguf OUT.gguf
   --only TEXT       only quantize tensors whose name contains TEXT
 
 every command that runs the model
-  --ctx N           positions per sequence (4096, or the model's own limit if lower)
+  --ctx N           chat, generate, serve, bench: positions per sequence (4096, or the model's own limit if lower)
   --batch N         most tokens in one forward pass (512)
   --threads N       CPU threads (one per CPU)
   --lookup          chat, generate, serve: guess ahead from repeated text when one sequence runs alone

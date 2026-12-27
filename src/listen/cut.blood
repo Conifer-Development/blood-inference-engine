@@ -7,7 +7,7 @@ pub const RATE: u32 = 16_000
 /// The longest part: 40 seconds. Shorter parts run side by side and need less memory, longer ones give the model more to go by.
 priv const PART: u64 = 640_000
 
-/// How far before the end of a part a pause may be.
+/// How far before the end of a part a pause may be: a part has 15 seconds at least.
 priv const SEARCH: u64 = 400_000
 
 /// The length of a pause: 400 ms. In a shorter window, the quietest spot is often inside a word, where the lips close for a `p` or a `t`.
@@ -24,6 +24,12 @@ fn cuts(x: [f32]) -> Vec<(u64, u64)> {
     }
     out.push((from, x.len()))
     out
+}
+
+/// Whether nothing in `x` is louder than 16 steps of 16-bit sound, which is far below any speech.
+fn silent(x: [f32]) -> bool {
+    for s in x { if std.f32.abs(s) > 0.0005 { return false } }
+    true
 }
 
 priv fn quietest(x: [f32], from: u64, to: u64) -> u64 {

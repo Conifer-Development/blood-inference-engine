@@ -25,6 +25,10 @@ test "a long recording is cut where it is quiet, without losing a sample" {
     assert at == x.len()
 }
 
+test "only a part without any sound counts as silent" {
+    assert silent([]) && silent([0.0, -0.0004, 0.0004]) && !silent([0.0, 0.001]) && !silent([-0.001, 0.0])
+}
+
 test "the tag splits language from text" {
     assert split_tag("language Eng") is .None
     assert split_tag("language English<asr_text>Hi.") == .Some(("English", "Hi."))

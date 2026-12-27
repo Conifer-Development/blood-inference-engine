@@ -36,6 +36,9 @@ priv const LEAST: u64 = 8_000
 /// Stands for rows in prompts, added to the vocabulary. It starts over long before it could overflow.
 priv const LAST_ROW: u64 = 1 << 30
 
+/// The key of a part that needs no model.
+priv const NO_KEY: u64 = std.u64.MAX
+
 priv struct Part {
     from: u64
     to: u64
@@ -137,7 +140,11 @@ pub fn Engine.submit(mut e: Engine, move r: Request) {
     if peak > 1.0 {
         for x in mut r.samples { x /= peak }
     }
-    let parts: Vec<Part> = [Part { from, to } for (from, to) in cuts(r.samples)]
+    let parts: Vec<Part> = []
+    for (from, to) in cuts(r.samples) {
+        // Told which language to write, the model makes up words for silence. So it never gets to see any.
+        if silent(r.samples[from..to]) { parts.push(Part { from, to, key: .Some(NO_KEY), done: true }) } else { parts.push(Part { from, to }) }
+    }
     e.recordings.push(Recording { ask: r, parts })
 }
 

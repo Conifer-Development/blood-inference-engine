@@ -182,7 +182,7 @@ pub enum Event { Text { id, text }, Done { id, text, languages, prompt_tokens, c
 pub fn Engine.step(mut e: Engine, data: [u8], sound: [u8], mut events: Vec<Event>)
 ```
 
-1. A recording over 40 seconds is cut at the quietest 400 ms between 25 and 40 seconds. Each part is a prompt of its own.
+1. A recording over 40 seconds is cut at the quietest 400 ms between 15 and 40 seconds. Each part is a prompt of its own.
 2. Each round encodes the sound of at most one part, so that a long recording doesn't stop the others.
 3. The encoder's rows stand in the prompt where the words of a chat would. They have token ids past the vocabulary, each
    used once, so `bie.sched` batches parts like any other prompts and never takes two sounds for the same text.

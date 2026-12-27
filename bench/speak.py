@@ -52,6 +52,9 @@ def say(port, i, form):
     start = time.monotonic()
     with urllib.request.urlopen(r, timeout=300) as answer:
         sound = answer.read1()
+        # The header of a WAV file can come long before any sound.
+        while form == "wav" and len(sound) <= 44 and (piece := answer.read1()):
+            sound += piece
         first = time.monotonic() - start
         while piece := answer.read1():
             sound += piece

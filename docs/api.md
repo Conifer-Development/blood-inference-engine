@@ -39,7 +39,7 @@ The body is a form (`multipart/form-data`) with these fields:
 | `stream` | `true` sends `transcript.text.delta` events and one `transcript.text.done` | `false` |
 | `temperature` | Only 0: the model always takes the likeliest word | 0 |
 
-- Recordings over 40 seconds are cut at the quietest place between 25 and 40 seconds, and the parts run side by side.
+- Recordings over 40 seconds are cut at the quietest place between 15 and 40 seconds, and the parts run side by side.
 - Silence gives an empty text.
 - There are no timestamps, so `srt`, `vtt` and `timestamp_granularities` are refused.
 
