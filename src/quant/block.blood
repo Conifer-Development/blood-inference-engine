@@ -1,0 +1,183 @@
+/// Q4_0 block quantization: scalar reference, portable SIMD, and converters from every `DType`.
+namespace bie.quant
+
+/// Weights per Q4_0 block.
+priv const BLOCK: u64 = bie.kernel.BLOCK
+
+/// Bytes per Q4_0 block: one `f16` scale, then 16 bytes of packed 4-bit nibbles.
+priv const Q4_0_BYTES: u64 = 18
+
+/// Clamps `v` into `0..=15` and truncates toward zero. Non-finite/negative values become 0.
+@inline(always)
+priv fn clamp_nibble(v: f32) -> u8 {
+    if !(v >= 0.0) { 0 } else if v >= 15.0 { 15 } else { v.trunc().to_u8() }
+}
+
+/// Scalar reference for one 32-weight block, matching `gguf.quants.quantize(..., Q4_0)`:
+/// `scale = value with largest magnitude / -8`, ties broken by lowest index, codes `0..=15`.
+priv fn quantize_block_scalar(x: [f32], mut out: [u8]) {
+    let best = x[0]
+    let amax = best.abs()
+    for j in 1..BLOCK {
+        let v = x[j]
+        let av = v.abs()
+        if av > amax {
+            amax = av
+            best = v
+        }
+    }
+    let d = best / -8.0
+    let id: f32 = if d == 0.0 { 0.0 } else { 1.0 / d }
+    let scale = d.to_f16().to_bits()
+    out[0] = scale.to_u8()
+    out[1] = (scale >> 8).to_u8()
+    for j in 0..16 {
+        let q0 = clamp_nibble(x[j] * id + 8.5)
+        let q1 = clamp_nibble(x[j + 16] * id + 8.5)
+        out[2 + j] = q0 | (q1 << 4)
+    }
+}
+
+/// Quantizes `src` (a multiple of 32 floats) to Q4_0 bytes using plain scalar code.
+priv fn quantize_q4_0_scalar(src: [f32], mut dst: [u8])
+    requires src.len() % BLOCK == 0 && dst.len() == src.len() / BLOCK * Q4_0_BYTES
+{
+    let blocks = src.len() / BLOCK
+    for b in 0..blocks {
+        quantize_block_scalar(src[b * BLOCK..(b + 1) * BLOCK], mut dst[b * Q4_0_BYTES..(b + 1) * Q4_0_BYTES])
+    }
+}
+
+@inline(always)
+priv fn clamp_vec8(v: simd<f32, 8>) -> [u32; 8] {
+    let zero = std.simd.f32x8.splat(0.0)
+    let top = std.simd.f32x8.splat(15.0)
+    let lo = std.simd.f32x8.select(v >= zero, v, zero)
+    std.simd.f32x8.select(lo >= top, top, lo).to_u32().to_array()
+}
+
+@inline(always)
+priv fn first_mag_match(v: simd<f32, 8>, amax: f32) -> f32 {
+    let a = v.to_array()
+    for k in 0..8 {
+        if a[k].abs() == amax { return a[k] }
+    }
+    a[0]
+}
+
+/// Quantizes four `f32x8` vectors (32 weights) into one 18-byte Q4_0 block. Bit-identical to
+/// [[quantize_block_scalar]] for every input, including ties, signed zeros, infinities and NaNs.
+@inline(always)
+priv fn quantize_vecs_simd(v0: simd<f32, 8>, v1: simd<f32, 8>, v2: simd<f32, 8>, v3: simd<f32, 8>, mut out: [u8]) {
+    let a0 = v0.abs()
+    let a1 = v1.abs()
+    let a2 = v2.abs()
+    let a3 = v3.abs()
+    let m0 = a0.reduce_max()
+    let m1 = a1.reduce_max()
+    let m2 = a2.reduce_max()
+    let m3 = a3.reduce_max()
+    let amax = std.f32.max(std.f32.max(m0, m1), std.f32.max(m2, m3))
+    let lane0 = v0.lane(0)
+    if !(lane0 == lane0) || !(amax == amax) {
+        let arr0 = v0.to_array()
+        let arr1 = v1.to_array()
+        let arr2 = v2.to_array()
+        let arr3 = v3.to_array()
+        let tmp: [f32; 32] = [0.0; 32]
+        for k in 0..8 {
+            tmp[k] = arr0[k]
+            tmp[8 + k] = arr1[k]
+            tmp[16 + k] = arr2[k]
+            tmp[24 + k] = arr3[k]
+        }
+        quantize_block_scalar(tmp, mut out)
+        return
+    }
+    let best = if m0 == amax {
+        first_mag_match(v0, amax)
+    } else if m1 == amax {
+        first_mag_match(v1, amax)
+    } else if m2 == amax {
+        first_mag_match(v2, amax)
+    } else {
+        first_mag_match(v3, amax)
+    }
+    let d = best / -8.0
+    let id: f32 = if d == 0.0 { 0.0 } else { 1.0 / d }
+    let scale = d.to_f16().to_bits()
+    out[0] = scale.to_u8()
+    out[1] = (scale >> 8).to_u8()
+    let vid = std.simd.f32x8.splat(id)
+    let half = std.simd.f32x8.splat(8.5)
+    let q0 = clamp_vec8(v0 * vid + half)
+    let q1 = clamp_vec8(v1 * vid + half)
+    let q2 = clamp_vec8(v2 * vid + half)
+    let q3 = clamp_vec8(v3 * vid + half)
+    for j in 0..8 {
+        out[2 + j] = q0[j].to_u8() | (q2[j].to_u8() << 4)
+        out[10 + j] = q1[j].to_u8() | (q3[j].to_u8() << 4)
+    }
+}
+
+/// Quantizes `src` (a multiple of 32 floats) to Q4_0 bytes using portable `std.simd`.
+priv fn quantize_q4_0_blocks(src: [f32], mut dst: [u8])
+    requires src.len() % BLOCK == 0 && dst.len() == src.len() / BLOCK * Q4_0_BYTES
+{
+    let blocks = src.len() / BLOCK
+    for b in 0..blocks {
+        let at = b * BLOCK
+        quantize_vecs_simd(
+            std.simd.f32x8.load_slice(src, at),
+            std.simd.f32x8.load_slice(src, at + 8),
+            std.simd.f32x8.load_slice(src, at + 16),
+            std.simd.f32x8.load_slice(src, at + 24),
+            mut dst[b * Q4_0_BYTES..(b + 1) * Q4_0_BYTES],
+        )
+    }
+}
+
+/// Weights in one independent conversion unit: 32 for 32-weight and float types, 256 for K-quants.
+priv fn super_len(t: bie.kernel.DType) -> u64 {
+    let bl = t.block_len()
+    if bl > BLOCK { bl } else { BLOCK }
+}
+
+/// Converts `src` (whole super-blocks in format `t`) into Q4_0 bytes in `dst`, without heap allocation.
+priv fn convert_to_q4_0(t: bie.kernel.DType, src: [u8], mut dst: [u8]) {
+    let slen = super_len(t)
+    let in_step = t.row_bytes(slen)
+    let out_step = slen / BLOCK * Q4_0_BYTES
+    assert src.len() % in_step == 0
+    let count = src.len() / in_step
+    assert dst.len() == count * out_step
+    match t {
+        .F32 => for b in 0..count {
+            let at = b * 128
+            quantize_vecs_simd(
+                std.simd.f32x8.load(src, at),
+                std.simd.f32x8.load(src, at + 32),
+                std.simd.f32x8.load(src, at + 64),
+                std.simd.f32x8.load(src, at + 96),
+                mut dst[b * Q4_0_BYTES..(b + 1) * Q4_0_BYTES],
+            )
+        }
+        .F16 => for b in 0..count {
+            let at = b * 64
+            quantize_vecs_simd(
+                std.simd.f16x8.load(src, at).to_f32(),
+                std.simd.f16x8.load(src, at + 16).to_f32(),
+                std.simd.f16x8.load(src, at + 32).to_f32(),
+                std.simd.f16x8.load(src, at + 48).to_f32(),
+                mut dst[b * Q4_0_BYTES..(b + 1) * Q4_0_BYTES],
+            )
+        }
+        _ => {
+            let tmp: [f32; 256] = [0.0; 256]
+            for s in 0..count {
+                bie.kernel.dequantize(t, src[s * in_step..(s + 1) * in_step], mut tmp[0..slen])
+                quantize_q4_0_blocks(tmp[0..slen], mut dst[s * out_step..(s + 1) * out_step])
+            }
+        }
+    }
+}

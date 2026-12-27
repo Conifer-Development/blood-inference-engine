@@ -1,0 +1,551 @@
+/// Tests for `bie.quant`: Q4_0 format bytes, round trips, nested metadata, `--only`,
+/// thread invariance, damaged-input property tests, and refusal / full-disk safety.
+namespace bie.quant
+
+priv struct Builder { out: std.bytes.Bytes }
+
+priv fn start(version: u32, tensors: u64, entries: u64) -> Builder {
+    let b = Builder { out: std.bytes.Bytes.new() }
+    b.out.push_str("GGUF")
+    b.out.push_u32_le(version)
+    b.out.push_u64_le(tensors)
+    b.out.push_u64_le(entries)
+    b
+}
+
+priv fn put_str(mut b: Builder, s: [u8]) {
+    b.out.push_u64_le(s.len())
+    b.out.push_bytes(s)
+}
+
+priv fn put_key(mut b: Builder, key: str, kind: u32) {
+    put_str(mut b, key)
+    b.out.push_u32_le(kind)
+}
+
+priv fn put_array(mut b: Builder, key: str, elem: u32, len: u64) {
+    put_key(mut b, key, T_ARR)
+    b.out.push_u32_le(elem)
+    b.out.push_u64_le(len)
+}
+
+priv fn put_tensor(mut b: Builder, name: str, dims: [u64], kind: u32, offset: u64) {
+    put_str(mut b, name)
+    b.out.push_u32_le(dims.len().to_u32())
+    for d in dims { b.out.push_u64_le(d) }
+    b.out.push_u32_le(kind)
+    b.out.push_u64_le(offset)
+}
+
+priv fn pad_to(mut b: Builder, alignment: u64) {
+    while b.out.len() % alignment != 0 { b.out.push_byte(0) }
+}
+
+priv fn f32_bytes(vals: [f32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 4)
+    for x in vals { b.push_u32_le(x.to_bits()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn f16_bytes(vals: [f32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 2)
+    for x in vals { b.push_u16_le(x.to_f16().to_bits()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn q8_0_bytes(vals: [f32]) -> Vec<u8> {
+    let blocks = vals.len() / 32
+    let b = std.bytes.Bytes.with_capacity(blocks * 34)
+    for k in 0..blocks {
+        let amax: f32 = 0.0
+        for j in 0..32 { amax = std.f32.max(amax, vals[k * 32 + j].abs()) }
+        let d = amax / 127.0
+        let id: f32 = if d == 0.0 { 0.0 } else { 1.0 / d }
+        b.push_u16_le(d.to_f16().to_bits())
+        for j in 0..32 {
+            let q = std.num.clamp(std.f32.round(vals[k * 32 + j] * id), -127.0, 127.0).to_i32().to_i8()
+            b.push_byte(q.to_u8())
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn ramp_floats(n: u64, seed: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let w = std.rand.splitmix_word(seed, i)
+        let x = ((w & 0xffff).to_f64() / 32768.0 - 1.0) * 1.75
+        out.push(x.to_f32())
+    }
+    out
+}
+
+/// Runs `quantize` in `MemFs` on raw input bytes and returns the output bytes and report.
+priv fn quantize_mem(input: [u8], only: str) -> (Vec<u8>, Report) needs { std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/in.gguf", input.to_vec())?
+        let r = quantize("/in.gguf", "/out.gguf", Options { only: only.clone() })?
+        let out = std.sys.Fs.read("/out.gguf")?
+        (move out, r)
+    }
+}
+
+priv layer Workers(limit: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { std.num.min(limit, std.tasks.Tasks.width()) }
+    ..
+}
+
+/// Filesystem layer that fails `write_all` with `ENOSPC` once the target file would exceed `budget` bytes.
+priv layer FullDisk(budget: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if std.sys.Fs.size(fd)? + bytes.len() > budget {
+            fail std.sys.io_of(std.os.ENOSPC, "disk full")
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+/// Filesystem layer that denies creating new files.
+priv layer ReadOnlyDir: std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if how is .CreateNew {
+            fail std.sys.IoError { kind: .Denied, path: path.to_str_lossy() }
+        }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    ..
+}
+
+/// Builds a rich GGUF v3 file with alignment 64, every metadata kind, `general.file_type`,
+/// and tensors covering every keep/quantize rule.
+priv fn rich_gguf(file_type_as_str: bool) -> Vec<u8> {
+    let align: u64 = 64
+    let b = start(3, 13, 14)
+
+    // Metadata entries (14 total).
+    put_key(mut b, "general.alignment", T_U32)
+    b.out.push_u32_le(align.to_u32())
+    if file_type_as_str {
+        put_key(mut b, "general.file_type", T_STR)
+        put_str(mut b, "Q8_0")
+    } else {
+        put_key(mut b, "general.file_type", T_U32)
+        b.out.push_u32_le(7)
+    }
+    put_key(mut b, "general.architecture", T_STR)
+    put_str(mut b, "qwen3")
+    put_key(mut b, "custom.unknown_u64", T_U64)
+    b.out.push_u64_le(0x1122334455667788)
+    put_key(mut b, "custom.i8", T_I8)
+    b.out.push_byte(0xfe)
+    put_key(mut b, "custom.f32", T_F32)
+    b.out.push_u32_le(0x3fc00000)
+    put_key(mut b, "custom.f64", T_F64)
+    b.out.push_u64_le(0x4004000000000000)
+    put_key(mut b, "custom.flag", T_BOOL)
+    b.out.push_byte(1)
+    put_key(mut b, "custom.raw_str", T_STR)
+    put_str(mut b, b"ok\xff\xfe")
+    put_array(mut b, "custom.strs", T_STR, 2)
+    put_str(mut b, b"alpha")
+    put_str(mut b, b"\xff")
+    put_array(mut b, "custom.i32s", T_I32, 3)
+    b.out.push_u32_le(1)
+    b.out.push_u32_le(0xffffffff)
+    b.out.push_u32_le(42)
+    put_array(mut b, "custom.f32s", T_F32, 2)
+    b.out.push_u32_le(0x3f800000)
+    b.out.push_u32_le(0xbf800000)
+    put_array(mut b, "custom.bools", T_BOOL, 2)
+    b.out.push_byte(0)
+    b.out.push_byte(1)
+    put_array(mut b, "custom.f64s", T_F64, 1)
+    b.out.push_u64_le(0x3ff0000000000000)
+
+    // Payloads for 13 tensors.
+    let p_q = f32_bytes(ramp_floats(64 * 4, 10))
+    let p_o = f16_bytes(ramp_floats(64 * 3, 20))
+    let p_cp = q8_0_bytes(ramp_floats(64 * 4, 30))
+    let p_embd = f32_bytes(ramp_floats(64 * 2, 40))
+    let p_head = f16_bytes(ramp_floats(64 * 2, 50))
+    let p_cp_embd = q8_0_bytes(ramp_floats(64 * 2, 60))
+    let p_cp_head = q8_0_bytes(ramp_floats(64 * 2, 70))
+    let p_norm = f32_bytes(ramp_floats(64, 80))
+    let p_conv = f16_bytes(ramp_floats(3 * 32 * 2, 90))
+    let p_odd = f32_bytes(ramp_floats(30 * 2, 100))
+    let p_q4: Vec<u8> = Vec.filled(4 * 18, 0)
+    quantize_q4_0_blocks(ramp_floats(64 * 2, 110), mut p_q4)
+    let p_q4k: Vec<u8> = [((i * 13 + 5) & 0xff).to_u8() for i in 0..144u64]
+    let p_codebook = f32_bytes(ramp_floats(64 * 2, 120))
+
+    let specs: Vec<(str, Vec<u64>, u32, Vec<u8>)> = [
+        ("blk.0.attn_q.weight", [64, 4], 0, move p_q)
+        ("blk.0.attn_output.weight", [64, 3], 1, move p_o)
+        ("code_pred.blk.0.ffn_gate.weight", [64, 4], 8, move p_cp)
+        ("token_embd.weight", [64, 2], 0, move p_embd)
+        ("output.weight", [64, 2], 1, move p_head)
+        ("code_pred.codec_embd.0.weight", [64, 2], 8, move p_cp_embd)
+        ("code_pred.lm_head.0.weight", [64, 2], 8, move p_cp_head)
+        ("blk.0.attn_norm.weight", [64], 0, move p_norm)
+        ("tok_dec.pre_conv.weight", [3, 32, 2], 1, move p_conv)
+        ("odd.weight", [30, 2], 0, move p_odd)
+        ("already.q4_0.weight", [64, 2], 2, move p_q4)
+        ("already.q4_k.weight", [256, 1], 12, move p_q4k)
+        ("tok_dec.vq_first.0.codebook", [64, 2], 0, move p_codebook)
+    ]
+
+    let off: u64 = 0
+    for s in specs {
+        put_tensor(mut b, s.0, s.1, s.2, off)
+        off = align_up(off + s.3.len(), align) ?? 0
+    }
+    pad_to(mut b, align)
+    for s in specs {
+        pad_to(mut b, align)
+        b.out.push_bytes(s.3)
+    }
+    std.bytes.Bytes.into_vec(move b.out)
+}
+
+test "SIMD and scalar Q4_0 match bit-for-bit on random, tie, zero, subnormal, inf and NaN blocks" {
+    let cases: Vec<Vec<f32>> = [
+        [0.0 for _ in 0..32u64]
+        [-0.0 for _ in 0..32u64]
+        [std.f32.INFINITY, -std.f32.INFINITY, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        [std.f32.NAN, 1.0, -2.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        [1.0, std.f32.NAN, -5.0, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    ]
+    for seed in 1..65u64 {
+        cases.push(ramp_floats(32, seed))
+    }
+    for x in cases {
+        let a: Vec<u8> = Vec.filled(18, 0)
+        let b: Vec<u8> = Vec.filled(18, 0)
+        quantize_q4_0_scalar(x, mut a)
+        quantize_q4_0_blocks(x, mut b)
+        assert a == b
+    }
+}
+
+test "convert_to_q4_0 matches dequantize + scalar for every non-4-bit DType" {
+    let vals = ramp_floats(256, 777)
+    let q5_0: Vec<u8> = [((i * 31 + 7) & 0xff).to_u8() for i in 0..8 * 22u64]
+    let q5_k: Vec<u8> = [((i * 19 + 3) & 0xff).to_u8() for i in 0..176u64]
+    let q6_k: Vec<u8> = [((i * 23 + 11) & 0xff).to_u8() for i in 0..210u64]
+    // Give Q5_0, Q5_K, Q6_K clean finite f16 scales (0x3400 = 0.25).
+    for b in 0..8u64 {
+        q5_0[b * 22] = 0x00
+        q5_0[b * 22 + 1] = 0x34
+    }
+    q5_k[0] = 0x00
+    q5_k[1] = 0x34
+    q5_k[2] = 0x00
+    q5_k[3] = 0x30
+    q6_k[208] = 0x00
+    q6_k[209] = 0x34
+    for (dtype, raw) in [
+        (bie.kernel.DType.F32, f32_bytes(vals))
+        (bie.kernel.DType.F16, f16_bytes(vals))
+        (bie.kernel.DType.Q8_0, q8_0_bytes(vals))
+        (bie.kernel.DType.Q5_0, move q5_0)
+        (bie.kernel.DType.Q5_K, move q5_k)
+        (bie.kernel.DType.Q6_K, move q6_k)
+    ] {
+        let got: Vec<u8> = Vec.filled(8 * 18, 0)
+        convert_to_q4_0(dtype, raw, mut got)
+        let deq: Vec<f32> = Vec.filled(256, 0.0)
+        bie.kernel.dequantize(dtype, raw, mut deq)
+        let want: Vec<u8> = Vec.filled(8 * 18, 0)
+        quantize_q4_0_scalar(deq, mut want)
+        assert got == want
+    }
+}
+
+test "should_quantize classifies LLM, talker, encoder, and codec tensors" {
+    let mat: [u64; 2] = [1024, 1024]
+    for keep in [
+        "token_embd.weight", "output.weight",
+        "talker.codec_embd.weight", "talker.codec_head.weight", "talker.text_embd.weight",
+        "code_pred.codec_embd.0.weight", "code_pred.lm_head.14.weight",
+        "a.position_embd.weight", "tok_dec.vq_first.0.codebook", "tok_dec.vq_rest.3.codebook",
+    ] {
+        assert !should_quantize(keep, mat, .Q8_0, "")
+    }
+    for quant in [
+        "blk.0.attn_q.weight", "blk.0.attn_output.weight", "blk.0.ffn_down.weight",
+        "talker.blk.0.attn_output.weight", "talker.text_proj.fc1.weight", "talker.text_proj.fc2.weight",
+        "code_pred.blk.4.ffn_gate.weight", "code_pred.mtp_proj.weight",
+        "a.conv_out.weight", "a.blk.0.attn_out.weight", "mm.a.mlp.1.weight",
+    ] {
+        assert should_quantize(quant, mat, .Q8_0, "")
+        assert should_quantize(quant, mat, .F32, "")
+        assert should_quantize(quant, mat, .F16, "")
+        assert !should_quantize(quant, mat, .Q4_0, "")
+        assert !should_quantize(quant, mat, .Q4_K, "")
+    }
+    assert !should_quantize("blk.0.attn_q.weight", [1024], .F32, "")
+    assert !should_quantize("a.conv2d.1.weight", [3, 3, 1, 480], .F16, "")
+    assert !should_quantize("blk.0.attn_q.weight", [48, 32], .F32, "")
+}
+
+test "GGUF v2 round trip preserves version and converts eligible matrices" {
+    provide { std.tasks.PoolTasks } {
+        let b = start(2, 1, 1)
+        put_key(mut b, "general.architecture", T_STR)
+        put_str(mut b, "llama")
+        put_tensor(mut b, "blk.0.attn_q.weight", [64, 2], 0, 0)
+        pad_to(mut b, 32)
+        b.out.push_bytes(f32_bytes(ramp_floats(128, 12)))
+        let inp = std.bytes.Bytes.into_vec(move b.out)
+        let (out, rep) = quantize_mem(inp, "")?
+        assert rep.changed == 1
+        let f = bie.gguf.parse(out)?
+        assert f.version == 2 && f.tensor("blk.0.attn_q.weight") is .Some(t) && t.dtype == .Q4_0
+    }
+}
+
+test "round trip preserves metadata, alignment, untouched tensors byte-for-byte, and converts eligible matrices" {
+    provide { std.tasks.PoolTasks } {
+        for as_str in [false, true] {
+            let inp = rich_gguf(as_str)
+            let fin = bie.gguf.parse(inp)?
+            let (out, rep) = quantize_mem(inp, "")?
+            assert rep.in_bytes == inp.len() && rep.out_bytes == out.len()
+            assert rep.changed == 3 && rep.total == 13
+            let fout = bie.gguf.parse(out)?
+            assert fout.version == fin.version
+            assert fout.alignment == 64
+            assert fout.metadata_keys() == fin.metadata_keys()
+            assert fout.get_u64("general.file_type") == .Some(2)
+            for k in fin.metadata_keys() {
+                if k == "general.file_type" { continue }
+                assert fout.describe(k) == fin.describe(k)
+            }
+            assert fout.get_strs("custom.strs") == fin.get_strs("custom.strs")
+            assert fout.get_i32s("custom.i32s") == fin.get_i32s("custom.i32s")
+            assert fout.get_f32s("custom.f32s") == fin.get_f32s("custom.f32s")
+
+            // The 3 converted matrices.
+            for name in ["blk.0.attn_q.weight", "blk.0.attn_output.weight", "code_pred.blk.0.ffn_gate.weight"] {
+                let .Some(ti) = fin.tensor(name) else { fail NotFound {} }
+                let .Some(to) = fout.tensor(name) else { fail NotFound {} }
+                assert to.dtype == .Q4_0 && to.dims == ti.dims
+                assert to.offset % 64 == 0
+                let n = ti.dims[0] * ti.dims[1]
+                let deq: Vec<f32> = Vec.filled(n, 0.0)
+                bie.kernel.dequantize(ti.dtype, inp[ti.offset..ti.offset + ti.bytes], mut deq)
+                let want: Vec<u8> = Vec.filled(n / 32 * 18, 0)
+                quantize_q4_0_scalar(deq, mut want)
+                assert out[to.offset..to.offset + to.bytes] == want.view_of()
+            }
+
+            // All 10 untouched tensors are byte-for-byte identical.
+            for name in [
+                "token_embd.weight", "output.weight", "code_pred.codec_embd.0.weight", "code_pred.lm_head.0.weight",
+                "blk.0.attn_norm.weight", "tok_dec.pre_conv.weight", "odd.weight", "already.q4_0.weight",
+                "already.q4_k.weight", "tok_dec.vq_first.0.codebook",
+            ] {
+                let .Some(ti) = fin.tensor(name) else { fail NotFound {} }
+                let .Some(to) = fout.tensor(name) else { fail NotFound {} }
+                assert to.dtype == ti.dtype && to.dims == ti.dims && to.bytes == ti.bytes
+                assert out[to.offset..to.offset + to.bytes] == inp[ti.offset..ti.offset + ti.bytes]
+            }
+        }
+    }
+}
+
+test "--only limits quantization to matching eligible tensors and leaves others byte-for-byte" {
+    provide { std.tasks.PoolTasks } {
+        let inp = rich_gguf(false)
+        let fin = bie.gguf.parse(inp)?
+        let (out, rep) = quantize_mem(inp, "code_pred.")?
+        assert rep.changed == 1 && rep.total == 13
+        let fout = bie.gguf.parse(out)?
+        assert fout.tensor("code_pred.blk.0.ffn_gate.weight") is .Some(t) && t.dtype == .Q4_0
+        for name in ["blk.0.attn_q.weight", "blk.0.attn_output.weight", "code_pred.codec_embd.0.weight", "code_pred.lm_head.0.weight"] {
+            let .Some(ti) = fin.tensor(name) else { fail NotFound {} }
+            let .Some(to) = fout.tensor(name) else { fail NotFound {} }
+            assert to.dtype == ti.dtype
+            assert out[to.offset..to.offset + to.bytes] == inp[ti.offset..ti.offset + ti.bytes]
+        }
+
+        // When nothing matches, even general.file_type stays untouched.
+        let (same_out, rep0) = quantize_mem(inp, "does_not_exist.")?
+        assert rep0.changed == 0
+        let fsame = bie.gguf.parse(same_out)?
+        assert fsame.get_u64("general.file_type") == .Some(7)
+    }
+}
+
+test "nested arrays in metadata are preserved byte-for-byte" {
+    provide { std.tasks.PoolTasks } {
+        let b = start(3, 1, 2)
+        // Nested array: [[1u16, 2u16], [3u16]]
+        put_array(mut b, "nested.u16s", T_ARR, 2)
+        b.out.push_u32_le(T_U16)
+        b.out.push_u64_le(2)
+        b.out.push_u16_le(1)
+        b.out.push_u16_le(2)
+        b.out.push_u32_le(T_U16)
+        b.out.push_u64_le(1)
+        b.out.push_u16_le(3)
+        put_key(mut b, "custom.after", T_U32)
+        b.out.push_u32_le(99)
+        let meta_end = b.out.len()
+        put_tensor(mut b, "blk.0.attn_q.weight", [32, 2], 0, 0)
+        pad_to(mut b, 32)
+        b.out.push_bytes(f32_bytes(ramp_floats(64, 5)))
+        let inp = std.bytes.Bytes.into_vec(move b.out)
+
+        let (out, rep) = quantize_mem(inp, "")?
+        assert rep.changed == 1
+        // Header (24 bytes) + entire metadata section must be byte-for-byte identical!
+        assert out[0..meta_end] == inp[0..meta_end]
+    }
+}
+
+test "output bytes are identical for 1, 2, 4 and 8 threads" {
+    provide { std.tasks.PoolTasks } {
+        let b = start(3, 1, 1)
+        put_key(mut b, "general.architecture", T_STR)
+        put_str(mut b, "qwen3")
+        // 512 super-blocks (> INLINE_SUPERS) so multiple threads run in parallel.
+        let rows: u64 = 128
+        let cols: u64 = 128
+        put_tensor(mut b, "blk.0.ffn_gate.weight", [cols, rows], 0, 0)
+        pad_to(mut b, 32)
+        b.out.push_bytes(f32_bytes(ramp_floats(cols * rows, 999)))
+        let inp = std.bytes.Bytes.into_vec(move b.out)
+
+        let base = provide { Workers(1) } { quantize_mem(inp, "")? }.0
+        for threads in [2u64, 4u64, 8u64] {
+            let got = provide { Workers(threads) } { quantize_mem(inp, "")? }.0
+            assert got == base
+        }
+    }
+}
+
+test "damaged and truncated inputs never trap and leave no partial output" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic } {
+        let rng = std.rand.seeded(seed)
+        let original = rich_gguf(false)
+        let edges: [u8; 6] = [0, 1, 0x7f, 0x80, 0xfe, 0xff]
+        let accepted: u64 = 0
+        let rejected: u64 = 0
+        for _round in 0..50 {
+            let bytes = original.clone()
+            for _k in 0..1 + rng.below(3) {
+                let at = rng.below(bytes.len())
+                match rng.below(4) {
+                    0 => { bytes[at] = rng.next().to_u8() }
+                    1 => { bytes[at] = edges[rng.below(6)] }
+                    2 => { bytes[at] = bytes[at] ^ (1u8 << rng.below(8).to_u8()) }
+                    _ => {
+                        let v = if rng.below(2) == 0 { std.u64.MAX - rng.below(64) } else { 1u64 << rng.below(64) }
+                        for i in 0..8 {
+                            if at + i < bytes.len() { bytes[at + i] = (v >> (8 * i)).to_u8() }
+                        }
+                    }
+                }
+            }
+            if rng.below(4) == 0 { bytes.truncate(rng.below(bytes.len() + 1)) }
+            provide { std.sys.MemFs } {
+                std.sys.Fs.write("/in.gguf", bytes)?
+                match try quantize("/in.gguf", "/out.gguf", Options {}) {
+                    .Ok(_) => {
+                        accepted += 1
+                        let out = std.sys.Fs.read("/out.gguf")?
+                        let _ = bie.gguf.parse(out)?
+                    }
+                    .Err(_) => {
+                        rejected += 1
+                        assert !std.sys.Fs.exists("/out.gguf")?
+                        // No leftover sibling temp files in root.
+                        let entries = std.sys.Fs.list("/")?
+                        assert entries.len() == 1 && entries[0].name == "in.gguf"
+                    }
+                }
+            }
+        }
+        assert accepted > 5 && rejected > 5
+    }
+}
+
+test "deeply nested array bomb is refused cleanly" {
+    provide { std.tasks.PoolTasks } {
+        let b = start(3, 0, 1)
+        put_key(mut b, "bomb", T_ARR)
+        for _d in 0..40 {
+            b.out.push_u32_le(T_ARR)
+            b.out.push_u64_le(1)
+        }
+        b.out.push_u32_le(T_U8)
+        b.out.push_u64_le(0)
+        let inp = std.bytes.Bytes.into_vec(move b.out)
+        let res: Option<(Vec<u8>, Report)> = try quantize_mem(inp, "")
+        assert res.is_none()
+    }
+}
+
+test "refuses overwriting input directly or via symlink, hardlink, or alias" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bie-quant-")?
+        defer dir.close() ?? ()
+        let inp = std.path.join(dir.path(), "in.gguf")
+        let sym = std.path.join(dir.path(), "sym.gguf")
+        let hard = std.path.join(dir.path(), "hard.gguf")
+        let alias = std.path.join(dir.path(), "./in.gguf")
+        let sub = std.path.join(dir.path(), "subdir")
+        std.sys.Fs.make_dir_all(sub)?
+        let raw = rich_gguf(false)
+        std.sys.Fs.write(inp, raw)?
+        std.sys.Fs.symlink(inp, sym)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(inp), std.path.OsPath.from_str(hard))?
+
+        for bad_out in [inp.clone(), sym.clone(), hard.clone(), alias.clone(), sub.clone(), "${dir.path()}/trailing/"] {
+            let res = try quantize(inp, bad_out, Options {})
+            assert res.is_err()
+        }
+        // Also refuse when input is the symlink and output is its target.
+        assert (try quantize(sym, inp, Options {})).is_err()
+        // Input file is untouched.
+        assert std.sys.Fs.read(inp)? == raw
+        // No leftover temp files.
+        for e in std.sys.Fs.list(dir.path())? {
+            assert !e.name.contains(".bie-tmp-")
+        }
+    }
+}
+
+test "full disk and unwritable folder fail cleanly without leaving half-written output or temp files" {
+    provide { std.tasks.PoolTasks } {
+        let raw = rich_gguf(false)
+
+        // Full disk mid-write: existing output stays intact, no temp file left behind.
+        provide { std.sys.MemFs } {
+            std.sys.Fs.write("/in.gguf", raw)?
+            let prior = std.bytes.of_str("keep me")
+            std.sys.Fs.write("/out.gguf", prior)?
+            let res = provide { FullDisk(100) } { try quantize("/in.gguf", "/out.gguf", Options {}) }
+            assert res.is_err()
+            assert std.sys.Fs.read("/out.gguf")? == prior
+            for e in std.sys.Fs.list("/")? { assert !e.name.contains(".bie-tmp-") }
+        }
+
+        // Unwritable directory: fails cleanly, no output created.
+        provide { std.sys.MemFs } {
+            std.sys.Fs.write("/in.gguf", raw)?
+            let res = provide { ReadOnlyDir } { try quantize("/in.gguf", "/out.gguf", Options {}) }
+            assert res.is_err()
+            assert !std.sys.Fs.exists("/out.gguf")?
+        }
+
+        // Missing output parent directory: fails cleanly.
+        provide { std.sys.MemFs } {
+            std.sys.Fs.write("/in.gguf", raw)?
+            let res = try quantize("/in.gguf", "/no/such/dir/out.gguf", Options {})
+            assert res.is_err()
+        }
+    }
+}
