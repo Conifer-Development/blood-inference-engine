@@ -298,13 +298,7 @@ test "mutated files never trap, and accepted ones keep every tensor in range" (s
 /// Checks a real model against facts read with the reference `gguf` Python package. Passes without
 /// checking anything if the file is absent.
 priv fn check_model(file: str, arch: str, entries: u64, tensors: u64, last: str, end: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno, Error } {
-    let dir = std.sys.Env.var("BIE_MODELS") ?? "${std.sys.Env.var("HOME") ?? ""}/models"
-    let path = "$dir/$file"
-    if !std.sys.Fs.exists(path)? {
-        std.sys.Stdio.eprintln("skipped: $path is absent")
-        return
-    }
-    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    let .Some(map) = bie.model.open_model(file)? else { return }
     defer std.ReadMap.close(move map)?
     let f = parse(map.view_of())?
     assert f.version == 3

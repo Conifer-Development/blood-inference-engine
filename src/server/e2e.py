@@ -446,8 +446,9 @@ def disconnects():
 
 def overload():
     s = Server(delay_ms=20, slots=1, max_queue=2)
-    held = [s.chat("!count 2000", stream=True) for _ in range(1)]
-    waiting = [threading.Thread(target=lambda: s.chat("queued", timeout=60)) for _ in range(2)]
+    held = s.chat("!count 2000", stream=True)
+    out = []
+    waiting = [threading.Thread(target=lambda: out.append(s.chat("queued", timeout=60).choices[0].message.content)) for _ in range(2)]
     [t.start() for t in waiting]
     time.sleep(0.3)
     try:
@@ -456,8 +457,9 @@ def overload():
     except openai.RateLimitError as e:
         assert e.code == "rate_limit_exceeded" and e.response.headers["retry-after"] == "1"
     s.health_ms()
-    held[0].close()
+    held.close()
     [t.join() for t in waiting]
+    assert out == ["queued", "queued"], out
     assert s.chat("room again").choices[0].message.content == "room again"
     s.stop()
 
@@ -471,7 +473,7 @@ def shutdown():
     try:
         s.health_ms()
         raise SystemExit("accepted a connection while draining")
-    except (ConnectionError, OSError):
+    except ConnectionRefusedError:
         pass
     assert text_of(r).split()[-1] == "99"
     assert s.p.wait(10) == 0

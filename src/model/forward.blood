@@ -125,7 +125,7 @@ pub fn Model.forward(m: Model, data: [u8], mut c: Cache, mut w: Workspace, batch
     grow(mut w.mixed, n * qdim)
     grow(mut w.gate, n * ffn)
     grow(mut w.up, n * ffn)
-    grow(mut w.vector, std.num.max(d, std.num.max(qdim, kvdim)))
+    grow(mut w.vector, std.num.max(d, qdim))
     m.angles(data, batch, mut w)
 
     let row = m.embd.t.row_bytes(d)

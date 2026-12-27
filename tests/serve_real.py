@@ -116,9 +116,13 @@ try:
     for _ in range(8):
         s = ask("Write a very long story.", stream=True, max_tokens=400)
         next(iter(s)); s.close()
-    start = time.time()
+    start = time.perf_counter()
     assert ask(prompts[0]).choices[0].message.content == alone[0]
-    print(f"after 8 clients left, an answer took {time.time() - start:.1f} s")
+    took = time.perf_counter() - start
+    print(f"after 8 clients left, an answer took {took:.1f} s")
+    # Compare with the uninterrupted stream of the same story on this machine.
+    limit = sum(calm) / 1000
+    assert took < limit, (took, limit)
 
     server.send_signal(signal.SIGINT)
     assert server.wait(40) == 0

@@ -4,8 +4,6 @@ namespace bie.sched
 
 /// Pieces that split characters, overlap stop strings, and decode to nothing.
 priv const PIECES: [str; 5] = ["a", "b", "ab", "ba ", ""]
-priv const E_ACUTE_HEAD: u32 = 5
-priv const E_ACUTE_TAIL: u32 = 6
 priv const EOG: u32 = 7
 priv const TOY_VOCAB: u64 = 8
 
