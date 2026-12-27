@@ -427,48 +427,50 @@ test "output bytes are identical for 1, 2, 4 and 8 threads" {
 }
 
 test "damaged and truncated inputs never trap and leave no partial output" (seed: u64) {
-    provide { std.tasks.Tasks.Deterministic } {
-        let rng = std.rand.seeded(seed)
-        let original = rich_gguf(false)
-        let edges: [u8; 6] = [0, 1, 0x7f, 0x80, 0xfe, 0xff]
-        let accepted: u64 = 0
-        let rejected: u64 = 0
-        for _round in 0..50 {
-            let bytes = original.clone()
-            for _k in 0..1 + rng.below(3) {
-                let at = rng.below(bytes.len())
-                match rng.below(4) {
-                    0 => { bytes[at] = rng.next().to_u8() }
-                    1 => { bytes[at] = edges[rng.below(6)] }
-                    2 => { bytes[at] = bytes[at] ^ (1u8 << rng.below(8).to_u8()) }
-                    _ => {
-                        let v = if rng.below(2) == 0 { std.u64.MAX - rng.below(64) } else { 1u64 << rng.below(64) }
-                        for i in 0..8 {
-                            if at + i < bytes.len() { bytes[at + i] = (v >> (8 * i)).to_u8() }
+    provide { std.tasks.PoolTasks } {
+        provide { Workers(1) } {
+            let rng = std.rand.seeded(seed)
+            let original = rich_gguf(false)
+            let edges: [u8; 6] = [0, 1, 0x7f, 0x80, 0xfe, 0xff]
+            let accepted: u64 = 0
+            let rejected: u64 = 0
+            for _round in 0..200 {
+                let bytes = original.clone()
+                for _k in 0..1 + rng.below(3) {
+                    let at = rng.below(bytes.len())
+                    match rng.below(4) {
+                        0 => { bytes[at] = rng.next().to_u8() }
+                        1 => { bytes[at] = edges[rng.below(6)] }
+                        2 => { bytes[at] = bytes[at] ^ (1u8 << rng.below(8).to_u8()) }
+                        _ => {
+                            let v = if rng.below(2) == 0 { std.u64.MAX - rng.below(64) } else { 1u64 << rng.below(64) }
+                            for i in 0..8 {
+                                if at + i < bytes.len() { bytes[at + i] = (v >> (8 * i)).to_u8() }
+                            }
+                        }
+                    }
+                }
+                if rng.below(4) == 0 { bytes.truncate(rng.below(bytes.len() + 1)) }
+                provide { std.sys.MemFs } {
+                    std.sys.Fs.write("/in.gguf", bytes)?
+                    match try quantize("/in.gguf", "/out.gguf", Options {}) {
+                        .Ok(_) => {
+                            accepted += 1
+                            let out = std.sys.Fs.read("/out.gguf")?
+                            let _ = bie.gguf.parse(out)?
+                        }
+                        .Err(_) => {
+                            rejected += 1
+                            assert !std.sys.Fs.exists("/out.gguf")?
+                            // No leftover sibling temp files in root.
+                            let entries = std.sys.Fs.list("/")?
+                            assert entries.len() == 1 && entries[0].name == "in.gguf"
                         }
                     }
                 }
             }
-            if rng.below(4) == 0 { bytes.truncate(rng.below(bytes.len() + 1)) }
-            provide { std.sys.MemFs } {
-                std.sys.Fs.write("/in.gguf", bytes)?
-                match try quantize("/in.gguf", "/out.gguf", Options {}) {
-                    .Ok(_) => {
-                        accepted += 1
-                        let out = std.sys.Fs.read("/out.gguf")?
-                        let _ = bie.gguf.parse(out)?
-                    }
-                    .Err(_) => {
-                        rejected += 1
-                        assert !std.sys.Fs.exists("/out.gguf")?
-                        // No leftover sibling temp files in root.
-                        let entries = std.sys.Fs.list("/")?
-                        assert entries.len() == 1 && entries[0].name == "in.gguf"
-                    }
-                }
-            }
+            assert accepted > 15 && rejected > 15
         }
-        assert accepted > 5 && rejected > 5
     }
 }
 
