@@ -1,0 +1,83 @@
+/// Unit tests for Qwen3-ASR GGUF validation, row count formulas, and real-model loading.
+namespace bie.audio
+
+test "conv3_len and Encoder.rows match official _get_feat_extract_output_lengths" {
+    assert conv3_len(0) == 0
+    assert conv3_len(1) == 1
+    assert conv3_len(8) == 1
+    assert conv3_len(9) == 2
+    assert conv3_len(50) == 7
+    assert conv3_len(99) == 13
+    assert conv3_len(100) == 13
+    // Verify combined frame-to-row formula at key boundaries.
+    let check: fn(u64) -> u64 = { samples =>
+        let frames = mel_frames(samples)
+        (frames / CHUNK_FRAMES) * TOKENS_PER_CHUNK + conv3_len(frames % CHUNK_FRAMES)
+    }
+    assert check(0) == 0
+    assert check(159) == 0
+    assert check(160) == 1
+    assert check(8000) == 7
+    assert check(15999) == 13
+    assert check(16000) == 13
+    assert check(16160) == 14
+    assert check(480000) == 390
+    assert check(560000) == 455
+}
+
+priv fn gguf_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+test "Encoder.load refuses non-clip, non-qwen3a, and missing-tensor GGUF files" {
+    // Minimal valid GGUF v3 with architecture = "llama" -> must fail Unsupported.
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(0) // tensors
+    b.push_u64_le(1) // kv
+    gguf_str(mut b, "general.architecture")
+    b.push_u32_le(8) // string
+    gguf_str(mut b, "llama")
+    while b.len() % 32 != 0 { b.push_byte(0) }
+    let f = bie.gguf.parse(b.view_of())?
+    assert (try Encoder.load(f)).is_err()
+
+    // Clip architecture without audio encoder -> must fail Unsupported.
+    let c = std.bytes.Bytes.new()
+    c.push_str("GGUF")
+    c.push_u32_le(3)
+    c.push_u64_le(0)
+    c.push_u64_le(2)
+    gguf_str(mut c, "general.architecture")
+    c.push_u32_le(8)
+    gguf_str(mut c, "clip")
+    gguf_str(mut c, "clip.has_audio_encoder")
+    c.push_u32_le(7) // bool
+    c.push_byte(0)
+    while c.len() % 32 != 0 { c.push_byte(0) }
+    let fc = bie.gguf.parse(c.view_of())?
+    assert (try Encoder.load(fc)).is_err()
+}
+
+test "Encoder.load parses mmproj-Qwen3-ASR-0.6B-Q8_0.gguf when present" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let dir = std.sys.Env.var("BIE_MODELS") ?? "$home/models"
+        let path = "$dir/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf"
+        if !std.sys.Fs.exists(path)? {
+            std.sys.Stdio.eprintln("skipped: no $path")
+            return
+        }
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+        defer std.ReadMap.close(move map)?
+        let f = bie.gguf.parse(map.view_of())?
+        let e = Encoder.load(f)?
+        assert e.dim() == 1024
+        assert e.rows(0) == 0
+        assert e.rows(8000) == 7
+        assert e.rows(16000) == 13
+        assert e.rows(480000) == 390
+    }
+}

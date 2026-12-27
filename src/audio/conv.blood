@@ -1,0 +1,406 @@
+/// Fast SIMD 3x3 stride-2 padding-1 Conv2d for the Qwen3-ASR convolutional stem.
+///
+/// Feature maps use `[H, W, C]` (channels innermost) layout. Weights are packed from GGUF
+/// `[c_out, c_in, 3, 3]` into `[oc/16, 9, c_in, 16]` panels. For `c_in > 1`, convolution reads
+/// directly from NHWC input slices with zero `im2col` copy and loops panels outside spatial blocks
+/// so each 16-channel panel stays resident in L2 cache.
+namespace bie.audio
+
+/// Output channels per packed panel (two `f32x8` vectors).
+priv const OC_PANEL: u64 = 16
+/// Spatial positions computed together in the GEMM microkernel (6 x 16 = 12 `f32x8` accumulators).
+priv const POS_BLOCK: u64 = 6
+
+/// Output spatial length after one 3x3 stride-2 padding-1 convolution.
+fn conv_step_len(n: u64) -> u64 {
+    if n == 0 { 0 } else { (n - 1) / 2 + 1 }
+}
+
+/// Output spatial length after three 3x3 stride-2 padding-1 convolutions.
+fn conv3_len(n: u64) -> u64 {
+    conv_step_len(conv_step_len(conv_step_len(n)))
+}
+
+/// Packs GGUF Conv2d weights `[c_out, c_in, 3, 3]` (dtype F16 or F32) into `f32` panels
+/// `[n_panels, 9 * c_in, 16]` where the K axis is `[kh * 3 + kw, c_in]`.
+fn pack_conv2d_weights(
+    t: bie.kernel.DType, raw: [u8], c_in: u64, c_out: u64,
+    mut packed: Vec<f32>,
+) needs { std.tasks.Tasks } {
+    let k_dim = 9 * c_in
+    let n_panels = (c_out + OC_PANEL - 1) / OC_PANEL
+    let panel_floats = k_dim * OC_PANEL
+    let total = n_panels * panel_floats
+    packed.truncate(total)
+    if packed.len() < total {
+        packed.reserve(total - packed.len())
+        while packed.len() < total { packed.push(0.0) }
+    }
+    if n_panels == 0 { return }
+    let row_bytes = t.row_bytes(k_dim)
+    let is_f16 = t is .F16
+    let threads = if total < 32768 { 1 } else { std.tasks.Tasks.width() }
+    let panels_per = (n_panels + threads - 1) / threads
+    std.tasks.par_for_chunks_mut(mut packed.slice_mut(0, total), panels_per * panel_floats) { c, mut dst =>
+        let first_panel = c * panels_per
+        let count = dst.len() / panel_floats
+        for p in 0..count {
+            let panel = first_panel + p
+            let p_off = p * panel_floats
+            let oc_base = panel * OC_PANEL
+            let valid = std.num.min(OC_PANEL, c_out - oc_base)
+            if valid < OC_PANEL {
+                for i in p_off..p_off + panel_floats { dst[i] = 0.0 }
+            }
+            for lane in 0..valid {
+                let oc = oc_base + lane
+                let base = oc * row_bytes
+                for ci in 0..c_in {
+                    let sbase = base + ci * 9 * (if is_f16 { 2 } else { 4 })
+                    for tap in 0..9u64 {
+                        let k_idx = tap * c_in + ci
+                        let v: f32 = if is_f16 {
+                            let bits = raw[sbase + tap * 2].to_u16() | (raw[sbase + tap * 2 + 1].to_u16() << 8)
+                            std.f16.from_bits(bits).to_f32()
+                        } else {
+                            let o = sbase + tap * 4
+                            let bits = raw[o].to_u32()
+                                | (raw[o + 1].to_u32() << 8)
+                                | (raw[o + 2].to_u32() << 16)
+                                | (raw[o + 3].to_u32() << 24)
+                            std.f32.from_bits(bits)
+                        }
+                        dst[p_off + k_idx * OC_PANEL + lane] = v
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn load_bias_part(bias: [f32], at: u64, count: u64) -> simd<f32, 8> {
+    let a: [f32; 8] = [0.0; 8]
+    for i in 0..count { a[i] = bias[at + i] }
+    std.simd.f32x8.from_array(a)
+}
+
+@inline(always)
+priv fn store_gelu_pair(c0: simd<f32, 8>, c1: simd<f32, 8>, valid: u64, mut dst: [f32]) {
+    let g0 = gelu8(c0)
+    if valid == 16 {
+        let g1 = gelu8(c1)
+        std.simd.f32x8.store_slice(g0, mut dst, 0)
+        std.simd.f32x8.store_slice(g1, mut dst, 8)
+        return
+    }
+    let a0 = g0.to_array()
+    let n0 = std.num.min(valid, 8)
+    for i in 0..n0 { dst[i] = a0[i] }
+    if valid > 8 {
+        let a1 = gelu8(c1).to_array()
+        for i in 0..valid - 8 { dst[8 + i] = a1[i] }
+    }
+}
+
+/// 6 x 16 SIMD microkernel over a contiguous `a` (`[m, k]`) and one 16-col panel `b` (`[k, 16]`).
+@inline(never)
+priv fn gemm_6x16_gelu(
+    a: [f32], m: u64, k_dim: u64,
+    b: [f32], bias: [f32], oc: u64, c_out: u64,
+    mut out: [f32],
+) {
+    let valid = std.num.min(OC_PANEL, c_out - oc)
+    let b0 = if valid >= 8 { std.simd.f32x8.load_slice(bias, oc) } else { load_bias_part(bias, oc, valid) }
+    let b1 = if valid == 16 { std.simd.f32x8.load_slice(bias, oc + 8) } else if valid > 8 { load_bias_part(bias, oc + 8, valid - 8) } else { std.simd.f32x8.splat(0.0) }
+
+    if m == 6 {
+        let (c00, c01) = (b0, b1)
+        let (c10, c11) = (b0, b1)
+        let (c20, c21) = (b0, b1)
+        let (c30, c31) = (b0, b1)
+        let (c40, c41) = (b0, b1)
+        let (c50, c51) = (b0, b1)
+        let r1 = k_dim
+        let r2 = 2 * k_dim
+        let r3 = 3 * k_dim
+        let r4 = 4 * k_dim
+        let r5 = 5 * k_dim
+        for k in 0..k_dim {
+            let w0 = std.simd.f32x8.load_slice(b, k * 16)
+            let w1 = std.simd.f32x8.load_slice(b, k * 16 + 8)
+            let a0 = std.simd.f32x8.splat(a[k])
+            let a1 = std.simd.f32x8.splat(a[r1 + k])
+            let a2 = std.simd.f32x8.splat(a[r2 + k])
+            let a3 = std.simd.f32x8.splat(a[r3 + k])
+            let a4 = std.simd.f32x8.splat(a[r4 + k])
+            let a5 = std.simd.f32x8.splat(a[r5 + k])
+            c00 = std.simd.f32x8.fma(a0, w0, c00); c01 = std.simd.f32x8.fma(a0, w1, c01)
+            c10 = std.simd.f32x8.fma(a1, w0, c10); c11 = std.simd.f32x8.fma(a1, w1, c11)
+            c20 = std.simd.f32x8.fma(a2, w0, c20); c21 = std.simd.f32x8.fma(a2, w1, c21)
+            c30 = std.simd.f32x8.fma(a3, w0, c30); c31 = std.simd.f32x8.fma(a3, w1, c31)
+            c40 = std.simd.f32x8.fma(a4, w0, c40); c41 = std.simd.f32x8.fma(a4, w1, c41)
+            c50 = std.simd.f32x8.fma(a5, w0, c50); c51 = std.simd.f32x8.fma(a5, w1, c51)
+        }
+        store_gelu_pair(c00, c01, valid, mut out[oc..oc + valid])
+        store_gelu_pair(c10, c11, valid, mut out[c_out + oc..c_out + oc + valid])
+        store_gelu_pair(c20, c21, valid, mut out[2 * c_out + oc..2 * c_out + oc + valid])
+        store_gelu_pair(c30, c31, valid, mut out[3 * c_out + oc..3 * c_out + oc + valid])
+        store_gelu_pair(c40, c41, valid, mut out[4 * c_out + oc..4 * c_out + oc + valid])
+        store_gelu_pair(c50, c51, valid, mut out[5 * c_out + oc..5 * c_out + oc + valid])
+        return
+    }
+
+    for r in 0..m {
+        let (c0, c1) = (b0, b1)
+        let rbase = r * k_dim
+        for k in 0..k_dim {
+            let av = std.simd.f32x8.splat(a[rbase + k])
+            c0 = std.simd.f32x8.fma(av, std.simd.f32x8.load_slice(b, k * 16), c0)
+            c1 = std.simd.f32x8.fma(av, std.simd.f32x8.load_slice(b, k * 16 + 8), c1)
+        }
+        store_gelu_pair(c0, c1, valid, mut out[r * c_out + oc..r * c_out + oc + valid])
+    }
+}
+
+/// Scalar twin of `gemm_6x16_gelu` with identical FMA accumulation order.
+priv fn gemm_6x16_gelu_scalar(
+    a: [f32], m: u64, k_dim: u64,
+    b: [f32], bias: [f32], oc: u64, c_out: u64,
+    mut out: [f32],
+) {
+    let valid = std.num.min(OC_PANEL, c_out - oc)
+    for r in 0..m {
+        for lane in 0..valid {
+            let acc = bias[oc + lane]
+            for k in 0..k_dim {
+                acc = a[r * k_dim + k].fma(b[k * OC_PANEL + lane], acc)
+            }
+            out[r * c_out + oc + lane] = gelu_scalar(acc)
+        }
+    }
+}
+
+/// Computes input slice offset for global spatial position `gpos` at kernel tap `(kh, kw)`,
+/// or `std.u64.MAX` when outside `[0, h_in) x [0, w_in)`.
+@inline(always)
+priv fn tap_offset(
+    gpos: u64, pos_per_chunk: u64, w_out: u64,
+    h_in: u64, w_in: u64, c_in: u64, chunk_in_floats: u64,
+    kh: u64, kw: u64,
+) -> u64 {
+    let ch = gpos / pos_per_chunk
+    let lpos = gpos % pos_per_chunk
+    let oh = lpos / w_out
+    let ow = lpos % w_out
+    let ih = (oh * 2).to_i64() - 1 + kh.to_i64()
+    if ih < 0 || ih.to_u64() >= h_in { return std.u64.MAX }
+    let iw = (ow * 2).to_i64() - 1 + kw.to_i64()
+    if iw < 0 || iw.to_u64() >= w_in { return std.u64.MAX }
+    ch * chunk_in_floats + (ih.to_u64() * w_in + iw.to_u64()) * c_in
+}
+
+/// Runs one 6-row x 16-channel implicit-im2col Conv2d block with local SSA accumulators so
+/// all 12 `f32x8` accumulators stay in registers across all 9 taps and `c_in` channels.
+@inline(never)
+priv fn conv_block6_gelu(
+    inp: [f32], zero_row: [f32], b_panel: [f32],
+    b0: simd<f32, 8>, b1: simd<f32, 8>,
+    g0: u64, pos_per_chunk: u64, w_out: u64,
+    h_in: u64, w_in: u64, c_in: u64, chunk_in_floats: u64,
+    valid: u64, c_out: u64, oc: u64,
+    mut dst: [f32],
+) {
+    let tap_floats = c_in * OC_PANEL
+    let (c00, c01) = (b0, b1)
+    let (c10, c11) = (b0, b1)
+    let (c20, c21) = (b0, b1)
+    let (c30, c31) = (b0, b1)
+    let (c40, c41) = (b0, b1)
+    let (c50, c51) = (b0, b1)
+    for kh in 0..3u64 {
+        for kw in 0..3u64 {
+            let tap = kh * 3 + kw
+            let o0 = tap_offset(g0, pos_per_chunk, w_out, h_in, w_in, c_in, chunk_in_floats, kh, kw)
+            let o1 = tap_offset(g0 + 1, pos_per_chunk, w_out, h_in, w_in, c_in, chunk_in_floats, kh, kw)
+            let o2 = tap_offset(g0 + 2, pos_per_chunk, w_out, h_in, w_in, c_in, chunk_in_floats, kh, kw)
+            let o3 = tap_offset(g0 + 3, pos_per_chunk, w_out, h_in, w_in, c_in, chunk_in_floats, kh, kw)
+            let o4 = tap_offset(g0 + 4, pos_per_chunk, w_out, h_in, w_in, c_in, chunk_in_floats, kh, kw)
+            let o5 = tap_offset(g0 + 5, pos_per_chunk, w_out, h_in, w_in, c_in, chunk_in_floats, kh, kw)
+            let s0 = if o0 != std.u64.MAX { inp[o0..o0 + c_in] } else { zero_row }
+            let s1 = if o1 != std.u64.MAX { inp[o1..o1 + c_in] } else { zero_row }
+            let s2 = if o2 != std.u64.MAX { inp[o2..o2 + c_in] } else { zero_row }
+            let s3 = if o3 != std.u64.MAX { inp[o3..o3 + c_in] } else { zero_row }
+            let s4 = if o4 != std.u64.MAX { inp[o4..o4 + c_in] } else { zero_row }
+            let s5 = if o5 != std.u64.MAX { inp[o5..o5 + c_in] } else { zero_row }
+            let w_tap = b_panel[tap * tap_floats..(tap + 1) * tap_floats]
+            for ci in 0..c_in {
+                let w0 = std.simd.f32x8.load_slice(w_tap, ci * 16)
+                let w1 = std.simd.f32x8.load_slice(w_tap, ci * 16 + 8)
+                let a0 = std.simd.f32x8.splat(s0[ci])
+                let a1 = std.simd.f32x8.splat(s1[ci])
+                let a2 = std.simd.f32x8.splat(s2[ci])
+                let a3 = std.simd.f32x8.splat(s3[ci])
+                let a4 = std.simd.f32x8.splat(s4[ci])
+                let a5 = std.simd.f32x8.splat(s5[ci])
+                c00 = std.simd.f32x8.fma(a0, w0, c00); c01 = std.simd.f32x8.fma(a0, w1, c01)
+                c10 = std.simd.f32x8.fma(a1, w0, c10); c11 = std.simd.f32x8.fma(a1, w1, c11)
+                c20 = std.simd.f32x8.fma(a2, w0, c20); c21 = std.simd.f32x8.fma(a2, w1, c21)
+                c30 = std.simd.f32x8.fma(a3, w0, c30); c31 = std.simd.f32x8.fma(a3, w1, c31)
+                c40 = std.simd.f32x8.fma(a4, w0, c40); c41 = std.simd.f32x8.fma(a4, w1, c41)
+                c50 = std.simd.f32x8.fma(a5, w0, c50); c51 = std.simd.f32x8.fma(a5, w1, c51)
+            }
+        }
+    }
+    store_gelu_pair(c00, c01, valid, mut dst[oc..oc + valid])
+    store_gelu_pair(c10, c11, valid, mut dst[c_out + oc..c_out + oc + valid])
+    store_gelu_pair(c20, c21, valid, mut dst[2 * c_out + oc..2 * c_out + oc + valid])
+    store_gelu_pair(c30, c31, valid, mut dst[3 * c_out + oc..3 * c_out + oc + valid])
+    store_gelu_pair(c40, c41, valid, mut dst[4 * c_out + oc..4 * c_out + oc + valid])
+    store_gelu_pair(c50, c51, valid, mut dst[5 * c_out + oc..5 * c_out + oc + valid])
+}
+
+/// Fills one im2col patch of length `9 * c_in` for `c_in == 1` (36 bytes).
+priv fn fill_im2col_row(
+    inp: [f32], h_in: u64, w_in: u64, c_in: u64,
+    oh: u64, ow: u64, mut dst: [f32],
+) {
+    let base_h = (oh * 2).to_i64() - 1
+    let base_w = (ow * 2).to_i64() - 1
+    for kh in 0..3u64 {
+        let ih = base_h + kh.to_i64()
+        let h_ok = ih >= 0 && ih.to_u64() < h_in
+        for kw in 0..3u64 {
+            let iw = base_w + kw.to_i64()
+            let tap_off = (kh * 3 + kw) * c_in
+            if h_ok && iw >= 0 && iw.to_u64() < w_in {
+                let src_off = (ih.to_u64() * w_in + iw.to_u64()) * c_in
+                let _ = std.slice.copy_from(mut dst[tap_off..tap_off + c_in], inp[src_off..src_off + c_in])
+            } else {
+                for i in tap_off..tap_off + c_in { dst[i] = 0.0 }
+            }
+        }
+    }
+}
+
+/// Runs one 3x3 stride-2 padding-1 Conv2d + bias + GELU on `n_chunks` independent NHWC chunks:
+/// `inp`: `[n_chunks, h_in, w_in, c_in]` -> `out`: `[n_chunks, h_out, w_out, c_out]`.
+/// Parallelized over spatial blocks so 1-thread and multi-thread outputs are bit-identical.
+fn conv2d_nhwc_gelu(
+    inp: [f32], n_chunks: u64, h_in: u64, w_in: u64, c_in: u64,
+    packed_w: [f32], bias: [f32], c_out: u64,
+    mut im2col_buf: Vec<f32>, mut out: [f32],
+) needs { std.tasks.Tasks } {
+    let h_out = conv_step_len(h_in)
+    let w_out = conv_step_len(w_in)
+    let pos_per_chunk = h_out * w_out
+    let total_pos = n_chunks * pos_per_chunk
+    if total_pos == 0 || c_out == 0 { return }
+
+    let k_dim = 9 * c_in
+    let n_panels = (c_out + OC_PANEL - 1) / OC_PANEL
+    let panel_floats = k_dim * OC_PANEL
+    let tap_floats = c_in * OC_PANEL
+    let chunk_in_floats = h_in * w_in * c_in
+    let n_blocks = (total_pos + POS_BLOCK - 1) / POS_BLOCK
+    let work = total_pos * k_dim * c_out
+    let threads = if work < 200_000 { 1 } else { std.tasks.Tasks.width() }
+    let blocks_per_task = if threads <= 1 { n_blocks } else { std.num.max(1, (n_blocks + threads * 4 - 1) / (threads * 4)) }
+    let rows_per_task = blocks_per_task * POS_BLOCK
+
+    if c_in == 1 {
+        // Tiny k_dim=9: build compact im2col (36 bytes/pos) and loop panels outside spatial rows.
+        let need_im2col = total_pos * k_dim
+        if im2col_buf.len() < need_im2col {
+            im2col_buf.reserve(need_im2col - im2col_buf.len())
+            while im2col_buf.len() < need_im2col { im2col_buf.push(0.0) }
+        }
+        let im_threads = if need_im2col < 32768 { 1 } else { std.tasks.Tasks.width() }
+        let im_step = (total_pos + im_threads - 1) / im_threads
+        std.tasks.par_for_chunks_mut(mut im2col_buf.slice_mut(0, need_im2col), im_step * k_dim) { c, mut dst =>
+            let rows = dst.len() / k_dim
+            let first = c * im_step
+            for r in 0..rows {
+                let gpos = first + r
+                let ch = gpos / pos_per_chunk
+                let lpos = gpos % pos_per_chunk
+                fill_im2col_row(
+                    inp[ch * chunk_in_floats..(ch + 1) * chunk_in_floats],
+                    h_in, w_in, 1, lpos / w_out, lpos % w_out,
+                    mut dst[r * k_dim..(r + 1) * k_dim],
+                )
+            }
+        }
+        let im_view = im2col_buf.view_of()
+        std.tasks.par_for_chunks_mut(mut out[0..total_pos * c_out], rows_per_task * c_out) { t, mut dst =>
+            let first_row = t * rows_per_task
+            let task_rows = dst.len() / c_out
+            for p in 0..n_panels {
+                let b_panel = packed_w[p * panel_floats..(p + 1) * panel_floats]
+                let r: u64 = 0
+                while r < task_rows {
+                    let m = std.num.min(POS_BLOCK, task_rows - r)
+                    gemm_6x16_gelu(
+                        im_view[(first_row + r) * k_dim..(first_row + r + m) * k_dim],
+                        m, k_dim, b_panel, bias, p * OC_PANEL, c_out,
+                        mut dst[r * c_out..(r + m) * c_out],
+                    )
+                    r += m
+                }
+            }
+        }
+        return
+    }
+
+    // Zero-im2col implicit path for c_in > 1: reuse `im2col_buf[0..c_in]` as a read-only zero row.
+    if im2col_buf.len() < c_in {
+        im2col_buf.reserve(c_in - im2col_buf.len())
+        while im2col_buf.len() < c_in { im2col_buf.push(0.0) }
+    }
+    for i in 0..c_in { im2col_buf[i] = 0.0 }
+    let zero_row = im2col_buf[0..c_in]
+
+    // Loop panels outside spatial rows so each 16-channel weight panel (~276 KiB) stays hot in L2 cache.
+    std.tasks.par_for_chunks_mut(mut out[0..total_pos * c_out], rows_per_task * c_out) { t, mut dst =>
+        let first_row = t * rows_per_task
+        let task_rows = dst.len() / c_out
+        for p in 0..n_panels {
+            let oc = p * OC_PANEL
+            let valid = std.num.min(OC_PANEL, c_out - oc)
+            let b0 = if valid >= 8 { std.simd.f32x8.load_slice(bias, oc) } else { load_bias_part(bias, oc, valid) }
+            let b1 = if valid == 16 { std.simd.f32x8.load_slice(bias, oc + 8) } else if valid > 8 { load_bias_part(bias, oc + 8, valid - 8) } else { std.simd.f32x8.splat(0.0) }
+            let b_panel = packed_w[p * panel_floats..(p + 1) * panel_floats]
+
+            let r: u64 = 0
+            while r + POS_BLOCK <= task_rows {
+                conv_block6_gelu(
+                    inp, zero_row, b_panel, b0, b1,
+                    first_row + r, pos_per_chunk, w_out,
+                    h_in, w_in, c_in, chunk_in_floats,
+                    valid, c_out, oc,
+                    mut dst[r * c_out..(r + POS_BLOCK) * c_out],
+                )
+                r += POS_BLOCK
+            }
+            while r < task_rows {
+                let gpos = first_row + r
+                let (c0, c1) = (b0, b1)
+                for kh in 0..3u64 {
+                    for kw in 0..3u64 {
+                        let o = tap_offset(gpos, pos_per_chunk, w_out, h_in, w_in, c_in, chunk_in_floats, kh, kw)
+                        if o == std.u64.MAX { continue }
+                        let s = inp[o..o + c_in]
+                        let tap = kh * 3 + kw
+                        let w_tap = b_panel[tap * tap_floats..(tap + 1) * tap_floats]
+                        for ci in 0..c_in {
+                            let av = std.simd.f32x8.splat(s[ci])
+                            c0 = std.simd.f32x8.fma(av, std.simd.f32x8.load_slice(w_tap, ci * 16), c0)
+                            c1 = std.simd.f32x8.fma(av, std.simd.f32x8.load_slice(w_tap, ci * 16 + 8), c1)
+                        }
+                    }
+                }
+                store_gelu_pair(c0, c1, valid, mut dst[r * c_out + oc..r * c_out + oc + valid])
+                r += 1
+            }
+        }
+    }
+}

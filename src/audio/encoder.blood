@@ -1,0 +1,548 @@
+/// Qwen3-ASR audio encoder: GGUF loader, Conv2d stem, windowed transformer, and MLP projector.
+///
+/// Stores only byte offsets and dimensions from the GGUF file (no views). Every metadata value and
+/// tensor shape is validated on load so malformed files return `Error` instead of trapping.
+namespace bie.audio
+
+/// Larger dimensions are refused so shape products cannot overflow.
+priv const MAX_DIM: u64 = 1 << 24
+/// Mel frames per convolutional chunk (`n_window * 2`, with `n_window = 50`).
+priv const CHUNK_FRAMES: u64 = 100
+/// Output tokens per full 100-frame chunk (`conv3_len(100) == 13`).
+priv const TOKENS_PER_CHUNK: u64 = 13
+/// Attention window in tokens (`13 * (n_window_infer / 100)` with `n_window_infer = 800`).
+priv const ATTN_WINDOW_TOKENS: u64 = 104
+/// Chunks processed together through the Conv2d stem to bound workspace memory on long clips.
+priv const CONV_BATCH_CHUNKS: u64 = 4
+
+/// Byte span of one tensor in the GGUF file.
+@derive(Copy)
+priv struct Weight {
+    t: bie.kernel.DType
+    at: u64
+    bytes: u64
+    rows: u64
+    cols: u64
+}
+
+priv struct Layer {
+    ln1_w: Weight
+    ln1_b: Weight
+    q_w: Weight
+    q_b: Weight
+    k_w: Weight
+    k_b: Weight
+    v_w: Weight
+    v_b: Weight
+    o_w: Weight
+    o_b: Weight
+    ln2_w: Weight
+    ln2_b: Weight
+    up_w: Weight
+    up_b: Weight
+    down_w: Weight
+    down_b: Weight
+}
+
+/// A loaded Qwen3-ASR audio encoder (`architecture = clip`, `projector_type = qwen3a`).
+pub struct Encoder {
+    priv n_mels: u64
+    priv conv_channels: u64
+    priv d_model: u64
+    priv ffn_dim: u64
+    priv proj_dim: u64
+    priv layers_count: u64
+    priv heads: u64
+    priv head_dim: u64
+    priv ln_eps: f32
+    priv max_pos: u64
+    priv mel: MelBank
+
+    priv pos_embd: Weight
+    priv conv1_w: Weight
+    priv conv1_b: Weight
+    priv conv2_w: Weight
+    priv conv2_b: Weight
+    priv conv3_w: Weight
+    priv conv3_b: Weight
+    priv conv_out_w: Weight
+    priv conv_out_b: Option<Weight>
+    priv layers: Vec<Layer>
+    priv post_ln_w: Weight
+    priv post_ln_b: Weight
+    priv mlp1_w: Weight
+    priv mlp1_b: Weight
+    priv mlp2_w: Weight
+    priv mlp2_b: Weight
+}
+
+/// Reusable scratch buffers for `Encoder.encode`. Grow to the largest clip seen; no per-step allocation once warm.
+pub struct Workspace {
+    priv kernel: bie.kernel.Scratch
+    priv mel: MelScratch
+    priv mel_out: Vec<f32>
+    priv conv_w1: Vec<f32>
+    priv conv_w2: Vec<f32>
+    priv conv_w3: Vec<f32>
+    priv conv_b1: Vec<f32>
+    priv conv_b2: Vec<f32>
+    priv conv_b3: Vec<f32>
+    priv conv_in: Vec<f32>
+    priv conv_a: Vec<f32>
+    priv conv_b: Vec<f32>
+    priv im2col: Vec<f32>
+    priv conv_flat: Vec<f32>
+    priv pos_table: Vec<f32>
+    priv pos_ids: Vec<u64>
+    priv x: Vec<f32>
+    priv normed: Vec<f32>
+    priv q: Vec<f32>
+    priv k: Vec<f32>
+    priv v: Vec<f32>
+    priv mixed: Vec<f32>
+    priv attn_scratch: Vec<f32>
+    priv ffn: Vec<f32>
+    priv vec_a: Vec<f32>
+    priv vec_b: Vec<f32>
+}
+
+pub fn Workspace.new() -> Workspace {
+    Workspace {
+        kernel: bie.kernel.Scratch.new()
+        mel: MelScratch.new()
+        mel_out: []
+        conv_w1: [], conv_w2: [], conv_w3: []
+        conv_b1: [], conv_b2: [], conv_b3: []
+        conv_in: [], conv_a: [], conv_b: [], im2col: [], conv_flat: [], pos_table: [], pos_ids: []
+        x: [], normed: [], q: [], k: [], v: [], mixed: [], attn_scratch: [], ffn: []
+        vec_a: [], vec_b: []
+    }
+}
+
+priv fn grow_f32(mut v: Vec<f32>, n: u64) {
+    if v.len() >= n { return }
+    v.reserve(n - v.len())
+    while v.len() < n { v.push(0.0) }
+}
+
+priv fn span(w: Weight, data: [u8]) -> [u8] { data[w.at..w.at + w.bytes] }
+
+priv fn req_dim(f: bie.gguf.File, key: str) -> u64 fails { Error } {
+    let .Some(n) = f.get_u64(key) else { fail .MissingKey { key: key.clone() } }
+    if n == 0 || n > MAX_DIM { fail .BadValue { key: key.clone() } }
+    n
+}
+
+priv fn find_2d(f: bie.gguf.File, name: str, cols: u64, rows: u64) -> Option<Weight> fails { Error } {
+    let .Some(info) = f.tensor(name) else { return .None }
+    let shaped = if rows == 1 && info.dims.len() == 1 {
+        info.dims[0] == cols
+    } else {
+        info.dims.len() == 2 && info.dims[0] == cols && info.dims[1] == rows
+    }
+    let t = info.dtype
+    if !shaped || cols % t.block_len() != 0 || info.bytes != rows * t.row_bytes(cols) {
+        fail .BadTensor { name: name.clone() }
+    }
+    .Some(Weight { t, at: info.offset, bytes: info.bytes, rows, cols })
+}
+
+priv fn req_2d(f: bie.gguf.File, name: str, cols: u64, rows: u64) -> Weight fails { Error } {
+    let .Some(w) = find_2d(f, name, cols, rows)? else { fail .MissingTensor { name: name.clone() } }
+    w
+}
+
+/// Validates a 3x3 Conv2d weight tensor `[3, 3, c_in, c_out]` in F16 or F32.
+priv fn req_conv_weight(f: bie.gguf.File, name: str, c_in: u64, c_out: u64) -> Weight fails { Error } {
+    let .Some(info) = f.tensor(name) else { fail .MissingTensor { name: name.clone() } }
+    let t = info.dtype
+    if !(t is .F16 || t is .F32) { fail .BadTensor { name: name.clone() } }
+    let shaped = info.dims.len() == 4
+        && info.dims[0] == 3 && info.dims[1] == 3
+        && info.dims[2] == c_in && info.dims[3] == c_out
+    let k_dim = 9 * c_in
+    if !shaped || info.bytes != c_out * t.row_bytes(k_dim) {
+        fail .BadTensor { name: name.clone() }
+    }
+    Weight { t, at: info.offset, bytes: info.bytes, rows: c_out, cols: k_dim }
+}
+
+/// Validates a Conv2d bias tensor shaped `[c]` or `[1, 1, c]` or `[1, 1, c, 1]`.
+priv fn req_conv_bias(f: bie.gguf.File, name: str, c: u64) -> Weight fails { Error } {
+    let .Some(info) = f.tensor(name) else { fail .MissingTensor { name: name.clone() } }
+    let t = info.dtype
+    let shaped = (info.dims.len() == 1 && info.dims[0] == c)
+        || (info.dims.len() == 3 && info.dims[0] == 1 && info.dims[1] == 1 && info.dims[2] == c)
+        || (info.dims.len() == 4 && info.dims[0] == 1 && info.dims[1] == 1 && info.dims[2] == c && info.dims[3] == 1)
+    if !shaped || c % t.block_len() != 0 || info.bytes != t.row_bytes(c) {
+        fail .BadTensor { name: name.clone() }
+    }
+    Weight { t, at: info.offset, bytes: info.bytes, rows: 1, cols: c }
+}
+
+/// Loads and validates a Qwen3-ASR audio encoder from a parsed GGUF file.
+pub fn Encoder.load(f: bie.gguf.File) -> Encoder fails { Error } {
+    let .Some(arch) = f.get_str("general.architecture") else {
+        fail .MissingKey { key: "general.architecture" }
+    }
+    if arch != "clip" { fail .Unsupported { what: "architecture $arch (expected clip)" } }
+    if f.get_bool("clip.has_audio_encoder") != .Some(true) {
+        fail .Unsupported { what: "GGUF file has no audio encoder" }
+    }
+    let .Some(proj_type) = f.get_str("clip.audio.projector_type") else {
+        fail .MissingKey { key: "clip.audio.projector_type" }
+    }
+    if proj_type != "qwen3a" { fail .Unsupported { what: "audio projector $proj_type (expected qwen3a)" } }
+
+    let d_model = req_dim(f, "clip.audio.embedding_length")?
+    let ffn_dim = req_dim(f, "clip.audio.feed_forward_length")?
+    let proj_dim = req_dim(f, "clip.audio.projection_dim")?
+    let layers_count = req_dim(f, "clip.audio.block_count")?
+    let heads = req_dim(f, "clip.audio.attention.head_count")?
+    let n_mels = req_dim(f, "clip.audio.num_mel_bins")?
+    if d_model % heads != 0 { fail .BadValue { key: "clip.audio.attention.head_count" } }
+    let head_dim = d_model / heads
+    if head_dim == 0 { fail .BadValue { key: "clip.audio.embedding_length" } }
+    if n_mels != 128 { fail .Unsupported { what: "$n_mels mel bins (expected 128)" } }
+
+    let ln_eps = f.get_f32("clip.audio.attention.layer_norm_epsilon") ?? 1.0e-5
+    if !(ln_eps >= 0.0 && ln_eps < 1.0) {
+        fail .BadValue { key: "clip.audio.attention.layer_norm_epsilon" }
+    }
+
+    // Read convolutional hidden channels from a.conv2d.1.weight [3, 3, 1, C].
+    let .Some(c1_info) = f.tensor("a.conv2d.1.weight") else {
+        fail .MissingTensor { name: "a.conv2d.1.weight" }
+    }
+    if c1_info.dims.len() != 4 || c1_info.dims[3] == 0 || c1_info.dims[3] > MAX_DIM {
+        fail .BadTensor { name: "a.conv2d.1.weight" }
+    }
+    let conv_channels = c1_info.dims[3]
+    let conv1_w = req_conv_weight(f, "a.conv2d.1.weight", 1, conv_channels)?
+    let conv1_b = req_conv_bias(f, "a.conv2d.1.bias", conv_channels)?
+    let conv2_w = req_conv_weight(f, "a.conv2d.2.weight", conv_channels, conv_channels)?
+    let conv2_b = req_conv_bias(f, "a.conv2d.2.bias", conv_channels)?
+    let conv3_w = req_conv_weight(f, "a.conv2d.3.weight", conv_channels, conv_channels)?
+    let conv3_b = req_conv_bias(f, "a.conv2d.3.bias", conv_channels)?
+
+    let mel_out = conv3_len(n_mels)
+    if conv_channels > MAX_DIM / mel_out { fail .BadTensor { name: "a.conv_out.weight" } }
+    let conv_out_in = conv_channels * mel_out
+    let conv_out_w = req_2d(f, "a.conv_out.weight", conv_out_in, d_model)?
+    let conv_out_b = find_2d(f, "a.conv_out.bias", d_model, 1)?
+
+    let .Some(pos_info) = f.tensor("a.position_embd.weight") else {
+        fail .MissingTensor { name: "a.position_embd.weight" }
+    }
+    if pos_info.dims.len() != 2 || pos_info.dims[0] != d_model || pos_info.dims[1] < TOKENS_PER_CHUNK || pos_info.dims[1] > MAX_DIM {
+        fail .BadTensor { name: "a.position_embd.weight" }
+    }
+    let max_pos = pos_info.dims[1]
+    let pos_embd = req_2d(f, "a.position_embd.weight", d_model, max_pos)?
+
+    // Every layer must exist in the file so a huge block_count fails before filling memory.
+    let layers: Vec<Layer> = []
+    for i in 0..layers_count {
+        let b = "a.blk.$i"
+        layers.push(Layer {
+            ln1_w: req_2d(f, "$b.ln1.weight", d_model, 1)?
+            ln1_b: req_2d(f, "$b.ln1.bias", d_model, 1)?
+            q_w: req_2d(f, "$b.attn_q.weight", d_model, d_model)?
+            q_b: req_2d(f, "$b.attn_q.bias", d_model, 1)?
+            k_w: req_2d(f, "$b.attn_k.weight", d_model, d_model)?
+            k_b: req_2d(f, "$b.attn_k.bias", d_model, 1)?
+            v_w: req_2d(f, "$b.attn_v.weight", d_model, d_model)?
+            v_b: req_2d(f, "$b.attn_v.bias", d_model, 1)?
+            o_w: req_2d(f, "$b.attn_out.weight", d_model, d_model)?
+            o_b: req_2d(f, "$b.attn_out.bias", d_model, 1)?
+            ln2_w: req_2d(f, "$b.ln2.weight", d_model, 1)?
+            ln2_b: req_2d(f, "$b.ln2.bias", d_model, 1)?
+            up_w: req_2d(f, "$b.ffn_up.weight", d_model, ffn_dim)?
+            up_b: req_2d(f, "$b.ffn_up.bias", ffn_dim, 1)?
+            down_w: req_2d(f, "$b.ffn_down.weight", ffn_dim, d_model)?
+            down_b: req_2d(f, "$b.ffn_down.bias", d_model, 1)?
+        })
+    }
+
+    let post_ln_w = req_2d(f, "a.post_ln.weight", d_model, 1)?
+    let post_ln_b = req_2d(f, "a.post_ln.bias", d_model, 1)?
+    let mlp1_w = req_2d(f, "mm.a.mlp.1.weight", d_model, d_model)?
+    let mlp1_b = req_2d(f, "mm.a.mlp.1.bias", d_model, 1)?
+    let mlp2_w = req_2d(f, "mm.a.mlp.2.weight", d_model, proj_dim)?
+    let mlp2_b = req_2d(f, "mm.a.mlp.2.bias", proj_dim, 1)?
+
+    Encoder {
+        n_mels, conv_channels, d_model, ffn_dim, proj_dim, layers_count, heads, head_dim, ln_eps, max_pos
+        mel: MelBank.new(n_mels)
+        pos_embd
+        conv1_w, conv1_b, conv2_w, conv2_b, conv3_w, conv3_b
+        conv_out_w, conv_out_b
+        layers: move layers
+        post_ln_w, post_ln_b
+        mlp1_w, mlp1_b, mlp2_w, mlp2_b
+    }
+}
+
+/// Floats per output row (must match the language model's width).
+pub fn Encoder.dim(e: Encoder) -> u64 { e.proj_dim }
+
+/// Number of output rows for `samples` 16 kHz mono audio samples.
+pub fn Encoder.rows(e: Encoder, samples: u64) -> u64 {
+    let _ = e.n_mels
+    let frames = mel_frames(samples)
+    (frames / CHUNK_FRAMES) * TOKENS_PER_CHUNK + conv3_len(frames % CHUNK_FRAMES)
+}
+
+priv fn project_bias(
+    w: Weight, bias: Option<Weight>, data: [u8],
+    x: [f32], n: u64, mut y: [f32], mut b_tmp: Vec<f32>, mut s: bie.kernel.Scratch,
+) needs { std.tasks.Tasks } {
+    bie.kernel.matmul(w.t, span(w, data), w.rows, w.cols, x, n, mut y, mut s)
+    if bias is .Some(b) {
+        grow_f32(mut b_tmp, b.cols)
+        bie.kernel.dequantize(b.t, span(b, data), mut b_tmp.slice_mut(0, b.cols))
+        add_bias_rows(mut y, b_tmp[0..b.cols], n, b.cols)
+    }
+}
+
+priv fn run_layer_norm(
+    w: Weight, b: Weight, data: [u8], eps: f32,
+    x: [f32], n: u64, mut out: [f32], mut w_tmp: Vec<f32>, mut b_tmp: Vec<f32>,
+) needs { std.tasks.Tasks } {
+    let d = w.cols
+    grow_f32(mut w_tmp, d)
+    grow_f32(mut b_tmp, d)
+    bie.kernel.dequantize(w.t, span(w, data), mut w_tmp.slice_mut(0, d))
+    bie.kernel.dequantize(b.t, span(b, data), mut b_tmp.slice_mut(0, d))
+    layer_norm_rows(x, w_tmp[0..d], b_tmp[0..d], eps, n, d, mut out)
+}
+
+/// Stage-by-stage timing breakdown for benchmarking `Encoder.encode`.
+struct Profile {
+    mel_ns: u64
+    pack_ns: u64
+    conv1_ns: u64
+    conv2_ns: u64
+    conv3_ns: u64
+    conv_out_ns: u64
+    ln_ns: u64
+    qkv_ns: u64
+    attn_ns: u64
+    out_proj_ns: u64
+    ffn_ns: u64
+    gelu_ns: u64
+    post_ns: u64
+}
+
+/// Replaces `out` with `rows(x.len()) * dim()` floats for 16 kHz mono sound.
+pub fn Encoder.encode(e: Encoder, data: [u8], x: [f32], mut w: Workspace, mut out: Vec<f32>)
+    needs { std.tasks.Tasks }
+{
+    let _ = encode_profiled(e, data, x, mut w, mut out)
+}
+
+/// Runs `Encoder.encode` and returns per-stage nanosecond timings.
+fn encode_profiled(e: Encoder, data: [u8], x: [f32], mut w: Workspace, mut out: Vec<f32>) -> Profile
+    needs { std.tasks.Tasks }
+{
+    let p = Profile {
+        mel_ns: 0, pack_ns: 0, conv1_ns: 0, conv2_ns: 0, conv3_ns: 0, conv_out_ns: 0
+        ln_ns: 0, qkv_ns: 0, attn_ns: 0, out_proj_ns: 0, ffn_ns: 0, gelu_ns: 0, post_ns: 0
+    }
+    let total_rows = e.rows(x.len())
+    let out_len = total_rows * e.proj_dim
+    out.truncate(out_len)
+    grow_f32(mut out, out_len)
+    if total_rows == 0 { return p }
+
+    // 1. Whisper 128-bin log-mel spectrogram: [n_frames, n_mels].
+    let t0 = std.perf.now_ns()
+    let n_frames = mel_frames(x.len())
+    e.mel.compute(x, mut w.mel, mut w.mel_out)
+    p.mel_ns = std.perf.now_ns() - t0
+
+    // 2. Pack Conv2d weights and biases into workspace.
+    let tp = std.perf.now_ns()
+    let c = e.conv_channels
+    pack_conv2d_weights(e.conv1_w.t, span(e.conv1_w, data), 1, c, mut w.conv_w1)
+    pack_conv2d_weights(e.conv2_w.t, span(e.conv2_w, data), c, c, mut w.conv_w2)
+    pack_conv2d_weights(e.conv3_w.t, span(e.conv3_w, data), c, c, mut w.conv_w3)
+    grow_f32(mut w.conv_b1, c)
+    grow_f32(mut w.conv_b2, c)
+    grow_f32(mut w.conv_b3, c)
+    bie.kernel.dequantize(e.conv1_b.t, span(e.conv1_b, data), mut w.conv_b1.slice_mut(0, c))
+    bie.kernel.dequantize(e.conv2_b.t, span(e.conv2_b, data), mut w.conv_b2.slice_mut(0, c))
+    bie.kernel.dequantize(e.conv3_b.t, span(e.conv3_b, data), mut w.conv_b3.slice_mut(0, c))
+    p.pack_ns = std.perf.now_ns() - tp
+
+    // 3. Convolutional stem in chunk batches.
+    // Official Qwen3ASRAudioEncoder pads the tail chunk to 100 only when there are >= 2 chunks;
+    // a single short chunk (< 100 frames) runs at its true width.
+    let n_chunks = (n_frames + CHUNK_FRAMES - 1) / CHUNK_FRAMES
+    let chunk_w = if n_chunks == 1 { n_frames } else { CHUNK_FRAMES }
+    let h1 = conv_step_len(e.n_mels)
+    let w1 = conv_step_len(chunk_w)
+    let h2 = conv_step_len(h1)
+    let w2 = conv_step_len(w1)
+    let h3 = conv_step_len(h2)
+    let w3 = conv_step_len(w2)
+    let conv_out_in = c * h3
+    let d = e.d_model
+
+    // Pre-dequantize per-chunk positional embeddings [0..w3, d].
+    grow_f32(mut w.pos_table, w3 * d)
+    let pos_row_bytes = e.pos_embd.t.row_bytes(d)
+    for t in 0..w3 {
+        let off = e.pos_embd.at + t * pos_row_bytes
+        bie.kernel.dequantize(e.pos_embd.t, data[off..off + pos_row_bytes], mut w.pos_table.slice_mut(t * d, (t + 1) * d))
+    }
+
+    grow_f32(mut w.x, total_rows * d)
+    let max_batch = std.num.min(n_chunks, CONV_BATCH_CHUNKS)
+    grow_f32(mut w.conv_in, max_batch * e.n_mels * chunk_w)
+    grow_f32(mut w.conv_a, max_batch * h1 * w1 * c)
+    grow_f32(mut w.conv_b, max_batch * h2 * w2 * c)
+    grow_f32(mut w.conv_flat, max_batch * w3 * conv_out_in)
+
+    let out_tok: u64 = 0
+    let ch_start: u64 = 0
+    while ch_start < n_chunks {
+        let batch = std.num.min(CONV_BATCH_CHUNKS, n_chunks - ch_start)
+        // Build [batch, H=n_mels, W=chunk_w, C=1] from mel_out [t, f].
+        for b in 0..batch {
+            let ch = ch_start + b
+            let ch_frame_base = ch * CHUNK_FRAMES
+            let dst_base = b * e.n_mels * chunk_w
+            for f in 0..e.n_mels {
+                let row = dst_base + f * chunk_w
+                for t in 0..chunk_w {
+                    let gf = ch_frame_base + t
+                    w.conv_in[row + t] = if gf < n_frames { w.mel_out[gf * e.n_mels + f] } else { 0.0 }
+                }
+            }
+        }
+
+        // Conv1: [batch, 128, chunk_w, 1] -> [batch, 64, w1, c]
+        let tc1 = std.perf.now_ns()
+        conv2d_nhwc_gelu(
+            w.conv_in[0..batch * e.n_mels * chunk_w], batch, e.n_mels, chunk_w, 1,
+            w.conv_w1, w.conv_b1[0..c], c, mut w.im2col, mut w.conv_a.slice_mut(0, batch * h1 * w1 * c),
+        )
+        p.conv1_ns += std.perf.now_ns() - tc1
+
+        // Conv2: [batch, 64, w1, c] -> [batch, 32, w2, c]
+        let tc2 = std.perf.now_ns()
+        conv2d_nhwc_gelu(
+            w.conv_a[0..batch * h1 * w1 * c], batch, h1, w1, c,
+            w.conv_w2, w.conv_b2[0..c], c, mut w.im2col, mut w.conv_b.slice_mut(0, batch * h2 * w2 * c),
+        )
+        p.conv2_ns += std.perf.now_ns() - tc2
+
+        // Conv3: [batch, 32, w2, c] -> [batch, 16, w3, c]
+        let tc3 = std.perf.now_ns()
+        conv2d_nhwc_gelu(
+            w.conv_b[0..batch * h2 * w2 * c], batch, h2, w2, c,
+            w.conv_w3, w.conv_b3[0..c], c, mut w.im2col, mut w.conv_a.slice_mut(0, batch * h3 * w3 * c),
+        )
+        p.conv3_ns += std.perf.now_ns() - tc3
+
+        // Permute valid tokens from [b, f(16), t(w3), c(480)] -> [tok, c(480), f(16)] and keep per-chunk pos.
+        let tco = std.perf.now_ns()
+        let batch_toks: u64 = 0
+        w.pos_ids.clear()
+        for b in 0..batch {
+            let ch = ch_start + b
+            let ch_frames = std.num.min(CHUNK_FRAMES, n_frames - ch * CHUNK_FRAMES)
+            let valid_t = conv3_len(ch_frames)
+            let ch_base = b * h3 * w3 * c
+            for t in 0..valid_t {
+                let dst = batch_toks * conv_out_in
+                for ci in 0..c {
+                    let row_dst = dst + ci * h3
+                    for f in 0..h3 {
+                        w.conv_flat[row_dst + f] = w.conv_a[ch_base + (f * w3 + t) * c + ci]
+                    }
+                }
+                w.pos_ids.push(t)
+                batch_toks += 1
+            }
+        }
+
+        // Linear projection conv_out: [batch_toks, 7680] -> [batch_toks, d_model] + per-chunk pos_embd.
+        project_bias(
+            e.conv_out_w, e.conv_out_b, data,
+            w.conv_flat[0..batch_toks * conv_out_in], batch_toks,
+            mut w.x.slice_mut(out_tok * d, (out_tok + batch_toks) * d),
+            mut w.vec_a, mut w.kernel,
+        )
+        for i in 0..batch_toks {
+            let pos = w.pos_ids[i]
+            let row_at = (out_tok + i) * d
+            bie.kernel.axpy(1.0, w.pos_table[pos * d..(pos + 1) * d], mut w.x.slice_mut(row_at, row_at + d))
+        }
+        p.conv_out_ns += std.perf.now_ns() - tco
+        out_tok += batch_toks
+        ch_start += batch
+    }
+
+    // 4. Transformer encoder layers with bidirectional windowed attention (window = 104 tokens).
+    let n = total_rows
+    grow_f32(mut w.normed, n * d)
+    grow_f32(mut w.q, n * d)
+    grow_f32(mut w.k, n * d)
+    grow_f32(mut w.v, n * d)
+    grow_f32(mut w.mixed, n * d)
+    grow_f32(mut w.ffn, n * e.ffn_dim)
+
+    for l in 0..e.layers_count {
+        let layer = e.layers[l]
+        let tln1 = std.perf.now_ns()
+        run_layer_norm(layer.ln1_w, layer.ln1_b, data, e.ln_eps, w.x[0..n * d], n, mut w.normed.slice_mut(0, n * d), mut w.vec_a, mut w.vec_b)
+        p.ln_ns += std.perf.now_ns() - tln1
+
+        let tqkv = std.perf.now_ns()
+        project_bias(layer.q_w, .Some(layer.q_b), data, w.normed[0..n * d], n, mut w.q.slice_mut(0, n * d), mut w.vec_a, mut w.kernel)
+        project_bias(layer.k_w, .Some(layer.k_b), data, w.normed[0..n * d], n, mut w.k.slice_mut(0, n * d), mut w.vec_a, mut w.kernel)
+        project_bias(layer.v_w, .Some(layer.v_b), data, w.normed[0..n * d], n, mut w.v.slice_mut(0, n * d), mut w.vec_a, mut w.kernel)
+        p.qkv_ns += std.perf.now_ns() - tqkv
+
+        let tatt = std.perf.now_ns()
+        attend_windowed(
+            w.q[0..n * d], w.k[0..n * d], w.v[0..n * d],
+            n, e.heads, e.head_dim, ATTN_WINDOW_TOKENS,
+            mut w.attn_scratch, mut w.mixed.slice_mut(0, n * d),
+        )
+        p.attn_ns += std.perf.now_ns() - tatt
+
+        let to = std.perf.now_ns()
+        project_bias(layer.o_w, .Some(layer.o_b), data, w.mixed[0..n * d], n, mut w.normed.slice_mut(0, n * d), mut w.vec_a, mut w.kernel)
+        bie.kernel.axpy(1.0, w.normed[0..n * d], mut w.x.slice_mut(0, n * d))
+        p.out_proj_ns += std.perf.now_ns() - to
+
+        let tln2 = std.perf.now_ns()
+        run_layer_norm(layer.ln2_w, layer.ln2_b, data, e.ln_eps, w.x[0..n * d], n, mut w.normed.slice_mut(0, n * d), mut w.vec_a, mut w.vec_b)
+        p.ln_ns += std.perf.now_ns() - tln2
+
+        let tf1 = std.perf.now_ns()
+        project_bias(layer.up_w, .Some(layer.up_b), data, w.normed[0..n * d], n, mut w.ffn.slice_mut(0, n * e.ffn_dim), mut w.vec_a, mut w.kernel)
+        p.ffn_ns += std.perf.now_ns() - tf1
+
+        let tg = std.perf.now_ns()
+        gelu_inplace(mut w.ffn.slice_mut(0, n * e.ffn_dim))
+        p.gelu_ns += std.perf.now_ns() - tg
+
+        let tf2 = std.perf.now_ns()
+        project_bias(layer.down_w, .Some(layer.down_b), data, w.ffn[0..n * e.ffn_dim], n, mut w.normed.slice_mut(0, n * d), mut w.vec_a, mut w.kernel)
+        bie.kernel.axpy(1.0, w.normed[0..n * d], mut w.x.slice_mut(0, n * d))
+        p.ffn_ns += std.perf.now_ns() - tf2
+    }
+
+    // 5. Post-LayerNorm and 2-layer GELU MLP projector.
+    let tpost = std.perf.now_ns()
+    run_layer_norm(e.post_ln_w, e.post_ln_b, data, e.ln_eps, w.x[0..n * d], n, mut w.normed.slice_mut(0, n * d), mut w.vec_a, mut w.vec_b)
+    project_bias(e.mlp1_w, .Some(e.mlp1_b), data, w.normed[0..n * d], n, mut w.x.slice_mut(0, n * d), mut w.vec_a, mut w.kernel)
+    gelu_inplace(mut w.x.slice_mut(0, n * d))
+    project_bias(e.mlp2_w, .Some(e.mlp2_b), data, w.x[0..n * d], n, mut out.slice_mut(0, n * e.proj_dim), mut w.vec_a, mut w.kernel)
+    p.post_ns = std.perf.now_ns() - tpost
+    p
+}

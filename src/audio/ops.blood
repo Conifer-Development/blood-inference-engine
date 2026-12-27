@@ -1,0 +1,459 @@
+/// Neural network primitives for the audio encoder: LayerNorm, GELU (exact erf), bias add,
+/// and bidirectional windowed multi-head self-attention.
+///
+/// Every SIMD kernel has a scalar twin tested for bit-exactness, and parallel routines split only
+/// over independent output rows or heads so results are bit-identical across thread counts.
+namespace bie.audio
+
+priv const INV_SQRT2: f32 = 0.7071067811865475
+
+// Fast exp8 constants matching src/kernel/float.blood (within 2 ulp on EXP_MIN..=EXP_MAX).
+priv const ROUND: f32 = 12582912.0
+priv const ROUND_BITS: i32 = 0x4B400000
+priv const EXP_LOG2E: f32 = 1.4426950408889634
+priv const EXP_LN2_HI: f32 = 0.693145751953125
+priv const EXP_LN2_LO: f32 = 0.00000142860682030941723212
+priv const EXP_MIN: f32 = -87.33654
+
+// Abramowitz & Stegun 7.1.26 constants for erf (max abs error < 1.5e-7).
+priv const ERF_P: f32 = 0.3275911
+priv const ERF_A1: f32 = 0.254829592
+priv const ERF_A2: f32 = -0.284496736
+priv const ERF_A3: f32 = 1.421413741
+priv const ERF_A4: f32 = -1.453152027
+priv const ERF_A5: f32 = 1.061405429
+
+@inline(always)
+@overflow(wrap)
+priv fn exp_pow2(shifted: i32) -> f32 {
+    std.f32.from_bits(((shifted - ROUND_BITS + 127) << 23).to_u32())
+}
+
+/// `exp(x)` for `x <= 0` in 8 lanes (used for `exp(-a^2)` in `erf8`).
+@inline(always)
+@overflow(wrap)
+priv fn exp8_neg(x: simd<f32, 8>) -> simd<f32, 8> {
+    let lo = std.simd.f32x8.splat(EXP_MIN)
+    let shifted = std.simd.f32x8.fma(x, std.simd.f32x8.splat(EXP_LOG2E), std.simd.f32x8.splat(ROUND))
+    let k = shifted - std.simd.f32x8.splat(ROUND)
+    let r = std.simd.f32x8.fma(k, std.simd.f32x8.splat(-EXP_LN2_LO), std.simd.f32x8.fma(k, std.simd.f32x8.splat(-EXP_LN2_HI), x))
+    let p = std.simd.f32x8.splat(1.0 / 5040.0)
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0 / 720.0))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0 / 120.0))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0 / 24.0))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0 / 6.0))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.5))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0))
+    let s = shifted.to_array()
+    let pow = std.simd.f32x8.from_array([
+        exp_pow2(s[0].to_bits().to_i32()), exp_pow2(s[1].to_bits().to_i32()),
+        exp_pow2(s[2].to_bits().to_i32()), exp_pow2(s[3].to_bits().to_i32()),
+        exp_pow2(s[4].to_bits().to_i32()), exp_pow2(s[5].to_bits().to_i32()),
+        exp_pow2(s[6].to_bits().to_i32()), exp_pow2(s[7].to_bits().to_i32()),
+    ])
+    std.simd.f32x8.select(x < lo, std.simd.f32x8.splat(0.0), p * pow)
+}
+
+/// Scalar twin of `exp8_neg`.
+@inline(always)
+@overflow(wrap)
+priv fn exp_neg_scalar(x: f32) -> f32 {
+    if x < EXP_MIN { return 0.0 }
+    let shifted = x.fma(EXP_LOG2E, ROUND)
+    let k = shifted - ROUND
+    let r = k.fma(-EXP_LN2_LO, k.fma(-EXP_LN2_HI, x))
+    let p: f32 = 1.0 / 5040.0
+    p = p.fma(r, 1.0 / 720.0)
+    p = p.fma(r, 1.0 / 120.0)
+    p = p.fma(r, 1.0 / 24.0)
+    p = p.fma(r, 1.0 / 6.0)
+    p = p.fma(r, 0.5)
+    p = p.fma(r, 1.0)
+    p = p.fma(r, 1.0)
+    p * exp_pow2(shifted.to_bits().to_i32())
+}
+
+/// Fast SIMD exact-GELU: `0.5 * x * (1 + erf(x / sqrt(2)))`, within 5e-7 of f64 erf everywhere.
+@inline(always)
+fn gelu8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let one = std.simd.f32x8.splat(1.0)
+    let zero = std.simd.f32x8.splat(0.0)
+    let u = x * std.simd.f32x8.splat(INV_SQRT2)
+    let a = u.abs()
+    let t = one / std.simd.f32x8.fma(std.simd.f32x8.splat(ERF_P), a, one)
+    let p = std.simd.f32x8.splat(ERF_A5)
+    p = std.simd.f32x8.fma(p, t, std.simd.f32x8.splat(ERF_A4))
+    p = std.simd.f32x8.fma(p, t, std.simd.f32x8.splat(ERF_A3))
+    p = std.simd.f32x8.fma(p, t, std.simd.f32x8.splat(ERF_A2))
+    p = std.simd.f32x8.fma(p, t, std.simd.f32x8.splat(ERF_A1))
+    let erf_abs = one - p * t * exp8_neg(-(a * a))
+    let erf_val = std.simd.f32x8.select(u < zero, -erf_abs, erf_abs)
+    std.simd.f32x8.splat(0.5) * x * (one + erf_val)
+}
+
+/// Scalar twin of `gelu8` (bit-identical to every lane of `gelu8`).
+@inline(always)
+fn gelu_scalar(x: f32) -> f32 {
+    let u = x * INV_SQRT2
+    let a = std.f32.abs(u)
+    let t = 1.0 / ERF_P.fma(a, 1.0)
+    let p = ERF_A5
+    p = p.fma(t, ERF_A4)
+    p = p.fma(t, ERF_A3)
+    p = p.fma(t, ERF_A2)
+    p = p.fma(t, ERF_A1)
+    let erf_abs = 1.0 - p * t * exp_neg_scalar(-(a * a))
+    let erf_val = if u < 0.0 { -erf_abs } else { erf_abs }
+    0.5 * x * (1.0 + erf_val)
+}
+
+/// `out = (x - mean(x)) / sqrt(var(x) + eps) * weight + bias` for one row.
+fn layer_norm_row(x: [f32], weight: [f32], bias: [f32], eps: f32, mut out: [f32])
+    requires x.len() == weight.len() && x.len() == bias.len() && x.len() == out.len()
+{
+    let n = x.len()
+    if n == 0 { return }
+    let z = std.simd.f32x8.splat(0.0)
+    let (s0, s1, s2, s3) = (z, z, z, z)
+    let i: u64 = 0
+    while i + 32 <= n {
+        s0 = s0 + std.simd.f32x8.load_slice(x, i)
+        s1 = s1 + std.simd.f32x8.load_slice(x, i + 8)
+        s2 = s2 + std.simd.f32x8.load_slice(x, i + 16)
+        s3 = s3 + std.simd.f32x8.load_slice(x, i + 24)
+        i += 32
+    }
+    while i + 8 <= n {
+        s0 = s0 + std.simd.f32x8.load_slice(x, i)
+        i += 8
+    }
+    let sum = std.simd.f32x8.reduce_add((s0 + s1) + (s2 + s3))
+    while i < n {
+        sum += x[i]
+        i += 1
+    }
+    let mean = sum / n.to_f32()
+
+    let mv = std.simd.f32x8.splat(mean)
+    let (v0, v1, v2, v3) = (z, z, z, z)
+    i = 0
+    while i + 32 <= n {
+        let d0 = std.simd.f32x8.load_slice(x, i) - mv
+        let d1 = std.simd.f32x8.load_slice(x, i + 8) - mv
+        let d2 = std.simd.f32x8.load_slice(x, i + 16) - mv
+        let d3 = std.simd.f32x8.load_slice(x, i + 24) - mv
+        v0 = std.simd.f32x8.fma(d0, d0, v0)
+        v1 = std.simd.f32x8.fma(d1, d1, v1)
+        v2 = std.simd.f32x8.fma(d2, d2, v2)
+        v3 = std.simd.f32x8.fma(d3, d3, v3)
+        i += 32
+    }
+    while i + 8 <= n {
+        let d0 = std.simd.f32x8.load_slice(x, i) - mv
+        v0 = std.simd.f32x8.fma(d0, d0, v0)
+        i += 8
+    }
+    let vsum = std.simd.f32x8.reduce_add((v0 + v1) + (v2 + v3))
+    while i < n {
+        let d = x[i] - mean
+        vsum = d.fma(d, vsum)
+        i += 1
+    }
+    let inv = 1.0 / std.f32.sqrt(vsum / n.to_f32() + eps)
+    let iv = std.simd.f32x8.splat(inv)
+    i = 0
+    while i + 8 <= n {
+        let norm = (std.simd.f32x8.load_slice(x, i) - mv) * iv
+        let w = std.simd.f32x8.load_slice(weight, i)
+        let b = std.simd.f32x8.load_slice(bias, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(norm, w, b), mut out, i)
+        i += 8
+    }
+    while i < n {
+        out[i] = ((x[i] - mean) * inv).fma(weight[i], bias[i])
+        i += 1
+    }
+}
+
+/// Scalar twin of `layer_norm_row` with identical lane reduction order.
+priv fn layer_norm_row_scalar(x: [f32], weight: [f32], bias: [f32], eps: f32, mut out: [f32]) {
+    let n = x.len()
+    if n == 0 { return }
+    let lanes: [f32; 32] = [0.0; 32]
+    let wide = n / 32 * 32
+    let mid = n / 8 * 8
+    for i in 0..mid {
+        let k = if i < wide { i % 32 } else { i % 8 }
+        lanes[k] += x[i]
+    }
+    let sum: f32 = 0.0
+    for k in 0..8 {
+        let v = (lanes[k] + lanes[k + 8]) + (lanes[k + 16] + lanes[k + 24])
+        sum = if k == 0 { v } else { sum + v }
+    }
+    for i in mid..n { sum += x[i] }
+    let mean = sum / n.to_f32()
+
+    let vlanes: [f32; 32] = [0.0; 32]
+    for i in 0..mid {
+        let k = if i < wide { i % 32 } else { i % 8 }
+        let d = x[i] - mean
+        vlanes[k] = d.fma(d, vlanes[k])
+    }
+    let vsum: f32 = 0.0
+    for k in 0..8 {
+        let v = (vlanes[k] + vlanes[k + 8]) + (vlanes[k + 16] + vlanes[k + 24])
+        vsum = if k == 0 { v } else { vsum + v }
+    }
+    for i in mid..n {
+        let d = x[i] - mean
+        vsum = d.fma(d, vsum)
+    }
+    let inv = 1.0 / std.f32.sqrt(vsum / n.to_f32() + eps)
+    for i in 0..n {
+        out[i] = ((x[i] - mean) * inv).fma(weight[i], bias[i])
+    }
+}
+
+/// Applies `layer_norm_row` to `n` rows of width `d`, parallelized across rows.
+fn layer_norm_rows(x: [f32], weight: [f32], bias: [f32], eps: f32, n: u64, d: u64, mut out: [f32])
+    needs { std.tasks.Tasks }
+{
+    let threads = if n * d < 32768 { 1 } else { std.tasks.Tasks.width() }
+    let step = (n + threads - 1) / threads
+    std.tasks.par_for_chunks_mut(mut out[0..n * d], step * d) { c, mut dst =>
+        let rows = dst.len() / d
+        for r in 0..rows {
+            let at = (c * step + r) * d
+            layer_norm_row(x[at..at + d], weight, bias, eps, mut dst[r * d..(r + 1) * d])
+        }
+    }
+}
+
+/// Applies SIMD GELU in place across `x`, parallelized over chunks.
+fn gelu_inplace(mut x: [f32]) needs { std.tasks.Tasks } {
+    let n = x.len()
+    if n == 0 { return }
+    let threads = if n < 16384 { 1 } else { std.tasks.Tasks.width() }
+    let step = ((n + threads - 1) / threads + 7) / 8 * 8
+    std.tasks.par_for_chunks_mut(mut x, step) { _c, mut part =>
+        let len = part.len()
+        let i: u64 = 0
+        while i + 8 <= len {
+            std.simd.f32x8.store_slice(gelu8(std.simd.f32x8.load_slice(part, i)), mut part, i)
+            i += 8
+        }
+        while i < len {
+            part[i] = gelu_scalar(part[i])
+            i += 1
+        }
+    }
+}
+
+/// Adds `bias` (length `d`) to every row of `y` (`n` rows of `d`), parallelized over rows.
+fn add_bias_rows(mut y: [f32], bias: [f32], n: u64, d: u64) needs { std.tasks.Tasks } {
+    if n == 0 || d == 0 { return }
+    let threads = if n * d < 32768 { 1 } else { std.tasks.Tasks.width() }
+    let step = (n + threads - 1) / threads
+    std.tasks.par_for_chunks_mut(mut y[0..n * d], step * d) { _c, mut part =>
+        let rows = part.len() / d
+        for r in 0..rows {
+            bie.kernel.axpy(1.0, bias[0..d], mut part[r * d..(r + 1) * d])
+        }
+    }
+}
+
+/// Scalar twin of `attend_unit` (identical reduction order).
+priv fn attend_head_window_scalar(
+    q: [f32], k: [f32], v: [f32],
+    win_start: u64, win_len: u64,
+    h: u64, d: u64, hd: u64, scale: f32,
+    mut dst: [f32],
+) {
+    let whole = hd / 8 * 8
+    let scores: Vec<f32> = Vec.filled(win_len, 0.0)
+    for qi in 0..win_len {
+        let q_at = (win_start + qi) * d + h * hd
+        for kj in 0..win_len {
+            let k_at = (win_start + kj) * d + h * hd
+            let lanes: [f32; 8] = [0.0; 8]
+            for j in 0..whole {
+                lanes[j % 8] = q[q_at + j].fma(k[k_at + j], lanes[j % 8])
+            }
+            let s: f32 = 0.0
+            for l in 0..8 { s = if l == 0 { lanes[0] } else { s + lanes[l] } }
+            for j in whole..hd { s = q[q_at + j].fma(k[k_at + j], s) }
+            scores[kj] = s * scale
+        }
+        bie.kernel.softmax(mut scores.view_of_mut())
+        for j in 0..hd {
+            let acc: f32 = 0.0
+            for p in 0..win_len {
+                acc = scores[p].fma(v[(win_start + p) * d + h * hd + j], acc)
+            }
+            dst[qi * hd + j] = acc
+        }
+    }
+}
+
+/// Block-diagonal bidirectional multi-head self-attention with window size `window` (104 tokens).
+/// Parallelized across `(window, head)` pairs; bit-identical across thread counts.
+fn attend_windowed(
+    q: [f32], k: [f32], v: [f32],
+    n: u64, heads: u64, hd: u64, window: u64,
+    mut scratch: Vec<f32>, mut out: [f32],
+) needs { std.tasks.Tasks } {
+    if n == 0 { return }
+    let d = heads * hd
+    let scale = 1.0 / std.f32.sqrt(hd.to_f32())
+    let n_wins = (n + window - 1) / window
+    let units = n_wins * heads
+    // Per-unit slice in scratch: out (window*hd) + k_pack (window*hd) + v_pack (window*hd) + scores (window).
+    let unit_stride = 3 * window * hd + window
+    let needed = units * unit_stride
+    if scratch.len() < needed {
+        scratch.reserve(needed - scratch.len())
+        while scratch.len() < needed { scratch.push(0.0) }
+    }
+
+    std.tasks.par_for_chunks_mut(mut scratch.slice_mut(0, needed), unit_stride) { u, mut buf =>
+        let w_idx = u / heads
+        let h = u % heads
+        let win_start = w_idx * window
+        let win_len = std.num.min(window, n - win_start)
+        let o_end = window * hd
+        let k_end = 2 * window * hd
+        let v_end = 3 * window * hd
+        // Split disjoint regions inside `buf`.
+        let k_off = o_end
+        let v_off = k_end
+        let s_off = v_end
+        // Pack K and V, compute scores and output in place inside `buf`.
+        attend_unit(q, k, v, win_start, win_len, h, d, hd, scale, mut buf, k_off, v_off, s_off)
+    }
+
+    // Scatter `[window][head][t][hd]` into `[token][head][hd]`.
+    for w_idx in 0..n_wins {
+        let win_start = w_idx * window
+        let win_len = std.num.min(window, n - win_start)
+        for h in 0..heads {
+            let base = (w_idx * heads + h) * unit_stride
+            for t in 0..win_len {
+                let dst_at = (win_start + t) * d + h * hd
+                let _ = std.slice.copy_from(mut out[dst_at..dst_at + hd], scratch[base + t * hd..base + (t + 1) * hd])
+            }
+        }
+    }
+}
+
+/// Runs `attend_head_window` using disjoint offsets inside one mutable scratch buffer.
+priv fn attend_unit(
+    q: [f32], k: [f32], v: [f32],
+    win_start: u64, win_len: u64,
+    h: u64, d: u64, hd: u64, scale: f32,
+    mut buf: [f32], k_off: u64, v_off: u64, s_off: u64,
+) {
+    // Pack K and V contiguously.
+    for t in 0..win_len {
+        let src = (win_start + t) * d + h * hd
+        let _ = std.slice.copy_from(mut buf[k_off + t * hd..k_off + (t + 1) * hd], k[src..src + hd])
+        let _ = std.slice.copy_from(mut buf[v_off + t * hd..v_off + (t + 1) * hd], v[src..src + hd])
+    }
+
+    let whole = hd / 8 * 8
+    for qi in 0..win_len {
+        let q_at = (win_start + qi) * d + h * hd
+        let q_row = q[q_at..q_at + hd]
+        let kj: u64 = 0
+        while kj + 4 <= win_len {
+            let b0 = k_off + kj * hd
+            let b1 = b0 + hd
+            let b2 = b1 + hd
+            let b3 = b2 + hd
+            let z = std.simd.f32x8.splat(0.0)
+            let (a0, a1, a2, a3) = (z, z, z, z)
+            let j: u64 = 0
+            while j < whole {
+                let qv = std.simd.f32x8.load_slice(q_row, j)
+                a0 = std.simd.f32x8.fma(qv, std.simd.f32x8.load_slice(buf, b0 + j), a0)
+                a1 = std.simd.f32x8.fma(qv, std.simd.f32x8.load_slice(buf, b1 + j), a1)
+                a2 = std.simd.f32x8.fma(qv, std.simd.f32x8.load_slice(buf, b2 + j), a2)
+                a3 = std.simd.f32x8.fma(qv, std.simd.f32x8.load_slice(buf, b3 + j), a3)
+                j += 8
+            }
+            let s0 = std.simd.f32x8.reduce_add(a0)
+            let s1 = std.simd.f32x8.reduce_add(a1)
+            let s2 = std.simd.f32x8.reduce_add(a2)
+            let s3 = std.simd.f32x8.reduce_add(a3)
+            for t in whole..hd {
+                s0 = q_row[t].fma(buf[b0 + t], s0)
+                s1 = q_row[t].fma(buf[b1 + t], s1)
+                s2 = q_row[t].fma(buf[b2 + t], s2)
+                s3 = q_row[t].fma(buf[b3 + t], s3)
+            }
+            buf[s_off + kj] = s0 * scale
+            buf[s_off + kj + 1] = s1 * scale
+            buf[s_off + kj + 2] = s2 * scale
+            buf[s_off + kj + 3] = s3 * scale
+            kj += 4
+        }
+        while kj < win_len {
+            let b0 = k_off + kj * hd
+            let z = std.simd.f32x8.splat(0.0)
+            let j: u64 = 0
+            while j < whole {
+                z = std.simd.f32x8.fma(std.simd.f32x8.load_slice(q_row, j), std.simd.f32x8.load_slice(buf, b0 + j), z)
+                j += 8
+            }
+            let s = std.simd.f32x8.reduce_add(z)
+            for t in whole..hd { s = q_row[t].fma(buf[b0 + t], s) }
+            buf[s_off + kj] = s * scale
+            kj += 1
+        }
+
+        bie.kernel.softmax(mut buf[s_off..s_off + win_len])
+
+        let out_base = qi * hd
+        let j: u64 = 0
+        while j + 64 <= hd {
+            let z = std.simd.f32x8.splat(0.0)
+            let (r0, r1, r2, r3, r4, r5, r6, r7) = (z, z, z, z, z, z, z, z)
+            for p in 0..win_len {
+                let w = std.simd.f32x8.splat(buf[s_off + p])
+                let row = v_off + p * hd + j
+                r0 = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(buf, row), r0)
+                r1 = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(buf, row + 8), r1)
+                r2 = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(buf, row + 16), r2)
+                r3 = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(buf, row + 24), r3)
+                r4 = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(buf, row + 32), r4)
+                r5 = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(buf, row + 40), r5)
+                r6 = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(buf, row + 48), r6)
+                r7 = std.simd.f32x8.fma(w, std.simd.f32x8.load_slice(buf, row + 56), r7)
+            }
+            std.simd.f32x8.store_slice(r0, mut buf, out_base + j)
+            std.simd.f32x8.store_slice(r1, mut buf, out_base + j + 8)
+            std.simd.f32x8.store_slice(r2, mut buf, out_base + j + 16)
+            std.simd.f32x8.store_slice(r3, mut buf, out_base + j + 24)
+            std.simd.f32x8.store_slice(r4, mut buf, out_base + j + 32)
+            std.simd.f32x8.store_slice(r5, mut buf, out_base + j + 40)
+            std.simd.f32x8.store_slice(r6, mut buf, out_base + j + 48)
+            std.simd.f32x8.store_slice(r7, mut buf, out_base + j + 56)
+            j += 64
+        }
+        while j + 8 <= hd {
+            let acc = std.simd.f32x8.splat(0.0)
+            for p in 0..win_len {
+                acc = std.simd.f32x8.fma(std.simd.f32x8.splat(buf[s_off + p]), std.simd.f32x8.load_slice(buf, v_off + p * hd + j), acc)
+            }
+            std.simd.f32x8.store_slice(acc, mut buf, out_base + j)
+            j += 8
+        }
+        while j < hd {
+            let acc: f32 = 0.0
+            for p in 0..win_len { acc = buf[s_off + p].fma(buf[v_off + p * hd + j], acc) }
+            buf[out_base + j] = acc
+            j += 1
+        }
+    }
+}

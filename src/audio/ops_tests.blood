@@ -1,0 +1,86 @@
+/// Tests for LayerNorm, GELU, and bidirectional windowed self-attention against scalar twins.
+namespace bie.audio
+
+test "gelu8 matches scalar twin bit-for-bit and f64 erf within 2e-6" {
+    let worst: f64 = 0.0
+    for i in 0..4000 {
+        let base = -12.0 + i.to_f64() * 0.006
+        let arr: [f32; 8] = [0.0; 8]
+        for k in 0..8 { arr[k] = (base + k.to_f64() * 0.0007).to_f32() }
+        let got = gelu8(std.simd.f32x8.from_array(arr)).to_array()
+        for k in 0..8 {
+            assert got[k].to_bits() == gelu_scalar(arr[k]).to_bits()
+            let xf = arr[k].to_f64()
+            let want = 0.5 * xf * (1.0 + std.f64.erf(xf * 0.7071067811865475244))
+            worst = std.f64.max(worst, std.f64.abs(got[k].to_f64() - want))
+        }
+    }
+    assert worst < 2.0e-6
+}
+
+test "layer_norm_row matches scalar twin bit-for-bit across lengths" {
+    let r = std.rand.seeded(5)
+    for n in [0u64, 1, 7, 8, 9, 31, 32, 33, 64, 896] {
+        let x: Vec<f32> = Vec.with_capacity(n)
+        let w: Vec<f32> = Vec.with_capacity(n)
+        let b: Vec<f32> = Vec.with_capacity(n)
+        for _ in 0..n {
+            x.push(r.range_f32(-3.0, 3.0))
+            w.push(r.range_f32(0.5, 1.5))
+            b.push(r.range_f32(-0.5, 0.5))
+        }
+        let got: Vec<f32> = Vec.filled(n, 0.0)
+        let want: Vec<f32> = Vec.filled(n, 0.0)
+        layer_norm_row(x, w, b, 1.0e-5, mut got.view_of_mut())
+        layer_norm_row_scalar(x, w, b, 1.0e-5, mut want.view_of_mut())
+        for i in 0..n { assert got[i].to_bits() == want[i].to_bits() }
+    }
+}
+
+test "attend_windowed matches scalar twin and isolates windows across thread counts" {
+    let r = std.rand.seeded(17)
+    let heads: u64 = 3
+    let hd: u64 = 64
+    let d = heads * hd
+    let n: u64 = 15
+    let window: u64 = 6 // windows: [0..6), [6..12), [12..15)
+    let q: Vec<f32> = Vec.with_capacity(n * d)
+    let k: Vec<f32> = Vec.with_capacity(n * d)
+    let v: Vec<f32> = Vec.with_capacity(n * d)
+    for _ in 0..n * d {
+        q.push(r.range_f32(-1.0, 1.0))
+        k.push(r.range_f32(-1.0, 1.0))
+        v.push(r.range_f32(-1.0, 1.0))
+    }
+
+    let scratch: Vec<f32> = []
+    let out1: Vec<f32> = Vec.filled(n * d, 0.0)
+    let out_par: Vec<f32> = Vec.filled(n * d, 0.0)
+    provide { std.tasks.Tasks.Deterministic } {
+        attend_windowed(q, k, v, n, heads, hd, window, mut scratch, mut out1.view_of_mut())
+    }
+    provide { std.tasks.PoolTasks } {
+        attend_windowed(q, k, v, n, heads, hd, window, mut scratch, mut out_par.view_of_mut())
+    }
+    // 1-thread and multi-thread must be bit-identical.
+    for i in 0..n * d { assert out1[i].to_bits() == out_par[i].to_bits() }
+
+    // Compare against scalar twin per window and head.
+    let scale = 1.0 / std.f32.sqrt(hd.to_f32())
+    let n_wins = (n + window - 1) / window
+    for w_idx in 0..n_wins {
+        let ws = w_idx * window
+        let wl = std.num.min(window, n - ws)
+        for h in 0..heads {
+            let ref_out: Vec<f32> = Vec.filled(wl * hd, 0.0)
+            attend_head_window_scalar(q, k, v, ws, wl, h, d, hd, scale, mut ref_out.view_of_mut())
+            for t in 0..wl {
+                for j in 0..hd {
+                    let got = out1[(ws + t) * d + h * hd + j]
+                    let want = ref_out[t * hd + j]
+                    assert got.to_bits() == want.to_bits()
+                }
+            }
+        }
+    }
+}
