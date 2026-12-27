@@ -1,5 +1,6 @@
 /// BIE_ORACLE=full compares every generated frame and tests streaming.
 /// BIE_CODEC_BENCH=all measures three 50-frame passes after a warmup call.
+/// BIE_CODEC_BENCH=grid measures one 24-frame pass for interleaving builds.
 namespace bie.codec
 
 fn close_codec(move map: std.ReadMap) needs { std.sys.Stdio } {
@@ -22,22 +23,24 @@ fn stream(c: Codec, data: [u8], codes: [u16], batch: u64, mut w: Workspace, mut 
     }
 }
 
-fn measure(c: Codec, data: [u8], codes: [u16], batch: u64, mut w: Workspace) needs { std.tasks.Tasks, std.sys.Stdio } {
+fn measure(c: Codec, data: [u8], codes: [u16], batch: u64, grid: bool, mut w: Workspace) needs { std.tasks.Tasks, std.sys.Stdio } {
     let voice = c.voice()
     let out: Vec<f32> = []
     let count = batch * BOOKS
     c.decode(data, mut voice, mut w, codes[0..count], mut out)
     let times: Vec<u64> = []
-    for _pass in 0..3 {
+    let frames: u64 = if grid { 24 } else { 50 }
+    let passes: u64 = if grid { 1 } else { 3 }
+    for _pass in 0..passes {
         let t = std.perf.now_ns()
-        for i in 0..50 / batch {
+        for i in 0..frames / batch {
             out.clear()
             c.decode(data, mut voice, mut w, codes[i * count..(i + 1) * count], mut out)
         }
         times.push(std.perf.now_ns() - t)
     }
     times.sort()
-    let speed = 4000000000.0 / times[1].to_f64()
+    let speed = frames.to_f64() * 80000000.0 / times[passes / 2].to_f64()
     std.sys.Stdio.eprintln("${std.tasks.Tasks.width()} workers, $batch frames/call: $speed x, $times ns")
 }
 
@@ -63,8 +66,14 @@ fn compare_codec(kind: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.
         for threads in counts {
             if mode == "8" && threads != 8 { continue }
             provide { Workers(threads) } {
-                measure(c, data, codes, 1, mut w)
-                measure(c, data, codes, 25, mut w)
+                let grid = mode == "grid"
+                measure(c, data, codes, 1, grid, mut w)
+                if grid {
+                    measure(c, data, codes, 4, true, mut w)
+                    measure(c, data, codes, 12, true, mut w)
+                } else {
+                    measure(c, data, codes, 25, false, mut w)
+                }
             }
         }
         return
@@ -94,7 +103,7 @@ fn compare_codec(kind: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.
     }
     let db = 10.0 * (signal / noise).log10()
     std.sys.Stdio.eprintln("$kind $n frames, ${std.tasks.Tasks.width()} threads, $elapsed ns, $db dB")
-    assert db > (if kind == "F32" { 60.0 } else { 20.0 })
+    assert db > (if kind == "F32" { 90.0 } else { 20.0 })
     if full {
         let split: Vec<f32> = []
         let cuts: [u64; 2] = [1, 3]
