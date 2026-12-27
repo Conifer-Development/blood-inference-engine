@@ -1,0 +1,137 @@
+namespace bie.codec
+
+priv struct Attention { keys: Vec<f32>, values: Vec<f32> }
+
+/// Only the previous receptive field and a ring of keys and values survive a call.
+pub struct Voice {
+    priv pos: u64
+    priv layers: Vec<Attention>
+    priv history: Vec<f32>
+}
+
+pub fn Codec.voice(c: Codec) -> Voice {
+    let layers = [Attention {
+        keys: Vec.filled(WINDOW * 1024, 0.0), values: Vec.filled(WINDOW * 1024, 0.0)
+    } for _i in 0..LAYERS]
+    Voice { pos: 0, layers: move layers, history: Vec.filled(c.history, 0.0) }
+}
+
+priv fn product(m: Weight, data: [u8], x: [f32], n: u64, mut y: [f32], mut scratch: bie.kernel.Scratch)
+    needs { std.tasks.Tasks } {
+    bie.kernel.matmul(m.t, data[m.at..m.at + m.bytes], m.rows, m.cols, x[0..n * m.cols], n, mut y[0..n * m.rows], mut scratch)
+}
+
+priv fn project(m: Linear, data: [u8], x: [f32], n: u64, mut y: [f32], mut scratch: bie.kernel.Scratch)
+    needs { std.tasks.Tasks } {
+    product(m.matrix, data, x, n, mut y, mut scratch)
+    let d = m.bias.len()
+    for i in 0..n { bie.kernel.axpy(1.0, m.bias, mut y[i * d..(i + 1) * d]) }
+}
+
+priv fn embed(c: Codec, data: [u8], codes: [u16], n: u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    let row: [f32; 256] = [0.0; 256]
+    for i in 0..n {
+        let at = i * 256
+        for j in 0..BOOKS {
+            let book = c.books[j]
+            let id = codes[i * BOOKS + j].to_u64()
+            assert id < book.rows
+            let size = book.t.row_bytes(256)
+            let start = book.at + size * id
+            bie.kernel.dequantize(book.t, data[start..start + size], mut row)
+            if j == 0 {
+                let _ = std.slice.copy_from(mut w.a.slice_mut(at, at + 256), row)
+            } else if j == 1 {
+                let _ = std.slice.copy_from(mut w.b.slice_mut(at, at + 256), row)
+            } else { bie.kernel.axpy(1.0, row, mut w.b[at..at + 256]) }
+        }
+    }
+    product(c.semantic, data, w.a, n, mut w.x, mut w.scratch)
+    product(c.acoustic, data, w.b, n, mut w.y, mut w.scratch)
+    bie.kernel.axpy(1.0, w.y[0..n * 512], mut w.x[0..n * 512])
+}
+
+priv fn normalize(x: [f32], scale: [f32], n: u64, mut y: [f32]) {
+    for i in 0..n {
+        let p = i * 512
+        bie.kernel.rms_norm(x[p..p + 512], scale, EPS, mut y[p..p + 512])
+    }
+}
+
+priv fn add_scaled(mut x: [f32], y: [f32], scale: [f32], n: u64) {
+    let d = scale.len()
+    for i in 0..n {
+        for j in 0..d { x[i * d + j] += y[i * d + j] * scale[j] }
+    }
+}
+
+priv fn rotate(mut x: [f32], phase: [f32]) {
+    for h in 0..16 {
+        for j in 0..32 {
+            let p = h * 64 + j
+            let a = x[p]
+            let b = x[p + 32]
+            x[p] = a * phase[j] - b * phase[32 + j]
+            x[p + 32] = b * phase[j] + a * phase[32 + j]
+        }
+    }
+}
+
+priv fn attend(mut cache: Attention, pos: u64, query: [f32], key: [f32], value: [f32], mut y: [f32]) {
+    let at = pos % WINDOW * 1024
+    let _ = std.slice.copy_from(mut cache.keys.slice_mut(at, at + 1024), key)
+    let _ = std.slice.copy_from(mut cache.values.slice_mut(at, at + 1024), value)
+    let count = std.num.min(WINDOW, pos + 1)
+    let start = pos + 1 - count
+    let scores: [f32; 72] = [0.0; 72]
+    for v in mut y { v = 0.0 }
+    for h in 0..16 {
+        let j = h * 64
+        for i in 0..count {
+            let p = (start + i) % WINDOW * 1024 + j
+            scores[i] = bie.kernel.dot(query[j..j + 64], cache.keys[p..p + 64]) * 0.125
+        }
+        bie.kernel.softmax(mut scores[0..count])
+        for i in 0..count {
+            let p = (start + i) % WINDOW * 1024 + j
+            bie.kernel.axpy(scores[i], cache.values[p..p + 64], mut y[j..j + 64])
+        }
+    }
+}
+
+priv fn transformer(c: Codec, data: [u8], mut v: Voice, n: u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    project(c.input, data, w.y, n, mut w.x, mut w.scratch)
+    for j in 0..32 {
+        let freq = 1.0 / std.f32.pow(10000.0, j.to_f32() / 32.0)
+        for i in 0..n {
+            let (s, co) = ((v.pos + i).to_f32() * freq).sin_cos()
+            w.phase[i * 64 + j] = co
+            w.phase[i * 64 + j + 32] = s
+        }
+    }
+    for l in 0..LAYERS {
+        let m = c.layers[l]
+        normalize(w.x, m.norm, n, mut w.y)
+        product(m.q, data, w.y, n, mut w.a, mut w.scratch)
+        product(m.k, data, w.y, n, mut w.b, mut w.scratch)
+        product(m.v, data, w.y, n, mut w.values, mut w.scratch)
+        for i in 0..n {
+            let p = i * 1024
+            let phase = w.phase[i * 64..i * 64 + 64]
+            rotate(mut w.a[p..p + 1024], phase)
+            rotate(mut w.b[p..p + 1024], phase)
+            attend(mut v.layers[l], v.pos + i, w.a[p..p + 1024], w.b[p..p + 1024], w.values[p..p + 1024], mut w.y[p..p + 1024])
+        }
+        product(m.o, data, w.y, n, mut w.a, mut w.scratch)
+        add_scaled(mut w.x, w.a, m.scale, n)
+        normalize(w.x, m.ffn_norm, n, mut w.y)
+        product(m.gate, data, w.y, n, mut w.a, mut w.scratch)
+        product(m.up, data, w.y, n, mut w.b, mut w.scratch)
+        bie.kernel.silu_mul(mut w.a[0..n * 1024], w.b[0..n * 1024])
+        product(m.down, data, w.a, n, mut w.y, mut w.scratch)
+        add_scaled(mut w.x, w.y, m.ffn_scale, n)
+    }
+    v.pos += n
+    normalize(w.x, c.norm, n, mut w.y)
+    project(c.output, data, w.y, n, mut w.x, mut w.scratch)
+}

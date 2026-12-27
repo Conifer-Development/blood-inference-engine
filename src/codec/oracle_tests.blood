@@ -17,14 +17,44 @@ fn compare_codec(kind: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.
     defer close_codec(move map)
     let data = map.view_of()
     let c = Codec.load(bie.gguf.parse(data)?, data)?
-    assert c.books.len() == BOOKS
-    assert speech_codes().len() % BOOKS == 0 && speech_samples().len() > 0
+    let codes = speech_codes()
+    let v = c.voice()
+    let w = Workspace.new()
+    let out: Vec<f32> = []
+    let full = std.sys.Env.var("BIE_ORACLE") == .Some("full")
+    let n = if full { codes.len() / BOOKS } else { 2 }
+    let start = std.perf.now_ns()
+    c.decode(data, mut v, mut w, codes[0..n * BOOKS], mut out)
+    let elapsed = std.perf.now_ns() - start
+    assert out.len() == n * FRAME
+    let expected = speech_samples()
+    let stride: u64 = 127
+    if std.sys.Env.var("BIE_CODEC_REFERENCE") is .Some(file) {
+        let bytes = std.sys.Fs.read(file)?
+        assert bytes.len() == codes.len() / BOOKS * FRAME * 4
+        expected = Vec.filled(bytes.len() / 4, 0.0)
+        bie.kernel.dequantize(.F32, bytes, mut expected)
+        stride = 1
+    }
+    let signal: f64 = 0.0
+    let noise: f64 = 0.0
+    for i in 0..(out.len() + stride - 1) / stride {
+        let e = expected[i].to_f64()
+        let diff = out[i * stride].to_f64() - e
+        signal += e * e
+        noise += diff * diff
+    }
+    let db = 10.0 * (signal / noise).log10()
+    std.sys.Stdio.eprintln("$kind $n frames, ${std.tasks.Tasks.width()} threads, $elapsed ns, $db dB")
+    assert db > (if kind == "F32" { 60.0 } else { 20.0 })
 }
 
+@timeout(ms: 240000)
 test "codec: official Qwen3-TTS float32 decoder" {
     provide { std.sys.Host, std.tasks.PoolTasks } { compare_codec("F32")? }
 }
 
+@timeout(ms: 240000)
 test "codec: Q8_0 decoder" {
     provide { std.sys.Host, std.tasks.PoolTasks } { compare_codec("Q8_0")? }
 }
