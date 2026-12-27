@@ -3,15 +3,32 @@ namespace bie.codec
 priv const PANEL: u64 = 16
 priv const TIMES: u64 = 8
 
-/// Each vector holds eight adjacent output channels. The eight time steps share weights.
+@derive(Copy)
+priv enum Shape { Short, Full, Point, ShortPoint }
+
+/// Keep the widening inside the multiply loop even when the standard
+/// library is compiled separately. An out-of-line call spills all sums.
 @inline(always)
-priv fn tile(m: Conv, row: u64, half: bool, input: [f32], mut y: [f32], pitch: u64) {
+priv fn widen(x: [f16], i: u64) -> simd<f32, 8> {
+    let h = std.simd.f16x8.load_slice(x, i).to_array()
+    std.simd.f32x8.from_array([
+        h[0].to_f32(), h[1].to_f32(), h[2].to_f32(), h[3].to_f32(),
+        h[4].to_f32(), h[5].to_f32(), h[6].to_f32(), h[7].to_f32()
+    ])
+}
+
+/// Each vector holds eight adjacent channels. Four or eight time steps share weights.
+/// A Winograd point is a single matrix product. Its bias goes on after interpolation.
+@inline(always)
+priv fn tile(m: Conv, row: u64, half: bool, shape: Shape, input: [f32], mut y: [f32], pitch: u64) {
+    let transformed = shape is .Point || shape is .ShortPoint
+    let short = shape is .Short || shape is .ShortPoint
     let d = m.inputs
-    let taps = m.taps
+    let taps: u64 = if transformed { 1 } else { m.taps }
     let step = d * m.dilation
-    let bias = m.bias[row..]
-    let b0 = std.simd.f32x8.load_slice(bias, 0)
-    let b1 = std.simd.f32x8.load_slice(bias, 8)
+    let bias = m.bias[if transformed { 0 } else { row }..]
+    let b0 = if transformed { std.simd.f32x8.splat(0.0) } else { std.simd.f32x8.load_slice(bias, 0) }
+    let b1 = if transformed { std.simd.f32x8.splat(0.0) } else { std.simd.f32x8.load_slice(bias, 8) }
     let (s0_0, s0_1) = (b0, b1)
     let (s1_0, s1_1) = (b0, b1)
     let (s2_0, s2_1) = (b0, b1)
@@ -26,18 +43,19 @@ priv fn tile(m: Conv, row: u64, half: bool, input: [f32], mut y: [f32], pitch: u
         let row1 = input[at + d..at + 2 * d]
         let row2 = input[at + 2 * d..at + 3 * d]
         let row3 = input[at + 3 * d..at + 4 * d]
-        let row4 = input[at + 4 * d..at + 5 * d]
-        let row5 = input[at + 5 * d..at + 6 * d]
-        let row6 = input[at + 6 * d..at + 7 * d]
-        let row7 = input[at + 7 * d..at + 8 * d]
+        let upper = if short { at } else { at + 4 * d }
+        let row4 = input[upper..upper + d]
+        let row5 = input[upper + d..upper + 2 * d]
+        let row6 = input[upper + 2 * d..upper + 3 * d]
+        let row7 = input[upper + 3 * d..upper + 4 * d]
         let base = (row * taps + j * PANEL) * d
         let end = base + PANEL * d
         let fp16 = if half { m.half[base..end] } else { m.half[0..0] }
         let fp32 = if half { m.weights[0..0] } else { m.weights[base..end] }
         for i in 0..d {
             let k = i * PANEL
-            let w0 = if half { std.simd.f16x8.load_slice(fp16, k).to_f32() } else { std.simd.f32x8.load_slice(fp32, k) }
-            let w1 = if half { std.simd.f16x8.load_slice(fp16, k + 8).to_f32() } else { std.simd.f32x8.load_slice(fp32, k + 8) }
+            let w0 = if half { widen(fp16, k) } else { std.simd.f32x8.load_slice(fp32, k) }
+            let w1 = if half { widen(fp16, k + 8) } else { std.simd.f32x8.load_slice(fp32, k + 8) }
             let x0 = std.simd.f32x8.splat(row0[i])
             s0_0 = std.simd.f32x8.fma(x0, w0, s0_0)
             s0_1 = std.simd.f32x8.fma(x0, w1, s0_1)
@@ -50,18 +68,20 @@ priv fn tile(m: Conv, row: u64, half: bool, input: [f32], mut y: [f32], pitch: u
             let x3 = std.simd.f32x8.splat(row3[i])
             s3_0 = std.simd.f32x8.fma(x3, w0, s3_0)
             s3_1 = std.simd.f32x8.fma(x3, w1, s3_1)
-            let x4 = std.simd.f32x8.splat(row4[i])
-            s4_0 = std.simd.f32x8.fma(x4, w0, s4_0)
-            s4_1 = std.simd.f32x8.fma(x4, w1, s4_1)
-            let x5 = std.simd.f32x8.splat(row5[i])
-            s5_0 = std.simd.f32x8.fma(x5, w0, s5_0)
-            s5_1 = std.simd.f32x8.fma(x5, w1, s5_1)
-            let x6 = std.simd.f32x8.splat(row6[i])
-            s6_0 = std.simd.f32x8.fma(x6, w0, s6_0)
-            s6_1 = std.simd.f32x8.fma(x6, w1, s6_1)
-            let x7 = std.simd.f32x8.splat(row7[i])
-            s7_0 = std.simd.f32x8.fma(x7, w0, s7_0)
-            s7_1 = std.simd.f32x8.fma(x7, w1, s7_1)
+            if !short {
+                let x4 = std.simd.f32x8.splat(row4[i])
+                s4_0 = std.simd.f32x8.fma(x4, w0, s4_0)
+                s4_1 = std.simd.f32x8.fma(x4, w1, s4_1)
+                let x5 = std.simd.f32x8.splat(row5[i])
+                s5_0 = std.simd.f32x8.fma(x5, w0, s5_0)
+                s5_1 = std.simd.f32x8.fma(x5, w1, s5_1)
+                let x6 = std.simd.f32x8.splat(row6[i])
+                s6_0 = std.simd.f32x8.fma(x6, w0, s6_0)
+                s6_1 = std.simd.f32x8.fma(x6, w1, s6_1)
+                let x7 = std.simd.f32x8.splat(row7[i])
+                s7_0 = std.simd.f32x8.fma(x7, w0, s7_0)
+                s7_1 = std.simd.f32x8.fma(x7, w1, s7_1)
+            }
         }
     }
     std.simd.f32x8.store_slice(s0_0, mut y, 0)
@@ -72,22 +92,24 @@ priv fn tile(m: Conv, row: u64, half: bool, input: [f32], mut y: [f32], pitch: u
     std.simd.f32x8.store_slice(s2_1, mut y, 2 * pitch + 8)
     std.simd.f32x8.store_slice(s3_0, mut y, 3 * pitch)
     std.simd.f32x8.store_slice(s3_1, mut y, 3 * pitch + 8)
-    std.simd.f32x8.store_slice(s4_0, mut y, 4 * pitch)
-    std.simd.f32x8.store_slice(s4_1, mut y, 4 * pitch + 8)
-    std.simd.f32x8.store_slice(s5_0, mut y, 5 * pitch)
-    std.simd.f32x8.store_slice(s5_1, mut y, 5 * pitch + 8)
-    std.simd.f32x8.store_slice(s6_0, mut y, 6 * pitch)
-    std.simd.f32x8.store_slice(s6_1, mut y, 6 * pitch + 8)
-    std.simd.f32x8.store_slice(s7_0, mut y, 7 * pitch)
-    std.simd.f32x8.store_slice(s7_1, mut y, 7 * pitch + 8)
+    if !short {
+        std.simd.f32x8.store_slice(s4_0, mut y, 4 * pitch)
+        std.simd.f32x8.store_slice(s4_1, mut y, 4 * pitch + 8)
+        std.simd.f32x8.store_slice(s5_0, mut y, 5 * pitch)
+        std.simd.f32x8.store_slice(s5_1, mut y, 5 * pitch + 8)
+        std.simd.f32x8.store_slice(s6_0, mut y, 6 * pitch)
+        std.simd.f32x8.store_slice(s6_1, mut y, 6 * pitch + 8)
+        std.simd.f32x8.store_slice(s7_0, mut y, 7 * pitch)
+        std.simd.f32x8.store_slice(s7_1, mut y, 7 * pitch + 8)
+    }
 }
 
 @inline(never)
 priv fn multiply(m: Conv, row: u64, input: [f32], mut y: [f32], pitch: u64) {
     if m.half.is_empty() {
-        tile(m, row, false, input, mut y, pitch)
+        tile(m, row, false, .Full, input, mut y, pitch)
     } else {
-        tile(m, row, true, input, mut y, pitch)
+        tile(m, row, true, .Full, input, mut y, pitch)
     }
 }
 
@@ -113,6 +135,14 @@ priv fn run_filter(m: Conv, input: [f32], n: u64, mut y: [f32], mut panels: [f32
         let block = rows * PANEL
         std.tasks.par_for_chunks_mut(mut panels[0..rows * pitch], block) { part, mut out =>
             let row = part * PANEL
+            if n <= 4 {
+                if m.half.is_empty() {
+                    tile(m, row, false, .Short, input, mut out, PANEL)
+                } else {
+                    tile(m, row, true, .Short, input, mut out, PANEL)
+                }
+                return
+            }
             for i in 0..rows / TIMES {
                 let t = i * TIMES
                 multiply(m, row, input[t * d..], mut out[t * PANEL..], PANEL)
