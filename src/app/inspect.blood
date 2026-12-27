@@ -58,9 +58,9 @@ priv fn named(mut out: str, f: bie.gguf.File, name: str, key: str) {
 }
 
 /// One screen about the file. Works for models this engine can't run, and says why it can't.
-fn summary(path: str, bytes: u64, f: bie.gguf.File) -> str {
+fn summary(path: str, data: [u8], f: bie.gguf.File) -> str {
     let arch = (f.get_str("general.architecture") ?? "").to_owned()
-    let out = "$path: ${size_text(bytes)}, GGUF version ${f.version}\n\n"
+    let out = "$path: ${size_text(data.len())}, GGUF version ${f.version}\n\n"
     named(mut out, f, "name", "general.name")
     line(mut out, "architecture", if arch == "" { "not given" } else { arch })
     named(mut out, f, "license", "general.license")
@@ -71,7 +71,7 @@ fn summary(path: str, bytes: u64, f: bie.gguf.File) -> str {
     named(mut out, f, "kv heads", "$arch.attention.head_count_kv")
     if f.get_strs("tokenizer.ggml.tokens") is .Some(tokens) { line(mut out, "vocabulary", many(tokens.len(), "token")) }
     line(mut out, "chat template", if f.get_str("tokenizer.chat_template").is_some() { "yes" } else { "no" })
-    line(mut out, "runs here", verdict(f))
+    line(mut out, "runs here", verdict(f, data))
 
     let rows: Vec<Vec<str>> = [["type", "tensors", "weights", "size"]]
     let all = Kind { name: "total", tensors: 0, weights: 0, bytes: 0 }
@@ -86,12 +86,29 @@ fn summary(path: str, bytes: u64, f: bie.gguf.File) -> str {
     out
 }
 
-/// "yes", or what stands in the way.
-priv fn verdict(f: bie.gguf.File) -> str {
+/// "yes" and what for, or what stands in the way.
+priv fn verdict(f: bie.gguf.File, data: [u8]) -> str {
     try {
-        let _ = bie.model.Model.load(f)?
-        let _ = bie.tok.Tokenizer.from_gguf(f)?
-        "yes"
+        match f.get_str("general.architecture") ?? "" {
+            "clip" => {
+                let _ = bie.audio.Encoder.load(f) catch { e => return "no: ${sound_error(e)}" }
+                "yes, as the --mmproj file of a model that transcribes"
+            }
+            "qwen3-tts" => {
+                let speaker = bie.model.Speaker.load(f)?
+                let _ = bie.tok.Tokenizer.from_gguf(f)?
+                "yes, to speak with a --codec file. Voices: ${std.text.join([v.name.clone() for v in speaker.voices], ", ")}"
+            }
+            "qwen3-tts-tokenizer" => {
+                let _ = bie.codec.Codec.load(f, data) catch { e => return "no: ${codec_error(e)}" }
+                "yes, as the --codec file of a model that speaks"
+            }
+            _ => {
+                let _ = bie.model.Model.load(f)?
+                let tok = bie.tok.Tokenizer.from_gguf(f)?
+                if tok.encode("<asr_text>", true).len() == 1 { "yes, to transcribe with an --mmproj file" } else { "yes" }
+            }
+        }
     } catch {
         bie.tok.Error { message } => "no: $message"
         e => "no: ${model_error(e)}"

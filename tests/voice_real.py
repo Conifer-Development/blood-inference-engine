@@ -81,15 +81,18 @@ try:
 
     # A long recording is cut into parts, and none of it is lost.
     pause = b"\0" * 48000
-    many = wav(b"".join(sounds[v] + pause for _ in range(4) for v, _ in lines))
+    many = wav(b"".join(sounds[v] + pause for _ in range(3) for v, _ in lines))
+    events = []
+    other = threading.Thread(target=lambda: events.extend(hear(many, stream=True)))
+    other.start()
     r = hear(many, response_format="verbose_json", language="en")
-    whole = " ".join(t for _ in range(4) for _, t in lines)
+    other.join()
+    whole = " ".join(t for _ in range(3) for _, t in lines)
     print(f"{r.duration} s, {r.language}: {r.text[:90]}...")
     close(r.text, whole)
     assert abs(float(r.duration) - (len(many) - 44) / 48000) < 0.02 and r.language == "english"
 
-    # The same, streamed.
-    events = list(hear(many, stream=True))
+    # The same, streamed next to it.
     close(events[-1].text, whole)
     assert events[-1].type == "transcript.text.done"
     assert "".join(e.delta for e in events[:-1]) == events[-1].text and len(events) > 20

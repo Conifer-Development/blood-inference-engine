@@ -135,7 +135,7 @@ pub fn Engine.submit(mut e: Engine, move r: Request) {
     let peak: f32 = 0.0
     for x in r.samples { peak = std.num.max(peak, std.f32.abs(x)) }
     if peak > 1.0 {
-        for i in 0..r.samples.len() { r.samples[i] /= peak }
+        for x in mut r.samples { x /= peak }
     }
     let parts: Vec<Part> = [Part { from, to } for (from, to) in cuts(r.samples)]
     e.recordings.push(Recording { ask: r, parts })
@@ -164,7 +164,7 @@ pub fn Engine.step(mut e: Engine, data: [u8], sound: [u8], mut events: Vec<Event
             .Done { id, prompt_tokens, completion_tokens, .. } => e.end_part(id, prompt_tokens, completion_tokens)
         }
     }
-    for i in 0..e.recordings.len() { e.recordings[i].speak(mut events) }
+    for r in mut e.recordings { r.speak(mut events) }
     e.recordings.retain { r => r.turn < r.parts.len() }
 }
 
@@ -194,7 +194,7 @@ priv fn Engine.start_part(mut e: Engine, sound: [u8]) needs { std.tasks.Tasks } 
     if all >= e.slots { return }
     let Part { from, to, .. } = e.recordings[r].parts[p]
     let samples = e.recordings[r].ask.samples.slice(from, to)
-    while samples.len() < LEAST { samples.push(0.0) }
+    if samples.len() < LEAST { samples.append_copy(Vec.filled(LEAST - samples.len(), 0.0)) }
     let rows: Vec<f32> = []
     e.encoder.encode(sound, samples, mut e.work, mut rows)
     let n = rows.len() / e.net.model.config.dim

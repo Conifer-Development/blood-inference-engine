@@ -49,7 +49,7 @@ priv fn run(o: Options) -> u8 needs {
 }
 
 priv fn on_model(o: Options) -> u8 needs {
-    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random
+    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Poll, std.sys.Clock, std.sys.Signals
 } fails { std.sys.IoError, bie.model.Error, bie.tok.Error, Usage, Failure } {
     let map = open_model(o.model)?
     defer std.ReadMap.close(move map) ?? ()
@@ -57,7 +57,7 @@ priv fn on_model(o: Options) -> u8 needs {
     let f = read_tables(o.model, data)?
     match o.command {
         "inspect" => {
-            std.sys.Stdio.write_out(summary(o.model, data.len(), f))?
+            std.sys.Stdio.write_out(summary(o.model, data, f))?
             if o.all { std.sys.Stdio.write_out(listing(f))? }
         }
         "tokenize" => {
@@ -112,7 +112,7 @@ priv fn open_if(path: str) -> Option<std.ReadMap> needs { std.sys.Fs } fails { F
     .Some(open_model(path)?)
 }
 
-priv fn close_if(move map: Option<std.ReadMap>) needs { std.sys.Fs } {
+priv fn close_if(move map: Option<std.ReadMap>) {
     if move map is .Some(m) { std.ReadMap.close(move m) ?? () }
 }
 
@@ -180,6 +180,7 @@ priv fn serve_files(s: Shelf, o: Options) needs {
         desk.mouth = .Some(m.script.clone())
         house.mouth.push(move m)
     }
+    house.warm_up(s)
     bie.server.serve(options, { input => desk.read(input) }, { mut t => house.turn(s, mut t) })?
 }
 

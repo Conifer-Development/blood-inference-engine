@@ -11,6 +11,7 @@ import types
 import unittest
 
 import bench
+import hear
 import load
 import machine
 import prompts
@@ -282,6 +283,18 @@ class SetupTest(unittest.TestCase):
         lengths = bench.answer_lengths(10, 64)
         self.assertEqual(sum(lengths), 640)
         self.assertEqual((min(lengths), max(lengths)), (32, 96))
+
+
+class HearTest(unittest.TestCase):
+    def test_words_compare_alike_however_they_are_written(self):
+        self.assertEqual(hear.words("Mr. Smith’s 21 well-known dogs -- 'all' 300!"),
+                         "mister smith's twenty one well known dogs all three hundred".split())
+
+    def test_errors_count_changed_added_and_lost_words(self):
+        said = "the cat sat on the mat".split()
+        self.assertEqual(hear.errors(said, said), 0)
+        self.assertEqual(hear.errors("the bat sat on mat now".split(), said), 3)
+        self.assertEqual(hear.errors([], said), 6)
 
 
 if __name__ == "__main__":

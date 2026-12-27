@@ -69,13 +69,13 @@ struct Script { tok: bie.tok.Tokenizer, voices: Vec<str>, languages: Vec<str>, d
 /// Positions one piece of a text has, for its tokens and its frames: more than a minute.
 priv const SPEECH_CTX: u64 = 1024
 
-/// Loads the speaker from its two files. `data` and `sound` are their bytes.
-fn Mouth.new(f: bie.gguf.File, data: [u8], codec: bie.gguf.File, sound: [u8], slots: u64, batch: u64) -> Mouth needs { std.tasks.Tasks, std.sys.Fs } fails {
+/// Loads the speaker from its two files. `tables` are the decoder's, and `data` and `sound` the bytes of the two.
+fn Mouth.new(f: bie.gguf.File, data: [u8], tables: bie.gguf.File, sound: [u8], slots: u64, batch: u64) -> Mouth needs { std.tasks.Tasks, std.sys.Fs } fails {
     Failure, bie.model.Error, bie.tok.Error
 } {
     let speaker = bie.model.Speaker.load(f)?
     let tok = bie.tok.Tokenizer.from_gguf(f)?
-    let codec = bie.codec.Codec.load(codec, sound) catch { e => fail Failure { message: "can't use the --codec file: ${codec_error(e)}" } }
+    let codec = bie.codec.Codec.load(tables, sound) catch { e => fail Failure { message: "can't use the --codec file: ${codec_error(e)}" } }
     let c = speaker.talker.config
     check_room(slots * SPEECH_CTX * c.layers * c.kv_heads * c.head_dim * 8, "speaking ${many(slots, "text")} at once")?
     let script = Script {
@@ -108,8 +108,11 @@ struct Lines { opening: Vec<u32>, pieces: Vec<Vec<u32>>, voice: u64, language: s
 /// What is wrong with a request to speak: the field, and why.
 struct Misread { param: str, message: str }
 
-/// Reads a text. An empty `voice` is the first one, and an empty `language` lets the model tell.
-fn Script.read(s: Script, text: str, voice: str, language: str, directions: str) -> Lines fails { Misread } {
+/// What to say, and how. An empty `voice` is the first one, and an empty `language` lets the model tell.
+struct Part { text: str, voice: str = "", language: str = "", directions: str = "" }
+
+fn Script.read(s: Script, part: Part) -> Lines fails { Misread } {
+    let Part { text, voice, language, directions } = part
     let who = voice.trim().lower().replace(" ", "_")
     let at: u64 = if who == "" { 0 } else {
         s.voices.find_index({ v => v == who }) ?? fail Misread { param: "voice", message: "there is no voice \"$voice\", only ${std.text.join(s.voices, ", ")}" }
@@ -146,7 +149,7 @@ fn sample_bytes(samples: [f32]) -> Vec<u8> {
 fn sound_seconds(samples: u64) -> f64 { samples.to_f64() / bie.codec.RATE.to_f64() }
 
 /// `speak`: says a text into a file, or to standard output as it comes.
-priv fn speak(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails {
+priv fn speak(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails {
     std.sys.IoError, bie.model.Error, bie.tok.Error, Usage, Failure
 } {
     let to_file = o.output != "" && o.output != "-"
@@ -156,7 +159,7 @@ priv fn speak(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.Tasks,
     defer std.ReadMap.close(move map) ?? ()
     let sound = map.view_of()
     let m = Mouth.new(f, data, read_tables(o.codec, sound)?, sound, 1, o.batch)?
-    let lines = m.script.read(text, o.voice, o.language, o.directions) catch { Misread { message, .. } => fail Failure { message } }
+    let lines = m.script.read(Part { text, voice: o.voice.clone(), language: o.language.clone(), directions: o.directions.clone() }) catch { Misread { message, .. } => fail Failure { message } }
     let request = lines.request(0, o.seed)
     request.hurry = !to_file
     let start = std.perf.now_ns()
@@ -190,8 +193,8 @@ priv fn speak(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.Tasks,
 }
 
 /// `transcribe`: writes down what is said in a sound file.
-priv fn transcribe(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails {
-    std.sys.IoError, bie.model.Error, bie.tok.Error, Usage, Failure
+priv fn transcribe(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails {
+    std.sys.IoError, bie.model.Error, bie.tok.Error, Failure
 } {
     let language = heard_language(o.language)?
     let path = o.text[0].clone()

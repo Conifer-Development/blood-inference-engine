@@ -26,6 +26,27 @@ pub fn House.turn(mut h: House, s: Shelf, mut t: bie.server.Turn) needs { std.ta
     t.busy = h.writer.any({ w => w.engine.has_work() }) || h.ears.any({ e => e.has_work() }) || h.mouth.any({ m => m.engine.has_work() })
 }
 
+/// Transcribes and speaks a little, so that the first client doesn't wait for the files to be mapped and the buffers to grow.
+fn House.warm_up(mut h: House, s: Shelf) needs { std.tasks.Tasks } {
+    for e in mut h.ears {
+        e.submit(bie.listen.Request { id: 0, samples: Vec.filled(bie.listen.RATE.to_u64(), 0.0) })
+        while e.has_work() {
+            let events: Vec<bie.listen.Event> = []
+            e.step(s.ears, s.encoder, mut events)
+        }
+    }
+    for m in mut h.mouth {
+        let lines = m.script.read(Part { text: "Hello." }) catch { Misread { .. } => return }
+        let request = lines.request(0, 0)
+        request.max_frames = 4
+        if (try m.engine.submit(move request)) is .Err(_) { return }
+        while m.engine.has_work() {
+            let events: Vec<bie.speech.Event> = []
+            m.step(s.mouth, s.codec, mut events)
+        }
+    }
+}
+
 priv fn House.cancel(mut h: House, id: u64) {
     let _ = h.lengths.remove(id)
     for w in mut h.writer { w.engine.cancel(id) }
@@ -98,7 +119,7 @@ pub fn Desk.read(d: Desk, input: bie.server.Input) -> Result<bie.server.Work, bi
         }
         .Script { text, voice, language, directions } => {
             let .Some(script) = d.mouth else { return .Err(.Failed("no model speaks")) }
-            let Lines { opening, pieces, voice, language } = script.read(text, voice, language, directions) catch {
+            let Lines { opening, pieces, voice, language } = script.read(Part { text: text.clone(), voice: voice.clone(), language: language.clone(), directions: directions.clone() }) catch {
                 Misread { param, message } => return .Err(.Bad { param, message: sentence(message) })
             }
             .Ok(.Speak { opening, pieces, voice, language })
