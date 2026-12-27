@@ -27,10 +27,11 @@ priv fn Workspace.prepare(mut w: Workspace, n: u64) {
     let size = n * FRAME * 96
     grow(mut w.x, size)
     grow(mut w.y, size)
-    grow(mut w.a, size)
-    // The first stride-8 expansion produces 4 * 6144 values per frame.
-    // Allow an extra time tile and space for later short channel-parallel passes.
-    grow(mut w.b, std.num.max(24576 * n + TIMES * 6144, 256 * 1024))
+    // At most 488 groups per frame at 96 channels, each with 11 points.
+    // Bound the two transform buffers even on long calls.
+    let scratch = std.num.min(n, 4) * 488 * 96 * POINTS
+    grow(mut w.a, std.num.max(size, scratch))
+    grow(mut w.b, std.num.max(24576 * n + TIMES * 6144, scratch))
     grow(mut w.padded, size + 54 * 768)
     grow(mut w.values, n * 1024)
     grow(mut w.phase, n * 64)
@@ -38,9 +39,13 @@ priv fn Workspace.prepare(mut w: Workspace, n: u64) {
 
 /// Save the last `len` inputs, including part of the old tail when a call is short.
 priv fn pad(mut v: Voice, at: u64, len: u64, x: [f32], mut padded: [f32]) {
-    let _ = std.slice.copy_from(mut padded[0..len], v.history[at..at + len])
     let _ = std.slice.copy_from(mut padded[len..len + x.len()], x)
-    let _ = std.slice.copy_from(mut v.history.slice_mut(at, at + len), padded[x.len()..x.len() + len])
+    history(mut v, at, len, x.len(), mut padded)
+}
+
+priv fn history(mut v: Voice, at: u64, len: u64, size: u64, mut padded: [f32]) {
+    let _ = std.slice.copy_from(mut padded[0..len], v.history[at..at + len])
+    let _ = std.slice.copy_from(mut v.history.slice_mut(at, at + len), padded[size..size + len])
 }
 
 priv fn convolve(m: Conv, mut v: Voice, x: [f32], n: u64, mut y: [f32], mut padded: [f32], mut panels: [f32]) needs { std.tasks.Tasks } {
@@ -89,6 +94,8 @@ priv fn upsample(u: Upsample, data: [u8], mut v: Voice, n: u64, mut w: Workspace
 }
 
 priv fn synthesize(c: Codec, mut v: Voice, n: u64, mut w: Workspace, mut out: Vec<f32>) needs { std.tasks.Tasks } {
+    // Eight rows need 32 NEON accumulators, leaving no registers for the inputs.
+    let times: u64 = if std.os.host_cpu() is .Aarch64 { 4 } else { TIMES }
     convolve(c.start, mut v, w.x, 4 * n, mut w.y, mut w.padded, mut w.b)
     let size = n * 4 * 1536
     for stage in c.stages {
@@ -97,9 +104,18 @@ priv fn synthesize(c: Codec, mut v: Voice, n: u64, mut w: Workspace, mut out: Ve
         convolve(stage.expand, mut v, w.a, steps, mut w.y, mut w.padded, mut w.b)
         size = steps * stage.expand.outputs
         for unit in stage.units {
-            let rows = size / unit.wide.inputs
-            activate(unit.first, w.y[0..size], mut w.a)
-            convolve(unit.wide, mut v, w.a, rows, mut w.x, mut w.padded, mut w.b)
+            let m = unit.wide
+            let rows = size / m.inputs
+            let len = 6 * m.inputs * m.dilation
+            activate(unit.first, w.y[0..size], mut w.padded[len..len + size])
+            history(mut v, m.history, len, size, mut w.padded)
+            let frame = size / n
+            let i: u64 = 0
+            while i < n {
+                let take = std.num.min(4, n - i)
+                winograd(m, w.padded[i * frame..], take, times, mut w.x[i * frame..(i + take) * frame], mut w.a, mut w.b)
+                i += take
+            }
             activate(unit.second, w.x[0..size], mut w.a)
             convolve(unit.point, mut v, w.a, rows, mut w.x, mut w.padded, mut w.b)
             bie.kernel.axpy(1.0, w.x[0..size], mut w.y[0..size])

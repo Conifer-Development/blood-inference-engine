@@ -90,3 +90,50 @@ test "codec: reject a different architecture, malformed dimensions and truncated
     assert (try tensor(f, b.view_of()[0..b.len() - 1], "example", [4, 3])).is_err()
     assert tensor(f, b, "example", [4, 3])?.bytes == 48
 }
+
+/// Direct convolution of the unpacked seven taps, independent of the transform.
+fn direct_sample(raw: [f32], x: [f32], m: Conv, t: u64, row: u64) -> f32 {
+    let d = m.inputs
+    let sum = m.bias[row]
+    for j in 0..7 {
+        for k in 0..d {
+            sum += x[(t + j * m.dilation) * d + k] * raw[(row * d + k) * 7 + j]
+        }
+    }
+    sum
+}
+
+test "codec: Winograd agrees with direct convolution across partial groups and frame boundaries" {
+    provide { std.tasks.PoolTasks } {
+        let d: u64 = 32
+        let frames: u64 = 3
+        let n = frames * 32
+        let raw: Vec<f32> = [((i * 79 % 193).to_f32() - 96.0) / 512.0 for i in 0..d * d * 7]
+        let x: Vec<f32> = [((i * 61 % 113).to_f32() - 56.0) / 128.0 for i in 0..(n + 54) * d]
+        let y: Vec<f32> = Vec.filled(n * d, 0.0)
+        let a: Vec<f32> = Vec.filled(32 * POINTS * d, 0.0)
+        let b: Vec<f32> = Vec.filled(a.len(), 0.0)
+        let m = Conv {
+            inputs: d, outputs: d, taps: 7, dilation: 1, history: 0,
+            weights: transform_weights(raw, d), bias: [i.to_f32() / 37.0 for i in 0..d]
+        }
+        for half in [false, true] {
+            if half {
+                m.half = [w.to_f16() for w in m.weights]
+                m.weights.clear()
+            }
+            let gaps: [u64; 3] = [1, 3, 9]
+            for gap in gaps {
+                m.dilation = gap
+                let sizes: [u64; 2] = [4, TIMES]
+                for times in sizes {
+                    winograd(m, x, frames, times, mut y, mut a, mut b)
+                    for i in 0..n * d {
+                        let expected = direct_sample(raw, x, m, i / d, i % d)
+                        assert (y[i] - expected).abs() < (if half { 0.01 } else { 0.00002 })
+                    }
+                }
+            }
+        }
+    }
+}

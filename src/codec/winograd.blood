@@ -1,0 +1,176 @@
+namespace bie.codec
+
+/// F(4,7). Interpolate at 0, ±1, ±2, ±1/2, ±i and infinity. The imaginary
+/// pair trades one extra product for smaller coefficients in the transforms.
+priv const POINTS: u64 = 11
+
+/// Evaluate the seven taps at each root p of M = x^9 - 4.25x^7 + 4.25x^3 - x
+/// and divide by M'(p). Fold the conjugate pair into three real products.
+priv fn transform_weights(raw: [f32], d: u64) -> Vec<f32> {
+    let weights: Vec<f32> = Vec.filled(POINTS * d * d, 0.0)
+    for r in 0..d {
+        for k in 0..d {
+            let j = (r * d + k) * 7
+            let w = raw[j..j + 7]
+            // Twice the real part accounts for both conjugates. M'(i) = 25.
+            let re = (w[0] - w[2] + w[4] - w[6]) * 0.08
+            let im = (w[1] - w[3] + w[5]) * 0.08
+            let at = ((r / PANEL) * d + k) * PANEL + r % PANEL
+            weights[at] = -w[0]
+            let roots: [f64; 6] = [1.0, -1.0, 2.0, -2.0, 0.5, -0.5]
+            let scale: [f64; 3] = [-9.0, 450.0, 1.7578125]
+            for i in 0..6 {
+                let v = w[6].to_f64()
+                for t in 0..6 { v = v * roots[i] + w[5 - t].to_f64() }
+                weights[(i + 1) * d * d + at] = (v / scale[i / 2]).to_f32()
+            }
+            weights[7 * d * d + at] = re
+            weights[8 * d * d + at] = im
+            weights[9 * d * d + at] = re + im
+            weights[10 * d * d + at] = w[6]
+        }
+    }
+    weights
+}
+
+/// The coefficients of M/(x-p) applied to ten dilated samples.
+priv fn transform_input(x: [f32], d: u64, step: u64, stride: u64, mut out: [f32]) {
+    let a = std.simd.f32x8.splat(4.25)
+    let b = std.simd.f32x8.splat(3.25)
+    let c = std.simd.f32x8.splat(0.25)
+    let e = std.simd.f32x8.splat(4.0)
+    let f = std.simd.f32x8.splat(5.25)
+    for lane in 0..d / 8 {
+        let i = lane * 8
+        let x0 = std.simd.f32x8.load_slice(x, i)
+        let x1 = std.simd.f32x8.load_slice(x, i + step)
+        let x2 = std.simd.f32x8.load_slice(x, i + 2 * step)
+        let x3 = std.simd.f32x8.load_slice(x, i + 3 * step)
+        let x4 = std.simd.f32x8.load_slice(x, i + 4 * step)
+        let x5 = std.simd.f32x8.load_slice(x, i + 5 * step)
+        let x6 = std.simd.f32x8.load_slice(x, i + 6 * step)
+        let x7 = if x.len() > 7 * step { std.simd.f32x8.load_slice(x, i + 7 * step) } else { std.simd.f32x8.splat(0.0) }
+        let x8 = if x.len() > 8 * step { std.simd.f32x8.load_slice(x, i + 8 * step) } else { std.simd.f32x8.splat(0.0) }
+        let x9 = if x.len() > 9 * step { std.simd.f32x8.load_slice(x, i + 9 * step) } else { std.simd.f32x8.splat(0.0) }
+        let r = x8 + x2 - b * (x4 + x6)
+        let s = x7 + x1 - b * (x3 + x5)
+        let t = x8 - x4 + c * (x2 - x6)
+        let u = (x7 - x3 + c * (x1 - x5)) * std.simd.f32x8.splat(2.0)
+        let v = x8 - x4 + e * (x2 - x6)
+        let w = (x7 - x3 + e * (x1 - x5)) * std.simd.f32x8.splat(0.5)
+        let re = x8 - x2 + f * (x4 - x6)
+        let im = x7 - x1 + f * (x3 - x5)
+        std.simd.f32x8.store_slice(x8 - x0 + a * (x2 - x6), mut out, i)
+        std.simd.f32x8.store_slice(r + s, mut out, i + stride)
+        std.simd.f32x8.store_slice(r - s, mut out, i + 2 * stride)
+        std.simd.f32x8.store_slice(t + u, mut out, i + 3 * stride)
+        std.simd.f32x8.store_slice(t - u, mut out, i + 4 * stride)
+        std.simd.f32x8.store_slice(v + w, mut out, i + 5 * stride)
+        std.simd.f32x8.store_slice(v - w, mut out, i + 6 * stride)
+        std.simd.f32x8.store_slice(re, mut out, i + 7 * stride)
+        std.simd.f32x8.store_slice(im, mut out, i + 8 * stride)
+        std.simd.f32x8.store_slice(re + im, mut out, i + 9 * stride)
+        std.simd.f32x8.store_slice(x9 - x1 + a * (x3 - x7), mut out, i + 10 * stride)
+    }
+}
+
+/// Sum the products times p^j for j in 0..4. Multiplying the complex
+/// product by i at each step gives its real contributions re, -im, -re, im.
+priv fn inverse(x: [f32], bias: [f32], step: u64, stride: u64, mut y: [f32]) {
+    let d = bias.len()
+    for lane in 0..d / 8 {
+        let i = lane * 8
+        let b = std.simd.f32x8.load_slice(bias, i)
+        let z0 = std.simd.f32x8.load_slice(x, i)
+        let z1 = std.simd.f32x8.load_slice(x, i + stride)
+        let z2 = std.simd.f32x8.load_slice(x, i + 2 * stride)
+        let z3 = std.simd.f32x8.load_slice(x, i + 3 * stride)
+        let z4 = std.simd.f32x8.load_slice(x, i + 4 * stride)
+        let z5 = std.simd.f32x8.load_slice(x, i + 5 * stride)
+        let z6 = std.simd.f32x8.load_slice(x, i + 6 * stride)
+        let z7 = std.simd.f32x8.load_slice(x, i + 7 * stride)
+        let z8 = std.simd.f32x8.load_slice(x, i + 8 * stride)
+        let z9 = std.simd.f32x8.load_slice(x, i + 9 * stride)
+        let z10 = std.simd.f32x8.load_slice(x, i + 10 * stride)
+        let re = z7 - z8
+        let im = z9 - (z7 + z8)
+        let a = b + (z1 + z2)
+        let c = b + (z1 - z2)
+        let y0 = a + (z3 + z4) + (z5 + z6) + re + z0
+        let y1 = c + (z3 - z4) * std.simd.f32x8.splat(2.0) + (z5 - z6) * std.simd.f32x8.splat(0.5) - im
+        let y2 = a + (z3 + z4) * std.simd.f32x8.splat(4.0) + (z5 + z6) * std.simd.f32x8.splat(0.25) - re
+        let y3 = c + (z3 - z4) * std.simd.f32x8.splat(8.0) + (z5 - z6) * std.simd.f32x8.splat(0.125) + im + z10
+        std.simd.f32x8.store_slice(y0, mut y, i)
+        if y.len() > step { std.simd.f32x8.store_slice(y1, mut y, i + step) }
+        if y.len() > 2 * step { std.simd.f32x8.store_slice(y2, mut y, i + 2 * step) }
+        if y.len() > 3 * step { std.simd.f32x8.store_slice(y3, mut y, i + 3 * step) }
+    }
+}
+
+/// Start a fresh set of groups at each frame so that padding and rounding never
+/// depend on the number of frames submitted together.
+priv fn winograd(m: Conv, input: [f32], frames: u64, times: u64, mut y: [f32], mut a: [f32], mut b: [f32]) needs { std.tasks.Tasks } {
+    let d = m.inputs
+    let gap = m.dilation
+    let step = gap * d
+    let size = y.len() / frames
+    let groups = (size + 4 * step - 1) / (4 * step) * gap
+    let tiles = (frames * groups + times - 1) / times
+    let block = times * d
+    // a[tile, point, time, channel] keeps each input transform local.
+    // b[point, tile, time, channel] lets one worker reuse a panel across tiles.
+    let count = tiles * POINTS * block
+    std.tasks.par_for_chunks_mut(mut a[0..count], POINTS * block) { part, mut out =>
+        for j in 0..times {
+            let g = part * times + j
+            let frame = g / groups
+            let t = g % groups
+            let pos = t / gap * 4 * step + t % gap * d
+            if frame < frames && pos < size {
+                transform_input(input[frame * size + pos..(frame + 1) * size + 6 * step], d, step, block, mut out[j * d..])
+            }
+        }
+    }
+    // Reuse each weight panel across time tiles before moving to another point.
+    let span = std.num.min(8, (tiles + 1) / 2)
+    std.tasks.par_for_chunks_mut(mut b[0..count], span * block) { part, mut out =>
+        let first = part * span
+        let last = first + out.len() / block
+        let pos = first
+        while pos < last {
+            let point = pos / tiles
+            let end = std.num.min((point + 1) * tiles, last)
+            for panel in 0..d / PANEL {
+                let row = panel * PANEL
+                for t in pos..end {
+                    let x = ((t % tiles) * POINTS + point) * block
+                    let dst = (t - first) * block + row
+                    if times == 4 {
+                        point_tile(m, point * d + row, .ShortPoint, a[x..], mut out[dst..])
+                    } else {
+                        point_tile(m, point * d + row, .Point, a[x..], mut out[dst..])
+                    }
+                }
+            }
+            pos = end
+        }
+    }
+    for frame in 0..frames {
+        std.tasks.par_for_chunks_mut(mut y[frame * size..(frame + 1) * size], 4 * step) { part, mut out =>
+            for i in 0..std.num.min(gap, out.len() / d) {
+                let g = frame * groups + part * gap + i
+                let at = g / times * block + g % times * d
+                inverse(b[at..], m.bias, step, tiles * block, mut out[i * d..])
+            }
+        }
+    }
+}
+
+@inline(always)
+priv fn point_tile(m: Conv, row: u64, shape: Shape, x: [f32], mut y: [f32]) {
+    if m.half.is_empty() {
+        tile(m, row, false, shape, x, mut y, m.inputs)
+    } else {
+        tile(m, row, true, shape, x, mut y, m.inputs)
+    }
+}

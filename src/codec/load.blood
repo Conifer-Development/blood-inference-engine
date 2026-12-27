@@ -142,6 +142,16 @@ priv fn conv(f: bie.gguf.File, data: [u8], name: str, inputs: u64, channels: u64
     let b = floats(f, data, "$name.bias", [channels])?
     let taps = kernel / stride
     let outputs = channels * stride
+    let start = history
+    history += (taps - 1) * dilation * inputs
+    if taps == 7 && inputs == outputs {
+        let weights = transform_weights(raw, inputs)
+        if matrix.t is .F16 {
+            let half = [w.to_f16() for w in weights]
+            return Conv { weights: [], half: move half, bias: move b, inputs, outputs, taps, dilation, history: start }
+        }
+        return Conv { weights: move weights, bias: move b, inputs, outputs, taps, dilation, history: start }
+    }
     let compact = matrix.t is .F16 && outputs > 1
     let weights: Vec<f32> = Vec.filled(if compact { 0 } else { raw.len() }, 0.0)
     let half: Vec<f16> = Vec.filled(if compact { raw.len() } else { 0 }, 0.0)
@@ -161,8 +171,6 @@ priv fn conv(f: bie.gguf.File, data: [u8], name: str, inputs: u64, channels: u64
         }
     }
     let bias = [b[r % channels] for r in 0..outputs]
-    let start = history
-    history += (taps - 1) * dilation * inputs
     Conv { weights: move weights, half: move half, bias: move bias, inputs, outputs, taps, dilation, history: start }
 }
 
