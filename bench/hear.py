@@ -5,8 +5,9 @@
       --engine bie=bie:BINARY --engine llama.cpp=llama:BIN_DIR [--clients 1,4] [--rounds 4] [--out FILE.json]
 
 DIR holds WAV files and refs.json, which maps each file's name without .wav to what is said in it.
-Every engine gets its own fresh server in each round, the order flips every round, and a first request that
-doesn't count warms the server up. Needs Python 3.9 and nothing else.
+All servers are up at the same time, and one works while the others wait: each takes the same few recordings in turn, and
+who goes first changes every turn. So a noisy neighbour on the machine hits them alike, and every turn is a comparison
+of its own. A first request that doesn't count warms each server up. Needs Python 3.9 and nothing else.
 """
 
 import argparse
@@ -60,20 +61,23 @@ def errors(heard, said):
     return row[-1]
 
 
+def command(kind, path, a, slots, longest):
+    if kind == "bie":
+        return [path, "serve", "--asr", a.asr, "--mmproj", a.mmproj, "--slots", slots]
+    # bie cuts long recordings itself. llama.cpp needs room for all of one: 12.5 positions a second, and its text.
+    ctx = max(1280, int(longest * 20) + 256)
+    return [os.path.join(path, "llama-server"), "-m", a.asr, "--mmproj", a.mmproj, "-np", slots, "-c", ctx * slots,
+            "-t", os.cpu_count(), "-tb", os.cpu_count(), "--cache-ram", 0, "--no-ui"]
+
+
 @contextlib.contextmanager
-def server(kind, path, a, slots, longest):
+def server(words):
+    """Runs a server on a free port, and gives its process id and the port once it is ready."""
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    if kind == "bie":
-        command = [path, "serve", "--asr", a.asr, "--mmproj", a.mmproj, "--port", port, "--slots", slots]
-    else:
-        # bie cuts long recordings itself. llama.cpp needs room for all of one: 12.5 positions a second, and its text.
-        ctx = max(1280, int(longest * 20) + 256)
-        command = [os.path.join(path, "llama-server"), "-m", a.asr, "--mmproj", a.mmproj, "--port", port, "-np", slots,
-                   "-c", ctx * slots, "-t", os.cpu_count(), "-tb", os.cpu_count(), "--cache-ram", 0, "--no-ui"]
     with tempfile.TemporaryFile("w+") as log:
-        p = subprocess.Popen([str(x) for x in command], stdout=log, stderr=log)
+        p = subprocess.Popen([str(x) for x in (*words, "--port", port)], stdout=log, stderr=log)
         try:
             end = time.monotonic() + 60
             while True:
@@ -83,12 +87,19 @@ def server(kind, path, a, slots, longest):
                 except OSError:
                     if p.poll() is not None or time.monotonic() > end:
                         log.seek(0)
-                        raise RuntimeError(f"{path} did not start: {log.read()[-2000:]}")
+                        raise RuntimeError(f"{words[0]} did not start: {log.read()[-2000:]}")
                     time.sleep(0.05)
             yield p.pid, port
         finally:
             p.terminate()
             p.wait()
+
+
+def memory(pid):
+    """The most memory a process had, and what it has now that isn't a mapped file. In bytes."""
+    with open(f"/proc/{pid}/status") as f:
+        found = {k: int(v) * 1024 for k, v in re.findall(r"(VmHWM|RssAnon):\s+(\d+)", f.read())}
+    return found["VmHWM"], found["RssAnon"]
 
 
 def hear(port, sound):
@@ -161,24 +172,42 @@ def main():
     print(f"{len(clips)} recordings, {seconds:.0f} s, {spoken} words", flush=True)
     result = {"machine": machine.describe(), "seconds": seconds, "words": spoken, "runs": []}
     for clients in map(int, a.clients.split(",")):
-        for round_ in range(a.rounds):
-            for name, kind, path in engines[:: -1 if round_ % 2 else 1]:
-                with server(kind, path, a, clients, max(c[1] for c in clips.values())) as (pid, port):
-                    hear(port, min(clips.values(), key=lambda c: c[1])[0])
-                    heard, took = run(port, clips, clients)
-                    with open(f"/proc/{pid}/status") as f:
-                        peak = int(re.search(r"VmHWM:\s+(\d+)", f.read())[1]) * 1024
-                wrong = {k: errors(words(t), words(refs[k])) for k, (t, _) in heard.items()}
-                one = {"engine": name, "clients": clients, "round": round_, "times_real_time": seconds / took,
-                       "median_wait": statistics.median(s for _, s in heard.values()), "errors": sum(wrong.values()),
-                       "peak_bytes": peak, "heard": {k: t for k, (t, _) in sorted(heard.items())}}
+        with contextlib.ExitStack() as up:
+            ports = []
+            for name, kind, path in engines:
+                pid, port = up.enter_context(server(command(kind, path, a, clients, max(c[1] for c in clips.values()))))
+                hear(port, min(clips.values(), key=lambda c: c[1])[0])
+                ports.append((name, pid, port))
+            took, waits, wrong, last = ({n: [] for n, _, _ in ports} for _ in range(4))
+            names = list(clips)
+            size = clients if clients == 1 else 2 * clients
+            turns = [names[i:i + size] for i in range(0, len(names), size)] * a.rounds
+            for i, turn in enumerate(turns):
+                for name, _, port in ports[:: -1 if i % 2 else 1]:
+                    heard, t = run(port, {k: clips[k] for k in turn}, clients)
+                    took[name].append(t)
+                    waits[name] += [s for _, s in heard.values()]
+                    wrong[name] += [errors(words(t), words(refs[k])) for k, (t, _) in heard.items()]
+                    if i * size < len(names):
+                        last[name] += [(k, t) for k, (t, _) in heard.items()]
+            for name, pid, _ in ports:
+                peak, private = memory(pid)
+                one = {"engine": name, "clients": clients, "times_real_time": seconds * a.rounds / sum(took[name]),
+                       "median_wait": statistics.median(waits[name]), "error_rate": sum(wrong[name]) / spoken / a.rounds,
+                       "peak_bytes": peak, "private_bytes": private, "turns": took[name],
+                       "heard": dict(sorted(last[name]))}
+                line = f"{clients} clients, {name}: {one['times_real_time']:.1f}x real time, median wait {one['median_wait']:.2f} s, " \
+                       f"{100 * one['error_rate']:.1f}% of words wrong, {peak / 2**20:.0f} MiB"
+                if name != ports[0][0]:
+                    ratios = [t / f for f, t in zip(took[ports[0][0]], took[name])]
+                    one["time_against_first"] = statistics.median(ratios)
+                    line += f"; takes {one['time_against_first']:.2f} times as long as {ports[0][0]} (median), " \
+                            f"slower in {sum(r > 1 for r in ratios)} of {len(ratios)} turns"
                 result["runs"].append(one)
-                print(f"{clients} clients, round {round_ + 1}, {name}: {one['times_real_time']:.1f}x real time, median wait "
-                      f"{one['median_wait']:.2f} s, {one['errors']} words wrong ({100 * one['errors'] / spoken:.1f}%), "
-                      f"{peak / 2**20:.0f} MiB", flush=True)
-                if a.out:
-                    with open(a.out, "w") as f:
-                        json.dump(result, f, indent=1)
+                print(line, flush=True)
+            if a.out:
+                with open(a.out, "w") as f:
+                    json.dump(result, f, indent=1)
 
 
 if __name__ == "__main__":
