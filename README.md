@@ -101,7 +101,7 @@ curl -fL --remote-name-all \
 
 ```bash
 bie speak qwen-talker-0.6b-customvoice-Q8_0.gguf --codec qwen-tokenizer-12hz-Q8_0.gguf \
-  --voice serena "The kettle is on." | aplay
+  --voice aiden "The meeting starts in five minutes." | aplay
 ```
 
 The voices are `serena`, `vivian`, `uncle_fu`, `ryan`, `aiden`, `ono_anna`, `sohee`, `eric` and `dylan`. They speak ten
