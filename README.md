@@ -359,7 +359,7 @@ time" is seconds of speech made in one second.
 | Words that a transcriber got wrong, of 131 | 2 | **0** |
 
 qwentts.cpp uses half the CPUs. With all 8 it was slower for one client (0.47) and faster for four (0.83). `bie` held to 4
-threads made 1.28 and 1.85 times real time. Without streaming, qwentts.cpp made 0.59.
+threads made 1.28 and 1.85 times real time. Without streaming, qwentts.cpp made 0.60.
 
 **Transcription**, against llama.cpp v1.2.0 on [LibriSpeech](https://www.openslr.org/12): one sentence from each of 40
 speakers, and three recordings of one to three minutes.
