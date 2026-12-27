@@ -1,0 +1,38 @@
+namespace bie.codec
+
+/// Snake squares the sine, so we only need the residue modulo pi. Split pi to
+/// retain the low bits near its multiples. The polynomial covers [-pi/2, pi/2].
+@inline(always)
+priv fn sine_squared(x: simd<f32, 8>) -> simd<f32, 8> {
+    let shift = std.simd.f32x8.splat(12582912.0)
+    let k = std.simd.f32x8.fma(x, std.simd.f32x8.splat(0.3183098861837907), shift) - shift
+    let hi = std.simd.f32x8.fma(k, std.simd.f32x8.splat(-3.1415927410125732), x)
+    let r = std.simd.f32x8.fma(k, std.simd.f32x8.splat(0.0000000874227800037), hi)
+    let z = r * r
+    let p = std.simd.f32x8.splat(-1.0 / 39916800.0)
+    p = std.simd.f32x8.fma(p, z, std.simd.f32x8.splat(1.0 / 362880.0))
+    p = std.simd.f32x8.fma(p, z, std.simd.f32x8.splat(-1.0 / 5040.0))
+    p = std.simd.f32x8.fma(p, z, std.simd.f32x8.splat(1.0 / 120.0))
+    p = std.simd.f32x8.fma(p, z, std.simd.f32x8.splat(-1.0 / 6.0))
+    let b = std.simd.f32x8.fma(p, z * r, r)
+    b * b
+}
+
+priv fn activate(s: Snake, x: [f32], mut y: [f32]) needs { std.tasks.Tasks } {
+    let d = s.alpha.len()
+    let width = std.tasks.Tasks.width()
+    let chunk = (x.len() / d + width - 1) / width * d
+    std.tasks.par_for_chunks_mut(mut y[0..x.len()], chunk) { part, mut out =>
+        for row in 0..out.len() / d {
+            let i: u64 = 0
+            while i < d {
+                let at = row * d + i
+                let a = std.simd.f32x8.load_slice(x, part * chunk + at)
+                let b = sine_squared(a * std.simd.f32x8.load_slice(s.alpha, i))
+                let z = std.simd.f32x8.fma(b, std.simd.f32x8.load_slice(s.inverse, i), a)
+                std.simd.f32x8.store_slice(z, mut out, at)
+                i += 8
+            }
+        }
+    }
+}

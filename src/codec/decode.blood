@@ -28,7 +28,7 @@ priv fn Workspace.prepare(mut w: Workspace, n: u64) {
     grow(mut w.x, size)
     grow(mut w.y, size)
     grow(mut w.a, size)
-    grow(mut w.b, 4096 * 4 * n)
+    grow(mut w.b, std.num.max(4096 * 4 * n, 256 * 1024))
     grow(mut w.padded, size + 54 * 768)
     grow(mut w.values, n * 1024)
     grow(mut w.phase, n * 64)
@@ -41,40 +41,16 @@ priv fn pad(mut v: Voice, at: u64, len: u64, x: [f32], mut padded: [f32]) {
     let _ = std.slice.copy_from(mut v.history.slice_mut(at, at + len), padded[x.len()..x.len() + len])
 }
 
-priv fn convolve(m: Conv, mut v: Voice, x: [f32], n: u64, mut y: [f32], mut padded: [f32]) needs { std.tasks.Tasks } {
+priv fn convolve(m: Conv, mut v: Voice, x: [f32], n: u64, mut y: [f32], mut padded: [f32], mut panels: [f32]) needs { std.tasks.Tasks } {
     let d = m.inputs
     let stride = d * m.dilation
     let len = (m.taps - 1) * stride
+    if len == 0 {
+        run_filter(m, x, n, mut y[0..n * m.outputs], mut panels)
+        return
+    }
     pad(mut v, m.history, len, x[0..n * d], mut padded)
-    let input = padded[0..len + n * d]
-    let count = m.outputs * n
-    let chunk = (count + std.tasks.Tasks.width() - 1) / std.tasks.Tasks.width()
-    std.tasks.par_for_chunks_mut(mut y[0..count], chunk) { part, mut out =>
-        for i in 0..out.len() {
-            let index = part * chunk + i
-            let r = index % m.outputs
-            let t = index / m.outputs
-            let sum = m.bias[r]
-            for j in 0..m.taps {
-                let start = t * d + j * stride
-                let k = (r * m.taps + j) * d
-                sum += bie.kernel.dot(input[start..start + d], m.weights[k..k + d])
-            }
-            out[i] = sum
-        }
-    }
-}
-
-priv fn activate(s: Snake, x: [f32], mut y: [f32]) needs { std.tasks.Tasks } {
-    let d = s.alpha.len()
-    let chunk = std.num.max(1, (x.len() / d + 15) / 16) * d
-    std.tasks.par_for_chunks_mut(mut y[0..x.len()], chunk) { part, mut out =>
-        for i in 0..out.len() {
-            let a = x[part * chunk + i]
-            let b = (a * s.alpha[i % d]).sin()
-            out[i] = a + b * b * s.inverse[i % d]
-        }
-    }
+    run_filter(m, padded, n, mut y[0..n * m.outputs], mut panels)
 }
 
 /// Channelwise causal filter followed by LayerNorm, independently at every time step.
@@ -93,7 +69,7 @@ priv fn depthwise(u: Upsample, x: [f32], mut y: [f32]) {
 }
 
 priv fn upsample(u: Upsample, data: [u8], mut v: Voice, n: u64, mut w: Workspace) needs { std.tasks.Tasks } {
-    convolve(u.expand, mut v, w.x, n, mut w.y, mut w.padded)
+    convolve(u.expand, mut v, w.x, n, mut w.y, mut w.padded, mut w.b)
     let count = 2 * n
     let size = count * 1024
     pad(mut v, u.history, 6 * 1024, w.y[0..size], mut w.padded)
@@ -111,24 +87,24 @@ priv fn upsample(u: Upsample, data: [u8], mut v: Voice, n: u64, mut w: Workspace
 }
 
 priv fn synthesize(c: Codec, mut v: Voice, n: u64, mut w: Workspace, mut out: Vec<f32>) needs { std.tasks.Tasks } {
-    convolve(c.start, mut v, w.x, 4 * n, mut w.y, mut w.padded)
+    convolve(c.start, mut v, w.x, 4 * n, mut w.y, mut w.padded, mut w.b)
     let size = n * 4 * 1536
     for stage in c.stages {
         activate(stage.act, w.y[0..size], mut w.a)
         let steps = size / stage.expand.inputs
-        convolve(stage.expand, mut v, w.a, steps, mut w.y, mut w.padded)
+        convolve(stage.expand, mut v, w.a, steps, mut w.y, mut w.padded, mut w.b)
         size = steps * stage.expand.outputs
         for unit in stage.units {
             let rows = size / unit.wide.inputs
             activate(unit.first, w.y[0..size], mut w.a)
-            convolve(unit.wide, mut v, w.a, rows, mut w.x, mut w.padded)
+            convolve(unit.wide, mut v, w.a, rows, mut w.x, mut w.padded, mut w.b)
             activate(unit.second, w.x[0..size], mut w.a)
-            convolve(unit.point, mut v, w.a, rows, mut w.x, mut w.padded)
+            convolve(unit.point, mut v, w.a, rows, mut w.x, mut w.padded, mut w.b)
             bie.kernel.axpy(1.0, w.x[0..size], mut w.y[0..size])
         }
     }
     activate(c.last, w.y[0..size], mut w.a)
-    convolve(c.mono, mut v, w.a, n * FRAME, mut w.x, mut w.padded)
+    convolve(c.mono, mut v, w.a, n * FRAME, mut w.x, mut w.padded, mut w.b)
     for i in 0..n * FRAME { out.push(std.num.clamp(w.x[i], -1.0, 1.0)) }
 }
 
@@ -143,7 +119,7 @@ pub fn Codec.decode(c: Codec, data: [u8], mut v: Voice, mut w: Workspace, codes:
         let n = std.num.min(frames - first, 25)
         w.prepare(n)
         embed(c, data, codes[first * BOOKS..(first + n) * BOOKS], n, mut w)
-        convolve(c.pre, mut v, w.x, n, mut w.y, mut w.padded)
+        convolve(c.pre, mut v, w.x, n, mut w.y, mut w.padded, mut w.b)
         transformer(c, data, mut v, n, mut w)
         upsample(c.upsample[0], data, mut v, n, mut w)
         upsample(c.upsample[1], data, mut v, n * 2, mut w)

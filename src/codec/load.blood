@@ -141,13 +141,17 @@ priv fn conv(f: bie.gguf.File, data: [u8], name: str, inputs: u64, channels: u64
     let taps = kernel / stride
     let outputs = channels * stride
     let weights: Vec<f32> = Vec.filled(raw.len(), 0.0)
-    for r in 0..outputs {
-        for j in 0..taps {
-            for k in 0..inputs {
-                let at = if transposed {
-                    (k * channels + r % channels) * kernel + (taps - 1 - j) * stride + r / channels
-                } else { (r * inputs + k) * kernel + j }
-                weights[(r * taps + j) * inputs + k] = raw[at]
+    let panel = std.num.min(outputs, PANEL)
+    for group in 0..outputs / panel {
+        for k in 0..inputs {
+            for j in 0..taps {
+                for lane in 0..panel {
+                    let r = group * panel + lane
+                    let at = if transposed {
+                        (k * channels + r % channels) * kernel + (taps - 1 - j) * stride + r / channels
+                    } else { (r * inputs + k) * kernel + j }
+                    weights[((group * taps + j) * inputs + k) * panel + lane] = raw[at]
+                }
             }
         }
     }

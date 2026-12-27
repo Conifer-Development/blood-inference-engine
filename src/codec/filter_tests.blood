@@ -1,0 +1,61 @@
+namespace bie.codec
+
+/// Read a single scalar coefficient of the packed filter at a time.
+fn scalar_filter(m: Conv, x: [f32], t: u64, row: u64) -> f32 {
+    let sum = m.bias[row]
+    for tap in 0..m.taps {
+        for i in 0..m.inputs {
+            let k = ((row / PANEL * m.taps + tap) * m.inputs + i) * PANEL + row % PANEL
+            let a = x[(t + tap * m.dilation) * m.inputs + i]
+            sum = a.fma(m.weights[k], sum)
+        }
+    }
+    sum
+}
+
+fn compare_filter(d: u64, pitch: u64, n: u64, dilation: u64) needs { std.tasks.Tasks } {
+    let taps: u64 = 7
+    let m = Conv {
+        inputs: d, outputs: pitch, taps, dilation, history: 0,
+        weights: [((i * 71 % 101).to_f32() - 50.0) / 37.0 for i in 0..pitch * taps * d],
+        bias: [i.to_f32() / 37.0 for i in 0..pitch]
+    }
+    let x: Vec<f32> = [((i * 17 % 43).to_f32() - 20.0) / 31.0 for i in 0..(n + taps * dilation + TIMES) * d]
+    let y: Vec<f32> = Vec.filled(n * pitch, 0.0)
+    let temp: Vec<f32> = Vec.filled((n + TIMES) * pitch, 0.0)
+    run_filter(m, x, n, mut y, mut temp)
+    for i in 0..n {
+        for row in 0..pitch { assert y[i * pitch + row] == scalar_filter(m, x, i, row) }
+    }
+}
+
+test "codec: tiled, short and channel-parallel filters agree with scalar convolution" {
+    provide { std.tasks.PoolTasks } {
+        compare_filter(11, 64, TIMES * 8 + 3, 3)
+        compare_filter(9, 96, 3, 9)
+        compare_filter(7, 768, TIMES + 1, 1)
+    }
+}
+
+test "codec: SnakeBeta matches scalar sine through many periods" {
+    let s = Snake {
+        alpha: [0.125 + i.to_f32() * 0.4 for i in 0..96],
+        inverse: [1.0 / (0.1 + i.to_f32() * 0.03) for i in 0..96]
+    }
+    let x: Vec<f32> = [((i * 73 % 577).to_f32() - 288.0) / 10.0 for i in 0..1440]
+    let y: Vec<f32> = Vec.filled(x.len(), 0.0)
+    provide { std.tasks.PoolTasks } { activate(s, x, mut y) }
+    for i in 0..x.len() {
+        let b = (x[i] * s.alpha[i % 96]).sin()
+        let expected = x[i] + b * b * s.inverse[i % 96]
+        assert (y[i] - expected).abs() < 0.00001
+    }
+}
+
+test "codec: a short call retains the older part of the convolution tail" {
+    let v = Voice { pos: 0, layers: [], history: [1.0, 2.0, 3.0, 4.0] }
+    let scratch: [f32; 6] = [0.0; 6]
+    pad(mut v, 0, 4, [5.0, 6.0], mut scratch)
+    for i in 0..6 { assert scratch[i] == (i + 1).to_f32() }
+    for i in 0..4 { assert v.history[i] == (i + 3).to_f32() }
+}
