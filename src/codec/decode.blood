@@ -1,0 +1,129 @@
+namespace bie.codec
+
+/// Intermediate storage is shared across layers and bounded even for a single long call.
+pub struct Workspace {
+    priv scratch: bie.kernel.Scratch
+    priv x: Vec<f32>
+    priv y: Vec<f32>
+    priv a: Vec<f32>
+    priv b: Vec<f32>
+    priv padded: Vec<f32>
+    priv values: Vec<f32>
+    priv phase: Vec<f32>
+}
+
+pub fn Workspace.new() -> Workspace {
+    Workspace { scratch: bie.kernel.Scratch.new(), x: [], y: [], a: [], b: [], padded: [], values: [], phase: [] }
+}
+
+priv fn grow(mut v: Vec<f32>, n: u64) {
+    if v.len() < n {
+        v.reserve(n - v.len())
+        while v.len() < n { v.push(0.0) }
+    }
+}
+
+priv fn Workspace.prepare(mut w: Workspace, n: u64) {
+    let size = n * FRAME * 96
+    grow(mut w.x, size)
+    grow(mut w.y, size)
+    grow(mut w.a, size)
+    grow(mut w.b, std.num.max(4096 * 4 * n, 256 * 1024))
+    grow(mut w.padded, size + 54 * 768)
+    grow(mut w.values, n * 1024)
+    grow(mut w.phase, n * 64)
+}
+
+/// Save the last 'len' inputs, including part of the old tail when a call is short.
+priv fn pad(mut v: Voice, at: u64, len: u64, x: [f32], mut padded: [f32]) {
+    let _ = std.slice.copy_from(mut padded[0..len], v.history[at..at + len])
+    let _ = std.slice.copy_from(mut padded[len..len + x.len()], x)
+    let _ = std.slice.copy_from(mut v.history.slice_mut(at, at + len), padded[x.len()..x.len() + len])
+}
+
+priv fn convolve(m: Conv, mut v: Voice, x: [f32], n: u64, mut y: [f32], mut padded: [f32], mut panels: [f32]) needs { std.tasks.Tasks } {
+    let d = m.inputs
+    let stride = d * m.dilation
+    let len = (m.taps - 1) * stride
+    if len == 0 {
+        run_filter(m, x, n, mut y[0..n * m.outputs], mut panels)
+        return
+    }
+    pad(mut v, m.history, len, x[0..n * d], mut padded)
+    run_filter(m, padded, n, mut y[0..n * m.outputs], mut panels)
+}
+
+/// Channelwise causal filter followed by LayerNorm, independently at every time step.
+priv fn depthwise(u: Upsample, x: [f32], mut y: [f32]) {
+    let mean: f32 = 0.0
+    for i in 0..1024 {
+        let sum = u.bias[i]
+        for j in 0..7 { sum += x[j * 1024 + i] * u.depth[i * 7 + j] }
+        y[i] = sum
+        mean += sum
+    }
+    mean /= 1024.0
+    for a in mut y { a -= mean }
+    let inv = 1.0 / (bie.kernel.dot(y, y) / 1024.0 + 0.000001).sqrt()
+    for i in 0..1024 { y[i] = y[i] * inv * u.norm[i] + u.shift[i] }
+}
+
+priv fn upsample(u: Upsample, data: [u8], mut v: Voice, n: u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    convolve(u.expand, mut v, w.x, n, mut w.y, mut w.padded, mut w.b)
+    let count = 2 * n
+    let size = count * 1024
+    pad(mut v, u.history, 6 * 1024, w.y[0..size], mut w.padded)
+    for i in 0..count {
+        let p = i * 1024
+        depthwise(u, w.padded[p..p + 7 * 1024], mut w.x[p..p + 1024])
+    }
+    project(u.up, data, w.x, count, mut w.b, mut w.scratch)
+    std.tasks.par_for_chunks_mut(mut w.b[0..size * 4], 2048) { _part, mut row =>
+        for x in mut row { x = 0.5 * x * (1.0 + (x * 0.7071067811865476).erf()) }
+    }
+    project(u.down, data, w.b, count, mut w.a, mut w.scratch)
+    add_scaled(mut w.y, w.a, u.gamma, count)
+    std.mem.swap(mut w.x, mut w.y)
+}
+
+priv fn synthesize(c: Codec, mut v: Voice, n: u64, mut w: Workspace, mut out: Vec<f32>) needs { std.tasks.Tasks } {
+    convolve(c.start, mut v, w.x, 4 * n, mut w.y, mut w.padded, mut w.b)
+    let size = n * 4 * 1536
+    for stage in c.stages {
+        activate(stage.act, w.y[0..size], mut w.a)
+        let steps = size / stage.expand.inputs
+        convolve(stage.expand, mut v, w.a, steps, mut w.y, mut w.padded, mut w.b)
+        size = steps * stage.expand.outputs
+        for unit in stage.units {
+            let rows = size / unit.wide.inputs
+            activate(unit.first, w.y[0..size], mut w.a)
+            convolve(unit.wide, mut v, w.a, rows, mut w.x, mut w.padded, mut w.b)
+            activate(unit.second, w.x[0..size], mut w.a)
+            convolve(unit.point, mut v, w.a, rows, mut w.x, mut w.padded, mut w.b)
+            bie.kernel.axpy(1.0, w.x[0..size], mut w.y[0..size])
+        }
+    }
+    activate(c.last, w.y[0..size], mut w.a)
+    convolve(c.mono, mut v, w.a, n * FRAME, mut w.x, mut w.padded, mut w.b)
+    for i in 0..n * FRAME { out.push(std.num.clamp(w.x[i], -1.0, 1.0)) }
+}
+
+/// Appends one frame of 24 kHz mono samples per group of 16 codes in frame-major order.
+/// The same voice can continue across arbitrary whole-frame cuts.
+pub fn Codec.decode(c: Codec, data: [u8], mut v: Voice, mut w: Workspace, codes: [u16], mut out: Vec<f32>)
+    needs { std.tasks.Tasks } requires codes.len() % BOOKS == 0 {
+    let frames = codes.len() / BOOKS
+    out.reserve(frames * FRAME)
+    let first: u64 = 0
+    while first < frames {
+        let n = std.num.min(frames - first, 25)
+        w.prepare(n)
+        embed(c, data, codes[first * BOOKS..(first + n) * BOOKS], n, mut w)
+        convolve(c.pre, mut v, w.x, n, mut w.y, mut w.padded, mut w.b)
+        transformer(c, data, mut v, n, mut w)
+        upsample(c.upsample[0], data, mut v, n, mut w)
+        upsample(c.upsample[1], data, mut v, n * 2, mut w)
+        synthesize(c, mut v, n, mut w, mut out)
+        first += n
+    }
+}

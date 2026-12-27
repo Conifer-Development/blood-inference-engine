@@ -1,0 +1,116 @@
+namespace bie.codec
+
+fn close_codec(move map: std.ReadMap) needs { std.sys.Stdio } {
+    try { map.close()? } catch { e => std.sys.Stdio.eprintln("munmap: $e") }
+}
+
+priv layer Workers(limit: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { std.num.min(limit, std.tasks.Tasks.width()) }
+    ..
+}
+
+fn stream(c: Codec, data: [u8], codes: [u16], batch: u64, mut w: Workspace, mut out: Vec<f32>) needs { std.tasks.Tasks } {
+    let voice = c.voice()
+    out.clear()
+    let at: u64 = 0
+    while at < codes.len() {
+        let end = std.num.min(at + batch * BOOKS, codes.len())
+        c.decode(data, mut voice, mut w, codes[at..end], mut out)
+        at = end
+    }
+}
+
+fn measure(c: Codec, data: [u8], codes: [u16], batch: u64, mut w: Workspace) needs { std.tasks.Tasks, std.sys.Stdio } {
+    let voice = c.voice()
+    let out: Vec<f32> = []
+    let count = batch * BOOKS
+    c.decode(data, mut voice, mut w, codes[0..count], mut out)
+    let times: Vec<u64> = []
+    for _pass in 0..3 {
+        let t = std.perf.now_ns()
+        for i in 0..50 / batch {
+            out.clear()
+            c.decode(data, mut voice, mut w, codes[i * count..(i + 1) * count], mut out)
+        }
+        times.push(std.perf.now_ns() - t)
+    }
+    times.sort()
+    let speed = 4000000000.0 / times[1].to_f64()
+    std.sys.Stdio.eprintln("${std.tasks.Tasks.width()} workers, $batch frames/call: $speed x, $times ns")
+}
+
+fn compare_codec(kind: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, bie.gguf.Error, Error } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let dir = std.sys.Env.var("BIE_MODELS") ?? "$home/models"
+    let path = "$dir/qwen-tokenizer-12hz-$kind.gguf"
+    if !std.sys.Fs.exists(path)? {
+        std.sys.Stdio.eprintln("skipped: no $path")
+        return
+    }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    defer close_codec(move map)
+    let data = map.view_of()
+    let c = Codec.load(bie.gguf.parse(data)?, data)?
+    let codes = speech_codes()
+    let v = c.voice()
+    let w = Workspace.new()
+    let out: Vec<f32> = []
+    if std.sys.Env.var("BIE_CODEC_BENCH") is .Some(mode) {
+        let counts: [u64; 3] = [1, 4, 8]
+        for threads in counts {
+            if mode == "8" && threads != 8 { continue }
+            provide { Workers(threads) } {
+                measure(c, data, codes, 1, mut w)
+                measure(c, data, codes, 25, mut w)
+            }
+        }
+        return
+    }
+    let full = std.sys.Env.var("BIE_ORACLE") == .Some("full")
+    let n = if full { codes.len() / BOOKS } else { 2 }
+    let start = std.perf.now_ns()
+    c.decode(data, mut v, mut w, codes[0..n * BOOKS], mut out)
+    let elapsed = std.perf.now_ns() - start
+    assert out.len() == n * FRAME
+    let expected = speech_samples()
+    let stride: u64 = 127
+    if std.sys.Env.var("BIE_CODEC_REFERENCE") is .Some(file) {
+        let bytes = std.sys.Fs.read(file)?
+        assert bytes.len() == codes.len() / BOOKS * FRAME * 4
+        expected = Vec.filled(bytes.len() / 4, 0.0)
+        bie.kernel.dequantize(.F32, bytes, mut expected)
+        stride = 1
+    }
+    let signal: f64 = 0.0
+    let noise: f64 = 0.0
+    for i in 0..(out.len() + stride - 1) / stride {
+        let e = expected[i].to_f64()
+        let diff = out[i * stride].to_f64() - e
+        signal += e * e
+        noise += diff * diff
+    }
+    let db = 10.0 * (signal / noise).log10()
+    std.sys.Stdio.eprintln("$kind $n frames, ${std.tasks.Tasks.width()} threads, $elapsed ns, $db dB")
+    assert db > (if kind == "F32" { 60.0 } else { 20.0 })
+    if full {
+        let split: Vec<f32> = []
+        let cuts: [u64; 2] = [1, 3]
+        for batch in cuts {
+            let limit: u64 = if batch == 1 { 1 } else { 8 }
+            provide { Workers(limit) } { stream(c, data, codes, batch, mut w, mut split) }
+            assert split.len() == out.len()
+            for i in 0..out.len() { assert split[i].to_bits() == out[i].to_bits() }
+        }
+    }
+}
+
+@timeout(ms: 240000)
+test "codec: official Qwen3-TTS float32 decoder" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { compare_codec("F32")? }
+}
+
+@timeout(ms: 240000)
+test "codec: Q8_0 decoder" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { compare_codec("Q8_0")? }
+}

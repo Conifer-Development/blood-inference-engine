@@ -1,0 +1,247 @@
+/// The 12 Hz Qwen3-TTS tokenizer decoder. All dimensions below belong to this one architecture.
+namespace bie.codec
+
+pub const FRAME: u64 = 1920
+pub const BOOKS: u64 = 16
+pub const RATE: u32 = 24000
+priv const WINDOW: u64 = 72
+priv const LAYERS: u64 = 8
+priv const EPS: f32 = 0.00001
+
+@derive(Eq, Show)
+pub enum Error {
+    BadMetadata { key: str }
+    MissingTensor { name: str }
+    BadTensor { name: str }
+}
+
+priv fn dimension(f: bie.gguf.File, key: str, expected: u64) fails { Error } {
+    let name = "qwen3-tts-tokenizer.$key"
+    if f.get_u64(name) != .Some(expected) { fail .BadMetadata { key: move name } }
+}
+
+priv fn check_config(f: bie.gguf.File) fails { Error } {
+    if !(f.get_str("general.architecture") is .Some(a) && a == "qwen3-tts-tokenizer") {
+        fail .BadMetadata { key: "general.architecture" }
+    }
+    dimension(f, "output_sample_rate", RATE.to_u64())?
+    dimension(f, "decode_upsample_rate", FRAME)?
+    dimension(f, "decoder.num_quantizers", BOOKS)?
+    dimension(f, "decoder.num_semantic_quantizers", 1)?
+    dimension(f, "decoder.codebook_size", 2048)?
+    dimension(f, "decoder.codebook_dim_internal", 256)?
+    dimension(f, "decoder.codebook_dim", 512)?
+    dimension(f, "decoder.vector_quantization_hidden_dim", 512)?
+    dimension(f, "decoder.latent_dim", 1024)?
+    dimension(f, "decoder.hidden_size", 512)?
+    dimension(f, "decoder.decoder_dim", 1536)?
+    dimension(f, "decoder.intermediate_size", 1024)?
+    dimension(f, "decoder.num_hidden_layers", LAYERS)?
+    dimension(f, "decoder.num_attention_heads", 16)?
+    dimension(f, "decoder.num_key_value_heads", 16)?
+    dimension(f, "decoder.head_dim", 64)?
+    dimension(f, "decoder.sliding_window", WINDOW)?
+    let prefix = "qwen3-tts-tokenizer.decoder"
+    if f.get_f32("$prefix.rms_norm_eps") != .Some(EPS) { fail .BadMetadata { key: "$prefix.rms_norm_eps" } }
+    if f.get_f32("$prefix.rope_theta") != .Some(10000.0) { fail .BadMetadata { key: "$prefix.rope_theta" } }
+    if !(f.get_i32s("$prefix.upsample_rates") is .Some(r) && r.len() == 4 && r[0] == 8 && r[1] == 5 && r[2] == 4 && r[3] == 3) {
+        fail .BadMetadata { key: "$prefix.upsample_rates" }
+    }
+    if !(f.get_i32s("$prefix.upsampling_ratios") is .Some(r) && r.len() == 2 && r[0] == 2 && r[1] == 2) {
+        fail .BadMetadata { key: "$prefix.upsampling_ratios" }
+    }
+}
+
+@derive(Copy)
+priv struct Weight { t: bie.kernel.DType, at: u64, bytes: u64, cols: u64, rows: u64 }
+
+/// Only callers choose the shape. No allocation sizes come from the file.
+priv fn tensor(f: bie.gguf.File, data: [u8], key: str, dims: [u64]) -> Weight fails { Error } {
+    let name = "tok_dec.$key"
+    let .Some(info) = f.tensor(name) else { fail .MissingTensor { name: move name } }
+    let t = info.dtype
+    let n = info.dims.len()
+    // The quantizer drops the singleton output axis of the final convolution.
+    if n != dims.len() && !(n == 2 && dims.len() == 3 && dims[2] == 1) { fail .BadTensor { name: move name } }
+    let count: u64 = 1
+    for i in 0..n {
+        if info.dims[i] != dims[i] { fail .BadTensor { name: move name } }
+        count *= dims[i]
+    }
+    if !(t is .F32 || t is .F16 || (t is .Q8_0 && n == 2 && dims[0] % 32 == 0))
+        || info.bytes != t.row_bytes(count) || info.offset > data.len() || info.bytes > data.len() - info.offset {
+        fail .BadTensor { name: move name }
+    }
+    let rows = dims[dims.len() - 1]
+    Weight { t, at: info.offset, bytes: info.bytes, cols: count / rows, rows }
+}
+
+priv fn floats(f: bie.gguf.File, data: [u8], key: str, dims: [u64]) -> Vec<f32> fails { Error } {
+    let m = tensor(f, data, key, dims)?
+    let values = Vec.filled(m.cols * m.rows, 0.0)
+    bie.kernel.dequantize(m.t, data[m.at..m.at + m.bytes], mut values)
+    values
+}
+
+priv struct Linear { matrix: Weight, bias: Vec<f32> }
+
+priv fn linear(f: bie.gguf.File, data: [u8], name: str, cols: u64, rows: u64) -> Linear fails { Error } {
+    Linear {
+        matrix: tensor(f, data, "$name.weight", [cols, rows])?,
+        bias: floats(f, data, "$name.bias", [rows])?
+    }
+}
+
+priv struct Layer {
+    norm: Vec<f32>, q: Weight, k: Weight, v: Weight, o: Weight, scale: Vec<f32>
+    ffn_norm: Vec<f32>, gate: Weight, up: Weight, down: Weight, ffn_scale: Vec<f32>
+}
+
+priv fn layer_weights(f: bie.gguf.File, data: [u8], i: u64) -> Layer fails { Error } {
+    let p = "pre_tfm.blk.$i"
+    Layer {
+        norm: floats(f, data, "$p.attn_norm.weight", [512])?,
+        q: tensor(f, data, "$p.attn_q.weight", [512, 1024])?,
+        k: tensor(f, data, "$p.attn_k.weight", [512, 1024])?,
+        v: tensor(f, data, "$p.attn_v.weight", [512, 1024])?,
+        o: tensor(f, data, "$p.attn_output.weight", [1024, 512])?,
+        scale: floats(f, data, "$p.attn_scale", [512])?,
+        ffn_norm: floats(f, data, "$p.ffn_norm.weight", [512])?,
+        gate: tensor(f, data, "$p.ffn_gate.weight", [512, 1024])?,
+        up: tensor(f, data, "$p.ffn_up.weight", [512, 1024])?,
+        down: tensor(f, data, "$p.ffn_down.weight", [1024, 512])?,
+        ffn_scale: floats(f, data, "$p.ffn_scale", [512])?
+    }
+}
+
+priv struct Snake { alpha: Vec<f32>, inverse: Vec<f32> }
+
+priv fn snake(f: bie.gguf.File, data: [u8], name: str, dim: u64) -> Snake fails { Error } {
+    let alpha = floats(f, data, "$name.alpha", [dim])?
+    let inverse = floats(f, data, "$name.beta", [dim])?
+    for x in mut alpha { x = x.exp() }
+    for x in mut inverse { x = 1.0 / (x.exp() + 0.000000001) }
+    Snake { alpha: move alpha, inverse: move inverse }
+}
+
+priv struct Conv {
+    weights: Vec<f32>, bias: Vec<f32>
+    inputs: u64, outputs: u64, taps: u64, dilation: u64, history: u64
+}
+
+/// A transposed convolution becomes a causal convolution with one row per output phase.
+/// For kernel 2s, phase j reads tap s+j of the previous input and tap j of this one.
+priv fn conv(f: bie.gguf.File, data: [u8], name: str, inputs: u64, channels: u64, kernel: u64,
+             dilation: u64, stride: u64, mut history: u64) -> Conv fails { Error } {
+    let transposed = stride > 1
+    let raw = if transposed {
+        floats(f, data, "$name.weight", [kernel, channels, inputs])?
+    } else { floats(f, data, "$name.weight", [kernel, inputs, channels])? }
+    let b = floats(f, data, "$name.bias", [channels])?
+    let taps = kernel / stride
+    let outputs = channels * stride
+    let weights: Vec<f32> = Vec.filled(raw.len(), 0.0)
+    let panel = std.num.min(outputs, PANEL)
+    for group in 0..outputs / panel {
+        for k in 0..inputs {
+            for j in 0..taps {
+                for lane in 0..panel {
+                    let r = group * panel + lane
+                    let at = if transposed {
+                        (k * channels + r % channels) * kernel + (taps - 1 - j) * stride + r / channels
+                    } else { (r * inputs + k) * kernel + j }
+                    weights[((group * taps + j) * inputs + k) * panel + lane] = raw[at]
+                }
+            }
+        }
+    }
+    let bias = [b[r % channels] for r in 0..outputs]
+    let start = history
+    history += (taps - 1) * dilation * inputs
+    Conv { weights: move weights, bias: move bias, inputs, outputs, taps, dilation, history: start }
+}
+
+priv struct Upsample {
+    expand: Conv, depth: Vec<f32>, bias: Vec<f32>, history: u64
+    norm: Vec<f32>, shift: Vec<f32>, up: Linear, down: Linear, gamma: Vec<f32>
+}
+
+priv struct Unit { first: Snake, wide: Conv, second: Snake, point: Conv }
+priv struct Stage { act: Snake, expand: Conv, units: Vec<Unit> }
+
+pub struct Codec {
+    priv books: Vec<Weight>
+    priv semantic: Weight
+    priv acoustic: Weight
+    priv pre: Conv
+    priv input: Linear
+    priv layers: Vec<Layer>
+    priv norm: Vec<f32>
+    priv output: Linear
+    priv upsample: Vec<Upsample>
+    priv start: Conv
+    priv stages: Vec<Stage>
+    priv last: Snake
+    priv mono: Conv
+    priv history: u64
+}
+
+pub fn Codec.load(f: bie.gguf.File, data: [u8]) -> Codec fails { Error } {
+    check_config(f)?
+    let books: Vec<Weight> = [tensor(f, data, "vq_first.0.codebook", [256, 2048])?]
+    for i in 0..BOOKS - 1 { books.push(tensor(f, data, "vq_rest.$i.codebook", [256, 2048])?) }
+    let history: u64 = 0
+    let pre = conv(f, data, "pre_conv", 512, 1024, 3, 1, 1, mut history)?
+    let layers: Vec<Layer> = []
+    for i in 0..LAYERS { layers.push(layer_weights(f, data, i)?) }
+    let upsample: Vec<Upsample> = []
+    for i in 0..2 {
+        let p = "upsample.$i"
+        upsample.push(Upsample {
+            expand: conv(f, data, "$p.conv", 1024, 1024, 2, 1, 2, mut history)?,
+            depth: floats(f, data, "$p.dwconv.weight", [7, 1, 1024])?,
+            bias: floats(f, data, "$p.dwconv.bias", [1024])?,
+            history,
+            norm: floats(f, data, "$p.norm.weight", [1024])?,
+            shift: floats(f, data, "$p.norm.bias", [1024])?,
+            up: linear(f, data, "$p.pwconv1", 1024, 4096)?,
+            down: linear(f, data, "$p.pwconv2", 4096, 1024)?,
+            gamma: floats(f, data, "$p.gamma", [1024])?
+        })
+        history += 6 * 1024
+    }
+    let start = conv(f, data, "dec.0.conv", 1024, 1536, 7, 1, 1, mut history)?
+    let stages: Vec<Stage> = []
+    let dim: u64 = 1536
+    let rates: [u64; 4] = [8, 5, 4, 3]
+    for i in 0..4 {
+        let p = "dec.${i + 1}"
+        let s = rates[i]
+        let expand = conv(f, data, "$p.conv_t", dim, dim / 2, s * 2, 1, s, mut history)?
+        let act = snake(f, data, "$p.snake", dim)?
+        dim /= 2
+        let units: Vec<Unit> = []
+        let dilation: u64 = 1
+        for j in 0..3 {
+            let q = "$p.res.$j"
+            units.push(Unit {
+                first: snake(f, data, "$q.act1", dim)?,
+                wide: conv(f, data, "$q.conv1", dim, dim, 7, dilation, 1, mut history)?,
+                second: snake(f, data, "$q.act2", dim)?,
+                point: conv(f, data, "$q.conv2", dim, dim, 1, 1, 1, mut history)?
+            })
+            dilation *= 3
+        }
+        stages.push(Stage { act: move act, expand: move expand, units: move units })
+    }
+    let mono = conv(f, data, "dec.6.conv", 96, 1, 7, 1, 1, mut history)?
+    Codec {
+        books: move books, semantic: tensor(f, data, "vq_first.output_proj.weight", [1, 256, 512])?,
+        acoustic: tensor(f, data, "vq_rest.output_proj.weight", [1, 256, 512])?,
+        pre: move pre, input: linear(f, data, "pre_tfm.input_proj", 1024, 512)?,
+        layers: move layers, norm: floats(f, data, "pre_tfm.norm.weight", [512])?,
+        output: linear(f, data, "pre_tfm.output_proj", 512, 1024)?,
+        upsample: move upsample, start: move start, stages: move stages,
+        last: snake(f, data, "dec.5.snake", 96)?, mono: move mono, history
+    }
+}
