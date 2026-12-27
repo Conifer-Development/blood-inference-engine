@@ -1,0 +1,199 @@
+namespace bie.server
+
+priv fn voices() -> Options { Options { listener_id: "ears", speaker_id: "mouth", max_audio: 1000 } }
+
+priv const MEDIA: str = "multipart/form-data; boundary=XyZ"
+
+/// A form as curl and browsers send it.
+priv fn form(fields: [(str, str)]) -> str {
+    let out = ""
+    for (name, value) in fields {
+        let extra = if name == "file" { "; filename=\"a.wav\"\r\nContent-Type: audio/wav" } else { "" }
+        out.push("--XyZ\r\nContent-Disposition: form-data; name=\"$name\"$extra\r\n\r\n$value\r\n")
+    }
+    out.push("--XyZ--\r\n")
+    out
+}
+
+priv fn values(media: str, body: str) -> Vec<str> fails { ApiError } {
+    ["${f.name}=${body[f.from..f.to]}" for f in read_form(media, body)?]
+}
+
+test "a form's fields come out as they went in" {
+    assert values(MEDIA, form([("file", "RIFF\r\n--Xy\r\n\r\n--"), ("model", ""), ("prompt", "a\r\nb")]))? == ["file=RIFF\r\n--Xy\r\n\r\n--", "model=", "prompt=a\r\nb"]
+    assert values(MEDIA, "--XyZ--")?.is_empty()
+    // A preamble, spaces after the boundary, no quotes, capitals.
+    assert values("Multipart/Form-Data; charset=utf-8; boundary=\"XyZ\"", "hello\r\n--XyZ \r\nCONTENT-DISPOSITION: form-data; name=n\r\n\r\nv\r\n--XyZ--")? == ["n=v"]
+    // Quotes and semicolons inside a name.
+    assert values(MEDIA, "--XyZ\r\nContent-Disposition: form-data; filename=\"a;name=x\\\".wav\"; name=\"n\"\r\n\r\nv\r\n--XyZ--")? == ["n=v"]
+}
+
+test "a broken form is refused" {
+    let cases: [(str, str); 11] = [
+        ("application/json", form([("a", "b")]))
+        ("multipart/form-data", form([("a", "b")]))
+        ("multipart/form-data; boundary=", form([("a", "b")]))
+        ("multipart/form-data; boundary=Other", form([("a", "b")]))
+        (MEDIA, "")
+        (MEDIA, "--XyZ")
+        (MEDIA, "--XyZ\r\n")
+        (MEDIA, "--XyZ\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nb")
+        (MEDIA, "--XyZ\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nb\r\n--XyZ")
+        (MEDIA, "--XyZ\r\nContent-Disposition: form-data\r\n\r\nb\r\n--XyZ--")
+        (MEDIA, "--XyZ\r\n\r\nb\r\n--XyZ--")
+    ]
+    for (media, body) in cases { assert (try read_form(media, body)) is .Err(_) }
+    let many: Vec<(str, str)> = [("a", "b") for _ in 0..100]
+    assert (try read_form(MEDIA, form(many))) is .Err(_)
+}
+
+test "damaged forms never escape the body" {
+    let whole: Vec<u8> = std.bytes.of_str(form([("file", "RIFF1234"), ("model", "ears"), ("language", "en")]))
+    let bits: [str; 8] = ["\r\n--XyZ", "--XyZ--", "\r\n\r\n", "\"", ";", "name=", "\\", "="]
+    verify.property(seed: 3, trials: 4000) { mut t =>
+        let b = whole.clone()
+        for _ in 0..t.uint_span(1, 4) {
+            let at = t.pick(b.len())
+            match t.pick(3) {
+                0 => { b.truncate(at) }
+                1 => { b[at] = t.uint_span(0, 255).to_u8() }
+                _ => {
+                    let bit: [u8] = bits[t.pick(8)]
+                    for i in 0..std.num.min(bit.len(), b.len() - at) { b[at + i] = bit[i] }
+                }
+            }
+            if b.is_empty() { b.push('x') }
+        }
+        match try read_form(MEDIA, b) {
+            .Ok(fields) => !fields.any({ f => f.from > f.to || f.to > b.len() || f.name == "" })
+            .Err(e) => e.status == 400
+        }
+    }
+}
+
+/// The status and `param` a transcription with these fields is refused with, or `ok`.
+priv fn heard(fields: [(str, str)]) -> str {
+    try {
+        let _ = read_recording(MEDIA, form(fields), voices())?
+        "ok"
+    } catch { ApiError { status, param, .. } => "$status $param" }
+}
+
+test "a transcription's fields are checked" {
+    assert heard([("file", "x"), ("model", "ears"), ("language", "en"), ("prompt", "Conifer"), ("response_format", "json"), ("temperature", "0"), ("stream", "false")]) == "ok"
+    assert heard([("model", "ears")]) == "400 file"
+    assert heard([("file", "x"), ("file", "y")]) == "400 file"
+    assert heard([("file", "x"), ("model", "whisper-1")]) == "404 model"
+    assert heard([("file", "x"), ("response_format", "srt")]) == "400 response_format"
+    assert heard([("file", "x"), ("temperature", "0.7")]) == "400 temperature" && heard([("file", "x"), ("temperature", "nan")]) == "400 temperature"
+    assert heard([("file", "x"), ("stream", "yes")]) == "400 stream"
+    assert heard([("file", "x"), ("stream", "true"), ("response_format", "text")]) == "400 response_format"
+    assert heard([("file", "x"), ("timestamp_granularities[]", "word")]) == "400 timestamp_granularities[]"
+    let long = ""
+    for _ in 0..MAX_HINT + 1 { long.push("a") }
+    assert heard([("file", "x"), ("prompt", long)]) == "400 prompt"
+    assert (try read_recording(MEDIA, form([("file", "x")]), Options { model_id: "m" })) is .Err(ApiError { status: 404, .. })
+    let a = read_recording(MEDIA, form([("file", "ab\r\nc"), ("prompt", "p"), ("language", "de"), ("response_format", "verbose_json")]), voices())?
+    assert a.input == .Recording { file: std.bytes.of_str("ab\r\nc"), language: "de", context: "p" } && a.shape is .Verbose && !a.stream
+}
+
+priv fn said(fields: str) -> str {
+    try {
+        let _ = read_script("{\"input\":\"hi\"$fields}", voices(), 1)?
+        "ok"
+    } catch { ApiError { status, param, .. } => "$status $param" }
+}
+
+test "a speech's fields are checked" {
+    assert said("") == "ok" && said(",\"voice\":\"ryan\",\"model\":\"mouth\",\"response_format\":\"pcm\",\"speed\":1.0,\"stream_format\":\"audio\",\"instructions\":null") == "ok"
+    assert said(",\"model\":\"tts-1\"") == "404 model"
+    assert said(",\"response_format\":\"mp3\"") == "400 response_format"
+    assert said(",\"speed\":1.5") == "400 speed" && said(",\"speed\":\"1\"") == "400 speed"
+    assert said(",\"stream_format\":\"sse\"") == "400 stream_format"
+    assert said(",\"voice\":7") == "400 voice" && said(",\"nonsense\":1") == "400 nonsense"
+    assert (try read_script("{}", voices(), 1)) is .Err(ApiError { param: "input", .. })
+    assert (try read_script("[]", voices(), 1)) is .Err(_) && (try read_script("{\"input\":", voices(), 1)) is .Err(_)
+    assert (try read_script("{\"input\":\"a\"}", Options { model_id: "m" }, 1)) is .Err(ApiError { status: 404, .. })
+    let long = ""
+    for _ in 0..MAX_SPEECH { long.push("é") }
+    assert (try read_script("{\"input\":\"$long\"}", voices(), 1)) is .Ok(_)
+    assert (try read_script("{\"input\":\"${long}é\"}", voices(), 1)) is .Err(_)
+}
+
+test "a transcript is written the way it was asked for" {
+    let f = flight(false, false, 1)
+    f.kind = .Listen
+    f.choices[0].text = "\"Hi\""
+    f.language = "English"
+    f.seconds = 1.234
+    f.counts = Counts { prompt: 3, completion: 2 }
+    assert std.text.from_utf8(f.body().into_vec())? == r#"{"text":"\"Hi\"","usage":{"type":"tokens","input_tokens":3,"output_tokens":2,"total_tokens":5}}"#
+    f.shape = .Verbose
+    assert std.text.from_utf8(f.body().into_vec())?.starts_with(r#"{"task":"transcribe","language":"english","duration":1.23,"text":"\"Hi\"","#)
+    f.shape = .Plain
+    assert std.text.from_utf8(f.body().into_vec())? == "\"Hi\"\n" && f.media().starts_with("text/plain")
+}
+
+priv fn post(path: str, media: str, body: str) -> str {
+    "POST $path HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: $media\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+}
+
+@timeout(ms: 20000)
+test "recordings and speeches go over the wire" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.Signals.Test
+    } {
+        let listen = "/v1/audio/transcriptions"
+        let speak = "/v1/audio/speech"
+        let got = answers([
+            post(listen, MEDIA, form([("file", "RIFF12"), ("language", "de")]))
+            post(listen, MEDIA, form([("file", "RIFF12"), ("stream", "true")]))
+            post(listen, MEDIA, form([("file", "")]))
+            post(listen, "application/json", "{}")
+            post(speak, "application/json", "{\"input\":\"one two\"}")
+            post(speak, "application/json", "{\"input\":\"one two\",\"response_format\":\"pcm\"}")
+            post(speak, "application/json", "{\"input\":\"one\",\"voice\":\"alloy\"}")
+            // It breaks after two words, and the client must not take that for the end.
+            post(speak, "application/json", "{\"input\":\"!fail b c d\"}")
+            HIDDEN
+        ])?
+        assert got[0].starts_with("HTTP/1.1 200") && got[0].contains("{\"text\":\"heard 6 bytes in de with 0\"")
+        assert got[1].contains("text/event-stream") && got[1].contains("transcript.text.delta\",\"delta\":\"heard\"") && got[1].contains("transcript.text.done\",\"text\":\"heard 6 bytes")
+        assert got[2].starts_with("HTTP/1.1 400") && got[2].contains("\"param\":\"file\"") && got[3].starts_with("HTTP/1.1 400")
+        assert got[4].starts_with("HTTP/1.1 200") && got[4].contains("audio/wav") && got[4].contains("RIFFfake") && got[4].contains("one") && got[4].ends_with("0\r\n\r\n")
+        assert got[5].contains("audio/pcm") && !got[5].contains("RIFF")
+        assert got[6].starts_with("HTTP/1.1 400") && got[6].contains("\"param\":\"voice\"")
+        assert got[7].starts_with("HTTP/1.1 200") && !got[7].ends_with("0\r\n\r\n")
+        assert got[8].contains("ears") && got[8].contains("mouth")
+    }
+}
+
+priv fn hex(n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_hex(n, 8, .Lower)
+    b.to_str() ?? ""
+}
+
+@timeout(ms: 20000)
+test "a recording may be larger than other bodies, but not without end" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.Signals.Test
+    } {
+        let big = ""
+        for _ in 0..1_500_000 { big.push("a") }
+        let head = "HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+        let chunked = form([("file", big.clone())])
+        let got = answers([
+            post("/v1/audio/transcriptions", MEDIA, form([("file", big.clone())]))
+            post("/v1/audio/speech", "application/json", "{\"input\":\"$big\"}")
+            "POST /v1/audio/transcriptions ${head}Content-Length: 99999999\r\n\r\n"
+            // Without a length, only the end tells.
+            "POST /v1/audio/speech ${head}Transfer-Encoding: chunked\r\n\r\n${hex(big.len())}\r\n$big\r\n0\r\n\r\n"
+            "POST /v1/audio/transcriptions ${head}Content-Type: $MEDIA\r\nTransfer-Encoding: chunked\r\n\r\n${hex(chunked.len())}\r\n$chunked\r\n0\r\n\r\n"
+        ])?
+        assert got[0].contains("heard 1500000 bytes") && got[1].starts_with("HTTP/1.1 413") && got[2].starts_with("HTTP/1.1 413")
+        assert got[3].starts_with("HTTP/1.1 413") && got[4].contains("heard 1500000 bytes")
+    }
+}

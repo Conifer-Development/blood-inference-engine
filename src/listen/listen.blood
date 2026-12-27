@@ -1,6 +1,6 @@
 /// Turns recordings into text with Qwen3-ASR.
 ///
-/// A recording is cut into parts of up to 30 seconds. Each part becomes one prompt for `bie.sched`: the audio encoder's rows stand
+/// A recording is cut into parts of up to 40 seconds. Each part becomes one prompt for `bie.sched`: the audio encoder's rows stand
 /// between the words of the prompt, one for every 80 ms. Parts of all recordings run side by side. Like `bie.sched`, the engine has
 /// no threads or clocks of its own.
 namespace bie.listen
@@ -24,8 +24,8 @@ pub enum Event {
     Done { id: u64, text: str, languages: Vec<str>, prompt_tokens: u64, completion_tokens: u64 }
 }
 
-/// Positions a part has: 375 rows, the context, the words around them, and room for the text.
-priv const CTX: u64 = 1024
+/// Positions a part has: 500 rows, the context, the words around them, and room for the text.
+priv const CTX: u64 = 1280
 
 /// The most tokens of [[Request.context]].
 pub const MAX_CONTEXT: u64 = 256

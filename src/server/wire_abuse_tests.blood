@@ -16,7 +16,7 @@ priv fn send_raw(port: u16, bytes: str) -> str needs { std.sys.Net } fails { std
 priv fn answers(requests: Vec<str>) -> Vec<str> needs {
     std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Signals.TestControl, std.test.Asserts
 } fails { std.sys.IoError } {
-    let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { config: http.Config { max_body: 2_000_000 } })?
     defer handle.release()
     let port = handle.port()
     scope {
@@ -27,7 +27,7 @@ priv fn answers(requests: Vec<str>) -> Vec<str> needs {
             got
         }
         let f = bie.server.fake.Fake { slots: 2, ctx: 100, delay_ms: 1 }
-        let served = try run(Options { model_id: "m" }, move server, handle, bie.server.fake.tokenize, { mut t => f.round(mut t) })
+        let served = try run(Options { model_id: "m", listener_id: "ears", speaker_id: "mouth", max_audio: 2_000_000, wav_head: std.bytes.of_str("RIFFfake") }, move server, handle, bie.server.fake.tokenize, { mut t => f.round(mut t) })
         let got = std.tasks.Task.join(move client)?
         assert served is .Ok(_)
         got

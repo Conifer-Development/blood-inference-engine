@@ -132,20 +132,29 @@ test "parse_wav decodes PCM 8, 16, 24, 32, float 32, float 64 and extensible" {
     assert pe2.samples[0] == -0.75 && pe2.samples[1] == 0.125
 }
 
-test "parse_wav refuses every truncation and lying header without allocating" {
+test "a cut header is refused, and cut sound is taken as far as it goes" {
     let valid = write_wav([0.1, -0.2, 0.3, -0.4], 16000)
     let view: [u8] = valid
-    for n in 0..valid.len() {
-        assert (try parse_wav(view[..n])).is_err()
-    }
-    // Huge RIFF or data sizes in small buffers must be refused immediately.
-    let lying_riff = valid.clone()
-    lying_riff[4] = 0xfe; lying_riff[5] = 0xff; lying_riff[6] = 0xff; lying_riff[7] = 0xff
-    assert (try parse_wav(lying_riff)).is_err()
+    for n in 0..44 { assert (try parse_wav(view[..n])).is_err() }
+    for n in 44..=valid.len() { assert parse_wav(view[..n])?.samples.len() == (n - 44) / 2 }
 
-    let lying_data = valid.clone()
-    lying_data[40] = 0xfe; lying_data[41] = 0xff; lying_data[42] = 0xff; lying_data[43] = 0xff
-    assert (try parse_wav(lying_data)).is_err()
+    // What sox, arecord and others put in the size fields when they write to a pipe.
+    for (riff, data) in [(0xfffffffeu32, 0xffffffdau32), (0x7ffff024, 0x7ffff000), (36, 0), (0, 0), (0x80000024, 0x80000000)] {
+        let piped = valid.clone()
+        for i in 0..4u32 {
+            piped[4 + i.to_u64()] = (riff >> (8 * i)).to_u8()
+            piped[40 + i.to_u64()] = (data >> (8 * i)).to_u8()
+        }
+        assert parse_wav(piped)?.samples.len() == 4
+    }
+    // A chunk before the sound that claims more than there is.
+    let lying = make_wav(1, 1, 8000, 8, [0, 128, 255], true, false)
+    lying[16] = 0xff
+    assert (try parse_wav(lying)).is_err()
+    // What follows the sound doesn't matter.
+    let more = valid.clone()
+    more.append_copy(b"LIS")
+    assert parse_wav(more)?.samples.len() == 4
 
     // Zero channels, zero rate, bad block_align, unsupported tag.
     let bad_ch = valid.clone()
@@ -159,6 +168,12 @@ test "parse_wav refuses every truncation and lying header without allocating" {
     let bad_align = valid.clone()
     bad_align[32] = 4
     assert (try parse_wav(bad_align)).is_err()
+}
+
+test "a sample that isn't a number is silence" {
+    let b = std.bytes.Bytes.new()
+    for x in [0.5f32, std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY, 1.0e30, -0.5] { b.push_u32_le(x.to_bits()) }
+    assert parse_wav(make_wav(3, 1, 16000, 32, b.view_of(), false, false))?.samples == [0.5, 0.0, 0.0, 0.0, 0.0, -0.5]
 }
 
 test "property: mutated and random WAV bytes never trap or over-allocate" {
@@ -194,7 +209,7 @@ test "property: mutated and random WAV bytes never trap or over-allocate" {
             b
         }
         match try parse_wav(bytes) {
-            .Ok(s) => s.rate > 0 && s.samples.len() <= bytes.len()
+            .Ok(s) => s.rate > 0 && s.samples.len() <= bytes.len() && !s.samples.any({ x => !(x >= -1.0e6 && x <= 1.0e6) })
             .Err(_) => true
         }
     }

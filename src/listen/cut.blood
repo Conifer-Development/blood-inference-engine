@@ -4,16 +4,16 @@ namespace bie.listen
 /// Samples a second.
 pub const RATE: u32 = 16_000
 
-/// The longest part: 30 seconds. Shorter parts run side by side and need less memory, longer ones give the model more to go by.
-priv const PART: u64 = 480_000
+/// The longest part: 40 seconds. Shorter parts run side by side and need less memory, longer ones give the model more to go by.
+priv const PART: u64 = 640_000
 
-/// How far before the end of a part a quiet spot may be.
-priv const SEARCH: u64 = 160_000
+/// How far before the end of a part a pause may be.
+priv const SEARCH: u64 = 400_000
 
-/// The length of a quiet spot: 100 ms.
-priv const QUIET: u64 = 1_600
+/// The length of a pause: 400 ms. In a shorter window, the quietest spot is often inside a word, where the lips close for a `p` or a `t`.
+priv const QUIET: u64 = 6_400
 
-/// Where to cut `x`: the start and end of each part. A cut is in the middle of the quietest 100 ms that end near the limit.
+/// Where to cut `x`: the start and end of each part. A cut is in the middle of the quietest pause before the limit.
 fn cuts(x: [f32]) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     let from: u64 = 0

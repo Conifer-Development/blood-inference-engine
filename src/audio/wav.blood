@@ -150,61 +150,44 @@ priv fn sample_bytes(kind: SampleKind) -> u64 {
     }
 }
 
+/// One sample that isn't a number would spread over the whole recording, and so would a huge one.
+priv fn finite(x: f64) -> f64 { if x >= -1.0e6 && x <= 1.0e6 { x } else { 0.0 } }
+
 /// RIFF WAV with PCM 8, 16, 24, 32 bit, float 32 and 64, and WAVE_FORMAT_EXTENSIBLE.
-/// Accepts the streaming size 0xFFFFFFFF.
+///
+/// Programs that write a WAV file to a pipe can't know its length. They put `0xFFFFFFFF`, a huge number or nothing where the sizes go, so
+/// sound that is said to go past the end of the file goes up to the end.
 pub fn parse_wav(bytes: [u8]) -> Sound fails { Error } {
     if bytes.len() < 12 { fail .BadWav { message: "WAV header is shorter than 12 bytes" } }
     if !tag_eq(bytes, 0, b"RIFF") { fail .BadWav { message: "missing RIFF magic" } }
     if !tag_eq(bytes, 8, b"WAVE") { fail .BadWav { message: "missing WAVE identifier" } }
-
-    let riff_size = u32_le(bytes, 4)
-    let riff_end: u64 = if riff_size == STREAMING_SIZE {
-        bytes.len()
-    } else {
-        let size64 = riff_size.to_u64()
-        if size64 < 4 { fail .BadWav { message: "RIFF size $riff_size is smaller than WAVE header" } }
-        if size64 > bytes.len() - 8 { fail .BadWav { message: "RIFF size $riff_size exceeds file length" } }
-        8 + size64
-    }
+    // A header alone. Whoever wrote this one never came back to fill it in.
+    let unfinished = u32_le(bytes, 4) <= 36
 
     let fmt: Option<Format> = .None
-    let data_range: Option<(u64, u64, bool)> = .None
+    let found: Option<(u64, u64, bool)> = .None
     let pos: u64 = 12
-    while pos < riff_end {
-        if riff_end - pos < 8 { fail .BadWav { message: "truncated chunk header at byte $pos" } }
-        let chunk_size = u32_le(bytes, pos + 4)
-        let body_start = pos + 8
-        let is_data = tag_eq(bytes, pos, b"data")
-        let is_fmt = tag_eq(bytes, pos, b"fmt ")
-        let streaming_data = is_data && chunk_size == STREAMING_SIZE
-        let body_end: u64 = if streaming_data {
-            riff_end
-        } else {
-            let sz = chunk_size.to_u64()
-            if sz > riff_end - body_start {
-                fail .BadWav { message: "chunk size $chunk_size exceeds remaining bytes" }
-            }
-            body_start + sz
+    while found.is_none() {
+        if bytes.len() - pos < 8 { fail .BadWav { message: "missing data chunk" } }
+        let size = u32_le(bytes, pos + 4).to_u64()
+        let from = pos + 8
+        let left = bytes.len() - from
+        if tag_eq(bytes, pos, b"data") {
+            let open = size > left || (size == 0 && unfinished)
+            found = .Some((from, if open { bytes.len() } else { from + size }, open))
+            continue
         }
-
-        if is_fmt {
+        if size > left { fail .BadWav { message: "the file ends inside a chunk at byte $pos" } }
+        if tag_eq(bytes, pos, b"fmt ") {
             if fmt.is_some() { fail .BadWav { message: "duplicate fmt chunk" } }
-            fmt = .Some(parse_fmt(bytes[body_start..body_end])?)
-        } else if is_data {
-            if data_range.is_some() { fail .BadWav { message: "duplicate data chunk" } }
-            data_range = .Some((body_start, body_end, streaming_data))
+            fmt = .Some(parse_fmt(bytes[from..from + size])?)
         }
-
-        if streaming_data {
-            pos = riff_end
-        } else {
-            let pad = (chunk_size & 1).to_u64()
-            pos = if pad == 1 && body_end < riff_end { body_end + 1 } else { body_end }
-        }
+        // Chunks start at even bytes.
+        pos = std.num.min(bytes.len(), from + size + size % 2)
     }
 
-    let .Some(f) = fmt else { fail .BadWav { message: "missing fmt chunk" } }
-    let .Some((start, end, streaming)) = data_range else { fail .BadWav { message: "missing data chunk" } }
+    let .Some(f) = fmt else { fail .BadWav { message: "missing fmt chunk before the data" } }
+    let .Some((start, end, streaming)) = found else { fail .BadWav { message: "missing data chunk" } }
     let data_len = end - start
     if !streaming && data_len % f.frame_bytes != 0 {
         fail .BadWav { message: "data size $data_len is not a multiple of frame size ${f.frame_bytes}" }
@@ -216,12 +199,12 @@ pub fn parse_wav(bytes: [u8]) -> Sound fails { Error } {
         let at = start
         if f.kind == .Float32 {
             for _ in 0..frames {
-                samples.push(std.f32.from_bits(u32_le(bytes, at)))
+                samples.push(finite(std.f32.from_bits(u32_le(bytes, at)).to_f64()).to_f32())
                 at += 4
             }
         } else {
             for _ in 0..frames {
-                samples.push(decode_one(f.kind, bytes, at).to_f32())
+                samples.push(finite(decode_one(f.kind, bytes, at)).to_f32())
                 at += step
             }
         }
@@ -231,7 +214,7 @@ pub fn parse_wav(bytes: [u8]) -> Sound fails { Error } {
         for _ in 0..frames {
             let sum: f64 = 0.0
             for _c in 0..f.channels {
-                sum += decode_one(f.kind, bytes, at)
+                sum += finite(decode_one(f.kind, bytes, at))
                 at += step
             }
             samples.push((sum * inv).to_f32())

@@ -13,7 +13,7 @@ test "a short recording stays whole" {
 
 test "a long recording is cut where it is quiet, without losing a sample" {
     let x = Vec.filled<f32>(PART * 3 + 5, 0.5)
-    let pause = PART - 40_000
+    let pause = PART - 140_000
     for i in pause..pause + QUIET { x[i] = 0.01 }
     let parts = cuts(x)
     assert parts[0] == (0, pause + QUIET / 2)
