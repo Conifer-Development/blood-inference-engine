@@ -1,0 +1,228 @@
+/// Whisper-compatible 128-bin log-mel spectrogram (400-point Hann window, 160-sample hop, 16 kHz).
+namespace bie.audio
+
+const MEL_SAMPLE_RATE: u64 = 16000
+const MEL_HOP: u64 = 160
+const MEL_PAD: u64 = 200
+
+/// Sparse triangular mel filter for one mel bin: contiguous FFT bins `[start..end)`.
+@derive(Copy)
+priv struct MelBand {
+    start: u64
+    end: u64
+    offset: u64
+}
+
+/// Precomputed Hann window, 400-point FFT tables, and sparse Slaney mel filterbank.
+struct MelBank {
+    n_mels: u64
+    priv fft: Fft400
+    priv hann: Vec<f32>
+    priv bands: Vec<MelBand>
+    priv weights: Vec<f32>
+}
+
+/// Reusable scratch buffer for computing a spectrogram without per-frame or per-chunk heap allocation.
+struct MelScratch {
+    priv padded: Vec<f32>
+}
+
+fn MelScratch.new() -> MelScratch {
+    MelScratch { padded: [] }
+}
+
+priv fn hz_to_mel_slaney(f: f64) -> f64 {
+    let min_log_hz = 1000.0
+    let lin_slope = 3.0 / 200.0
+    if f < min_log_hz {
+        f * lin_slope
+    } else {
+        let min_log_mel = min_log_hz * lin_slope
+        let log_step = std.f64.ln(6.4) / 27.0
+        min_log_mel + std.f64.ln(f / min_log_hz) / log_step
+    }
+}
+
+priv fn mel_to_hz_slaney(m: f64) -> f64 {
+    let min_log_hz = 1000.0
+    let lin_slope = 3.0 / 200.0
+    let min_log_mel = min_log_hz * lin_slope
+    if m < min_log_mel {
+        m / lin_slope
+    } else {
+        let log_step = std.f64.ln(6.4) / 27.0
+        min_log_hz * std.f64.exp((m - min_log_mel) * log_step)
+    }
+}
+
+fn MelBank.new(n_mels: u64) -> MelBank {
+    let hann: Vec<f32> = Vec.with_capacity(FFT_SIZE)
+    for i in 0..FFT_SIZE {
+        let v = 0.5 * (1.0 - std.f64.cos(std.f64.TAU * i.to_f64() / FFT_SIZE.to_f64()))
+        hann.push(v.to_f32())
+    }
+
+    let m_lo = hz_to_mel_slaney(0.0)
+    let m_hi = hz_to_mel_slaney(0.5 * MEL_SAMPLE_RATE.to_f64())
+    let hz_pts: Vec<f64> = Vec.with_capacity(n_mels + 2)
+    let denom = (n_mels + 1).to_f64()
+    for i in 0..n_mels + 2 {
+        hz_pts.push(mel_to_hz_slaney(m_lo + (m_hi - m_lo) * (i.to_f64() / denom)))
+    }
+
+    let bin_hz = MEL_SAMPLE_RATE.to_f64() / FFT_SIZE.to_f64()
+    let bands: Vec<MelBand> = Vec.with_capacity(n_mels)
+    let weights: Vec<f32> = []
+    for m in 0..n_mels {
+        let f_left = hz_pts[m]
+        let f_center = hz_pts[m + 1]
+        let f_right = hz_pts[m + 2]
+        let dl = std.f64.max(1.0e-30, f_center - f_left)
+        let dr = std.f64.max(1.0e-30, f_right - f_center)
+        let enorm = 2.0 / std.f64.max(1.0e-30, f_right - f_left)
+
+        let start = FFT_BINS
+        let end: u64 = 0
+        let offset = weights.len()
+        let dense: Vec<f32> = Vec.with_capacity(FFT_BINS)
+        for k in 0..FFT_BINS {
+            let f = k.to_f64() * bin_hz
+            let w: f64 = if f >= f_left && f <= f_center {
+                (f - f_left) / dl
+            } else if f > f_center && f <= f_right {
+                (f_right - f) / dr
+            } else {
+                0.0
+            }
+            let val = (w * enorm).to_f32()
+            dense.push(val)
+            if val != 0.0 {
+                if start == FFT_BINS { start = k }
+                end = k + 1
+            }
+        }
+        if start < end {
+            for k in start..end { weights.push(dense[k]) }
+        } else {
+            start = 0
+            end = 0
+        }
+        bands.push(MelBand { start, end, offset })
+    }
+
+    MelBank { n_mels, fft: Fft400.new(), hann: move hann, bands: move bands, weights: move weights }
+}
+
+/// Number of log-mel frames produced for `samples` 16 kHz audio samples.
+fn mel_frames(samples: u64) -> u64 { samples / MEL_HOP }
+
+/// Reflect-pads `x` by `MEL_PAD` (200) samples on each side, matching `torch.stft(..., center=True)`.
+priv fn reflect_pad(x: [f32], mut dst: Vec<f32>) {
+    let n = x.len()
+    let total = n + 2 * MEL_PAD
+    dst.clear()
+    dst.reserve(total)
+    for i in 0..MEL_PAD {
+        let src = MEL_PAD - i
+        dst.push(if src < n { x[src] } else { 0.0 })
+    }
+    for v in x { dst.push(v) }
+    for i in 0..MEL_PAD {
+        let v: f32 = if n >= 2 + i { x[n - 2 - i] } else { 0.0 }
+        dst.push(v)
+    }
+}
+
+/// Applies the Hann window to one 400-sample slice (`dst[i] = src[i] * hann[i]`).
+priv fn apply_window(src: [f32], hann: [f32], mut dst: [f32]) {
+    let i: u64 = 0
+    while i + 8 <= FFT_SIZE {
+        let a = std.simd.f32x8.load_slice(src, i)
+        let b = std.simd.f32x8.load_slice(hann, i)
+        std.simd.f32x8.store_slice(a * b, mut dst, i)
+        i += 8
+    }
+}
+
+/// Scalar twin of `apply_window`.
+priv fn apply_window_scalar(src: [f32], hann: [f32], mut dst: [f32]) {
+    for i in 0..FFT_SIZE { dst[i] = src[i] * hann[i] }
+}
+
+/// Whisper log-mel clamping and affine scale `(max(v, floor) + 4) * 0.25`.
+priv fn normalize_mel(mut slice: [f32], floor: f32) {
+    let total = slice.len()
+    let floor_v = std.simd.f32x8.splat(floor)
+    let four_v = std.simd.f32x8.splat(4.0)
+    let qtr_v = std.simd.f32x8.splat(0.25)
+    let i: u64 = 0
+    while i + 8 <= total {
+        let v = std.simd.f32x8.max(std.simd.f32x8.load_slice(slice, i), floor_v)
+        std.simd.f32x8.store_slice((v + four_v) * qtr_v, mut slice, i)
+        i += 8
+    }
+    while i < total {
+        let v = if slice[i] < floor { floor } else { slice[i] }
+        slice[i] = (v + 4.0) * 0.25
+        i += 1
+    }
+}
+
+/// Scalar twin of `normalize_mel`.
+priv fn normalize_mel_scalar(mut slice: [f32], floor: f32) {
+    for v in mut slice {
+        let clamped = if v < floor { floor } else { v }
+        v = (clamped + 4.0) * 0.25
+    }
+}
+
+/// Computes the Whisper log-mel spectrogram into `out` in `[frame][mel]` row-major layout (`frames * n_mels`).
+/// Results are bit-identical across thread counts.
+fn MelBank.compute(bank: MelBank, x: [f32], mut s: MelScratch, mut out: Vec<f32>) needs { std.tasks.Tasks } {
+    let frames = mel_frames(x.len())
+    let n_mels = bank.n_mels
+    let total = frames * n_mels
+    out.truncate(total)
+    if out.len() < total {
+        out.reserve(total - out.len())
+        while out.len() < total { out.push(0.0) }
+    }
+    if frames == 0 { return }
+
+    reflect_pad(x, mut s.padded)
+    let threads = if frames < 16 { 1 } else { std.tasks.Tasks.width() }
+    let step = (frames + threads - 1) / threads
+
+    let padded = s.padded.view_of()
+    // Compute log10 mel per frame in parallel; each worker keeps scratch on its stack (0 heap allocs).
+    std.tasks.par_for_chunks_mut(mut out.slice_mut(0, total), step * n_mels) { c, mut dst =>
+        let first = c * step
+        let count = dst.len() / n_mels
+        let local_fft = FftScratch.new()
+        let local_frame: [f32; 400] = [0.0; 400]
+        let local_power: [f32; 201] = [0.0; 201]
+        for k in 0..count {
+            let t = first + k
+            let at = t * MEL_HOP
+            apply_window(padded[at..at + FFT_SIZE], bank.hann, mut local_frame)
+            bank.fft.power_spectrum(local_frame, mut local_fft, mut local_power)
+            let row_base = k * n_mels
+            for m in 0..n_mels {
+                let band = bank.bands[m]
+                let sum: f64 = 0.0
+                for j in band.start..band.end {
+                    sum += local_power[j].to_f64() * bank.weights[band.offset + (j - band.start)].to_f64()
+                }
+                let clamped = if sum < 1.0e-10 { 1.0e-10 } else { sum }
+                dst[row_base + m] = std.f64.log10(clamped).to_f32()
+            }
+        }
+    }
+
+    // Global max and Whisper normalization: max(v, peak - 8) -> (v + 4) / 4.
+    let peak: f32 = -1.0e20
+    for v in out[0..total] {
+        if v > peak { peak = v }
+    }
+    normalize_mel(mut out.slice_mut(0, total), peak - 8.0)
+}

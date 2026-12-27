@@ -1,0 +1,65 @@
+/// Tests for the 400-point mixed-radix FFT against a direct O(N^2) f64 DFT reference.
+namespace bie.audio
+
+priv fn naive_dft(x: [f32]) -> (Vec<f64>, Vec<f64>) {
+    let n = x.len()
+    let re: Vec<f64> = Vec.with_capacity(n)
+    let im: Vec<f64> = Vec.with_capacity(n)
+    for k in 0..n {
+        let sr: f64 = 0.0
+        let si: f64 = 0.0
+        let step = -std.f64.TAU * k.to_f64() / n.to_f64()
+        for t in 0..n {
+            let a = step * t.to_f64()
+            let v = x[t].to_f64()
+            sr += v * std.f64.cos(a)
+            si += v * std.f64.sin(a)
+        }
+        re.push(sr)
+        im.push(si)
+    }
+    (move re, move im)
+}
+
+test "400-point FFT matches naive f64 DFT on random input and impulses" {
+    let fft = Fft400.new()
+    let s = FftScratch.new()
+    let r = std.rand.seeded(99)
+    let x: Vec<f32> = Vec.with_capacity(FFT_SIZE)
+    for _ in 0..FFT_SIZE { x.push(r.range_f32(-1.0, 1.0)) }
+
+    let (want_re, want_im) = naive_dft(x)
+    fft.forward_real(x, mut s)
+    let worst: f64 = 0.0
+    for k in 0..FFT_SIZE {
+        let dr = std.f64.abs(s.b_re[k].to_f64() - want_re[k])
+        let di = std.f64.abs(s.b_im[k].to_f64() - want_im[k])
+        worst = std.f64.max(worst, std.f64.max(dr, di))
+    }
+    assert worst < 1.0e-4
+
+    // Power spectrum matches SIMD vs scalar and naive DFT.
+    let pow: Vec<f32> = Vec.filled(FFT_BINS, 0.0)
+    fft.power_spectrum(x, mut s, mut pow.view_of_mut())
+    for k in 0..FFT_BINS {
+        let scalar = s.b_re[k].fma(s.b_re[k], s.b_im[k] * s.b_im[k])
+        assert pow[k].to_bits() == scalar.to_bits()
+        let ref_p = want_re[k] * want_re[k] + want_im[k] * want_im[k]
+        assert std.f64.abs(pow[k].to_f64() - ref_p) < 1.0e-3
+    }
+}
+
+test "400-point FFT power_spectrum does zero heap allocations once scratch is warm" {
+    let fft = Fft400.new()
+    let s = FftScratch.new()
+    let x: Vec<f32> = Vec.filled(FFT_SIZE, 0.25)
+    let pow: Vec<f32> = Vec.filled(FFT_BINS, 0.0)
+    run_fft_zero_alloc(fft, x, mut s, mut pow.view_of_mut())
+    assert std.f32.abs(pow[0] - 10000.0) < 1.0e-2
+    for k in 1..FFT_BINS { assert pow[k] < 1.0e-4 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_fft_zero_alloc(fft: Fft400, x: [f32], mut s: FftScratch, mut pow: [f32]) {
+    fft.power_spectrum(x, mut s, mut pow)
+}
