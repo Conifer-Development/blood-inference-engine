@@ -13,7 +13,7 @@ other ML library.
 - Runs several requests at once. Each gives the same result as it would alone, on any CPU and thread count.
 - Reads GGUF files with Q8_0, Q4_0, Q5_0, Q4_K, Q5_K, Q6_K, F16 and F32 weights.
 
-On the same machine and files it speaks 3 times as fast as qwentts.cpp, and transcribes 1.1 to 1.3 times as fast as
+On the same machine and files it speaks 1.6 to 3.8 times as fast as qwentts.cpp, and transcribes 1.1 to 1.6 times as fast as
 llama.cpp ([benchmarks](#benchmarks)). It is young software. Read [Limits](#limits) before you depend on it.
 
 ```console
@@ -343,41 +343,48 @@ has the modules and their interfaces.
 
 ### Voice
 
-The engines in a table run on the same machine with the same model files, and take turns every few sentences. Speech ran on
-a virtual machine with 8 vCPUs of a Zen 4 AMD EPYC, and transcription on one with 8 vCPUs of Zen 5. Both have AVX-512 VNNI
-and are shared with other customers. All builds are for the CPU they ran on.
+The engines in a table run on the same machine with the same model files, and take turns every few sentences. The machines are
+virtual ones with 8 vCPUs of a Zen 5 AMD EPYC, which have AVX-512 VNNI and are shared with other customers. All builds are for the
+CPU they ran on.
 
-**Speech**, against [qwentts.cpp](https://github.com/ServeurpersoCom/qwentts.cpp) at `f7e9ad5` with OpenBLAS. "Times real
-time" is seconds of speech made in one second.
+**Speech**, against [qwentts.cpp](https://github.com/ServeurpersoCom/qwentts.cpp) at `f7e9ad5` with OpenBLAS, on an EPYC built
+like a desktop CPU. "Times real time" is seconds of speech made in one second.
 
 | Qwen3-TTS 0.6B Q8_0 | bie | qwentts.cpp |
 |---|---|---|
-| 1 client, times real time | **1.73** | 0.57 |
-| 1 client, first sound | **0.12 s** | 0.36 s |
-| 4 clients together, times real time | **2.38** | 0.62 |
-| 4 clients, first sound | **0.34 s** | 1.29 s |
-| Peak memory, 1 and 4 clients | **1.1 and 1.2 GiB** | 3.3 and 6.2 GiB |
-| Words that a transcriber got wrong, of 131 | 2 | **0** |
+| 1 client, times real time | **1.62** | 1.01 |
+| 1 client, first sound | **0.07 s** | 0.17 s |
+| 4 clients together, times real time | **2.08** | 0.75 |
+| 4 clients, first sound | **0.30 s** | 0.86 s |
+| Peak memory, 1 and 4 clients | **1.1 and 1.2 GiB** | 3.3 and 6.3 GiB |
+| Words that a transcriber got wrong, of 262 | 4 | **0 and 2** |
 
-qwentts.cpp uses half the CPUs. With all 8 it was slower for one client (0.47) and faster for four (0.83). `bie` held to 4
-threads made 1.28 and 1.85 times real time. Without streaming, qwentts.cpp made 0.60.
+bie was faster in all 20 turns. On a Zen 4 EPYC, an earlier version of bie was 3.0 times as fast for one client (1.73 against
+0.57) and 3.8 times for four (2.38 against 0.62). There qwentts.cpp, which uses half the CPUs, was slower for one client with all
+8 (0.47) and faster for four (0.83).
+
+A text of more than about 60 words is made in parts side by side. A text of 45 seconds took about 1.7 times as long before that,
+in three rounds on the first machine.
 
 **Transcription**, against llama.cpp v1.2.0 on [LibriSpeech](https://www.openslr.org/12): one sentence from each of 40
-speakers, and three recordings of one to three minutes.
+speakers, and eight recordings of two minutes, those on a server-class EPYC.
 
 | Qwen3-ASR 0.6B Q8_0 | bie | llama.cpp |
 |---|---|---|
 | 1 client, times real time | **10.3** | 9.4 |
 | 1 client, wait for a sentence | **0.71 s** | 0.82 s |
 | 4 clients together, times real time | **19.1** | 14.3 |
-| Long recordings, times real time | **8.0** | 7.3 |
+| Long recordings, times real time | **16.1** | 9.9 |
 | Peak memory, 1 and 4 clients | **1.1 and 1.4 GiB** | 1.4 and 1.8 GiB |
 | Wrong words, of 932 in the sentences | 17 | 17 |
-| Wrong words, of 861 in the long recordings | 15 | **11** |
+| Wrong words, of 2,730 in the long recordings | 33 | 35 |
 
-Qwen's own code (PyTorch, bfloat16) got 19 of the 932 words wrong, at 5.9 times real time. `bie` loses a few words in long
-recordings because it cuts them into parts, which keeps its memory the same for any length. For one client, bie was faster in
-68 of 80 turns; for four in 15 of 15; for long recordings in 8 of 9.
+Qwen's own code (PyTorch, bfloat16) got 19 of the 932 words wrong, at 5.9 times real time. For one client, bie was faster in
+68 of 80 turns; for four in 15 of 15; for long recordings in 8 of 8. On an EPYC built like a desktop CPU, the lead on long
+recordings was 1.1 times. The rows with sentences are from an earlier version of bie.
+
+bie cuts a long recording into parts, which keeps its memory the same for any length. That costs no words: over 16 recordings
+(5,346 words) it got 76 wrong with cuts and 77 without, and llama.cpp got 80.
 
 [docs/benchmarks.md](docs/benchmarks.md#voice) says how to repeat this.
 
@@ -437,7 +444,7 @@ which side. Every run is in [bench/results](bench/results).
 - **Takes turns, doesn't listen live.** A recording has to end before it is transcribed. `bie` can't tell by itself when a
   speaker has finished, and there is no realtime (WebSocket) API.
 - **WAV only,** in and out. No MP3 or Opus, no timestamps, no translation, no copying of voices.
-- **About two voices at once in real time** on 8 vCPUs. More clients at once wait longer than the speech lasts.
+- **Two to three voices at once in real time** on 8 vCPUs. More clients at once wait longer than the speech lasts.
 - **One model of each kind per process,** loaded from local files. `bie` doesn't download models.
 - **Chat is text only.** No tools, JSON mode, log probabilities, embeddings or images. The server refuses a
   request that asks for one of these, instead of ignoring it.

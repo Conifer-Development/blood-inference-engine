@@ -36,8 +36,8 @@ bench/speak.py --tts qwen-talker-0.6b-customvoice-Q8_0.gguf --codec qwen-tokeniz
 
 - **The recordings** are 40 from [LibriSpeech](https://www.openslr.org/12) `test-clean` (CC BY 4.0): the middle sentence of
   the first chapter of each of its 40 speakers, 353 seconds in all. `RECORDINGS` holds them as WAV files, and
-  `refs.json` with what is said in each. The long ones are the first 14 sentences of the first chapter of speakers 1089,
-  1188 and 121, joined.
+  `refs.json` with what is said in each. The long ones are the start of the last chapter of the first
+  speakers by number with at least 100 seconds of it, sentences joined up to two minutes.
 - **Wrong words** are the fewest to change, add or drop, over the words in the reference. Case and punctuation don't
   count, and numbers are spelled out, the same way for every engine.
 - **Speech** is 8 lines of two Harvard sentences each, in four voices. Voices are sampled, so engines say a line a little
@@ -45,18 +45,24 @@ bench/speak.py --tts qwen-talker-0.6b-customvoice-Q8_0.gguf --codec qwen-tokeniz
 
 ### Smaller speech models
 
-`bie quantize IN.gguf OUT.gguf` makes a Q4_0 file of any model but the speech decoder (`--codec`). For the 0.6B speech model it saves memory but hardly any time:
+`bie quantize IN.gguf OUT.gguf` makes a Q4_0 file of any model but the speech decoder (`--codec`). On a desktop-class CPU,
+where memory is the limit, a 4-bit speech model is about one and a half times as fast. But it speaks less clearly: a
+transcriber got two to four times as many words wrong. So stay with Q8_0 unless speed matters more to you than clear words.
 
-| 0.6B speech model, 1 client | Q8_0 | Predictor in Q4_0 | All in Q4_0 |
-|---|---|---|---|
-| Times real time | 1.93 | 1.98 | 2.10 |
-| Peak memory | 1.08 GiB | 1.09 GiB | 0.88 GiB |
-| Wrong words, of 131 | 2 | 7 | 2 |
+| 0.6B speech model | Words wrong, of 784 | Speed against Q8_0 |
+|---|---|---|
+| Q8_0 | 21 | 1 |
+| Only the predictor in Q4_0 (`--only code_pred.`), from F32 | 35 | not measured |
+| Only the predictor in Q4_0, from Q8_0 | 35 | 1.5 |
+| Q4_K_M, as published | 46 | 1.6 |
+| Q4_0, from F32 | 67 | 1.4 |
+| Q4_0, from Q8_0 | 92 | 1.6 |
 
-Both were faster than Q8_0 in only 5 of 8 turns, so the speed difference isn't established. "Predictor" is
-`--only code_pred.`. This is one run at commit `59741a3` plus the faster sound decoder.
+The words are 24 Harvard sentences, each said four times with other voices and seeds. The speeds are medians of 6 rounds, and 14 for
+"Q4_0, from F32", with one client and the models taking turns. Raw results: `bench/results/voice-speak-4-bit.json`. On a
+server-class CPU, which has more memory bandwidth, an earlier run found hardly any gain in speed.
 
-Quantize from the F32 file if you can: these were made from Q8_0, which rounds twice.
+If you quantize, start from the F32 file. Starting from Q8_0 rounds twice.
 
 ## Threads and memory
 

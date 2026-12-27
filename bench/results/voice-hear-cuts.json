@@ -1,0 +1,119 @@
+{
+ "about": "Wrong words in 16 recordings of two minutes from LibriSpeech test-clean (the start of the last chapter of each of the first 16 speakers with 100 s of it, 5346 words), Qwen3-ASR-0.6B Q8_0, server-class EPYC (family 26, model 2), 8 vCPUs. bie by `bie transcribe` with 4 slots, built with other limits in src/listen/cut.blood.",
+ "words": 5346,
+ "bie": {
+  "parts of 15 to 40 s, as released": {
+   "wrong": 76,
+   "by_recording": [
+    14,
+    1,
+    5,
+    4,
+    4,
+    5,
+    5,
+    5,
+    3,
+    3,
+    1,
+    7,
+    6,
+    7,
+    1,
+    5
+   ],
+   "median_times_real_time": 17.4
+  },
+  "parts of 30 to 40 s": {
+   "wrong": 78,
+   "by_recording": [
+    15,
+    2,
+    5,
+    4,
+    4,
+    5,
+    8,
+    4,
+    2,
+    3,
+    1,
+    7,
+    4,
+    7,
+    2,
+    5
+   ],
+   "median_times_real_time": 16.9
+  },
+  "parts of 7.5 to 20 s": {
+   "wrong": 76,
+   "by_recording": [
+    14,
+    1,
+    5,
+    4,
+    4,
+    5,
+    6,
+    4,
+    2,
+    3,
+    1,
+    8,
+    6,
+    8,
+    1,
+    4
+   ],
+   "median_times_real_time": 16.8
+  },
+  "parts of 40 to 80 s": {
+   "wrong": 76,
+   "by_recording": [
+    12,
+    1,
+    6,
+    4,
+    4,
+    7,
+    7,
+    4,
+    2,
+    2,
+    2,
+    7,
+    4,
+    8,
+    1,
+    5
+   ],
+   "median_times_real_time": 12.9
+  },
+  "not cut": {
+   "wrong": 77,
+   "by_recording": [
+    13,
+    1,
+    6,
+    4,
+    4,
+    6,
+    6,
+    3,
+    2,
+    4,
+    3,
+    7,
+    4,
+    7,
+    2,
+    5
+   ],
+   "median_times_real_time": 8.9
+  }
+ },
+ "llama.cpp, one client": {
+  "wrong": 80
+ }
+}

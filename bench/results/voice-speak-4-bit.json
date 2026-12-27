@@ -1,0 +1,635 @@
+{
+ "about": "Word errors: 24 Harvard sentences, each in 4 of 6 voices with another seed, over 4 connections to bie serve, written down by bie with Qwen3-ASR-0.6B Q8_0. Speed: one sentence with bie speak -o, the models taking turns, times real time, on two 8 vCPU desktop-class EPYC machines (family 26, model 68).",
+ "accuracy": [
+  {
+   "model": "Q8_0",
+   "seconds": 338,
+   "errors": 21,
+   "words": 784,
+   "misheard": [
+    [
+     "The box was thrown beside the park truck.",
+     "ryan"
+    ],
+    [
+     "The hucks were fed chopped corn and garbage.",
+     "serena"
+    ],
+    [
+     "Smoky fires like flame and heat.",
+     "sohee"
+    ],
+    [
+     "The small pup noded a hole in the sock.",
+     "aiden"
+    ],
+    [
+     "Her size in stockings is hard to sell.",
+     "sohee"
+    ],
+    [
+     "The source of the huge river is a clear spring.",
+     "serena"
+    ],
+    [
+     "She bought some cottage huts to pass the evening.",
+     "sohee"
+    ],
+    [
+     "Held the woman get back to her feet.",
+     "sohee"
+    ],
+    [
+     "A part of tea helps to pass the evening.",
+     "uncle_fu"
+    ],
+    [
+     "The small pup noded a hole in the sock.",
+     "sohee"
+    ],
+    [
+     "The birch canoe's lid on the smooth planks.",
+     "vivian"
+    ],
+    [
+     "Glue the sheets to the dark blue background.",
+     "sohee"
+    ],
+    [
+     "The box was thrown beside the park truck.",
+     "vivian"
+    ],
+    [
+     "Smoky fires like flame, and heat.",
+     "serena"
+    ],
+    [
+     "The small pup knocked a hole in the sock.",
+     "uncle_fu"
+    ]
+   ]
+  },
+  {
+   "model": "Q4_K_M, as published",
+   "seconds": 374,
+   "errors": 46,
+   "words": 784,
+   "misheard": [
+    [
+     "Glue the shade to the dark blue background.",
+     "serena"
+    ],
+    [
+     "Right, she's often served in round bowls.",
+     "sohee"
+    ],
+    [
+     "Pick the ball straight and follow through.",
+     "serena"
+    ],
+    [
+     "\u522b\u591a\u4f4e\u5934\u53bb\uff0c\u591a\u6df1\u7684\u6cb3\uff0c\u522b\u4e00\u5df4\u6c9f\uff0c\u90a3\u4e0d\u4e5f\u7d2f\uff0c\u591a\u5bb3\u6015\uff0c\u55ef\uff0c\u4e0d\uff0c\u4e0d\u3002",
+     "uncle_fu"
+    ],
+    [
+     "The girl at the booth sold fifty buns.",
+     "serena"
+    ],
+    [
+     "The small pub not a hole in the sock.",
+     "aiden"
+    ],
+    [
+     "Need is this a chicken leg is a rare dish.",
+     "sohee"
+    ],
+    [
+     "Our light sizing stockings is hard to see.",
+     "sohee"
+    ],
+    [
+     "\uc544\ub9c8\ub3c4 \ubc1b\uc544, \uc5d0\uc774\ub3c4 \uac00\ud574, \uc2a4\ud3ec\uc774\uc9c0\uc5d0\uc694. \ubc84\uc988\ubc84\uc2a4 \ub2d8\uc544\uc774\ubd10. \uc694 \ud558\ub514\ub54c, \uc0ac \ub0b4\uc77c\ub3c4 \ub2c8. \ud574\uc694\uc9c0\uad6c \ub098\uc640 \ub73b\ud560 \ub54c.",
+     "sohee"
+    ],
+    [
+     "The small pup noded a hole in the sock.",
+     "vivian"
+    ],
+    [
+     "It is easy to tell the depth very well.",
+     "sohee"
+    ],
+    [
+     "The small pug nod a hole in the sock.",
+     "sohee"
+    ],
+    [
+     "Grind the sheet to the dark blue background.",
+     "sohee"
+    ],
+    [
+     "The box was thrown beside the park truck.",
+     "vivian"
+    ],
+    [
+     "Houseful of chopped corn and garbage.",
+     "sohee"
+    ],
+    [
+     "Smoky fires, like flame and heat.",
+     "serena"
+    ],
+    [
+     "The girl at the booth sold fifty bones.",
+     "sohee"
+    ],
+    [
+     "The small pup, not a hole in the sock.",
+     "uncle_fu"
+    ],
+    [
+     "Press the pants and sew button on the vest.",
+     "serena"
+    ]
+   ]
+  },
+  {
+   "model": "bie quantize, from F32",
+   "seconds": 401,
+   "errors": 67,
+   "words": 784,
+   "misheard": [
+    [
+     "Pageed. It's often served in wrong books.",
+     "sohee"
+    ],
+    [
+     "The box was thrown beside the park's truck.",
+     "ryan"
+    ],
+    [
+     "The hogs were fed topped corn and garbage.",
+     "serena"
+    ],
+    [
+     "Kick the ball's shield, and the follow through.",
+     "serena"
+    ],
+    [
+     "The pot of tea helps to pass the evening.",
+     "vivian"
+    ],
+    [
+     "Smoky fires like flame and heat.",
+     "sohee"
+    ],
+    [
+     "The small pup not a hole in the sock.",
+     "aiden"
+    ],
+    [
+     "\u628a\u624b\u673a\u554a\uff0c\u628a\u624b\u673a\u5462\uff0c\u634f\u5f97\u4e00\u6574\u6574\u7684\uff0c\u634f\u5f97\u4e00\u6574\u6574\u7684\u5427\u3002\u8fd9\u662f\u6211\u7684\uff0c\u8fd9\u662f\u6211\u7684\u3002",
+     "sohee"
+    ],
+    [
+     "This year's can it is a rare dish.",
+     "sohee"
+    ],
+    [
+     "The box was strolled beside a park track.",
+     "serena"
+    ],
+    [
+     "A pot of tea helps pass the evening.",
+     "sohee"
+    ],
+    [
+     "The girl at the booth sold fifty bucks.",
+     "aiden"
+    ],
+    [
+     "The small pup noded a hole in the sock.",
+     "vivian"
+    ],
+    [
+     "Swan dive was far short of perfect.",
+     "ryan"
+    ],
+    [
+     "\u554a\u554a\uff01\u5b89\u742a\u73cd\u3002",
+     "sohee"
+    ],
+    [
+     "Four hours of steady work faced. Thus.",
+     "sohee"
+    ],
+    [
+     "A large size in stockings is a hard to set.",
+     "uncle_fu"
+    ],
+    [
+     "Not my, but not their old, new too to a sock.",
+     "sohee"
+    ],
+    [
+     "The bird can't sit on the smooth planks.",
+     "vivian"
+    ],
+    [
+     "The box was thrown beside the park truck.",
+     "vivian"
+    ],
+    [
+     "A pot of tea helps to pass the.",
+     "ryan"
+    ],
+    [
+     "Smoker fires lack flame and heat.",
+     "serena"
+    ],
+    [
+     "The girl at the booth sold fifty buns.",
+     "sohee"
+    ],
+    [
+     "The small pup not a hole in the sock.",
+     "uncle_fu"
+    ],
+    [
+     "The fish twisted and turned on the bend hook.",
+     "ryan"
+    ]
+   ]
+  },
+  {
+   "model": "bie quantize --only code_pred., from F32",
+   "seconds": 343,
+   "errors": 35,
+   "words": 784,
+   "misheard": [
+    [
+     "Glue the shade to the dark blue background.",
+     "serena"
+    ],
+    [
+     "Ladriser ofte serveres indad i b\u00f8lger.",
+     "sohee"
+    ],
+    [
+     "Helped a woman get back to her feet.",
+     "aiden"
+    ],
+    [
+     "The girl at a booth sold fifty bonds.",
+     "serena"
+    ],
+    [
+     "The small pup nods a hole in the sock.",
+     "aiden"
+    ],
+    [
+     "Press the pants and suit button on the vest.",
+     "sohee"
+    ],
+    [
+     "The birch canoes laid on the smooth planks.",
+     "serena"
+    ],
+    [
+     "The box was thrown beside the park truck.",
+     "serena"
+    ],
+    [
+     "My logistics stockings is hard to sell.",
+     "sohee"
+    ],
+    [
+     "He put chow tea helps to pass the evening.",
+     "sohee"
+    ],
+    [
+     "Press the pens and sew a button on the vest.",
+     "uncle_fu"
+    ],
+    [
+     "Four houses, steady worker faced us.",
+     "sohee"
+    ],
+    [
+     "The small pup noded a hole in the sock.",
+     "sohee"
+    ],
+    [
+     "The bird's canoe slid on the smooth planks.",
+     "vivian"
+    ],
+    [
+     "Rises often served in round bowls.",
+     "serena"
+    ],
+    [
+     "The boy was there when the sound rose.",
+     "serena"
+    ],
+    [
+     "The small cup noded a hole in the sock.",
+     "uncle_fu"
+    ]
+   ]
+  },
+  {
+   "model": "bie quantize, from Q8_0",
+   "seconds": 475,
+   "errors": 92,
+   "words": 784,
+   "misheard": [
+    [
+     "Well, they say it's often served in rambos, eh?",
+     "sohee"
+    ],
+    [
+     "The boy was there, and the sun rose.",
+     "sohee"
+    ],
+    [
+     "Smoky fires, lake flame, and heat.",
+     "sohee"
+    ],
+    [
+     "Suck us.",
+     "ryan"
+    ],
+    [
+     "The small pup, not a hole in the sock.",
+     "aiden"
+    ],
+    [
+     "\ud574\uc2a4\ub354 \ud380\uc2a4, \uadf8\ub9ac\ub4dc\ud06c, \uc724\uaddc\ub9cc\ubaac, \ud30c\uc2a8",
+     "sohee"
+    ],
+    [
+     "Rice is often served in round double.",
+     "uncle_fu"
+    ],
+    [
+     "The the juice of lemons makes fine punch.",
+     "ryan"
+    ],
+    [
+     "The box was prongs and buzz had parked truck.",
+     "serena"
+    ],
+    [
+     "A large piece in stockings is hard to sell.",
+     "sohee"
+    ],
+    [
+     "Apple talk. He helps to pass the evening.",
+     "sohee"
+    ],
+    [
+     "Smoky fires like flaming.",
+     "uncle_fu"
+    ],
+    [
+     "The girl at the booth sold fifty buns.",
+     "aiden"
+    ],
+    [
+     "The small pub not a hole in the sock.",
+     "vivian"
+    ],
+    [
+     "It is easy to tell the depths of a well.",
+     "sohee"
+    ],
+    [
+     "The box was thrown beside the park truck.",
+     "aiden"
+    ],
+    [
+     "\u8bf6\uff0c\u597d\u591a\u554a\uff0c\u662f\u5417\uff1f\u8fd8\u6709\u8001\u8001\u65e7\uff0c\u662f\u5417\uff1f\u90fd\u90a3\u9635\u513f\u95f9\uff0c\u55ef\uff0c\u597d\u591a\u7684\u5356\u836f\u7684\uff0c\u55ef\uff0c\u662f\u5417\uff1f\u306a\u3093\u3060\uff0c\u662f\u5417\uff1f\u90a3\uff0c\u662f\u5417\uff1f\u90a3\u3002",
+     "sohee"
+    ],
+    [
+     "A pot of tea helps to parry the evening.",
+     "uncle_fu"
+    ],
+    [
+     "The soft cushion broke them as fall.",
+     "serena"
+    ],
+    [
+     "The girl at the booth sold fifty buns.",
+     "vivian"
+    ],
+    [
+     "The small pup not a hole in the soil.",
+     "sohee"
+    ],
+    [
+     "The fish twisted and turned on and on the bento.",
+     "uncle_fu"
+    ],
+    [
+     "This one dive was far short of perfect.",
+     "serena"
+    ],
+    [
+     "\u30b0\u30ed\u30c9\u30b7 to the dark blue\u30d0\u30c3\u30af\u30d0\u30c3\u30af\u3002\u30b0\u30ed",
+     "sohee"
+    ],
+    [
+     "Rice is often served in rumbles.",
+     "serena"
+    ],
+    [
+     "The hogs were fed chopped corn, and the garbage.",
+     "sohee"
+    ],
+    [
+     "\u554a",
+     "ryan"
+    ],
+    [
+     "Smoking fires like flame and heat.",
+     "serena"
+    ],
+    [
+     "Catacoul at the boot sold fifty boats.",
+     "sohee"
+    ],
+    [
+     "The small pup, not a hole in the sock.",
+     "uncle_fu"
+    ],
+    [
+     "For has a pants and sew a button on the vest.",
+     "serena"
+    ]
+   ]
+  },
+  {
+   "model": "bie quantize --only code_pred., from Q8_0",
+   "seconds": 352,
+   "errors": 35,
+   "words": 784,
+   "misheard": [
+    [
+     "The box was thrown beside the park truck.",
+     "ryan"
+    ],
+    [
+     "The hogs were fat, chopped corn, and garbage.",
+     "serena"
+    ],
+    [
+     "A road is used to catch pig salmon.",
+     "uncle_fu"
+    ],
+    [
+     "Kick the balls, Jade, and follow through.",
+     "serena"
+    ],
+    [
+     "Spooky fires like flame and heat.",
+     "sohee"
+    ],
+    [
+     "A soft cushion broke the man's fall.",
+     "uncle_fu"
+    ],
+    [
+     "The small pup not a hole in the sock.",
+     "aiden"
+    ],
+    [
+     "Ooh, the sheet to the dark blue background.",
+     "aiden"
+    ],
+    [
+     "A larger sizing in stockings is hard to sell.",
+     "sohee"
+    ],
+    [
+     "A bar at sea helps to pass the evening.",
+     "sohee"
+    ],
+    [
+     "The soft breeze came across from the sea.",
+     "serena"
+    ],
+    [
+     "The small pop noded a hole in the sock.",
+     "vivian"
+    ],
+    [
+     "Swan dive was far short of perfect.",
+     "ryan"
+    ],
+    [
+     "The hawks were fed chopped corn and garbage.",
+     "vivian"
+    ],
+    [
+     "The boy was there when the the sun rose.",
+     "ryan"
+    ],
+    [
+     "The soft caution broke the man's fall.",
+     "serena"
+    ],
+    [
+     "The small pop, not the hole in the sock.",
+     "sohee"
+    ],
+    [
+     "The hooks were filled with chopped coals and garbage.",
+     "sohee"
+    ],
+    [
+     "A salt breeze came across from the sea.",
+     "vivian"
+    ],
+    [
+     "The girl ate a boot. Sold fifty bonds.",
+     "sohee"
+    ],
+    [
+     "The small pup nuzzled a hole in the sock.",
+     "uncle_fu"
+    ]
+   ]
+  }
+ ],
+ "speed": {
+  "machine A, 6 rounds": {
+   "Q8_0": [
+    1.1,
+    1.4,
+    1.4,
+    1.8,
+    1.4,
+    1.4
+   ],
+   "bie quantize, from Q8_0": [
+    1.9,
+    2.2,
+    2.1,
+    2.7,
+    2.6,
+    2.4
+   ],
+   "bie quantize --only code_pred., from Q8_0": [
+    2.0,
+    1.4,
+    2.2,
+    1.7,
+    2.3,
+    2.1
+   ],
+   "Q4_K_M, as published": [
+    1.9,
+    1.9,
+    2.3,
+    2.4,
+    2.4,
+    2.3
+   ]
+  },
+  "machine B, 14 rounds": {
+   "Q8_0": [
+    2.4,
+    1.7,
+    2.1,
+    2.2,
+    2.3,
+    2.2,
+    2.3,
+    2.4,
+    2.4,
+    2.3,
+    2.0,
+    1.6,
+    1.8,
+    2.3
+   ],
+   "bie quantize, from F32": [
+    2.3,
+    2.2,
+    3.2,
+    3.1,
+    3.1,
+    3.1,
+    3.2,
+    3.4,
+    2.9,
+    3.2,
+    2.5,
+    2.7,
+    2.9,
+    3.0
+   ]
+  }
+ }
+}

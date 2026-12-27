@@ -1,0 +1,18 @@
+{
+ "about": "A text of 622 letters (two parts) with `bie speak -o`, builds taking turns, times real time, desktop-class EPYC (family 26, model 68), 8 vCPUs. Before: commit 4258107. The columns are rounds.",
+ "before": [
+  1.5,
+  1.1,
+  1.1
+ ],
+ "--slots 4": [
+  2.9,
+  1.7,
+  1.9
+ ],
+ "--slots 2": [
+  2.1,
+  1.6,
+  1.8
+ ]
+}
