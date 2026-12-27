@@ -66,6 +66,8 @@ pub struct Options {
     pub output: str = ""
     /// `transcribe`: names and terms that may come up.
     pub context: str = ""
+    /// `quantize`: limit conversion to tensors whose name contains this text. Empty is all eligible.
+    pub only: str = ""
     /// `bench`: tokens in the prompt, sequences at once, and how often to measure.
     pub prompt_tokens: u64 = 512
     pub parallel: u64 = 1
@@ -91,6 +93,7 @@ commands
   bench      measure prompt processing and generation
   inspect    say what is in the file
   tokenize   print the token ids of a text
+  quantize   convert a model's weight matrices to Q4_0
   help       print this
   version    print the version
 
@@ -150,6 +153,9 @@ serve [MODEL.gguf]
 inspect
   --all             list every key and tensor too
 
+quantize IN.gguf OUT.gguf
+  --only TEXT       only quantize tensors whose name contains TEXT
+
 every command that runs the model
   --ctx N           positions per sequence (4096, or the model's own limit if lower)
   --batch N         most tokens in one forward pass (512)
@@ -159,10 +165,10 @@ every command that runs the model
 In a chat, Ctrl-C stops the answer, and at the prompt it leaves. So does Ctrl-D, or /exit.
 /clear starts over. End a line with \\ to go on with the next."
 
-priv const COMMANDS: [str; 8] = ["chat", "generate", "serve", "bench", "inspect", "tokenize", "speak", "transcribe"]
+priv const COMMANDS: [str; 9] = ["chat", "generate", "serve", "bench", "inspect", "tokenize", "speak", "transcribe", "quantize"]
 
 /// Each option, and the commands that take it.
-priv const TAKERS: [(str, str); 40] = [
+priv const TAKERS: [(str, str); 41] = [
     ("--codec", "speak serve")
     ("-o", "speak")
     ("--voice", "speak")
@@ -195,9 +201,10 @@ priv const TAKERS: [(str, str); 40] = [
     ("--queue", "serve")
     ("--id", "serve")
     ("--all", "inspect")
+    ("--only", "quantize")
     ("--ctx", "chat generate serve bench")
     ("--batch", "chat generate serve bench speak transcribe")
-    ("--threads", "chat generate serve bench speak transcribe")
+    ("--threads", "chat generate serve bench speak transcribe quantize")
     ("--isolate", "serve")
     ("--api-key-file", "serve")
     ("--cors", "serve")
@@ -304,6 +311,7 @@ pub fn parse_args(args: [str]) -> Options fails { Usage } {
             "--language" => { o.language = some_text(name, value)? }
             "--instructions" => { o.directions = some_text(name, value)? }
             "--context" => { o.context = some_text(name, value)? }
+            "--only" => { o.only = some_text(name, value)? }
             "-o" | "--output" => { o.output = some_text(name, value)? }
             "--max-audio" => {
                 o.max_audio = count(name, value, 1)?
@@ -354,7 +362,10 @@ pub fn parse_args(args: [str]) -> Options fails { Usage } {
         if o.encoder == "" { fail Usage { message: "transcribe needs --mmproj, the file of the audio encoder" } }
         if words.len() != 2 { fail Usage { message: "transcribe takes a model file and one sound file" } }
     }
-    if words.len() > 1 && command != "generate" && command != "tokenize" && command != "speak" && command != "transcribe" {
+    if command == "quantize" && words.len() != 2 {
+        fail Usage { message: "quantize takes an input file and an output file" }
+    }
+    if words.len() > 1 && command != "generate" && command != "tokenize" && command != "speak" && command != "transcribe" && command != "quantize" {
         fail Usage { message: "$command takes a model file and options, not \"${words[1]}\"" }
     }
     if o.raw && o.no_think { fail Usage { message: "--no-think needs the chat template, which --raw turns off" } }

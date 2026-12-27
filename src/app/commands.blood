@@ -45,7 +45,20 @@ priv fn run(o: Options) -> u8 needs {
     }
     // Wrapped even without a limit. A second, unwrapped call would compile the whole engine twice, and the
     // copies are inlined less: prompts ran 6% slower.
-    provide { Threads(if o.threads == 0 { std.u64.MAX } else { o.threads }) } { if o.command == "serve" { serve(o)? } else { on_model(o)? } }
+    provide { Threads(if o.threads == 0 { std.u64.MAX } else { o.threads }) } {
+        if o.command == "serve" { serve(o)? }
+        else if o.command == "quantize" { quantize_cmd(o)? }
+        else { on_model(o)? }
+    }
+}
+
+priv fn quantize_cmd(o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Failure } {
+    let r = bie.quant.quantize(o.model, o.text[0], bie.quant.Options { only: o.only.clone() }) catch {
+        bie.quant.Error { message, at: .Some(at) } => fail Failure { message: "can't use ${o.model}: $message (at byte $at)" }
+        bie.quant.Error { message, at: .None } => fail Failure { message }
+    }
+    note("${size_text(r.in_bytes)} -> ${size_text(r.out_bytes)}, ${many(r.changed, "tensor")} quantized (${r.total} total)")
+    0
 }
 
 priv fn on_model(o: Options) -> u8 needs {
