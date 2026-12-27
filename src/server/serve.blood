@@ -8,26 +8,45 @@ priv const TEXT: u32 = 4
 priv const MODEL: u32 = 5
 priv const METRICS: u32 = 6
 priv const MODEL_PATH: u32 = 7
+priv const LISTEN: u32 = 8
+priv const SPEAK: u32 = 9
 
 /// How long a client may take to send a request, or to start the next one. All connections together are
 /// limited, so slow ones must not hold theirs for long.
 priv const IDLE_MS: u64 = 10_000
+
+/// The same where recordings are uploaded.
+priv const UPLOAD_MS: u64 = 60_000
 
 /// Each connection can hold a body, so this also bounds memory. More are closed on arrival.
 priv fn max_conns(o: Options) -> u64 {
     std.num.max(256, std.u64.saturating_mul(std.u64.saturating_add(o.slots, o.max_queue), 2))
 }
 
-priv fn push_model(mut out: std.bytes.Bytes, o: Options, created: i64) {
+/// The models this server has.
+priv fn Options.models(o: Options) -> Vec<str> {
+    let all: Vec<str> = [o.model_id.clone(), o.listener_id.clone(), o.speaker_id.clone()]
+    all.retain { id => id != "" }
+    all
+}
+
+/// The largest body of any request.
+priv fn Options.largest(o: Options) -> u64 { if o.listener_id == "" { o.max_body } else { std.num.max(o.max_body, o.max_audio) } }
+
+priv fn push_model(mut out: std.bytes.Bytes, id: str, created: i64) {
     out.push_str("{\"id\":")
-    std.json.push_str(mut out, o.model_id)
+    std.json.push_str(mut out, id)
     out.push_str(",\"object\":\"model\",\"created\":$created,\"owned_by\":\"bie\"}")
 }
 
 priv fn models_response(o: Options, created: i64) -> http.Response {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"object\":\"list\",\"data\":[")
-    push_model(mut out, o, created)
+    let ids = o.models()
+    for i in 0..ids.len() {
+        if i > 0 { out.push_str(",") }
+        push_model(mut out, ids[i], created)
+    }
     out.push_str("]}")
     json_response(200, move out)
 }
@@ -35,9 +54,9 @@ priv fn models_response(o: Options, created: i64) -> http.Response {
 priv fn model_response(o: Options, created: i64, raw: str) -> http.Response {
     let name = ""
     if (try std.url.decode_segment(raw, mut name)) is .Err(_) { name = raw.clone() }
-    if name != o.model_id { return no_such_model(name, o).response() }
+    if !o.models().contains(name) { return no_such_model(name, std.text.join(o.models(), "', '")).response() }
     let out = std.bytes.Bytes.new()
-    push_model(mut out, o, created)
+    push_model(mut out, name, created)
     json_response(200, move out)
 }
 
@@ -90,6 +109,8 @@ priv fn route_name(route: u32) -> str {
         MODELS | MODEL | MODEL_PATH => "/v1/models"
         CHAT => "/v1/chat/completions"
         TEXT => "/v1/completions"
+        LISTEN => "/v1/audio/transcriptions"
+        SPEAK => "/v1/audio/speech"
         METRICS => "/metrics"
         _ => "other"
     }
@@ -116,6 +137,8 @@ priv layer Site(o: view Options, desk: view std.sync.Mutex<Desk>, link: view Lin
         b.add(.Get, "/v1/models/*name", MODEL_PATH)?
         b.add_with_plan(.Post, "/v1/chat/completions", CHAT, .Worker {})?
         b.add_with_plan(.Post, "/v1/completions", TEXT, .Worker {})?
+        b.add_with_plan(.Post, "/v1/audio/transcriptions", LISTEN, .Worker {})?
+        b.add_with_plan(.Post, "/v1/audio/speech", SPEAK, .Worker {})?
     }
 
     fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
@@ -123,7 +146,8 @@ priv layer Site(o: view Options, desk: view std.sync.Mutex<Desk>, link: view Lin
         let open = req.route_id == HEALTH || req.method() is .Options
         if !open && key is .Some(k) && !has_key(req, k) { return .Reply(ApiError.no_key().response()) }
         if !(req.method() is .Options) && foreign(req, o) { return .Reply(ApiError.foreign().response()) }
-        if req.head.content_length > o.max_body { return .Reply(ApiError.body_too_large(o.max_body).response()) }
+        let most = if req.route_id == LISTEN { o.largest() } else { o.max_body }
+        if req.head.content_length > most { return .Reply(ApiError.body_too_large(most).response()) }
         .Proceed
     }
 
@@ -185,8 +209,10 @@ priv layer EngineLane(o: view Options, desk: view std.sync.Mutex<Desk>, link: vi
     fn try_submit(_reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move _body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
         let dice = Dice { seed: random_u64(), salt: random_u64() }
         let at = Arrival { unix: std.time.wall_ns() / 1_000_000_000, ns: std.perf.now_ns() }
+        let kind: Kind = match req.route_id { CHAT => .Chat, LISTEN => .Listen, SPEAK => .Speak, _ => .Text }
+        let media = req.header("Content-Type") ?? ""
         std.sync.Mutex.with(desk) { mut d =>
-            d.submit(link, o, req.route_id == CHAT, conn, meta.request_id, req.body_bytes(), dice, at)
+            d.submit(link, o, kind, media, req.body_bytes(), conn, meta.request_id, dice, at)
         }
         .Ok(())
     }
@@ -275,7 +301,7 @@ priv fn run_reactor(o: Options, link: Link) needs {
     let created = std.time.wall_ns() / 1_000_000_000
     let key: Option<[u8; 32]> = if o.api_key is .Some(k) { .Some(std.hash.blake3(k)) } else { .None }
     provide {
-        JsonRefusals(o.cors.clone(), o.max_body), Site(o, desk, link, created, key), EngineLane(o, desk, link)
+        JsonRefusals(o.cors.clone(), o.largest()), Site(o, desk, link, created, key), EngineLane(o, desk, link)
         http.Ticker.None, http.SseHub.None, http.PipeLane.None
     } {
         try { server.run_on_signals(signals)? } catch {
@@ -293,13 +319,13 @@ priv fn drop_desk(move desk: std.sync.Mutex<Desk>) {
 /// Serves until `SIGINT` or `SIGTERM`, then stops accepting, lets open requests finish for up to
 /// `Options.drain_ms`, and returns.
 ///
-/// `engine` runs on the calling thread, once per scheduling round. The reactor and `tokenize` each run on
+/// `engine` runs on the calling thread, once per scheduling round. The reactor and `read` each run on
 /// a task of their own.
 ///
 /// If the program uses `Tasks` before this, it must first open `std.sys.Signals.open([.Int, .Term])`
 /// and hold it. Linux blocks signals per thread, so a thread that is already running would otherwise
 /// still die of a `Ctrl-C`, and the process with it.
-pub fn serve(o: Options, tokenize: (Input) -> Result<Vec<u32>, Refusal>, engine: (mut Turn) -> ()) needs {
+pub fn serve(o: Options, read: (Input) -> Result<Work, Refusal>, engine: (mut Turn) -> ()) needs {
     std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio
 } fails { std.sys.IoError } {
     check_options(o)?
@@ -309,24 +335,24 @@ pub fn serve(o: Options, tokenize: (Input) -> Result<Vec<u32>, Refusal>, engine:
     let (server, handle) = http.BoundServer.bind(http.ServerConfig {
         addr: address(o.host)?
         port: o.port
-        config: http.Config { max_body: o.max_body, idle_ms: IDLE_MS }
+        config: http.Config { max_body: o.largest(), idle_ms: if o.listener_id == "" { IDLE_MS } else { UPLOAD_MS } }
         max_conns: max_conns(o)
         drain_ms: o.drain_ms
     })?
     defer handle.release()
     std.sys.Stdio.eprintln("Listening on http://${o.host}:${handle.port()}")
-    run(o, move server, handle, tokenize, engine)?
+    run(o, move server, handle, read, engine)?
 }
 
 /// Runs a bound server until a signal arrives.
-priv fn run(o: Options, move server: http.BoundServer, handle: http.ServerHandle, tokenize: (Input) -> Result<Vec<u32>, Refusal>, engine: (mut Turn) -> ()) needs {
+priv fn run(o: Options, move server: http.BoundServer, handle: http.ServerHandle, read: (Input) -> Result<Work, Refusal>, engine: (mut Turn) -> ()) needs {
     std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random
 } fails { std.sys.IoError } {
     let link = Link.new(move server)
     defer link.release()
     scope {
         let reactor = fork { run_reactor(o, link)? }
-        let reader = fork { run_reader(link, { => handle.wake() }, tokenize) }
+        let reader = fork { run_reader(link, { => handle.wake() }, read) }
         run_engine(link, { => handle.wake() }, engine)
         std.tasks.Task.join_ok(move reader)
         std.tasks.Task.join(move reactor)?

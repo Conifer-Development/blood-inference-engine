@@ -3,7 +3,7 @@ namespace bie.server
 priv fn flight(chat: bool, stream: bool, n: u64) -> Flight {
     let conn = http.ConnId { slot: 0, gen: 1 }
     let choices = [Choice { job: 10 + i } for i in 0..n]
-    Flight { conn, chat, stream, usage: true, head: head_json(chat, stream, "id-1", 5, "m\""), choices }
+    Flight { conn, kind: if chat { .Chat } else { .Text }, stream, usage: true, head: head_json(chat, stream, "id-1", 5, "m\""), choices }
 }
 
 test "a stream is a role, text, a finish reason, the usage and DONE" {
@@ -60,7 +60,7 @@ test "a long backlog reaches the reactor in pieces" {
 }
 
 priv fn job(id: u64) -> Job {
-    Job { id, prompt: [], max_tokens: 1, temperature: 0.0, top_p: 1.0, top_k: 0, seed: 0, stops: [] }
+    Job { id, work: .Write([]), max_tokens: 1, temperature: 0.0, top_p: 1.0, top_k: 0, seed: 0, stops: [] }
 }
 
 test "the reader takes short prompts first and forgets cancelled ones" {

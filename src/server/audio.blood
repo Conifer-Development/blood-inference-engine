@@ -1,0 +1,103 @@
+/// Reads and checks requests to the audio endpoints. Like [[read_ask]], every path ends in an [[Ask]] or an [[ApiError]].
+namespace bie.server
+
+/// The most characters in one `input`, as in OpenAI's API.
+priv const MAX_SPEECH: u64 = 4096
+
+/// The most bytes of `prompt` for a transcription. The engine takes about 1,000.
+priv const MAX_HINT: u64 = 8192
+
+priv fn no_model(what: str, flag: str) -> ApiError {
+    ApiError { status: 404, message: "This server has no model that $what. Start it with $flag.", param: "model", code: "model_not_found" }
+}
+
+priv fn job_for(seed: u64) -> Job {
+    Job { id: 0, work: .Write([]), max_tokens: 0, temperature: 0.0, top_p: 1.0, top_k: 0, seed, stops: [] }
+}
+
+/// Reads the form of `/v1/audio/transcriptions`.
+priv fn read_recording(media: str, body: [u8], o: Options) -> Ask fails { ApiError } {
+    if o.listener_id == "" { fail no_model("transcribes", "--asr") }
+    let file: Option<Vec<u8>> = .None
+    let language = ""
+    let context = ""
+    let shape: Shape = .Json
+    let stream = false
+    for f in read_form(media, body)? {
+        let bytes = body[f.from..f.to]
+        if f.name == "file" {
+            if file is .Some(_) { fail bad("file", "'file' is there twice.") }
+            file = .Some(bytes.to_vec())
+            continue
+        }
+        if bytes.len() > MAX_HINT { fail bad(f.name, "'${f.name}' is over $MAX_HINT bytes.") }
+        let .Ok(value) = try std.text.from_utf8_slice(bytes) else { fail bad(f.name, "'${f.name}' isn't UTF-8 text.") }
+        match f.name {
+            "model" => if value != o.listener_id { fail no_such_model(value, o.listener_id) }
+            "language" => language = value
+            "prompt" => context = value
+            "stream" => stream = match value { "true" | "True" | "1" => true, "false" | "False" | "0" | "" => false, _ => fail bad("stream", "'stream' must be true or false.") }
+            "response_format" => shape = match value {
+                "json" => .Json
+                "verbose_json" => .Verbose
+                "text" => .Plain
+                _ => fail bad("response_format", "'response_format' must be json, verbose_json or text. This server can't tell when each word was said.")
+            }
+            // The model always takes the likeliest word.
+            "temperature" => if (std.num.parse_f64(value) ?? 1.0) != 0.0 { fail bad("temperature", "'temperature' can only be 0 here.") }
+            "chunking_strategy" => if value != "auto" && value != "" { fail unsupported(f.name) }
+            _ => fail unsupported(f.name)
+        }
+    }
+    let file = file ?? fail ApiError { message: "'file' is missing.", param: "file", code: "missing_required_parameter" }
+    // OpenAI's API doesn't stream these either: it sends events with the text alone.
+    if stream && !(shape is .Json) { fail bad("response_format", "'response_format' must be json when 'stream' is true.") }
+    Ask { kind: .Listen, input: .Recording { file: move file, language, context }, job: job_for(0), n: 1, stream, shape }
+}
+
+/// Reads the JSON of `/v1/audio/speech`.
+priv fn read_script(body: [u8], o: Options, seed: u64) -> Ask fails { ApiError } {
+    if o.speaker_id == "" { fail no_model("speaks", "--tts") }
+    let doc = parse_body(body)?
+    let root = doc.root()
+    if !root.is_object() { fail ApiError { message: "The body must be a JSON object." } }
+    let text: Option<str> = .None
+    let voice = ""
+    let language = ""
+    let directions = ""
+    let wav = true
+    let own_seed = seed
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        let v = f.value
+        let key = f.key_str()
+        if v.is_null() { continue }
+        match key {
+            "input" => {
+                let s = want_str(v, key)?
+                let n: u64 = 0
+                for _ in s.chars() { n += 1 }
+                if n > MAX_SPEECH { fail bad(key, "'input' has $n characters. At most $MAX_SPEECH fit in one request.") }
+                text = .Some(s)
+            }
+            "model" => {
+                let name = want_str(v, key)?
+                if name != o.speaker_id { fail no_such_model(name, o.speaker_id) }
+            }
+            "voice" => voice = want_str(v, key)?
+            "language" => language = want_str(v, key)?
+            "instructions" => directions = want_str(v, key)?
+            "seed" => own_seed = want_seed(v)?
+            "response_format" => wav = match want_str(v, key)? {
+                "wav" => true
+                "pcm" => false
+                _ => fail bad(key, "'response_format' must be wav or pcm. This server has no encoder for the others.")
+            }
+            "speed" => if (v.as_f64() ?? 0.0) != 1.0 { fail bad(key, "'speed' can only be 1 here.") }
+            "stream_format" => if want_str(v, key)? != "audio" { fail bad(key, "'stream_format' must be audio.") }
+            _ => fail unsupported(key)
+        }
+    }
+    let text = text ?? fail ApiError { message: "'input' is missing.", param: "input", code: "missing_required_parameter" }
+    Ask { kind: .Speak, input: .Script { text, voice, language, directions }, job: job_for(own_seed), n: 1, stream: true, wav }
+}

@@ -1,0 +1,84 @@
+/// Prepares text for the talker.
+namespace bie.speech
+
+/// Weight of the longest piece: about 30 seconds of speech. The voice stays steadiest when the model sees a few sentences at once, but
+/// a piece has to fit the context, and a long one drifts.
+priv const PIECE: u64 = 400
+
+/// How long a character takes to say, compared with a Latin letter. Its length in UTF-8 comes close: one byte for Latin letters, two for
+/// Cyrillic, three for Chinese characters, which are syllables. A digit is a word.
+priv fn weight(c: std.text.Char) -> u64 {
+    if c >= '0' && c <= '9' { return 5 }
+    if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+}
+
+/// How good a place for a cut is after `c`, with `next` behind it: 3 after a sentence, 2 after a clause, 1 after a word.
+priv fn cut_after(c: std.text.Char, next: std.text.Char) -> u64 {
+    match c {
+        '\n' | '。' | '！' | '？' | '…' => 3
+        '，' | '；' | '：' | '、' => 2
+        _ => {
+            if next != ' ' && next != '\n' && next != '\t' { return if c == ' ' || c == '\t' { 1 } else { 0 } }
+            match c {
+                '.' | '!' | '?' => 3
+                ',' | ';' | ':' | ')' | '"' => 2
+                _ => 0
+            }
+        }
+    }
+}
+
+/// `text` in pieces to be spoken one after the other, cut between sentences where possible. Without text to speak there are none.
+pub fn pieces(text: str) -> Vec<str> {
+    let s: Vec<std.text.Char> = [c for c in text.chars()]
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from < s.len() {
+        let end = from
+        let load: u64 = 0
+        // The last place for a cut of each kind.
+        let places: [u64; 4] = [0, 0, 0, 0]
+        while end < s.len() && load + weight(s[end]) <= PIECE {
+            load += weight(s[end])
+            end += 1
+            places[cut_after(s[end - 1], if end < s.len() { s[end] } else { '\n' })] = end
+        }
+        let cut = end
+        if end < s.len() {
+            for kind in 1u64..4 {
+                // A sentence that ends early on makes a short piece, which is fine unless the piece is hardly worth it.
+                if places[kind] > from + (end - from) / 4 { cut = places[kind] }
+            }
+        }
+        let piece = std.text.with_capacity(cut - from)
+        for c in s[from..cut] { std.text.push_scalar(mut piece, c) }
+        let said = piece.trim()
+        if can_be_said(said) { out.push(said) }
+        from = cut
+    }
+    out
+}
+
+/// Whether there is a letter or digit. The model makes up a sound for a lone `...`.
+priv fn can_be_said(s: str) -> bool {
+    for c in s.chars() {
+        let mark = c < '0' || (c > '9' && c < 'A') || (c > 'Z' && c < 'a') || (c > 'z' && c < 0xc0) || (c >= 0x2000 && c < 0x2070) || (c >= 0x3000 && c < 0x3005) || (c >= 0x3008 && c < 0x3020) || (c >= 0xff00 && c < 0xff10)
+        if !mark { return true }
+    }
+    false
+}
+
+/// The most frames `tokens` of text should take. A model that lost its way would talk until the context is full.
+pub fn most_frames(tokens: u64) -> u64 { 50 + 16 * tokens }
+
+/// The tokens before the text. `directions` say how to speak, for a model that listens to them.
+pub fn opening(tok: bie.tok.Tokenizer, directions: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if directions != "" {
+        out.append_copy(tok.encode("<|im_start|>user\n", true))
+        out.append_copy(tok.encode(directions, false))
+        out.append_copy(tok.encode("<|im_end|>\n", true))
+    }
+    out.append_copy(tok.encode("<|im_start|>assistant\n", true))
+    out
+}

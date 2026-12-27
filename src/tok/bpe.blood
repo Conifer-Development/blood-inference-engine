@@ -94,7 +94,8 @@ pub fn Tokenizer.from_gguf(f: bie.gguf.File) -> Tokenizer fails { Error } {
         fail Error { message: "tokenizer model \"$model\" is not supported, only \"gpt2\" and \"llama\"" }
     }
     let spm = model == "llama"
-    let name = f.get_str("tokenizer.ggml.pre") ?? ""
+    // Qwen3-TTS files leave it out.
+    let name = f.get_str("tokenizer.ggml.pre") ?? (if (f.get_str("general.architecture") ?? "") == "qwen3-tts" { "qwen2" } else { "" })
     let .Some(pre) = (if spm { Option.Some(Pre.Words) } else { pre_from_name(name) }) else {
         fail Error { message: "pre-tokenizer \"$name\" is not supported, only $PRE_NAMES" }
     }

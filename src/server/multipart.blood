@@ -1,0 +1,92 @@
+/// Reads `multipart/form-data`, the way clients upload files. Everything here comes from strangers.
+namespace bie.server
+
+/// One field of a form. `from` and `to` say where its value is in the body.
+@derive(Eq, Show)
+struct Field { name: str, from: u64, to: u64 }
+
+/// More than any client sends for a transcription.
+priv const MAX_FIELDS: u64 = 64
+priv const MAX_HEAD: u64 = 4096
+
+/// The value of `key` in a header such as `form-data; name="file"; filename="a.wav"`. Quoted values may hold anything but a quote, or have it
+/// after a backslash.
+priv fn header_param(header: str, key: str) -> Option<str> {
+    let h: [u8] = header
+    let i: u64 = std.bytes.find_byte(h, 0, h.len(), ';')
+    while i < h.len() {
+        i += 1
+        while i < h.len() && (h[i] == ' ' || h[i] == '\t') { i += 1 }
+        let start = i
+        while i < h.len() && h[i] != '=' && h[i] != ';' { i += 1 }
+        let name = std.text.from_utf8_lossy(h[start..i]).trim().lower()
+        let value: Vec<u8> = []
+        if i < h.len() && h[i] == '=' {
+            i += 1
+            if i < h.len() && h[i] == '"' {
+                i += 1
+                while i < h.len() && h[i] != '"' {
+                    if h[i] == '\\' && i + 1 < h.len() { i += 1 }
+                    value.push(h[i])
+                    i += 1
+                }
+                while i < h.len() && h[i] != ';' { i += 1 }
+            } else {
+                while i < h.len() && h[i] != ';' {
+                    value.push(h[i])
+                    i += 1
+                }
+                while value.len() > 0 && (value[value.len() - 1] == ' ' || value[value.len() - 1] == '\t') { value.truncate(value.len() - 1) }
+            }
+        }
+        if name == key { return .Some(std.text.from_utf8_lossy(value)) }
+    }
+    .None
+}
+
+/// The fields of the form `body`, sent as `media`, the request's `Content-Type`.
+fn read_form(media: str, body: [u8]) -> Vec<Field> fails { ApiError } {
+    if !media.trim().lower().starts_with("multipart/form-data") {
+        fail ApiError { message: "The body must be multipart/form-data with a 'file'.", code: "invalid_form" }
+    }
+    let mark = header_param(media, "boundary") ?? ""
+    if mark == "" || mark.len() > 200 { fail broken("its Content-Type has no usable boundary") }
+    let line = std.bytes.Bytes.new()
+    line.push_str("\r\n--")
+    line.push_str(mark)
+    // The first one can be at the very start, without a line break.
+    let at: u64 = 0
+    if body.len() + 2 >= line.len() && std.bytes.eq(body[..line.len() - 2], line.view_range(2, line.len())) {
+        at = line.len() - 2
+    } else {
+        at = std.bytes.find(body, 0, body.len(), line)
+        if at == body.len() { fail broken("its boundary is missing") }
+        at += line.len()
+    }
+    let out: Vec<Field> = []
+    loop {
+        if at + 2 <= body.len() && body[at] == '-' && body[at + 1] == '-' { return out }
+        // White space may follow a boundary.
+        while at < body.len() && (body[at] == ' ' || body[at] == '\t') { at += 1 }
+        if at + 2 > body.len() || body[at] != '\r' || body[at + 1] != '\n' { fail broken("it ends too early") }
+        if out.len() == MAX_FIELDS { fail broken("it has more than $MAX_FIELDS fields") }
+        let limit = std.num.min(body.len(), at + MAX_HEAD)
+        // From `at`, since a field without headers has its blank line right here.
+        let head_end = std.bytes.find(body, at, limit, b"\r\n\r\n")
+        if head_end == limit { fail broken("a field has no end of its headers") }
+        let from = head_end + 4
+        // A value may be empty, and then its boundary's line break is the one that ended the headers.
+        let to = std.bytes.find(body, from - 2, body.len(), line)
+        if to == body.len() { fail broken("it ends too early") }
+        let name = ""
+        for h in std.text.from_utf8_lossy(body[at..head_end]).split("\r\n") {
+            if h.lower().starts_with("content-disposition:") { name = header_param(h, "name") ?? "" }
+        }
+        if name == "" { fail broken("a field has no name") }
+        out.push(Field { name, from, to: std.num.max(from, to) })
+        at = to + line.len()
+    }
+    out
+}
+
+priv fn broken(why: str) -> ApiError { ApiError { message: "The form can't be read: $why.", code: "invalid_form" } }

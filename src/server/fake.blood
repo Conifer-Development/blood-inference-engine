@@ -24,16 +24,25 @@ pub struct Fake {
 priv const WORD: u32 = 1 << 8
 priv const LAST: u32 = 1 << 9
 
-/// A "token" is a byte with marks, so that the engine can say the words back.
-pub fn tokenize(input: bie.server.Input) -> Result<Vec<u32>, bie.server.Refusal> {
+/// A "token" is a byte with marks, so that the engine can say the words back. A recording is only measured.
+pub fn tokenize(input: bie.server.Input) -> Result<bie.server.Work, bie.server.Refusal> {
     let out: Vec<u32> = []
     match input {
         .Text(s) => push_words(mut out, s, LAST)
         .Chat { messages: ms, .. } => {
             for i in 0..ms.len() { push_words(mut out, ms[i].content, if i + 1 == ms.len() { LAST } else { 0 }) }
         }
+        .Recording { file, language, context } => {
+            if file.is_empty() { return .Err(.Bad { param: "file", message: "'file' is empty." }) }
+            return .Ok(.Listen { samples: [file.len().to_f32()], language: language.clone(), context: [context.len().to_u32()] })
+        }
+        .Script { text, voice, language, .. } => {
+            if voice != "" && voice != "fake" { return .Err(.Bad { param: "voice", message: "There is no voice '$voice'." }) }
+            push_words(mut out, text, LAST)
+            return .Ok(.Speak { opening: [], pieces: [move out], voice: 0, language: language.clone() })
+        }
     }
-    .Ok(out)
+    .Ok(.Write(out))
 }
 
 priv fn push_words(mut out: Vec<u32>, text: str, mark: u32) {
@@ -47,7 +56,12 @@ priv fn push_words(mut out: Vec<u32>, text: str, mark: u32) {
 priv fn script(job: bie.server.Job) -> (Vec<str>, u64) {
     let all: u64 = 0
     let text = std.bytes.Bytes.new()
-    for t in job.prompt {
+    let prompt: Vec<u32> = match job.work {
+        .Write(tokens) => tokens.clone()
+        .Speak { pieces, .. } => pieces[0].clone()
+        .Listen { samples, language, context } => return (["heard", "${samples[0].to_u64()}", "bytes", "in", language.clone(), "with", "${context[0]}"], 1)
+    }
+    for t in prompt {
         if t & WORD != 0 { all += 1 }
         if t & LAST == 0 { continue }
         if t & WORD != 0 && !text.is_empty() { text.push_byte(' ') }
@@ -117,11 +131,13 @@ fn Fake.step(f: Fake, mut t: bie.server.Turn, mut r: Run) -> bool {
         if r.job.stops.any({ s => r.said.contains(s) }) {
             finish = .Some(.Stop)
         } else {
-            t.replies.push(.Text { id, text: word })
-            if r.made >= r.job.max_tokens || r.prompt_tokens + r.made >= f.ctx { finish = .Some(.Length) }
+            let speech = r.job.work is .Speak { .. }
+            t.replies.push(if speech { .Sound { id, bytes: std.bytes.of_str(word), seconds: 1.0 } } else { .Text { id, text: word } })
+            if (r.job.work is .Write(_) && r.made >= r.job.max_tokens) || r.prompt_tokens + r.made >= f.ctx { finish = .Some(.Length) }
         }
     }
     let .Some(why) = finish else { return true }
+    if r.job.work is .Listen { language, .. } { t.replies.push(.Heard { id, text: r.said.clone(), language: if language == "" { "English" } else { language.clone() }, seconds: 2.5 }) }
     t.replies.push(.Done { id, finish: why, prompt_tokens: r.prompt_tokens, completion_tokens: r.made })
     false
 }
@@ -142,6 +158,9 @@ pub fn main() -> u8 {
             api_key: if args.len() > 6 && args[6] != "" { .Some(args[6].clone()) } else { .None }
             cors: if args.len() > 7 { args[7].clone() } else { "" }
             model_id: "fake"
+            listener_id: "fake-ears"
+            speaker_id: "fake-mouth"
+            wav_head: std.bytes.of_str("RIFFfake")
         }
         let f = Fake { slots: o.slots, ctx: o.ctx, delay_ms: arg(args, 1, 5) }
         try {

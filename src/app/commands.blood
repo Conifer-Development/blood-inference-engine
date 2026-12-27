@@ -45,7 +45,7 @@ priv fn run(o: Options) -> u8 needs {
     }
     // Wrapped even without a limit. A second, unwrapped call would compile the whole engine twice, and the
     // copies are inlined less: prompts ran 6% slower.
-    provide { Threads(if o.threads == 0 { std.u64.MAX } else { o.threads }) } { on_model(o)? }
+    provide { Threads(if o.threads == 0 { std.u64.MAX } else { o.threads }) } { if o.command == "serve" { serve(o)? } else { on_model(o)? } }
 }
 
 priv fn on_model(o: Options) -> u8 needs {
@@ -67,8 +67,9 @@ priv fn on_model(o: Options) -> u8 needs {
         }
         "generate" => generate(f, data, o)?
         "bench" => bench(f, data, o)?
-        "chat" => return chat(f, data, o)?
-        _ => serve(f, data, o)?
+        "speak" => speak(f, data, o)?
+        "transcribe" => transcribe(f, data, o)?
+        _ => return chat(f, data, o)?
     }
     0
 }
@@ -105,29 +106,81 @@ priv fn prompt_bytes(tok: bie.tok.Tokenizer, ctx: u64) -> u64 {
     longest * ctx * 3
 }
 
-priv fn serve(f: bie.gguf.File, data: [u8], o: Options) needs {
+/// The file at `path`, or none for an empty path.
+priv fn open_if(path: str) -> Option<std.ReadMap> needs { std.sys.Fs } fails { Failure } {
+    if path == "" { return .None }
+    .Some(open_model(path)?)
+}
+
+priv fn close_if(move map: Option<std.ReadMap>) needs { std.sys.Fs } {
+    if move map is .Some(m) { std.ReadMap.close(move m) ?? () }
+}
+
+priv fn serve(o: Options) -> u8 needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random
+} fails { std.sys.IoError, bie.model.Error, bie.tok.Error, Usage, Failure } {
+    let writer = open_if(o.model)?
+    defer close_if(move writer)
+    let ears = open_if(o.listener)?
+    defer close_if(move ears)
+    let encoder = open_if(o.encoder)?
+    defer close_if(move encoder)
+    let mouth = open_if(o.speaker)?
+    defer close_if(move mouth)
+    let codec = open_if(o.codec)?
+    defer close_if(move codec)
+    let none: [u8] = []
+    let shelf = Shelf {
+        writer: if writer is .Some(m) { m.view_of() } else { none }
+        ears: if ears is .Some(m) { m.view_of() } else { none }
+        encoder: if encoder is .Some(m) { m.view_of() } else { none }
+        mouth: if mouth is .Some(m) { m.view_of() } else { none }
+        codec: if codec is .Some(m) { m.view_of() } else { none }
+    }
+    serve_files(shelf, o)?
+    0
+}
+
+priv fn serve_files(s: Shelf, o: Options) needs {
     std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random
 } fails { std.sys.IoError, bie.model.Error, bie.tok.Error, Usage, Failure } {
     // The pool's threads must start with these blocked, or a signal would end the process at once.
     let mask = std.sys.Signals.open([.Int, .Term])?
     defer mask.close() ?? ()
-    let r = Runner.new(f, o, o.slots)?
+    let house = House {}
+    let desk = Desk {}
     let options = bie.server.Options {
         host: o.host.clone()
         port: o.port
         slots: o.slots
-        ctx: r.ctx
-        model_id: if o.id == "" { file_stem(o.model) } else { o.id.clone() }
         max_queue: o.queue
         api_key: read_key(o.key_file)?
         cors: o.cors.clone()
         max_body: o.max_body << 20
-        max_prompt: prompt_bytes(r.tok, r.ctx)
+        max_audio: o.max_audio << 20
     }
-    // Prompts are read on another thread while a round has `r`.
-    let tok = r.tok.clone()
-    let ctx = r.ctx
-    bie.server.serve(options, { input => read_input(tok, ctx, input) }, { mut t => r.turn(data, mut t) })?
+    if o.model != "" {
+        let r = Runner.new(read_tables(o.model, s.writer)?, o, o.slots)?
+        options.model_id = if o.id == "" { file_stem(o.model) } else { o.id.clone() }
+        options.ctx = r.ctx
+        options.max_prompt = prompt_bytes(r.tok, r.ctx)
+        desk.writer = .Some((r.tok.clone(), r.ctx))
+        house.writer.push(move r)
+    }
+    if o.listener != "" {
+        let e = new_ears(read_tables(o.listener, s.ears)?, read_tables(o.encoder, s.encoder)?, o.slots, o.batch)?
+        options.listener_id = file_stem(o.listener)
+        desk.ears = .Some(e.tok.clone())
+        house.ears.push(move e)
+    }
+    if o.speaker != "" {
+        let m = Mouth.new(read_tables(o.speaker, s.mouth)?, s.mouth, read_tables(o.codec, s.codec)?, s.codec, o.slots, o.batch)?
+        options.speaker_id = file_stem(o.speaker)
+        options.wav_head = bie.audio.wav_header(bie.codec.RATE, .None)
+        desk.mouth = .Some(m.script.clone())
+        house.mouth.push(move m)
+    }
+    bie.server.serve(options, { input => desk.read(input) }, { mut t => house.turn(s, mut t) })?
 }
 
 /// `a/b.gguf` as `b`.

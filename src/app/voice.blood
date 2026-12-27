@@ -1,0 +1,231 @@
+/// The models that listen and speak. Each comes in two files.
+namespace bie.app
+
+/// A part of a voice model that isn't there, in words.
+priv fn sound_error(e: bie.audio.Error) -> str {
+    match e {
+        .BadWav { message } => message.clone()
+        .BadRate { rate } => "a rate of $rate samples a second is not supported"
+        .MissingKey { key } => "the file lacks the key $key"
+        .BadValue { key } => "the file has a bad value for $key"
+        .MissingTensor { name } => "the file lacks the tensor $name"
+        .BadTensor { name } => "the tensor $name has the wrong shape"
+        .Unsupported { what } => "$what is not supported"
+    }
+}
+
+priv fn codec_error(e: bie.codec.Error) -> str { "$e" }
+
+/// Fails if caches of `bytes` can't fit in memory next to the rest.
+priv fn check_room(bytes: u64, what: str) needs { std.sys.Fs } fails { Failure } {
+    if free_bytes() is .Some(free) && !fits(bytes, free) {
+        fail Failure { message: "too little memory: $what needs ${size_text(bytes)}, and ${size_text(free)} is free. Lower --slots." }
+    }
+}
+
+/// Seconds of sound that one recording may have, as with Qwen's own code.
+priv const LONGEST_RECORDING: u64 = 1200
+
+/// Reads a sound file into what the listener takes.
+fn read_sound(bytes: [u8]) -> Vec<f32> fails { Failure } {
+    let sound = bie.audio.parse_wav(bytes) catch { e => fail Failure { message: "only WAV files can be read: ${sound_error(e)}" } }
+    if sound.samples.is_empty() { fail Failure { message: "the recording is empty" } }
+    let seconds = sound.samples.len() / std.num.max(sound.rate.to_u64(), 1)
+    if seconds > LONGEST_RECORDING { fail Failure { message: "the recording is ${seconds / 60} minutes long, and at most ${LONGEST_RECORDING / 60} fit in one go" } }
+    bie.audio.resample(sound.samples, sound.rate, bie.listen.RATE) catch { e => fail Failure { message: sound_error(e) } }
+}
+
+/// The model's name for a language a user typed. Nothing for an empty one.
+fn heard_language(asked: str) -> Option<str> fails { Failure } {
+    if asked == "" { return .None }
+    .Some(bie.listen.language(asked) ?? fail Failure { message: "the language \"$asked\" is not one of ${bie.listen.languages()}" })
+}
+
+/// Loads the listener from its two files.
+fn new_ears(f: bie.gguf.File, encoder: bie.gguf.File, slots: u64, batch: u64) -> bie.listen.Engine needs { std.sys.Fs } fails {
+    Failure, bie.model.Error, bie.tok.Error
+} {
+    let model = bie.model.Model.load(f)?
+    let tok = bie.tok.Tokenizer.from_gguf(f)?
+    let enc = bie.audio.Encoder.load(encoder) catch { e => fail Failure { message: "can't use the --mmproj file: ${sound_error(e)}" } }
+    check_room(bie.listen.cache_bytes(model, slots), "transcribing ${many(slots, "part")} at once")?
+    bie.listen.Engine.new(move model, move tok, move enc, slots, std.num.max(batch, slots)) catch {
+        bie.listen.Mismatch { message } => fail Failure { message }
+    }
+}
+
+/// The model that speaks, with the decoder that makes sound of its codes.
+struct Mouth {
+    engine: bie.speech.Engine
+    script: Script
+    priv voices: Voices
+}
+
+priv struct Voices { codec: bie.codec.Codec, slots: Vec<bie.codec.Voice>, work: bie.codec.Workspace }
+
+/// What it takes to read a text for the speaker, apart from the network.
+struct Script { tok: bie.tok.Tokenizer, voices: Vec<str>, languages: Vec<str>, directed: bool }
+
+/// Positions one piece of a text has, for its tokens and its frames: more than a minute.
+priv const SPEECH_CTX: u64 = 1024
+
+/// Loads the speaker from its two files. `data` and `sound` are their bytes.
+fn Mouth.new(f: bie.gguf.File, data: [u8], codec: bie.gguf.File, sound: [u8], slots: u64, batch: u64) -> Mouth needs { std.tasks.Tasks, std.sys.Fs } fails {
+    Failure, bie.model.Error, bie.tok.Error
+} {
+    let speaker = bie.model.Speaker.load(f)?
+    let tok = bie.tok.Tokenizer.from_gguf(f)?
+    let codec = bie.codec.Codec.load(codec, sound) catch { e => fail Failure { message: "can't use the --codec file: ${codec_error(e)}" } }
+    let c = speaker.talker.config
+    check_room(slots * SPEECH_CTX * c.layers * c.kv_heads * c.head_dim * 8, "speaking ${many(slots, "text")} at once")?
+    let script = Script {
+        tok
+        voices: [v.name.clone() for v in speaker.voices]
+        languages: [l.name.clone() for l in speaker.languages]
+        directed: speaker.directed
+    }
+    let engine = bie.speech.Engine.new(move speaker, data, slots, SPEECH_CTX, std.num.max(batch, slots))
+    let voices = Voices { slots: [codec.voice() for _ in 0..slots], codec, work: bie.codec.Workspace.new() }
+    Mouth { engine, script, voices }
+}
+
+/// One round: the next 80 ms of every text, and some of their sound.
+fn Mouth.step(mut m: Mouth, data: [u8], sound: [u8], mut events: Vec<bie.speech.Event>) needs { std.tasks.Tasks } {
+    speak_round(mut m.engine, mut m.voices, data, sound, mut events)
+}
+
+// Apart from `step`, so that the closure borrows `voices` alone.
+priv fn speak_round(mut e: bie.speech.Engine, mut v: Voices, data: [u8], sound: [u8], mut events: Vec<bie.speech.Event>) needs { std.tasks.Tasks } {
+    e.step(data, mut events) { slot, fresh, codes, mut out =>
+        if fresh { v.slots[slot] = v.codec.voice() }
+        v.codec.decode(sound, mut v.slots[slot], mut v.work, codes, mut out)
+    }
+}
+
+/// A text ready to be spoken.
+struct Lines { opening: Vec<u32>, pieces: Vec<Vec<u32>>, voice: u64, language: str }
+
+/// What is wrong with a request to speak: the field, and why.
+struct Misread { param: str, message: str }
+
+/// Reads a text. An empty `voice` is the first one, and an empty `language` lets the model tell.
+fn Script.read(s: Script, text: str, voice: str, language: str, directions: str) -> Lines fails { Misread } {
+    let who = voice.trim().lower().replace(" ", "_")
+    let at: u64 = if who == "" { 0 } else {
+        s.voices.find_index({ v => v == who }) ?? fail Misread { param: "voice", message: "there is no voice \"$voice\", only ${std.text.join(s.voices, ", ")}" }
+    }
+    let want = language.trim().lower()
+    let name = if want == "" || want == "auto" { "" } else {
+        let long = (bie.listen.language(want) ?? want).lower()
+        if !s.languages.contains(long) { fail Misread { param: "language", message: "the voices don't speak \"$language\", only ${std.text.join(s.languages, ", ")}" } }
+        long
+    }
+    if directions != "" && !s.directed { fail Misread { param: "instructions", message: "this model can't be told how to speak. The 1.7B one can" } }
+    let pieces: Vec<Vec<u32>> = [s.tok.encode(p, false) for p in bie.speech.pieces(text)]
+    if pieces.is_empty() { fail Misread { param: "input", message: "there is nothing to say in this text" } }
+    Lines { opening: bie.speech.opening(s.tok, directions), pieces, voice: at, language: name }
+}
+
+/// The request for `lines`.
+fn Lines.request(move lines: Lines, id: u64, seed: u64) -> bie.speech.Request {
+    let tokens: u64 = 0
+    for p in lines.pieces { tokens += p.len() }
+    let Lines { opening, pieces, voice, language } = move lines
+    let params = bie.speech.usual()
+    params.seed = seed
+    bie.speech.Request { id, opening, pieces, voice, language: if language == "" { .None } else { .Some(language) }, params, max_frames: bie.speech.most_frames(tokens) }
+}
+
+/// Samples as a WAV file holds them: 16 bits each, low byte first.
+fn sample_bytes(samples: [f32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(samples.len() * 2)
+    for x in samples { out.push_u16_le(std.f32.round(std.num.clamp(x, -1.0, 1.0) * 32767.0).to_i32().to_u16()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn sound_seconds(samples: u64) -> f64 { samples.to_f64() / bie.codec.RATE.to_f64() }
+
+/// `speak`: says a text into a file, or to standard output as it comes.
+priv fn speak(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails {
+    std.sys.IoError, bie.model.Error, bie.tok.Error, Usage, Failure
+} {
+    let to_file = o.output != "" && o.output != "-"
+    if o.output == "" && std.sys.Stdio.is_tty(1) { fail Usage { message: "speak needs -o FILE.wav, or a program to pipe the sound to" } }
+    let text = read_prompt(o)?
+    let map = open_model(o.codec)?
+    defer std.ReadMap.close(move map) ?? ()
+    let sound = map.view_of()
+    let m = Mouth.new(f, data, read_tables(o.codec, sound)?, sound, 1, o.batch)?
+    let lines = m.script.read(text, o.voice, o.language, o.directions) catch { Misread { message, .. } => fail Failure { message } }
+    let request = lines.request(0, o.seed)
+    request.hurry = !to_file
+    let start = std.perf.now_ns()
+    if (try m.engine.submit(move request)) is .Err(_) { fail Failure { message: "the text is too long" } }
+    let all: Vec<f32> = []
+    let first: f64 = 0.0
+    let frames: u64 = 0
+    let whole = true
+    if !to_file { std.sys.Stdio.write_out(bie.audio.wav_header(bie.codec.RATE, .None))? }
+    while m.engine.has_work() {
+        let events: Vec<bie.speech.Event> = []
+        m.step(data, sound, mut events)
+        for e in events {
+            match e {
+                .Sound { samples, .. } => {
+                    if first == 0.0 { first = seconds(start) }
+                    if to_file { all.append_copy(samples) } else { std.sys.Stdio.write_out(sample_bytes(samples))? }
+                }
+                .Done { finish, frames: n, .. } => {
+                    frames = n
+                    whole = finish is .Stop
+                }
+            }
+        }
+    }
+    let took = seconds(start)
+    if to_file { std.sys.Fs.write(o.output, bie.audio.write_wav(all, bie.codec.RATE))? }
+    if !whole { note("The speech was cut off: the model went on for longer than the text should take.") }
+    let long = sound_seconds(frames * bie.codec.FRAME)
+    note("${fixed(long)} s of speech in ${fixed(took)} s (${fixed(long / took)} times real time), first sound after ${fixed(first * 1000.0)} ms")
+}
+
+/// `transcribe`: writes down what is said in a sound file.
+priv fn transcribe(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails {
+    std.sys.IoError, bie.model.Error, bie.tok.Error, Usage, Failure
+} {
+    let language = heard_language(o.language)?
+    let path = o.text[0].clone()
+    let bytes: Vec<u8> = if path == "-" { std.bytes.Bytes.into_vec(std.sys.Stdio.read_all_bytes(std.u64.MAX)?) } else {
+        std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail Failure { message: "can't read $path: ${kind.message()}" } }
+    }
+    let samples = read_sound(bytes) catch { Failure { message } => fail Failure { message: "$path: $message" } }
+    let map = open_model(o.encoder)?
+    defer std.ReadMap.close(move map) ?? ()
+    let sound = map.view_of()
+    let e = new_ears(f, read_tables(o.encoder, sound)?, o.slots, o.batch)?
+    let context = e.tok.encode(o.context, false)
+    let long = samples.len().to_f64() / bie.listen.RATE.to_f64()
+    let start = std.perf.now_ns()
+    let first: f64 = 0.0
+    e.submit(bie.listen.Request { id: 0, samples, language, context })
+    let tty = std.sys.Stdio.is_tty(1)
+    let heard = ""
+    while e.has_work() {
+        let events: Vec<bie.listen.Event> = []
+        e.step(data, sound, mut events)
+        for ev in events {
+            match ev {
+                .Text { text, .. } => {
+                    if first == 0.0 { first = seconds(start) }
+                    if tty { std.sys.Stdio.write_out(harmless(text))? }
+                }
+                .Done { text, languages, .. } => {
+                    say(if tty { "" } else { text.clone() })?
+                    heard = std.text.join(languages, ", ")
+                }
+            }
+        }
+    }
+    let took = seconds(start)
+    note("${if heard == "" { "No speech" } else { heard }}. ${fixed(long)} s of sound in ${fixed(took)} s (${fixed(long / took)} times real time), first text after ${fixed(first * 1000.0)} ms")
+}

@@ -1,0 +1,52 @@
+namespace bie.speech
+
+test "short text stays whole" {
+    assert pieces("Hello there. How are you?") == ["Hello there. How are you?"]
+    assert pieces("  a \n") == ["a"]
+    assert pieces("").is_empty() && pieces(" \n ... \n").is_empty() && pieces("。！").is_empty()
+}
+
+test "long text is cut between sentences and nothing is lost" {
+    let one = "The quick brown fox, which was 3.5 years old, jumped over the lazy dog. "
+    let all = ""
+    for _ in 0..40 { all.push(one) }
+    let out = pieces(all)
+    assert out.len() > 5
+    for p in out { assert p.ends_with("dog.") && p.starts_with("The") && p.len() <= PIECE }
+    assert std.text.join(out, " ") == all.trim()
+}
+
+test "text without sentences is cut at clauses, words, or anywhere" {
+    let words = ""
+    for _ in 0..300 { words.push("word ") }
+    for p in pieces(words) { assert p.ends_with("word") && p.starts_with("word") }
+    let solid = ""
+    for _ in 0..1000 { solid.push("字") }
+    let total: u64 = 0
+    for p in pieces(solid) {
+        assert p.len() <= PIECE
+        total += p.len()
+    }
+    assert total == 3000
+    let digits = ""
+    for _ in 0..500 { digits.push("7") }
+    for p in pieces(digits) { assert p.len() * 5 <= PIECE }
+}
+
+test "any text gives pieces that fit" {
+    let r = std.rand.seeded(5)
+    let parts = ["a", "Z", "9", ".", "!", " ", "\n", ",", "é", "ж", "字", "。", "😀", "\t", "\"", "…"]
+    for _ in 0..300 {
+        let text = ""
+        let kept = ""
+        for _ in 0..r.below(900) { text.push(parts[r.below(parts.len())]) }
+        for p in pieces(text) {
+            let load: u64 = 0
+            for c in p.chars() { load += weight(c) }
+            assert load <= PIECE && p.trim() == p && p != ""
+            kept.push(p)
+        }
+        // Everything that can be said is still there.
+        for c in ["a", "9", "字"] { assert text.count(c) == kept.count(c) }
+    }
+}

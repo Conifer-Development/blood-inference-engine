@@ -1,0 +1,74 @@
+/// Makes sense of what the model writes: `language English<asr_text>Hello.`
+namespace bie.listen
+
+priv const TAG: str = "<asr_text>"
+
+/// How often something must repeat in a row before it counts as the model being stuck, as in Qwen's own code.
+priv const STUCK: u64 = 20
+
+/// The longest text, in characters, whose repetition is looked for.
+priv const LOOP: u64 = 20
+
+/// Splits what the model wrote into the language and the text, once the tag between them is there. The language is empty if the model
+/// heard no speech.
+priv fn split_tag(raw: str) -> Option<(str, str)> {
+    let at = (try raw.find(TAG)).ok() ?? return .None
+    let head = raw[..at].trim()
+    let name = if head.starts_with("language ") { head[9..].trim() } else { "" }
+    .Some((if name == "None" { "" } else { name }, raw[at + TAG.len()..].clone()))
+}
+
+/// How many times the `k` characters at `i` follow each other.
+priv fn repeats(s: [std.text.Char], i: u64, k: u64) -> u64 {
+    let end = i + k
+    while end < s.len() && s[end] == s[end - k] { end += 1 }
+    (end - i) / k
+}
+
+/// Whether the text ends in one that repeats without end.
+fn is_stuck(text: str) -> bool {
+    let s: Vec<std.text.Char> = [c for c in text.chars()]
+    for k in 1..=LOOP {
+        if s.len() < k * STUCK { break }
+        if repeats(s, s.len() - k * STUCK, k) >= STUCK { return true }
+    }
+    false
+}
+
+/// `text` with each run of repetitions cut to one.
+fn unstuck(text: str) -> str {
+    let s: Vec<std.text.Char> = [c for c in text.chars()]
+    let out = std.text.with_capacity(text.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let skip: u64 = 1
+        let keep: u64 = 1
+        for k in 1..=LOOP {
+            if i + k * STUCK > s.len() { break }
+            let n = repeats(s, i, k)
+            if n >= STUCK {
+                skip = n * k
+                keep = k
+                break
+            }
+        }
+        for c in s[i..i + keep] { std.text.push_scalar(mut out, c) }
+        i += skip
+    }
+    out
+}
+
+/// Whether words of this script are written without spaces between them.
+priv fn is_dense(c: std.text.Char) -> bool { (c >= 0x2e80 && c < 0xa000) || (c >= 0xf900 && c < 0xfb00) || (c >= 0xff00 && c < 0xfff0) || (c >= 0x0e00 && c < 0x0e80) }
+
+/// What goes between two parts of a transcript.
+fn joint(before: str, after: str) -> str {
+    let last: std.text.Char = ' '
+    for c in before.chars() { last = c }
+    let first: std.text.Char = ' '
+    for c in after.chars() {
+        first = c
+        break
+    }
+    if last == ' ' || first == ' ' || (is_dense(last) && is_dense(first)) { "" } else { " " }
+}

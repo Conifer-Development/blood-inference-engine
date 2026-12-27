@@ -1,7 +1,7 @@
-/// The reader's side: turns text into tokens before the engine sees it.
+/// The reader's side: turns text into tokens, and sound files into samples, before the engine sees them.
 namespace bie.server
 
-/// A request that still needs its tokens.
+/// A request that still has to be read.
 priv struct Unread { input: Input, jobs: Vec<Job> }
 
 struct Pile { unread: Vec<Unread> = [] }
@@ -33,9 +33,9 @@ fn Pile.next(mut p: Pile) -> Option<Unread> {
     p.unread.try_remove(best)
 }
 
-/// Runs `tokenize` on every request until the reactor closes the command channel. Waits only while there
+/// Runs `read` on every request until the reactor closes the command channel. Waits only while there
 /// is nothing to read.
-priv fn run_reader(link: Link, wake: () -> (), tokenize: (Input) -> Result<Vec<u32>, Refusal>) {
+priv fn run_reader(link: Link, wake: () -> (), read: (Input) -> Result<Work, Refusal>) {
     defer link.end_orders()
     let pile = Pile {}
     loop {
@@ -47,12 +47,17 @@ priv fn run_reader(link: Link, wake: () -> (), tokenize: (Input) -> Result<Vec<u
         if link.is_down() { return }
         let .Some(u) = pile.next() else { continue }
         let Unread { input, jobs } = move u
-        match tokenize(input) {
-            .Ok(prompt) => {
-                for job in move jobs {
-                    job.prompt = prompt.clone()
+        match move read(input) {
+            .Ok(work) => {
+                // The last one needs no copy, and a recording has just one.
+                for i in 1..jobs.len() {
+                    let job = jobs[i - 1].clone()
+                    job.work = work.clone()
                     link.order(.Submit(move job))
                 }
+                let .Some(job) = (try jobs.pop()).ok() else { continue }
+                job.work = move work
+                link.order(.Submit(move job))
             }
             .Err(why) => {
                 link.tell_reactor(Report { gone: [j.id for j in jobs[1..]], replies: [.Refused { id: jobs[0].id, why }] })

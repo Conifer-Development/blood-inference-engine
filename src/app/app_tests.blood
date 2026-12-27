@@ -58,7 +58,13 @@ test "a file that can't be a model is refused by name, in one line" {
         ]
         for (path, message) in cases {
             for command in COMMANDS {
-                let r = run_with([command.clone(), path.clone()], "text", false)?
+                // The voice commands also need their second file, which is never reached here.
+                let args: Vec<str> = match command {
+                    "speak" => [command.clone(), path.clone(), "--codec", "/m/gone", "-o", "/m/x.wav"]
+                    "transcribe" => [command.clone(), path.clone(), "/m/x.wav", "--mmproj", "/m/gone"]
+                    _ => [command.clone(), path.clone()]
+                }
+                let r = run_with(args, "text", false)?
                 assert r.err == message
                 assert r.code == 1 && r.out == ""
             }

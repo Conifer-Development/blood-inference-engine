@@ -1,0 +1,305 @@
+/// Turns recordings into text with Qwen3-ASR.
+///
+/// A recording is cut into parts of up to 30 seconds. Each part becomes one prompt for `bie.sched`: the audio encoder's rows stand
+/// between the words of the prompt, one for every 80 ms. Parts of all recordings run side by side. Like `bie.sched`, the engine has
+/// no threads or clocks of its own.
+namespace bie.listen
+
+/// One recording.
+pub struct Request {
+    /// The caller's name for this request, unique among the ones whose `Done` is still to come.
+    pub id: u64
+    /// Mono, at [[RATE]].
+    pub samples: Vec<f32>
+    /// The language spoken, from [[language]]. The model tells by itself without one.
+    pub language: Option<str> = .None
+    /// Names and terms that may come up, in tokens.
+    pub context: Vec<u32> = []
+}
+
+pub enum Event {
+    /// More of the transcript. A model that gets stuck on a word is noticed only after a while, so `Done` can have a shorter text.
+    Text { id: u64, text: str }
+    /// The last event of a request. `languages` holds the ones heard, in order, and is empty without speech.
+    Done { id: u64, text: str, languages: Vec<str>, prompt_tokens: u64, completion_tokens: u64 }
+}
+
+/// Positions a part has: 375 rows, the context, the words around them, and room for the text.
+priv const CTX: u64 = 1024
+
+/// The most tokens of [[Request.context]].
+pub const MAX_CONTEXT: u64 = 256
+
+/// The shortest sound the model takes: half a second.
+priv const LEAST: u64 = 8_000
+
+/// Stands for rows in prompts, added to the vocabulary. It starts over long before it could overflow.
+priv const LAST_ROW: u64 = 1 << 30
+
+priv struct Part {
+    from: u64
+    to: u64
+    /// Its request with the scheduler, once it has one.
+    key: Option<u64> = .None
+    /// All the model wrote, while the language isn't known yet.
+    raw: str = ""
+    open: bool = false
+    text: str = ""
+    done: bool = false
+    language: str = ""
+}
+
+priv struct Recording {
+    ask: Request
+    parts: Vec<Part>
+    /// The part whose text goes out next, and how much of it did.
+    turn: u64 = 0
+    sent: u64 = 0
+    /// What went out, for the space between two parts.
+    said: str = ""
+    prompt_tokens: u64 = 0
+    completion_tokens: u64 = 0
+}
+
+/// The rows of one part, called `vocab + base` and up.
+priv struct Rows { key: u64, base: u64, rows: Vec<f32> }
+
+/// The network with its caches and buffers.
+priv struct Net {
+    model: bie.model.Model
+    cache: bie.model.Cache
+    work: bie.model.Workspace
+    /// The rows of the parts being read.
+    known: Vec<Rows> = []
+    /// The batch, with the rows it needs next to each other.
+    steps: Vec<bie.model.Step> = []
+    rows: Vec<f32> = []
+}
+
+/// The words around a recording.
+priv struct Words { opening: Vec<u32>, middle: Vec<u32>, closing: Vec<u32> }
+
+pub struct Engine {
+    pub tok: bie.tok.Tokenizer
+    priv sched: bie.sched.Engine
+    priv net: Net
+    priv encoder: bie.audio.Encoder
+    priv work: bie.audio.Workspace
+    priv words: Words
+    priv slots: u64
+    /// Oldest first.
+    priv recordings: Vec<Recording>
+    priv next_key: u64 = 0
+    priv next_row: u64 = 0
+}
+
+/// Why the two files can't be used together.
+@derive(Eq, Show)
+pub struct Mismatch { pub message: str }
+
+/// Bytes the caches of `slots` parts take.
+pub fn cache_bytes(m: bie.model.Model, slots: u64) -> u64 { slots * CTX * m.config.layers * m.config.kv_heads * m.config.head_dim * 8 }
+
+/// Room for `slots` parts at once.
+pub fn Engine.new(move model: bie.model.Model, move tok: bie.tok.Tokenizer, move encoder: bie.audio.Encoder, slots: u64, max_batch: u64) -> Engine
+    fails { Mismatch } requires slots > 0 && max_batch >= slots
+{
+    if encoder.dim() != model.config.dim {
+        fail Mismatch { message: "the audio encoder makes rows of ${encoder.dim()} numbers, and the language model takes ${model.config.dim}" }
+    }
+    let words = Words {
+        opening: tok.encode("<|im_start|>system\n", true)
+        middle: tok.encode("<|im_end|>\n<|im_start|>user\n<|audio_start|>", true)
+        closing: tok.encode("<|audio_end|><|im_end|>\n<|im_start|>assistant\n", true)
+    }
+    if words.opening.len() + words.middle.len() + words.closing.len() > 16 { fail Mismatch { message: "the language model isn't Qwen3-ASR: it lacks the marks around a recording" } }
+    let sched = bie.sched.Engine.new(slots, CTX, max_batch, model.config.vocab)
+    sched.rows = true
+    let cache = bie.model.Cache.new(model.config, slots, CTX)
+    Engine {
+        tok
+        sched
+        net: Net { model, cache, work: bie.model.Workspace.new() }
+        encoder
+        work: bie.audio.Workspace.new()
+        words
+        slots
+        recordings: []
+    }
+}
+
+/// Queues `r`. Every request ends in one `Done`, unless it is cancelled. Cuts its context to [[MAX_CONTEXT]].
+pub fn Engine.submit(mut e: Engine, move r: Request) {
+    r.context.truncate(MAX_CONTEXT)
+    // A louder recording than a file should hold.
+    let peak: f32 = 0.0
+    for x in r.samples { peak = std.num.max(peak, std.f32.abs(x)) }
+    if peak > 1.0 {
+        for i in 0..r.samples.len() { r.samples[i] /= peak }
+    }
+    let parts: Vec<Part> = [Part { from, to } for (from, to) in cuts(r.samples)]
+    e.recordings.push(Recording { ask: r, parts })
+}
+
+/// Drops a request, waiting or running. It gets no more events. An id that isn't in flight is ignored.
+pub fn Engine.cancel(mut e: Engine, id: u64) {
+    let .Some(k) = e.recordings.find_index({ r => r.ask.id == id }) else { return }
+    for i in 0..e.recordings[k].parts.len() {
+        if e.recordings[k].parts[i].key is .Some(key) { e.sched.cancel(key) }
+    }
+    e.recordings.retain { r => r.ask.id != id }
+}
+
+pub fn Engine.has_work(e: Engine) -> bool { !e.recordings.is_empty() || e.sched.has_work() }
+
+/// One round: encodes the sound of at most one part, and runs one batch of the language model. `data` and `sound` are the files the
+/// model and the encoder were loaded from.
+pub fn Engine.step(mut e: Engine, data: [u8], sound: [u8], mut events: Vec<Event>) needs { std.tasks.Tasks } {
+    e.start_part(sound)
+    let heard: Vec<bie.sched.Event> = []
+    round(mut e.sched, e.tok, mut e.net, data, mut heard)
+    for h in heard {
+        match h {
+            .Text { id, text } => e.hear(id, text)
+            .Done { id, prompt_tokens, completion_tokens, .. } => e.end_part(id, prompt_tokens, completion_tokens)
+        }
+    }
+    for i in 0..e.recordings.len() { e.recordings[i].speak(mut events) }
+    e.recordings.retain { r => r.turn < r.parts.len() }
+}
+
+/// The recording and the part that run as `key`.
+priv fn Engine.find(e: Engine, key: u64) -> Option<(u64, u64)> {
+    for r in 0..e.recordings.len() {
+        if e.recordings[r].parts.find_index({ p => p.key == .Some(key) }) is .Some(p) { return .Some((r, p)) }
+    }
+    .None
+}
+
+/// Gives the scheduler one more part, if it has room. The recording with the fewest parts running comes first, so a long one can't
+/// hold up the others.
+priv fn Engine.start_part(mut e: Engine, sound: [u8]) needs { std.tasks.Tasks } {
+    let all: u64 = 0
+    let least = std.u64.MAX
+    let best: Option<(u64, u64)> = .None
+    for r in 0..e.recordings.len() {
+        let running = e.recordings[r].parts.count({ p => p.key is .Some(_) && !p.done })
+        all += running
+        if running < least && e.recordings[r].parts.find_index({ p => p.key is .None }) is .Some(p) {
+            least = running
+            best = .Some((r, p))
+        }
+    }
+    let .Some((r, p)) = best else { return }
+    if all >= e.slots { return }
+    let Part { from, to, .. } = e.recordings[r].parts[p]
+    let samples = e.recordings[r].ask.samples.slice(from, to)
+    while samples.len() < LEAST { samples.push(0.0) }
+    let rows: Vec<f32> = []
+    e.encoder.encode(sound, samples, mut e.work, mut rows)
+    let n = rows.len() / e.net.model.config.dim
+    if e.next_row + n > LAST_ROW { e.next_row = 0 }
+    let base = e.next_row
+    e.next_row += n
+    let key = e.next_key
+    e.next_key += 1
+    let vocab = e.net.model.config.vocab
+    let prompt = e.words.opening.clone()
+    prompt.append_copy(e.recordings[r].ask.context)
+    prompt.append_copy(e.words.middle)
+    for i in 0..n { prompt.push((vocab + base + i).to_u32()) }
+    prompt.append_copy(e.words.closing)
+    let forced = e.recordings[r].ask.language is .Some(_)
+    if e.recordings[r].ask.language is .Some(name) {
+        prompt.append_copy(e.tok.encode("language $name$TAG", true))
+        e.recordings[r].parts[p].language = name.clone()
+    }
+    e.recordings[r].parts[p].open = forced
+    e.recordings[r].parts[p].key = .Some(key)
+    e.net.known.push(Rows { key, base, rows })
+    // Nobody says more than 10 tokens in a second. A model that goes on has lost its way.
+    let max_tokens = 64 + samples.len() * 10 / RATE.to_u64()
+    let request = bie.sched.Request { id: key, prompt, max_tokens, params: bie.sample.Params { temperature: 0.0 }, stops: [] }
+    // The prompt always fits: that is what `CTX`, `PART` and `MAX_CONTEXT` are for.
+    if (try e.sched.submit(move request)) is .Err(_) { e.end_part(key, 0, 0) }
+}
+
+// Apart from `step`, so that the closure borrows `net` alone.
+priv fn round(mut s: bie.sched.Engine, tok: bie.tok.Tokenizer, mut net: Net, data: [u8], mut events: Vec<bie.sched.Event>) needs { std.tasks.Tasks } {
+    s.step(tok, mut events) { copies, batch, mut logits =>
+        for c in copies { net.cache.copy_range(c.src, c.dst, c.start, c.end) }
+        net.gather(batch)
+        net.model.forward_mixed(data, mut net.cache, mut net.work, net.steps, net.rows, mut logits)
+    }
+}
+
+/// Copies the batch, with the rows its tokens stand for.
+priv fn Net.gather(mut n: Net, batch: [bie.model.Step]) {
+    let vocab = n.model.config.vocab
+    let d = n.model.config.dim
+    n.steps.clear()
+    n.rows.clear()
+    for s in batch {
+        let one = s
+        if s.token.to_u64() >= vocab {
+            let row = s.token.to_u64() - vocab
+            one.token = (vocab + n.rows.len() / d).to_u32()
+            let k = n.known.find_index({ x => row >= x.base && row < x.base + x.rows.len() / d }) ?? 0
+            let at = (row - n.known[k].base) * d
+            for x in n.known[k].rows[at..at + d] { n.rows.push(x) }
+        }
+        n.steps.push(one)
+    }
+}
+
+/// Adds to the text of the part `key`.
+priv fn Engine.hear(mut e: Engine, key: u64, text: str) {
+    let .Some((r, p)) = e.find(key) else { return }
+    if e.recordings[r].parts[p].done { return }
+    if e.recordings[r].parts[p].open {
+        e.recordings[r].parts[p].text.push(text)
+    } else {
+        e.recordings[r].parts[p].raw.push(text)
+        let .Some((language, rest)) = split_tag(e.recordings[r].parts[p].raw) else { return }
+        e.recordings[r].parts[p].language = language
+        e.recordings[r].parts[p].text = rest
+        e.recordings[r].parts[p].open = true
+    }
+    if is_stuck(e.recordings[r].parts[p].text) { e.sched.cancel(key) }
+}
+
+priv fn Engine.end_part(mut e: Engine, key: u64, prompt_tokens: u64, completion_tokens: u64) {
+    e.net.known.retain { x => x.key != key }
+    let .Some((r, p)) = e.find(key) else { return }
+    e.recordings[r].prompt_tokens += prompt_tokens
+    e.recordings[r].completion_tokens += completion_tokens
+    let text = unstuck(e.recordings[r].parts[p].text).trim()
+    e.recordings[r].parts[p].text = text
+    e.recordings[r].parts[p].done = true
+}
+
+/// Reports the text that is next in order, and the end after the last part.
+priv fn Recording.speak(mut r: Recording, mut events: Vec<Event>) {
+    while r.turn < r.parts.len() {
+        // White space at the ends waits until something follows it.
+        let ready = r.parts[r.turn].text.trim()
+        if ready.len() > r.sent {
+            let more = ready[r.sent..].clone()
+            if r.sent == 0 { more = "${joint(r.said, more)}$more" }
+            r.sent = ready.len()
+            r.said.push(more)
+            events.push(.Text { id: r.ask.id, text: more })
+        }
+        if !r.parts[r.turn].done { return }
+        r.turn += 1
+        r.sent = 0
+    }
+    let text = ""
+    let languages: Vec<str> = []
+    for p in r.parts {
+        if p.text == "" { continue }
+        text.push("${joint(text, p.text)}${p.text}")
+        if p.language != "" && !languages.contains(p.language) { languages.push(p.language.clone()) }
+    }
+    events.push(.Done { id: r.ask.id, text, languages, prompt_tokens: r.prompt_tokens, completion_tokens: r.completion_tokens })
+}

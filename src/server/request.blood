@@ -4,14 +4,17 @@ namespace bie.server
 
 /// A checked request, with what the reply needs to know.
 priv struct Ask {
+    kind: Kind
     input: Input
-    /// The first choice. Its id and its prompt are still to come.
+    /// The first choice. Its id and its work are still to come.
     job: Job
     /// How many choices the client wants.
     n: u64
     stream: bool
     /// `stream_options.include_usage`
-    usage: bool
+    usage: bool = false
+    shape: Shape = .Json
+    wav: bool = false
 }
 
 /// `max_tokens` for `/v1/completions` when the client doesn't say, as in OpenAI's API.
@@ -227,19 +230,22 @@ priv fn parse_body(body: [u8]) -> std.json.Doc fails { ApiError } {
     }
 }
 
-priv fn no_such_model(name: str, o: Options) -> ApiError {
+priv fn no_such_model(name: str, ours: str) -> ApiError {
     ApiError {
         status: 404
-        message: "The model '$name' does not exist. This server has '${o.model_id}'."
+        message: "The model '$name' does not exist. This server has '$ours' here."
         param: "model"
         code: "model_not_found"
     }
 }
 
-/// The text in `input`, in bytes.
+/// How long `input` takes to read, as the bytes of a text.
 fn Input.bytes(input: Input) -> u64 {
     match input {
         .Text(s) => s.len()
+        .Script { text, .. } => text.len()
+        // Samples are quicker to read than text.
+        .Recording { file, .. } => file.len() / 16
         .Chat { messages, .. } => {
             let n: u64 = 0
             for m in messages { n += m.content.len() }
@@ -251,6 +257,7 @@ fn Input.bytes(input: Input) -> u64 {
 /// Reads the body of a chat completion (`chat`) or a completion. `seed` is used when the client
 /// sends none.
 priv fn read_ask(chat: bool, body: [u8], o: Options, seed: u64) -> Ask fails { ApiError } {
+    if o.model_id == "" { fail no_model("writes text", "a model file") }
     let doc = parse_body(body)?
     let root = doc.root()
     if !root.is_object() { fail ApiError { message: "The body must be a JSON object." } }
@@ -258,7 +265,7 @@ priv fn read_ask(chat: bool, body: [u8], o: Options, seed: u64) -> Ask fails { A
     let messages: Option<Vec<Message>> = .None
     let thinking = true
     let limit: Option<u64> = .None
-    let job = Job { id: 0, prompt: [], max_tokens: 0, temperature: 1.0, top_p: 1.0, top_k: 0, seed, stops: [] }
+    let job = Job { id: 0, work: .Write([]), max_tokens: 0, temperature: 1.0, top_p: 1.0, top_k: 0, seed, stops: [] }
     let n: u64 = 1
     let stream = false
     let usage: Option<bool> = .None
@@ -274,7 +281,7 @@ priv fn read_ask(chat: bool, body: [u8], o: Options, seed: u64) -> Ask fails { A
             "prompt" if !chat => input = .Some(.Text(read_prompt(v)?))
             "model" => {
                 let name = want_str(v, "model")?
-                if name != o.model_id { fail no_such_model(name, o) }
+                if name != o.model_id { fail no_such_model(name, o.model_id) }
             }
             "max_tokens" => if limit is .None { limit = .Some(want_uint(v, key, 1, std.u64.MAX)?) } else { let _ = want_uint(v, key, 1, std.u64.MAX)? }
             // The newer name wins when both are there.
@@ -314,5 +321,5 @@ priv fn read_ask(chat: bool, body: [u8], o: Options, seed: u64) -> Ask fails { A
         }
     }
     job.max_tokens = std.num.min(limit ?? (if chat { o.ctx } else { TEXT_MAX_TOKENS }), o.ctx)
-    Ask { input, job, n, stream, usage: usage ?? false }
+    Ask { kind: if chat { .Chat } else { .Text }, input, job, n, stream, usage: usage ?? false }
 }

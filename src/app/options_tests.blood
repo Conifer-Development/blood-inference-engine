@@ -71,8 +71,22 @@ test "a command refuses options and words it would ignore" {
     assert refused(["chat", "m", "hello"]).contains("not \"hello\"")
 }
 
+test "voice models come in pairs" {
+    assert refused(["speak", "m", "hi"]).contains("needs --codec")
+    assert refused(["transcribe", "m", "x.wav"]).contains("needs --mmproj")
+    assert refused(["transcribe", "m", "--mmproj", "e"]).contains("one sound file")
+    assert refused(["transcribe", "m", "a.wav", "b.wav", "--mmproj", "e"]).contains("one sound file")
+    assert refused(["serve", "--asr", "a"]).contains("go together") && refused(["serve", "--codec", "c"]).contains("go together")
+    assert refused(["serve"]).contains("needs a model file")
+    let o = parse_args(["serve", "--asr", "a", "--mmproj", "e", "--tts", "t", "--codec", "c"])?
+    assert o.model == "" && o.listener == "a" && o.encoder == "e" && o.speaker == "t" && o.codec == "c"
+    let s = parse_args(["speak", "m", "--codec", "c", "-o", "x.wav", "--voice", "ryan", "Hello", "there"])?
+    assert s.text == ["Hello", "there"] && s.output == "x.wav" && s.voice == "ryan"
+}
+
 test "the help names every option and every command" {
-    for (option, _) in TAKERS { assert HELP.contains("\n  $option ") }
+    // The long form of `-o`.
+    for (option, _) in TAKERS { assert HELP.contains("\n  $option ") || option == "--output" }
     for command in COMMANDS { assert HELP.contains("\n  $command ") }
 }
 
@@ -80,13 +94,16 @@ test "every option in the table is one the parser reads" {
     // `check_taken` lets these through, so a name the `match` lacks would land in its last arm, `--repeat`.
     for (option, takers) in TAKERS {
         if option == "--repeat" || option == "-n" { continue }
-        let o = parse_args([takers.split(" ")[0].clone(), "m", if option == "--top-p" { "$option=1" } else { "$option=7" }]) catch {
-            Usage { message } => {
-                assert message == "$option takes no value"
-                continue
-            }
-        }
-        assert o.repeat == 5
+        let command = takers.split(" ")[0].clone()
+        let args: Vec<str> = [command.clone(), "m", option.clone()]
+        let switch = "--raw --no-think --stats --json --all --isolate --lookup".split(" ").contains(option)
+        if !switch { args.push(if option == "--top-p" { "1" } else { "7" }) }
+        // What a voice command or a voice option can't go without.
+        if command == "speak" && option != "--codec" { args.append_move(["--codec", "c"]) }
+        if command == "transcribe" { args.append_move(["x.wav", "--mmproj", "e"]) }
+        if option == "--asr" { args.append_move(["--mmproj", "e"]) }
+        if option == "--tts" { args.append_move(["--codec", "c"]) }
+        assert parse_args(args)?.repeat == 5
     }
 }
 

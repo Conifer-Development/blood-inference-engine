@@ -139,7 +139,7 @@ priv fn setup() -> Options { Options { command: "serve", model: "m", slots: 2, c
 
 priv fn job(id: u64, move prompt: Vec<u32>) -> bie.server.Job {
     bie.server.Job {
-        id, prompt, max_tokens: 4
+        id, work: .Write(prompt), max_tokens: 4
         temperature: 1.0, top_p: 0.9, top_k: 0, seed: id, stops: ["zz"]
     }
 }
@@ -164,6 +164,9 @@ priv fn open(bytes: [u8], o: Options) -> Result<Runner, str> needs { std.tasks.T
 /// How a file fares with two chats: "refused" at loading, "answered", "turned away" if either chat is, or "stuck".
 priv fn fate(bytes: [u8]) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     let .Ok(r) = open(bytes, setup()) else { return "refused" }
+    let h = House {}
+    let none: [u8] = []
+    let shelf = Shelf { writer: bytes, ears: none, encoder: none, mouth: none, codec: none }
     let t = bie.server.Turn {}
     let done: u64 = 0
     let refused: u64 = 0
@@ -174,8 +177,9 @@ priv fn fate(bytes: [u8]) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.St
             .Err(_) => { refused += 1 }
         }
     }
+    h.writer.push(move r)
     for _ in 0..100 {
-        r.turn(bytes, mut t)
+        h.turn(shelf, mut t)
         for reply in t.replies {
             if reply is .Done { done += 1 }
             if reply is .Refused { refused += 1 }

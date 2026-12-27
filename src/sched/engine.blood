@@ -116,6 +116,9 @@ pub struct Engine {
     /// Never reuse one request's cache for another. Reuse is faster, and that speed tells a client whether
     /// somebody else sent the same prompt.
     pub isolate: bool = false
+    /// Prompts may hold tokens past the vocabulary, for rows that `forward` puts in place of embeddings. The caller must
+    /// give every row its own token, since equal prompts share a cache.
+    pub rows: bool = false
     priv copies: Vec<CacheCopy>
     priv ctx: u64
     priv max_batch: u64
@@ -155,7 +158,7 @@ pub fn Engine.submit(mut e: Engine, move r: Request) fails { Refused } {
     if r.prompt.is_empty() { fail .EmptyPrompt }
     if r.prompt.len() >= e.ctx { fail .PromptTooLong }
     for token in r.prompt {
-        if token >= e.vocab { fail .BadToken }
+        if token >= e.vocab && !e.rows { fail .BadToken }
     }
     if e.in_flight(r.id) { fail .DuplicateId }
     if r.max_tokens == 0 {

@@ -1,10 +1,21 @@
 /// A request with a client waiting for it, and the JSON and SSE it is answered with.
 namespace bie.server
 
+/// What a request asks for.
+@derive(Copy, Eq, Show)
+enum Kind { Chat, Text, Listen, Speak }
+
+/// How a client wants a transcript.
+@derive(Copy, Eq, Show)
+enum Shape { Json, Verbose, Plain }
+
 struct Flight {
     conn: http.ConnId
-    chat: bool
+    kind: Kind
     stream: bool
+    shape: Shape = .Json
+    /// Whether a speech goes out as a WAV file. Otherwise it is bare samples.
+    wav: bool = false
     /// Send a last chunk with token counts.
     usage: bool
     /// Its JSON up to what `choices` holds, which every chunk of a stream repeats.
@@ -17,9 +28,14 @@ struct Flight {
     spoke: bool = false
     /// SSE bytes the reactor hasn't taken yet.
     out: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// What was heard, for a transcript.
+    language: str = ""
+    seconds: f64 = 0.0
     /// The `200` head of a stream is out, so an error can't have its own status any more.
     started: bool = false
     done: bool = false
+    /// It can't go on, and what a client has so far can't say so.
+    broken: bool = false
 }
 
 /// One of the `n` replies a client asked for.
@@ -79,7 +95,7 @@ fn Flight.push_chunk(mut f: Flight, index: u64, role: bool, text: str, finish: O
     out.push_str("data: ")
     out.push_str(f.head)
     push_index(mut out, index)
-    if f.chat {
+    if f.kind is .Chat {
         out.push_str("\"delta\":{")
         if role { out.push_str("\"role\":\"assistant\",") }
         if finish is .None {
@@ -103,6 +119,24 @@ fn Flight.end_choice(mut f: Flight, index: u64, finish: Finish, counts: Counts) 
     f.choices[index].finish = .Some(finish)
     // Every choice has the same prompt, and clients pay for it once.
     f.counts = Counts { prompt: counts.prompt, completion: f.counts.completion + counts.completion }
+    match f.kind {
+        .Speak => {
+            f.done = true
+            return true
+        }
+        .Listen => {
+            if f.stream {
+                f.out.push_str("data: {\"type\":\"transcript.text.done\",\"text\":")
+                std.json.push_str(mut f.out, f.choices[0].text)
+                f.out.push_str(",\"usage\":")
+                f.counts.push_audio(mut f.out)
+                f.out.push_str("}\n\n")
+                f.done = true
+            }
+            return true
+        }
+        _ => {}
+    }
     if f.stream { f.push_chunk(index, false, "", .Some(finish)) }
     if f.choices.any({ c => c.finish is .None }) { return false }
     if f.stream {
@@ -121,20 +155,61 @@ fn Flight.end_choice(mut f: Flight, index: u64, finish: Finish, counts: Counts) 
 
 /// Ends a stream that already started with an error event, which OpenAI's clients raise.
 fn Flight.push_error(mut f: Flight, e: ApiError) {
+    if f.kind is .Speak {
+        f.broken = true
+        return
+    }
     f.out.push_str("data: ")
     e.push(mut f.out)
     f.out.push_str("\n\n")
     f.done = true
 }
 
+/// The media type of the reply when it isn't a stream.
+fn Flight.media(f: Flight) -> str { if f.kind is .Listen && f.shape is .Plain { "text/plain; charset=utf-8" } else { "application/json" } }
+
+/// More of a transcript.
+fn Flight.push_heard(mut f: Flight, text: str) {
+    f.out.push_str("data: {\"type\":\"transcript.text.delta\",\"delta\":")
+    std.json.push_str(mut f.out, text)
+    f.out.push_str("}\n\n")
+}
+
+/// The counts as OpenAI's audio API names them.
+priv fn Counts.push_audio(c: Counts, mut out: std.bytes.Bytes) {
+    out.push_str("{\"type\":\"tokens\",\"input_tokens\":${c.prompt},\"output_tokens\":${c.completion},\"total_tokens\":${std.u64.saturating_add(c.prompt, c.completion)}}")
+}
+
+priv fn Flight.transcript(f: Flight) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if f.shape is .Plain {
+        out.push_str(f.choices[0].text)
+        out.push_str("\n")
+        return out
+    }
+    out.push_str("{")
+    if f.shape is .Verbose {
+        out.push_str("\"task\":\"transcribe\",\"language\":")
+        std.json.push_str(mut out, f.language.lower())
+        out.push_str(",\"duration\":${std.text.fmt_f64_fixed(f.seconds, 2)},")
+    }
+    out.push_str("\"text\":")
+    std.json.push_str(mut out, f.choices[0].text)
+    out.push_str(",\"usage\":")
+    f.counts.push_audio(mut out)
+    out.push_str("}")
+    out
+}
+
 /// The whole reply, when not streaming.
 fn Flight.body(f: Flight) -> std.bytes.Bytes {
+    if f.kind is .Listen { return f.transcript() }
     let out = std.bytes.Bytes.new()
     out.push_str(f.head)
     for i in 0..f.choices.len() {
         if i > 0 { out.push_str(",") }
         push_index(mut out, i)
-        if f.chat {
+        if f.kind is .Chat {
             out.push_str("\"message\":{\"role\":\"assistant\",\"content\":")
             std.json.push_str(mut out, f.choices[i].text)
             out.push_str(",\"refusal\":null}")

@@ -1,0 +1,49 @@
+namespace bie.listen
+
+test "languages go by name and by code" {
+    assert language("en") == .Some("English") && language("en-US") == .Some("English") && language(" GERMAN ") == .Some("German")
+    assert language("tl") == .Some("Filipino") && language("yue") == .Some("Cantonese")
+    assert language("") is .None && language("xx") is .None && language("fil tl") is .None
+}
+
+test "a short recording stays whole" {
+    assert cuts([]) == [(0, 0)]
+    assert cuts(Vec.filled<f32>(PART, 0.1)) == [(0, PART)]
+}
+
+test "a long recording is cut where it is quiet, without losing a sample" {
+    let x = Vec.filled<f32>(PART * 3 + 5, 0.5)
+    let pause = PART - 40_000
+    for i in pause..pause + QUIET { x[i] = 0.01 }
+    let parts = cuts(x)
+    assert parts[0] == (0, pause + QUIET / 2)
+    let at: u64 = 0
+    for (from, to) in parts {
+        assert from == at && to > from && to - from <= PART
+        at = to
+    }
+    assert at == x.len()
+}
+
+test "the tag splits language from text" {
+    assert split_tag("language Eng") is .None
+    assert split_tag("language English<asr_text>Hi.") == .Some(("English", "Hi."))
+    assert split_tag("language None<asr_text>") == .Some(("", ""))
+    assert split_tag("<asr_text>x") == .Some(("", "x"))
+}
+
+test "a text that repeats itself for ever is noticed and cut" {
+    let stuck = "Well. "
+    for _ in 0..25 { stuck.push("no, ") }
+    assert is_stuck(stuck)
+    assert unstuck(stuck) == "Well. no, "
+    assert !is_stuck("no, no, no, she said") && unstuck("no, no, no, she said") == "no, no, no, she said"
+    let dots = ""
+    for _ in 0..40 { dots.push("呃") }
+    assert is_stuck(dots) && unstuck("$dots。") == "呃。"
+    assert !is_stuck("") && unstuck("") == ""
+}
+
+test "parts are joined as the script wants it" {
+    assert joint("", "a") == "" && joint("One.", "Two.") == " " && joint("一。", "二") == "" && joint("一", "two") == " "
+}

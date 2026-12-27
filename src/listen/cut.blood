@@ -1,0 +1,43 @@
+/// Cuts long recordings into parts.
+namespace bie.listen
+
+/// Samples a second.
+pub const RATE: u32 = 16_000
+
+/// The longest part: 30 seconds. Shorter parts run side by side and need less memory, longer ones give the model more to go by.
+priv const PART: u64 = 480_000
+
+/// How far before the end of a part a quiet spot may be.
+priv const SEARCH: u64 = 160_000
+
+/// The length of a quiet spot: 100 ms.
+priv const QUIET: u64 = 1_600
+
+/// Where to cut `x`: the start and end of each part. A cut is in the middle of the quietest 100 ms that end near the limit.
+fn cuts(x: [f32]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    while x.len() - from > PART {
+        let at = quietest(x, from + PART - SEARCH, from + PART)
+        out.push((from, at))
+        from = at
+    }
+    out.push((from, x.len()))
+    out
+}
+
+priv fn quietest(x: [f32], from: u64, to: u64) -> u64 {
+    // f64, so that adding and subtracting the same sample leaves nothing behind that matters.
+    let sum: f64 = 0.0
+    for i in from..from + QUIET { sum += std.f32.abs(x[i]).to_f64() }
+    let least = sum
+    let best = from
+    for i in from + QUIET..to {
+        sum += std.f32.abs(x[i]).to_f64() - std.f32.abs(x[i - QUIET]).to_f64()
+        if sum < least {
+            least = sum
+            best = i + 1 - QUIET
+        }
+    }
+    best + QUIET / 2
+}

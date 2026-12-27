@@ -42,8 +42,8 @@ fn ApiError.body_too_large(max: u64) -> ApiError {
     ApiError { status: 413, message: "The body is over $max bytes.", code: "request_too_large" }
 }
 
-fn ApiError.refused(why: Refusal, chat: bool) -> ApiError {
-    let param = if chat { "messages" } else { "prompt" }
+fn ApiError.refused(why: Refusal, kind: Kind) -> ApiError {
+    let param = match kind { .Chat => "messages", .Text => "prompt", .Listen => "file", .Speak => "input" }
     match why {
         .EmptyPrompt => bad(param, "The prompt is empty.")
         .PromptTooLong { tokens, ctx } => ApiError {
@@ -51,6 +51,7 @@ fn ApiError.refused(why: Refusal, chat: bool) -> ApiError {
             param: param.clone()
             code: "context_length_exceeded"
         }
+        .Bad { param, message } => bad(param, message)
         .Failed(message) => ApiError { status: 500, message: message.clone(), kind: "server_error" }
     }
 }

@@ -1,0 +1,52 @@
+/// The languages Qwen3-ASR knows.
+namespace bie.listen
+
+/// The name the model uses, and the codes clients use.
+priv const LANGUAGES: [(str, str); 30] = [
+    ("Arabic", "ar")
+    ("Cantonese", "yue")
+    ("Chinese", "zh")
+    ("Czech", "cs")
+    ("Danish", "da")
+    ("Dutch", "nl")
+    ("English", "en")
+    ("Filipino", "fil tl")
+    ("Finnish", "fi")
+    ("French", "fr")
+    ("German", "de")
+    ("Greek", "el")
+    ("Hindi", "hi")
+    ("Hungarian", "hu")
+    ("Indonesian", "id")
+    ("Italian", "it")
+    ("Japanese", "ja")
+    ("Korean", "ko")
+    ("Macedonian", "mk")
+    ("Malay", "ms")
+    ("Persian", "fa")
+    ("Polish", "pl")
+    ("Portuguese", "pt")
+    ("Romanian", "ro")
+    ("Russian", "ru")
+    ("Spanish", "es")
+    ("Swedish", "sv")
+    ("Thai", "th")
+    ("Turkish", "tr")
+    ("Vietnamese", "vi")
+]
+
+/// The model's name for a language given by name or by code, such as `english`, `en` or `en-US`.
+pub fn language(asked: str) -> Option<str> {
+    let want = asked.trim().lower()
+    let code = want.split("-")[0].clone()
+    for (name, codes) in LANGUAGES {
+        if name.lower() == want || codes.split(" ").contains(code) { return .Some(name.clone()) }
+    }
+    .None
+}
+
+/// Every language, for people.
+pub fn languages() -> str {
+    let names: Vec<str> = [name.clone() for (name, _) in LANGUAGES]
+    std.text.join(names, ", ")
+}

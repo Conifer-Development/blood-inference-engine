@@ -1,15 +1,41 @@
-/// Connects the HTTP server's rounds to the scheduler's.
+/// Connects the HTTP server's rounds to those of the engines.
 namespace bie.app
 
-/// Runs one [[bie.server.Turn]]: cancels, submits, steps once, and reports.
-pub fn Runner.turn(mut r: Runner, data: [u8], mut t: bie.server.Turn) needs { std.tasks.Tasks } {
-    for id in t.cancels { r.engine.cancel(id) }
+/// The models of one server: one of each kind, or none.
+pub struct House {
+    pub writer: Vec<Runner> = []
+    pub ears: Vec<bie.listen.Engine> = []
+    pub mouth: Vec<Mouth> = []
+    /// The recordings being transcribed and their seconds.
+    priv lengths: Map<u64, f64> = Map.new()
+}
+
+/// The bytes of their files, empty for a model that is missing.
+pub struct Shelf { pub writer: view [u8], pub ears: view [u8], pub encoder: view [u8], pub mouth: view [u8], pub codec: view [u8] }
+
+/// Runs one [[bie.server.Turn]]: cancels, submits, steps every engine once, and reports. A job's id is known to one engine only.
+pub fn House.turn(mut h: House, s: Shelf, mut t: bie.server.Turn) needs { std.tasks.Tasks } {
+    for id in t.cancels { h.cancel(id) }
     for job in move std.mem.take(mut t.jobs) {
         let id = job.id
-        if r.admit(move job) is .Some(why) { t.replies.push(.Refused { id, why: move why }) }
+        if h.admit(move job) is .Some(why) { t.replies.push(.Refused { id, why: move why }) }
     }
+    for m in mut h.mouth { speak_turn(mut m, s, mut t) }
+    if !h.ears.is_empty() { listen_turn(mut h, s, mut t) }
+    for w in mut h.writer { write_turn(mut w, s, mut t) }
+    t.busy = h.writer.any({ w => w.engine.has_work() }) || h.ears.any({ e => e.has_work() }) || h.mouth.any({ m => m.engine.has_work() })
+}
+
+priv fn House.cancel(mut h: House, id: u64) {
+    let _ = h.lengths.remove(id)
+    for w in mut h.writer { w.engine.cancel(id) }
+    for e in mut h.ears { e.cancel(id) }
+    for m in mut h.mouth { m.engine.cancel(id) }
+}
+
+priv fn write_turn(mut r: Runner, s: Shelf, mut t: bie.server.Turn) needs { std.tasks.Tasks } {
     let events: Vec<bie.sched.Event> = []
-    r.step(data, mut events)
+    r.step(s.writer, mut events)
     for e in move events {
         match move e {
             .Text { id, text } => { t.replies.push(.Text { id, text }) }
@@ -24,13 +50,74 @@ pub fn Runner.turn(mut r: Runner, data: [u8], mut t: bie.server.Turn) needs { st
             }
         }
     }
-    t.busy = r.engine.has_work()
 }
+
+priv fn listen_turn(mut h: House, s: Shelf, mut t: bie.server.Turn) needs { std.tasks.Tasks } {
+    let events: Vec<bie.listen.Event> = []
+    h.ears[0].step(s.ears, s.encoder, mut events)
+    for e in move events {
+        match move e {
+            .Text { id, text } => { t.replies.push(.Text { id, text }) }
+            .Done { id, text, languages, prompt_tokens, completion_tokens } => {
+                t.replies.push(.Heard { id, text, language: std.text.join(languages, ", "), seconds: h.lengths.remove(id) ?? 0.0 })
+                t.replies.push(.Done { id, finish: .Stop, prompt_tokens, completion_tokens })
+            }
+        }
+    }
+}
+
+priv fn speak_turn(mut m: Mouth, s: Shelf, mut t: bie.server.Turn) needs { std.tasks.Tasks } {
+    let events: Vec<bie.speech.Event> = []
+    m.step(s.mouth, s.codec, mut events)
+    for e in events {
+        match e {
+            .Sound { id, samples } => { t.replies.push(.Sound { id, bytes: sample_bytes(samples), seconds: sound_seconds(samples.len()) }) }
+            .Done { id, finish, prompt_tokens, frames } => {
+                if finish is .Cancelled { continue }
+                t.replies.push(.Done { id, finish: if finish is .Stop { .Stop } else { .Length }, prompt_tokens, completion_tokens: frames })
+            }
+        }
+    }
+}
+
+/// Reads what clients send, on a thread of its own while a round has the engines.
+pub struct Desk {
+    pub writer: Option<(bie.tok.Tokenizer, u64)> = .None
+    pub ears: Option<bie.tok.Tokenizer> = .None
+    pub mouth: Option<Script> = .None
+}
+
+/// What the engines have to do for `input`, or why they can't.
+pub fn Desk.read(d: Desk, input: bie.server.Input) -> Result<bie.server.Work, bie.server.Refusal> needs { std.sys.Clock } {
+    match input {
+        .Recording { file, language, context } => {
+            let .Some(tok) = d.ears else { return .Err(.Failed("no model listens")) }
+            let samples = read_sound(file) catch { Failure { message } => return .Err(.Bad { param: "file", message: sentence(message) }) }
+            let name = heard_language(language) catch { Failure { message } => return .Err(.Bad { param: "language", message: sentence(message) }) }
+            .Ok(.Listen { samples, language: name ?? "", context: tok.encode(context, false) })
+        }
+        .Script { text, voice, language, directions } => {
+            let .Some(script) = d.mouth else { return .Err(.Failed("no model speaks")) }
+            let Lines { opening, pieces, voice, language } = script.read(text, voice, language, directions) catch {
+                Misread { param, message } => return .Err(.Bad { param, message: sentence(message) })
+            }
+            .Ok(.Speak { opening, pieces, voice, language })
+        }
+        _ => {
+            let .Some((tok, ctx)) = d.writer else { return .Err(.Failed("no model writes")) }
+            match move read_input(tok, ctx, input) { .Ok(prompt) => .Ok(.Write(prompt)), .Err(why) => .Err(why) }
+        }
+    }
+}
+
+/// `message` as a sentence of its own.
+priv fn sentence(message: str) -> str { "${message[..1].upper()}${message[1..]}." }
 
 /// The tokens of what a client sent, or why it can't run.
 pub fn read_input(tok: bie.tok.Tokenizer, ctx: u64, input: bie.server.Input) -> Result<Vec<u32>, bie.server.Refusal> needs { std.sys.Clock } {
     let prompt: Vec<u32> = match input {
         .Text(text) => encode_raw(tok, text)
+        .Recording { .. } | .Script { .. } => return .Err(.Failed("this isn't text to continue"))
         .Chat { messages, thinking } => {
             let turns: Vec<bie.tok.ChatMessage> = [bie.tok.ChatMessage { role: m.role.clone(), content: m.content.clone() } for m in messages]
             match try tok.encode_chat(turns, bie.tok.ChatOptions { thinking, date: .Some(today()) }) {
@@ -44,11 +131,30 @@ pub fn read_input(tok: bie.tok.Tokenizer, ctx: u64, input: bie.server.Input) -> 
     .Ok(prompt)
 }
 
-/// Queues a job, or answers why it can't run.
+/// Queues a job with the engine it is for, or answers why it can't run.
+priv fn House.admit(mut h: House, move job: bie.server.Job) -> Option<bie.server.Refusal> {
+    let id = job.id
+    let seed = job.seed
+    // The server only lets in what there is a model for.
+    match job.work {
+        .Write(_) => return h.writer[0].admit(move job)
+        .Listen { samples, language, context } => {
+            h.lengths.insert(id, samples.len().to_f64() / bie.listen.RATE.to_f64())
+            h.ears[0].submit(bie.listen.Request { id, samples: samples.clone(), language: if language == "" { .None } else { .Some(language.clone()) }, context: context.clone() })
+        }
+        .Speak { opening, pieces, voice, language } => {
+            let lines = Lines { opening: opening.clone(), pieces: pieces.clone(), voice, language: language.clone() }
+            if (try h.mouth[0].engine.submit(lines.request(id, seed))) is .Err(_) { return .Some(.Bad { param: "input", message: "The text can't be spoken." }) }
+        }
+    }
+    .None
+}
+
 priv fn Runner.admit(mut r: Runner, move job: bie.server.Job) -> Option<bie.server.Refusal> {
     let bie.server.Job {
-        id, prompt, max_tokens, temperature, top_p, top_k, min_p, repetition_penalty, presence_penalty, frequency_penalty, logit_bias, seed, stops
+        id, work, max_tokens, temperature, top_p, top_k, min_p, repetition_penalty, presence_penalty, frequency_penalty, logit_bias, seed, stops
     } = move job
+    let .Write(prompt) = move work else { return .Some(.Failed("this isn't text to continue")) }
     let tokens = prompt.len()
     let request = bie.sched.Request {
         id

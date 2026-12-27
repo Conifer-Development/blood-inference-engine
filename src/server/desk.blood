@@ -118,17 +118,22 @@ fn Link.release(move link: Link) needs { std.sys.Net } {
     }
 }
 
-/// Bytes of SSE handed to the reactor at a time, well under the 256 KiB it queues for a client.
+/// How many of the largest recordings may be in memory at once. Smaller ones add up.
+priv const RECORDINGS: u64 = 4
+
+/// Bytes of a stream handed to the reactor at a time, well under the 256 KiB it queues for a client.
 priv const PULL_BYTES: u64 = 32_768
 
 /// Which reply a job writes.
 @derive(Copy)
-priv struct Seat { flight: u64, choice: u64 }
+priv struct Seat { flight: u64, choice: u64, bytes: u64 = 0 }
 
 struct Desk {
     /// Jobs sent off and not yet finished, counted against `slots + max_queue`. A
     /// cancelled job stays until the engine lets go, so clients that hang up can't flood it.
     held: Map<u64, Seat> = Map.new()
+    /// Bytes of the recordings among them. A recording grows a few times when its samples are unpacked.
+    loud: u64 = 0
     next_job: u64 = 1
     /// By request.
     flights: Map<u64, Flight> = Map.new()
@@ -149,17 +154,41 @@ fn Desk.answer(mut d: Desk, conn: http.ConnId, move r: http.Response) {
     d.ready.push(http.OffloadResult { conn, value: .Reply(move r) })
 }
 
+/// Forgets a job the engine is done with.
+fn Desk.let_go(mut d: Desk, job: u64) -> Option<Seat> {
+    let seat = d.held.remove(job) ?? return .None
+    d.loud -= seat.bytes
+    .Some(seat)
+}
+
+/// Checks `body`, sent as `media` to the endpoint for `kind`.
+priv fn read_any(kind: Kind, media: str, body: [u8], o: Options, seed: u64) -> Ask fails { ApiError } {
+    // The head may not have said how long the body is.
+    if !(kind is .Listen) && body.len() > o.max_body { fail ApiError.body_too_large(o.max_body) }
+    match kind {
+        .Listen => read_recording(media, body, o)?
+        .Speak => read_script(body, o, seed)?
+        .Chat => read_ask(true, body, o, seed)?
+        .Text => read_ask(false, body, o, seed)?
+    }
+}
+
 /// Checks `body` and sends it to the engine, or queues the error it deserves.
-fn Desk.submit(mut d: Desk, link: Link, o: Options, chat: bool, conn: http.ConnId, id: u64, body: [u8], dice: Dice, at: Arrival) {
+fn Desk.submit(mut d: Desk, link: Link, o: Options, kind: Kind, media: str, body: [u8], conn: http.ConnId, id: u64, dice: Dice, at: Arrival) {
     // It may have let go of some jobs since.
     d.catch_up(link)
-    let room = std.u64.saturating_add(o.slots, o.max_queue) - d.held.len()
+    // A reply that a slow client hasn't read yet counts too, since a speech takes megabytes.
+    let held = d.held.len()
+    let flights = d.flights.len()
+    let open = if held > flights { held } else { flights }
+    let room = std.u64.saturating_sub(std.u64.saturating_add(o.slots, o.max_queue), open)
+    let bytes: u64 = if kind is .Listen { body.len() } else { 0 }
     // First, so a full server doesn't parse.
-    if room == 0 {
+    if room == 0 || (bytes > 0 && d.loud > 0 && d.loud + bytes > RECORDINGS * o.max_audio) {
         d.answer(conn, ApiError.busy().response())
         return
     }
-    let ask = try { read_ask(chat, body, o, dice.seed)? } catch {
+    let ask = try { read_any(kind, media, body, o, dice.seed)? } catch {
         e => {
             d.answer(conn, e.response())
             return
@@ -169,22 +198,23 @@ fn Desk.submit(mut d: Desk, link: Link, o: Options, chat: bool, conn: http.ConnI
         d.answer(conn, ApiError.busy().response())
         return
     }
-    let Ask { input, job, n, stream, usage } = move ask
+    let Ask { input, job, n, stream, usage, shape, wav, .. } = move ask
     let name = std.bytes.Bytes.new()
-    name.push_str(if chat { "chatcmpl-" } else { "cmpl-" })
+    name.push_str(if kind is .Chat { "chatcmpl-" } else { "cmpl-" })
     // Unique within a run by `id`, and between runs by the rest.
     name.push_hex(dice.salt, 16, .Lower)
     name.push_hex(id, 8, .Lower)
-    let head = head_json(chat, stream, name.to_str() ?? "", at.unix, o.model_id)
+    let head = head_json(kind is .Chat, stream, name.to_str() ?? "", at.unix, o.model_id)
     let choices = [Choice { job: d.next_job + i } for i in 0..n]
     d.next_job += n
-    d.flights.insert(id, Flight { conn, chat, stream, usage, head, choices, born_ns: at.ns })
+    d.flights.insert(id, Flight { conn, kind, stream, shape, wav, usage, head, choices, born_ns: at.ns, out: std.bytes.Bytes.from_vec(if wav { o.wav_head.clone() } else { [] }) })
     let jobs: Vec<Job> = []
     for i in 0..n {
         let one = job.clone()
         one.id = d.next_job - n + i
         one.seed = std.u64.wrapping_add(job.seed, i)
-        d.held.insert(one.id, Seat { flight: id, choice: i })
+        d.held.insert(one.id, Seat { flight: id, choice: i, bytes })
+        d.loud += bytes
         jobs.push(move one)
     }
     if !link.ask(.Submit { input, jobs }) {
@@ -204,7 +234,7 @@ fn Desk.cancel_jobs(d: Desk, link: Link, f: Flight) {
 fn Desk.fail_request(mut d: Desk, link: Link, id: u64, why: Refusal) {
     let .Some(f) = d.flights.remove(id) else { return }
     d.cancel_jobs(link, f)
-    let e = ApiError.refused(why, f.chat)
+    let e = ApiError.refused(why, f.kind)
     if f.started {
         f.push_error(e)
         d.flights.insert(id, move f)
@@ -217,17 +247,21 @@ fn Desk.fail_request(mut d: Desk, link: Link, id: u64, why: Refusal) {
 fn Desk.open_stream(mut d: Desk, job: u64) {
     let .Some(seat) = d.held.lookup(job) else { return }
     let conn: Option<http.ConnId> = .None
+    let head = http.ResponseHead.sse()
     d.flights.modify(seat.flight) { mut f =>
         if f.stream && !f.started {
             f.started = true
             conn = .Some(f.conn)
-            if f.chat {
+            if f.kind is .Speak {
+                head = http.ResponseHead.ok().with_content_type(if f.wav { "audio/wav" } else { "audio/pcm" }) ?? http.ResponseHead.ok()
+            }
+            if f.kind is .Chat {
                 for i in 0..f.choices.len() { f.push_chunk(i, true, "", .None) }
             }
         }
     }
     let .Some(conn) = conn else { return }
-    d.ready.push(http.OffloadResult { conn, value: .Pull { head: http.ResponseHead.sse(), flight: http.FlightId.new(seat.flight) } })
+    d.ready.push(http.OffloadResult { conn, value: .Pull { head, flight: http.FlightId.new(seat.flight) } })
 }
 
 fn Desk.hear(mut d: Desk, link: Link, reply: Reply, now_ns: u64) {
@@ -240,20 +274,47 @@ fn Desk.hear(mut d: Desk, link: Link, reply: Reply, now_ns: u64) {
                     f.spoke = true
                     first = .Some(f.born_ns)
                 }
-                if f.stream { f.push_chunk(seat.choice, false, text, .None) } else { f.choices[seat.choice].text.push(text) }
+                if !f.stream { f.choices[seat.choice].text.push(text) } else if f.kind is .Listen { f.push_heard(text) } else { f.push_chunk(seat.choice, false, text, .None) }
             }
             if first is .Some(born) { d.stats.first_text.add(std.u64.saturating_sub(now_ns, born)) }
         }
+        .Sound { id, bytes, seconds } => {
+            d.stats.spoken += seconds
+            let .Some(seat) = d.held.lookup(id) else { return }
+            let first: Option<u64> = .None
+            d.flights.modify(seat.flight) { mut f =>
+                if !f.spoke {
+                    f.spoke = true
+                    first = .Some(f.born_ns)
+                }
+                f.out.push_bytes(bytes)
+            }
+            if first is .Some(born) { d.stats.first_text.add(std.u64.saturating_sub(now_ns, born)) }
+        }
+        .Heard { id, text, language, seconds } => {
+            d.stats.heard += seconds
+            let .Some(seat) = d.held.lookup(id) else { return }
+            let _ = d.flights.modify(seat.flight) { mut f =>
+                f.choices[seat.choice].text = text.clone()
+                f.language = language.clone()
+                f.seconds = seconds
+            }
+        }
         .Done { id, finish, prompt_tokens, completion_tokens } => {
-            d.stats.prompt_tokens += prompt_tokens
-            d.stats.completion_tokens += completion_tokens
-            let .Some(seat) = d.held.remove(id) else { return }
+            let .Some(seat) = d.let_go(id) else { return }
+            let speech = false
+            d.flights.modify(seat.flight) { mut f => speech = f.kind is .Speak }
+            // The tokens of a speech are frames of sound.
+            if !speech {
+                d.stats.prompt_tokens += prompt_tokens
+                d.stats.completion_tokens += completion_tokens
+            }
             let .Some(f) = d.flights.remove(seat.flight) else { return }
             let last = f.end_choice(seat.choice, finish, Counts { prompt: prompt_tokens, completion: completion_tokens })
             if last { d.stats.duration.add(std.u64.saturating_sub(now_ns, f.born_ns)) }
-            if last && !f.stream { d.answer(f.conn, json_response(200, f.body())) } else { d.flights.insert(seat.flight, move f) }
+            if last && !f.stream { d.answer(f.conn, http.Response { status: 200, content_type: f.media(), headers: "", body: .Bytes(std.bytes.Bytes.into_vec(f.body())) }) } else { d.flights.insert(seat.flight, move f) }
         }
-        .Refused { id, why } => if d.held.remove(id) is .Some(seat) { d.fail_request(link, seat.flight, why) }
+        .Refused { id, why } => if d.let_go(id) is .Some(seat) { d.fail_request(link, seat.flight, why) }
     }
 }
 
@@ -261,7 +322,7 @@ fn Desk.hear(mut d: Desk, link: Link, reply: Reply, now_ns: u64) {
 fn Desk.catch_up(mut d: Desk, link: Link) {
     while link.next_report() is .Some(r) {
         let now_ns = std.perf.now_ns()
-        for id in r.gone { let _ = d.held.remove(id) }
+        for id in r.gone { let _ = d.let_go(id) }
         for id in r.admitted { d.open_stream(id) }
         for reply in r.replies { d.hear(link, reply, now_ns) }
     }
@@ -278,6 +339,7 @@ fn Desk.pull(mut d: Desk, id: u64) -> (http.PullStep, std.bytes.Bytes) {
         f.out.consume(PULL_BYTES)
         first
     }
+    if f.out.is_empty() && f.broken { return (.Abort, piece) }
     if f.out.is_empty() && f.done { return (.Done, piece) }
     let step: http.PullStep = if f.out.is_empty() { .Wait } else { .More }
     d.flights.insert(id, move f)

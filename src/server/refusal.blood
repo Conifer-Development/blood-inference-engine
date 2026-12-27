@@ -7,7 +7,7 @@ namespace bie.server
 priv const REFUSAL_MAX: u64 = 512
 
 /// Where in `out` a plain-text refusal of the package starts. It's always the last thing on a connection.
-/// Nothing a client sends can look like one, since our replies are JSON, where a line break is escaped.
+/// Nothing a client sends can look like one, since our replies are JSON, where a line break is escaped, or chunks that end in `\r\n`.
 priv fn refusal_at(out: [u8]) -> Option<u64> {
     let n = out.len()
     // Its text ends in one line feed. Our bodies end in `}`, a chunk in `\r\n`. So this is the fast way out.
