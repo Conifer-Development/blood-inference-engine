@@ -1,0 +1,250 @@
+/// 400-point real-to-complex FFT using mixed-radix Stockham auto-sort (5 x 5 x 4 x 4).
+///
+/// Precomputes all twiddle factors once in `Fft400`; `power_spectrum` performs no allocations.
+namespace bie.audio
+
+const FFT_SIZE: u64 = 400
+const FFT_BINS: u64 = 201
+
+// Radix-5 constants: cos/sin of 2*pi/5 and 4*pi/5.
+priv const C5_1: f32 = 0.3090169943749474
+priv const S5_1: f32 = 0.9510565162951536
+priv const C5_2: f32 = -0.8090169943749474
+priv const S5_2: f32 = 0.5877852522924731
+
+/// Precomputed twiddle tables for 400-point FFT stages (5 x 5 x 4 x 4).
+struct Fft400 {
+    // Stage 2 (r=5, m=5): p in 1..5, k in 0..5 -> 4*5 = 20
+    priv tw2_re: Vec<f32>
+    priv tw2_im: Vec<f32>
+    // Stage 3 (r=4, m=25): p in 1..4, k in 0..25 -> 3*25 = 75
+    priv tw3_re: Vec<f32>
+    priv tw3_im: Vec<f32>
+    // Stage 4 (r=4, m=100): p in 1..4, k in 0..100 -> 3*100 = 300
+    priv tw4_re: Vec<f32>
+    priv tw4_im: Vec<f32>
+}
+
+/// Reusable stack-allocated scratch buffers for one 400-point FFT (6.4 KiB, fits in L1d).
+struct FftScratch {
+    priv a_re: [f32; 400]
+    priv a_im: [f32; 400]
+    priv b_re: [f32; 400]
+    priv b_im: [f32; 400]
+}
+
+fn FftScratch.new() -> FftScratch {
+    FftScratch {
+        a_re: [0.0; 400]
+        a_im: [0.0; 400]
+        b_re: [0.0; 400]
+        b_im: [0.0; 400]
+    }
+}
+
+priv fn make_twiddles(r: u64, m: u64) -> (Vec<f32>, Vec<f32>) {
+    let n = (r - 1) * m
+    let re: Vec<f32> = Vec.with_capacity(n)
+    let im: Vec<f32> = Vec.with_capacity(n)
+    let step = -std.f64.TAU / (r * m).to_f64()
+    for p in 1..r {
+        for k in 0..m {
+            let angle = step * (p * k).to_f64()
+            re.push(std.f64.cos(angle).to_f32())
+            im.push(std.f64.sin(angle).to_f32())
+        }
+    }
+    (move re, move im)
+}
+
+fn Fft400.new() -> Fft400 {
+    let (tw2_re, tw2_im) = make_twiddles(5, 5)
+    let (tw3_re, tw3_im) = make_twiddles(4, 25)
+    let (tw4_re, tw4_im) = make_twiddles(4, 100)
+    Fft400 {
+        tw2_re: move tw2_re, tw2_im: move tw2_im
+        tw3_re: move tw3_re, tw3_im: move tw3_im
+        tw4_re: move tw4_re, tw4_im: move tw4_im
+    }
+}
+
+/// Forward 400-point DFT of real `x` (400 floats), leaving complex output in `s.b_re`/`s.b_im`.
+fn Fft400.forward_real(fft: Fft400, x: [f32], mut s: FftScratch) requires x.len() == FFT_SIZE {
+    // Stage 1: radix-5, m=1, q=80, real input -> (a_re, a_im).
+    for j in 0..80u64 {
+        let x0 = x[j]
+        let x1 = x[j + 80]
+        let x2 = x[j + 160]
+        let x3 = x[j + 240]
+        let x4 = x[j + 320]
+        let t1 = x1 + x4
+        let t2 = x2 + x3
+        let d1 = x1 - x4
+        let d2 = x2 - x3
+        let base = j * 5
+        s.a_re[base] = x0 + t1 + t2
+        s.a_im[base] = 0.0
+        let r1 = x0 + C5_1 * t1 + C5_2 * t2
+        let i1 = -(S5_1 * d1 + S5_2 * d2)
+        let r2 = x0 + C5_2 * t1 + C5_1 * t2
+        let i2 = -(S5_2 * d1 - S5_1 * d2)
+        s.a_re[base + 1] = r1
+        s.a_im[base + 1] = i1
+        s.a_re[base + 4] = r1
+        s.a_im[base + 4] = -i1
+        s.a_re[base + 2] = r2
+        s.a_im[base + 2] = i2
+        s.a_re[base + 3] = r2
+        s.a_im[base + 3] = -i2
+    }
+
+    // Stage 2: radix-5, m=5, q=16, (a -> b).
+    for j in 0..16u64 {
+        let out_base = j * 25
+        for k in 0..5u64 {
+            let i0 = j * 5 + k
+            let i1 = (j + 16) * 5 + k
+            let i2 = (j + 32) * 5 + k
+            let i3 = (j + 48) * 5 + k
+            let i4 = (j + 64) * 5 + k
+
+            let z0r = s.a_re[i0]
+            let z0i = s.a_im[i0]
+
+            let w1r = fft.tw2_re[k]; let w1i = fft.tw2_im[k]
+            let z1r = s.a_re[i1] * w1r - s.a_im[i1] * w1i
+            let z1i = s.a_re[i1] * w1i + s.a_im[i1] * w1r
+
+            let w2r = fft.tw2_re[5 + k]; let w2i = fft.tw2_im[5 + k]
+            let z2r = s.a_re[i2] * w2r - s.a_im[i2] * w2i
+            let z2i = s.a_re[i2] * w2i + s.a_im[i2] * w2r
+
+            let w3r = fft.tw2_re[10 + k]; let w3i = fft.tw2_im[10 + k]
+            let z3r = s.a_re[i3] * w3r - s.a_im[i3] * w3i
+            let z3i = s.a_re[i3] * w3i + s.a_im[i3] * w3r
+
+            let w4r = fft.tw2_re[15 + k]; let w4i = fft.tw2_im[15 + k]
+            let z4r = s.a_re[i4] * w4r - s.a_im[i4] * w4i
+            let z4i = s.a_re[i4] * w4i + s.a_im[i4] * w4r
+
+            let t1r = z1r + z4r; let t1i = z1i + z4i
+            let t2r = z2r + z3r; let t2i = z2i + z3i
+            let d1r = z1r - z4r; let d1i = z1i - z4i
+            let d2r = z2r - z3r; let d2i = z2i - z3i
+
+            s.b_re[out_base + k] = z0r + t1r + t2r
+            s.b_im[out_base + k] = z0i + t1i + t2i
+
+            let m1r = z0r + C5_1 * t1r + C5_2 * t2r
+            let m1i = z0i + C5_1 * t1i + C5_2 * t2i
+            let n1r = S5_1 * d1r + S5_2 * d2r
+            let n1i = S5_1 * d1i + S5_2 * d2i
+
+            let m2r = z0r + C5_2 * t1r + C5_1 * t2r
+            let m2i = z0i + C5_2 * t1i + C5_1 * t2i
+            let n2r = S5_2 * d1r - S5_1 * d2r
+            let n2i = S5_2 * d1i - S5_1 * d2i
+
+            // Multiply (n1r + i*n1i) by -i -> (n1i - i*n1r), and by +i -> (-n1i + i*n1r).
+            s.b_re[out_base + 5 + k] = m1r + n1i
+            s.b_im[out_base + 5 + k] = m1i - n1r
+            s.b_re[out_base + 20 + k] = m1r - n1i
+            s.b_im[out_base + 20 + k] = m1i + n1r
+
+            s.b_re[out_base + 10 + k] = m2r + n2i
+            s.b_im[out_base + 10 + k] = m2i - n2r
+            s.b_re[out_base + 15 + k] = m2r - n2i
+            s.b_im[out_base + 15 + k] = m2i + n2r
+        }
+    }
+
+    // Stage 3: radix-4, m=25, q=4, (b -> a).
+    for j in 0..4u64 {
+        let out_base = j * 100
+        for k in 0..25u64 {
+            let i0 = j * 25 + k
+            let i1 = (j + 4) * 25 + k
+            let i2 = (j + 8) * 25 + k
+            let i3 = (j + 12) * 25 + k
+
+            let z0r = s.b_re[i0]; let z0i = s.b_im[i0]
+
+            let w1r = fft.tw3_re[k]; let w1i = fft.tw3_im[k]
+            let z1r = s.b_re[i1] * w1r - s.b_im[i1] * w1i
+            let z1i = s.b_re[i1] * w1i + s.b_im[i1] * w1r
+
+            let w2r = fft.tw3_re[25 + k]; let w2i = fft.tw3_im[25 + k]
+            let z2r = s.b_re[i2] * w2r - s.b_im[i2] * w2i
+            let z2i = s.b_re[i2] * w2i + s.b_im[i2] * w2r
+
+            let w3r = fft.tw3_re[50 + k]; let w3i = fft.tw3_im[50 + k]
+            let z3r = s.b_re[i3] * w3r - s.b_im[i3] * w3i
+            let z3i = s.b_re[i3] * w3i + s.b_im[i3] * w3r
+
+            let e0r = z0r + z2r; let e0i = z0i + z2i
+            let e1r = z0r - z2r; let e1i = z0i - z2i
+            let o0r = z1r + z3r; let o0i = z1i + z3i
+            let o1r = z1r - z3r; let o1i = z1i - z3i
+
+            s.a_re[out_base + k] = e0r + o0r
+            s.a_im[out_base + k] = e0i + o0i
+            s.a_re[out_base + 25 + k] = e1r + o1i
+            s.a_im[out_base + 25 + k] = e1i - o1r
+            s.a_re[out_base + 50 + k] = e0r - o0r
+            s.a_im[out_base + 50 + k] = e0i - o0i
+            s.a_re[out_base + 75 + k] = e1r - o1i
+            s.a_im[out_base + 75 + k] = e1i + o1r
+        }
+    }
+
+    // Stage 4: radix-4, m=100, q=1, (a -> b).
+    for k in 0..100u64 {
+        let z0r = s.a_re[k]; let z0i = s.a_im[k]
+
+        let w1r = fft.tw4_re[k]; let w1i = fft.tw4_im[k]
+        let z1r = s.a_re[100 + k] * w1r - s.a_im[100 + k] * w1i
+        let z1i = s.a_re[100 + k] * w1i + s.a_im[100 + k] * w1r
+
+        let w2r = fft.tw4_re[100 + k]; let w2i = fft.tw4_im[100 + k]
+        let z2r = s.a_re[200 + k] * w2r - s.a_im[200 + k] * w2i
+        let z2i = s.a_re[200 + k] * w2i + s.a_im[200 + k] * w2r
+
+        let w3r = fft.tw4_re[200 + k]; let w3i = fft.tw4_im[200 + k]
+        let z3r = s.a_re[300 + k] * w3r - s.a_im[300 + k] * w3i
+        let z3i = s.a_re[300 + k] * w3i + s.a_im[300 + k] * w3r
+
+        let e0r = z0r + z2r; let e0i = z0i + z2i
+        let e1r = z0r - z2r; let e1i = z0i - z2i
+        let o0r = z1r + z3r; let o0i = z1i + z3i
+        let o1r = z1r - z3r; let o1i = z1i - z3i
+
+        s.b_re[k] = e0r + o0r
+        s.b_im[k] = e0i + o0i
+        s.b_re[100 + k] = e1r + o1i
+        s.b_im[100 + k] = e1i - o1r
+        s.b_re[200 + k] = e0r - o0r
+        s.b_im[200 + k] = e0i - o0i
+        s.b_re[300 + k] = e1r - o1i
+        s.b_im[300 + k] = e1i + o1r
+    }
+}
+
+/// Computes `out[k] = |X[k]|^2` for `k in 0..201` into `out` without allocating.
+fn Fft400.power_spectrum(fft: Fft400, x: [f32], mut s: FftScratch, mut out: [f32])
+    requires x.len() == FFT_SIZE && out.len() == FFT_BINS
+{
+    fft.forward_real(x, mut s)
+    let k: u64 = 0
+    while k + 8 <= FFT_BINS {
+        let re = std.simd.f32x8.load_slice(s.b_re, k)
+        let im = std.simd.f32x8.load_slice(s.b_im, k)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(re, re, im * im), mut out, k)
+        k += 8
+    }
+    while k < FFT_BINS {
+        let re = s.b_re[k]
+        let im = s.b_im[k]
+        out[k] = re.fma(re, im * im)
+        k += 1
+    }
+}

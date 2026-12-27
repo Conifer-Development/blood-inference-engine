@@ -1,0 +1,94 @@
+/// Tests for the SIMD 3x3 stride-2 padding-1 Conv2d against scalar GEMM and direct 4-loop convolution.
+namespace bie.audio
+
+priv fn direct_conv2d_nhwc_gelu(
+    inp: [f32], h_in: u64, w_in: u64, c_in: u64,
+    w_oihw: [f32], bias: [f32], c_out: u64,
+) -> Vec<f32> {
+    let h_out = conv_step_len(h_in)
+    let w_out = conv_step_len(w_in)
+    let out: Vec<f32> = Vec.filled(h_out * w_out * c_out, 0.0)
+    for oh in 0..h_out {
+        for ow in 0..w_out {
+            for oc in 0..c_out {
+                let acc = bias[oc].to_f64()
+                for kh in 0..3u64 {
+                    let ih = (oh * 2).to_i64() - 1 + kh.to_i64()
+                    if ih < 0 || ih.to_u64() >= h_in { continue }
+                    for kw in 0..3u64 {
+                        let iw = (ow * 2).to_i64() - 1 + kw.to_i64()
+                        if iw < 0 || iw.to_u64() >= w_in { continue }
+                        for ci in 0..c_in {
+                            let xv = inp[(ih.to_u64() * w_in + iw.to_u64()) * c_in + ci].to_f64()
+                            let wv = w_oihw[((oc * c_in + ci) * 3 + kh) * 3 + kw].to_f64()
+                            acc += xv * wv
+                        }
+                    }
+                }
+                out[(oh * w_out + ow) * c_out + oc] = gelu_scalar(acc.to_f32())
+            }
+        }
+    }
+    out
+}
+
+test "gemm_6x16_gelu matches scalar twin bit-for-bit for all block heights and tail widths" {
+    let r = std.rand.seeded(21)
+    let k_dim: u64 = 27
+    for c_out in [5u64, 8, 13, 16, 21] {
+        for m in 1..=6u64 {
+            let a: Vec<f32> = [r.range_f32(-1.0, 1.0) for _ in 0..m * k_dim]
+            let b: Vec<f32> = [r.range_f32(-1.0, 1.0) for _ in 0..k_dim * OC_PANEL]
+            let bias: Vec<f32> = [r.range_f32(-0.5, 0.5) for _ in 0..c_out]
+            let got: Vec<f32> = Vec.filled(m * c_out, 0.0)
+            let want: Vec<f32> = Vec.filled(m * c_out, 0.0)
+            let oc: u64 = if c_out > 16 { 16 } else { 0 }
+            gemm_6x16_gelu(a, m, k_dim, b, bias, oc, c_out, mut got.view_of_mut())
+            gemm_6x16_gelu_scalar(a, m, k_dim, b, bias, oc, c_out, mut want.view_of_mut())
+            for i in 0..m * c_out { assert got[i].to_bits() == want[i].to_bits() }
+        }
+    }
+}
+
+test "conv2d_nhwc_gelu matches direct 4-loop convolution and is thread-invariant" {
+    let r = std.rand.seeded(33)
+    let h_in: u64 = 10
+    let w_in: u64 = 13
+    let c_in: u64 = 5
+    let c_out: u64 = 19
+    let n_chunks: u64 = 2
+    let inp: Vec<f32> = [r.range_f32(-1.0, 1.0) for _ in 0..n_chunks * h_in * w_in * c_in]
+    let w_f32: Vec<f32> = [r.range_f32(-0.5, 0.5) for _ in 0..c_out * c_in * 9]
+    let bias: Vec<f32> = [r.range_f32(-0.2, 0.2) for _ in 0..c_out]
+
+    // Serialize weights as raw F32 bytes to test pack_conv2d_weights end-to-end.
+    let raw = std.bytes.Bytes.with_capacity(w_f32.len() * 4)
+    for v in w_f32 { raw.push_u32_le(v.to_bits()) }
+    let packed: Vec<f32> = []
+    provide { std.tasks.Tasks.Deterministic } {
+        pack_conv2d_weights(.F32, raw.view_of(), c_in, c_out, mut packed)
+    }
+
+    let h_out = conv_step_len(h_in)
+    let w_out = conv_step_len(w_in)
+    let total_out = n_chunks * h_out * w_out * c_out
+    let im2col: Vec<f32> = []
+    let out1: Vec<f32> = Vec.filled(total_out, 0.0)
+    let out_par: Vec<f32> = Vec.filled(total_out, 0.0)
+    provide { std.tasks.Tasks.Deterministic } {
+        conv2d_nhwc_gelu(inp, n_chunks, h_in, w_in, c_in, packed, bias, c_out, mut im2col, mut out1.view_of_mut())
+    }
+    provide { std.tasks.PoolTasks } {
+        conv2d_nhwc_gelu(inp, n_chunks, h_in, w_in, c_in, packed, bias, c_out, mut im2col, mut out_par.view_of_mut())
+    }
+    for i in 0..total_out { assert out1[i].to_bits() == out_par[i].to_bits() }
+
+    let chunk_in = h_in * w_in * c_in
+    let chunk_out = h_out * w_out * c_out
+    for ch in 0..n_chunks {
+        let want = direct_conv2d_nhwc_gelu(inp[ch * chunk_in..(ch + 1) * chunk_in], h_in, w_in, c_in, w_f32, bias, c_out)
+        for i in 0..chunk_out {
+            assert std.f32.abs(out1[ch * chunk_out + i] - want[i]) < 1.0e-5
+        }
+    }
+}

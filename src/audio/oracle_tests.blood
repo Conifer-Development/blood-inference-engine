@@ -1,0 +1,108 @@
+/// Compares `Encoder.encode` on `mmproj-Qwen3-ASR-0.6B-Q8_0.gguf` against expected rows from the
+/// official float32 `Qwen3ASRAudioEncoder`, and verifies thread invariance and zero steady-state allocations.
+///
+/// Skips cleanly when `mmproj-Qwen3-ASR-0.6B-Q8_0.gguf` is absent from `$BIE_MODELS` / `~/models`.
+namespace bie.audio
+
+priv fn open_mmproj() -> Option<std.ReadMap> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let dir = std.sys.Env.var("BIE_MODELS") ?? "$home/models"
+    let path = "$dir/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf"
+    if !std.sys.Fs.exists(path)? {
+        std.sys.Stdio.eprintln("skipped: no $path")
+        return .None
+    }
+    .Some(std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?)
+}
+
+priv fn close_mmproj(move map: std.ReadMap) needs { std.sys.Stdio } {
+    try { map.close()? } catch { e => std.sys.Stdio.eprintln("munmap: $e") }
+}
+
+priv fn synth_signal(n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let phase: f64 = 0.0
+    for i in 0..n {
+        let t = i.to_f64() / 16000.0
+        let env = 0.5 + 0.5 * std.f64.sin(std.f64.TAU * 2.5 * t)
+        let f0 = 140.0 + 35.0 * std.f64.sin(std.f64.TAU * 1.2 * t)
+        phase += std.f64.TAU * f0 / 16000.0
+        let v = env * (
+            0.35 * std.f64.sin(phase)
+            + 0.25 * std.f64.sin(3.0 * phase + 0.4)
+            + 0.18 * std.f64.sin(7.0 * phase + 1.1)
+            + 0.10 * std.f64.cos(15.0 * phase)
+        )
+        out.push(v.to_f32())
+    }
+    out
+}
+
+priv fn row_cosine(a: [f32], b: [f32]) -> f64 {
+    let dot: f64 = 0.0
+    let na: f64 = 0.0
+    let nb: f64 = 0.0
+    for i in 0..a.len() {
+        let av = a[i].to_f64()
+        let bv = b[i].to_f64()
+        dot += av * bv
+        na += av * av
+        nb += bv * bv
+    }
+    dot / (std.f64.sqrt(na) * std.f64.sqrt(nb))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn encode_zero_alloc(e: Encoder, data: [u8], x: [f32], mut w: Workspace, mut out: Vec<f32>) needs { std.tasks.Tasks } {
+    e.encode(data, x, mut w, mut out)
+}
+
+@timeout(ms: 120000)
+test "Qwen3-ASR encoder matches official float32 rows, is bit-identical across threads, and allocates zero when warm" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(map) = open_mmproj()? else { return }
+        defer close_mmproj(move map)
+        let data = map.view_of()
+        let enc = Encoder.load(bie.gguf.parse(data)?)?
+        let w = Workspace.new()
+        let dim = enc.dim()
+
+        for (label, n_samples, want) in [
+            ("short", 8000u64, expected_rows_short()),
+            ("twochunk", 22400u64, expected_rows_twochunk()),
+        ] {
+            let wav = synth_signal(n_samples)
+            let rows = enc.rows(n_samples)
+            assert want.len() == rows * dim
+
+            let out_par: Vec<f32> = []
+            enc.encode(data, wav, mut w, mut out_par)
+            assert out_par.len() == want.len()
+
+            let out_1t: Vec<f32> = []
+            provide { std.tasks.Tasks.Deterministic } {
+                enc.encode(data, wav, mut w, mut out_1t)
+            }
+            assert out_1t.len() == out_par.len()
+            for i in 0..out_par.len() {
+                assert out_par[i].to_bits() == out_1t[i].to_bits()
+            }
+
+            let worst: f64 = 1.0
+            for r in 0..rows {
+                let c = row_cosine(out_par[r * dim..(r + 1) * dim], want[r * dim..(r + 1) * dim])
+                if c < worst { worst = c }
+            }
+            std.sys.Stdio.eprintln("$label ($rows rows): worst row cosine vs float32 = $worst")
+            assert worst > 0.999
+        }
+
+        // Verify zero heap allocations once Workspace and output buffer are warm.
+        let wav_short = synth_signal(8000)
+        let out_warm: Vec<f32> = []
+        provide { std.tasks.Tasks.Deterministic } {
+            enc.encode(data, wav_short, mut w, mut out_warm)
+            encode_zero_alloc(enc, data, wav_short, mut w, mut out_warm)
+        }
+    }
+}

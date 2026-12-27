@@ -1,0 +1,85 @@
+/// Tests for the Whisper 128-bin log-mel spectrogram: scalar twins, thread invariance, zero-alloc, and oracle match.
+namespace bie.audio
+
+priv fn chirp_signal() -> Vec<f32> {
+    let n: u64 = 4000
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let t = i.to_f64() / 16000.0
+        let v = 0.4 * std.f64.sin(std.f64.TAU * 440.0 * t)
+            + 0.3 * std.f64.sin(std.f64.TAU * (300.0 + 1800.0 * t) * t)
+            + 0.15 * std.f64.cos(std.f64.TAU * 3200.0 * t)
+        out.push(v.to_f32())
+    }
+    out
+}
+
+test "mel SIMD helpers match their scalar twins bit-for-bit" {
+    let bank = MelBank.new(128)
+    let r = std.rand.seeded(11)
+    let src: Vec<f32> = Vec.with_capacity(FFT_SIZE)
+    for _ in 0..FFT_SIZE { src.push(r.range_f32(-1.0, 1.0)) }
+    let a: [f32; 400] = [0.0; 400]
+    let b: [f32; 400] = [0.0; 400]
+    apply_window(src, bank.hann, mut a)
+    apply_window_scalar(src, bank.hann, mut b)
+    for i in 0..FFT_SIZE { assert a[i].to_bits() == b[i].to_bits() }
+
+    for len in [0u64, 1, 7, 8, 9, 17, 128] {
+        let x: Vec<f32> = Vec.with_capacity(len)
+        for _ in 0..len { x.push(r.range_f32(-12.0, 4.0)) }
+        let y = x.clone()
+        normalize_mel(mut x.view_of_mut(), -6.5)
+        normalize_mel_scalar(mut y.view_of_mut(), -6.5)
+        for i in 0..len { assert x[i].to_bits() == y[i].to_bits() }
+    }
+}
+
+test "mel spectrogram matches official WhisperFeatureExtractor within 1e-4" {
+    let bank = MelBank.new(128)
+    let wav = chirp_signal()
+    let s = MelScratch.new()
+    let got: Vec<f32> = []
+    provide { std.tasks.Tasks.Deterministic } {
+        bank.compute(wav, mut s, mut got)
+    }
+    let want = expected_mel_chirp()
+    assert got.len() == want.len()
+    let worst: f32 = 0.0
+    for i in 0..want.len() {
+        worst = std.f32.max(worst, std.f32.abs(got[i] - want[i]))
+    }
+    provide { std.sys.Host } {
+        std.sys.Stdio.eprintln("mel chirp max abs diff vs WhisperFeatureExtractor: $worst")
+    }
+    assert worst < 1.0e-4
+
+    // Multi-thread must produce identical bits to 1-thread.
+    let multi: Vec<f32> = []
+    provide { std.tasks.PoolTasks } {
+        bank.compute(wav, mut s, mut multi)
+    }
+    assert multi.len() == got.len()
+    for i in 0..got.len() {
+        assert multi[i].to_bits() == got[i].to_bits()
+    }
+}
+
+test "mel spectrogram does zero heap allocations once scratch and out are warm" {
+    let bank = MelBank.new(128)
+    let wav = chirp_signal()
+    let s = MelScratch.new()
+    let out: Vec<f32> = []
+    provide { std.tasks.PoolTasks } {
+        bank.compute(wav, mut s, mut out)
+        provide { std.tasks.Tasks.Deterministic } {
+            compute_mel_zero_alloc(bank, wav, mut s, mut out)
+        }
+    }
+    assert out.len() == 25 * 128
+}
+
+@budget(max_heap_allocs: 0)
+priv fn compute_mel_zero_alloc(bank: MelBank, x: [f32], mut s: MelScratch, mut out: Vec<f32>) needs { std.tasks.Tasks } {
+    bank.compute(x, mut s, mut out)
+}

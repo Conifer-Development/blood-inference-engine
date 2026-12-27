@@ -1,0 +1,290 @@
+/// RIFF WAV parser and 16-bit mono WAV writer.
+///
+/// Input bytes are untrusted: every chunk size is checked against the remaining bytes before reading,
+/// and allocations are bounded by the actual input length rather than header fields.
+namespace bie.audio
+
+priv const FMT_PCM: u16 = 1
+priv const FMT_IEEE_FLOAT: u16 = 3
+priv const FMT_EXTENSIBLE: u16 = 0xfffe
+priv const STREAMING_SIZE: u32 = 0xffffffff
+
+/// KSDATAFORMAT_SUBTYPE_PCM: 00000001-0000-0010-8000-00aa00389b71
+priv const SUBFORMAT_PCM: [u8; 16] = [
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+]
+
+/// KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: 00000003-0000-0010-8000-00aa00389b71
+priv const SUBFORMAT_FLOAT: [u8; 16] = [
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+]
+
+@derive(Copy, Eq)
+priv enum SampleKind {
+    Pcm8
+    Pcm16
+    Pcm24
+    Pcm32
+    Float32
+    Float64
+}
+
+@derive(Copy)
+priv struct Format {
+    kind: SampleKind
+    channels: u64
+    rate: u32
+    frame_bytes: u64
+}
+
+priv fn u16_le(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1].to_u16() << 8)
+}
+
+priv fn u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1].to_u32() << 8)
+        | (b[at + 2].to_u32() << 16)
+        | (b[at + 3].to_u32() << 24)
+}
+
+priv fn u64_le(b: [u8], at: u64) -> u64 {
+    u32_le(b, at).to_u64() | (u32_le(b, at + 4).to_u64() << 32)
+}
+
+priv fn tag_eq(b: [u8], at: u64, want: [u8]) -> bool {
+    b[at] == want[0] && b[at + 1] == want[1] && b[at + 2] == want[2] && b[at + 3] == want[3]
+}
+
+priv fn guid_eq(b: [u8], at: u64, want: [u8; 16]) -> bool {
+    for i in 0..16 {
+        if b[at + i] != want[i] { return false }
+    }
+    true
+}
+
+priv fn sample_kind(tag: u16, bits: u16) -> SampleKind fails { Error } {
+    if tag == FMT_PCM {
+        match bits {
+            8 => .Pcm8
+            16 => .Pcm16
+            24 => .Pcm24
+            32 => .Pcm32
+            _ => fail .BadWav { message: "unsupported PCM bit depth $bits" }
+        }
+    } else if tag == FMT_IEEE_FLOAT {
+        match bits {
+            32 => .Float32
+            64 => .Float64
+            _ => fail .BadWav { message: "unsupported float bit depth $bits" }
+        }
+    } else {
+        fail .BadWav { message: "unsupported WAV format tag $tag" }
+    }
+}
+
+priv fn parse_fmt(body: [u8]) -> Format fails { Error } {
+    if body.len() < 16 { fail .BadWav { message: "fmt chunk is shorter than 16 bytes" } }
+    let raw_tag = u16_le(body, 0)
+    let channels = u16_le(body, 2).to_u64()
+    let rate = u32_le(body, 4)
+    let block_align = u16_le(body, 12).to_u64()
+    let bits = u16_le(body, 14)
+    if channels == 0 { fail .BadWav { message: "channel count is zero" } }
+    if rate == 0 { fail .BadWav { message: "sample rate is zero" } }
+
+    let tag = raw_tag
+    if raw_tag == FMT_EXTENSIBLE {
+        if body.len() < 40 { fail .BadWav { message: "WAVE_FORMAT_EXTENSIBLE fmt chunk is shorter than 40 bytes" } }
+        let cb_size = u16_le(body, 16).to_u64()
+        if cb_size < 22 || cb_size > body.len() - 18 {
+            fail .BadWav { message: "invalid WAVE_FORMAT_EXTENSIBLE extension size $cb_size" }
+        }
+        let valid_bits = u16_le(body, 18)
+        if valid_bits > bits {
+            fail .BadWav { message: "valid bits per sample ($valid_bits) exceeds container ($bits)" }
+        }
+        if guid_eq(body, 24, SUBFORMAT_PCM) {
+            tag = FMT_PCM
+        } else if guid_eq(body, 24, SUBFORMAT_FLOAT) {
+            tag = FMT_IEEE_FLOAT
+        } else {
+            fail .BadWav { message: "unsupported WAVE_FORMAT_EXTENSIBLE subformat" }
+        }
+    }
+
+    let kind = sample_kind(tag, bits)?
+    let bps = (bits / 8).to_u64()
+    let frame_bytes = channels * bps
+    if block_align != frame_bytes {
+        fail .BadWav { message: "block align $block_align disagrees with $channels channels x $bps bytes" }
+    }
+    Format { kind, channels, rate, frame_bytes }
+}
+
+priv fn decode_one(kind: SampleKind, b: [u8], at: u64) -> f64 {
+    match kind {
+        .Pcm8 => (b[at].to_f64() - 128.0) / 128.0
+        .Pcm16 => u16_le(b, at).to_i16().to_f64() / 32768.0
+        .Pcm24 => {
+            let raw = b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16)
+            // Sign-extend bit 23 into a 32-bit signed integer.
+            let signed = if raw & 0x800000 != 0 { raw | 0xff000000 } else { raw }.to_i32()
+            signed.to_f64() / 8388608.0
+        }
+        .Pcm32 => u32_le(b, at).to_i32().to_f64() / 2147483648.0
+        .Float32 => std.f32.from_bits(u32_le(b, at)).to_f64()
+        .Float64 => std.f64.from_bits(u64_le(b, at))
+    }
+}
+
+priv fn sample_bytes(kind: SampleKind) -> u64 {
+    match kind {
+        .Pcm8 => 1
+        .Pcm16 => 2
+        .Pcm24 => 3
+        .Pcm32 | .Float32 => 4
+        .Float64 => 8
+    }
+}
+
+/// RIFF WAV with PCM 8, 16, 24, 32 bit, float 32 and 64, and WAVE_FORMAT_EXTENSIBLE.
+/// Accepts the streaming size 0xFFFFFFFF.
+pub fn parse_wav(bytes: [u8]) -> Sound fails { Error } {
+    if bytes.len() < 12 { fail .BadWav { message: "WAV header is shorter than 12 bytes" } }
+    if !tag_eq(bytes, 0, b"RIFF") { fail .BadWav { message: "missing RIFF magic" } }
+    if !tag_eq(bytes, 8, b"WAVE") { fail .BadWav { message: "missing WAVE identifier" } }
+
+    let riff_size = u32_le(bytes, 4)
+    let riff_end: u64 = if riff_size == STREAMING_SIZE {
+        bytes.len()
+    } else {
+        let size64 = riff_size.to_u64()
+        if size64 < 4 { fail .BadWav { message: "RIFF size $riff_size is smaller than WAVE header" } }
+        if size64 > bytes.len() - 8 { fail .BadWav { message: "RIFF size $riff_size exceeds file length" } }
+        8 + size64
+    }
+
+    let fmt: Option<Format> = .None
+    let data_range: Option<(u64, u64, bool)> = .None
+    let pos: u64 = 12
+    while pos < riff_end {
+        if riff_end - pos < 8 { fail .BadWav { message: "truncated chunk header at byte $pos" } }
+        let chunk_size = u32_le(bytes, pos + 4)
+        let body_start = pos + 8
+        let is_data = tag_eq(bytes, pos, b"data")
+        let is_fmt = tag_eq(bytes, pos, b"fmt ")
+        let streaming_data = is_data && chunk_size == STREAMING_SIZE
+        let body_end: u64 = if streaming_data {
+            riff_end
+        } else {
+            let sz = chunk_size.to_u64()
+            if sz > riff_end - body_start {
+                fail .BadWav { message: "chunk size $chunk_size exceeds remaining bytes" }
+            }
+            body_start + sz
+        }
+
+        if is_fmt {
+            if fmt.is_some() { fail .BadWav { message: "duplicate fmt chunk" } }
+            fmt = .Some(parse_fmt(bytes[body_start..body_end])?)
+        } else if is_data {
+            if data_range.is_some() { fail .BadWav { message: "duplicate data chunk" } }
+            data_range = .Some((body_start, body_end, streaming_data))
+        }
+
+        if streaming_data {
+            pos = riff_end
+        } else {
+            let pad = (chunk_size & 1).to_u64()
+            pos = if pad == 1 && body_end < riff_end { body_end + 1 } else { body_end }
+        }
+    }
+
+    let .Some(f) = fmt else { fail .BadWav { message: "missing fmt chunk" } }
+    let .Some((start, end, streaming)) = data_range else { fail .BadWav { message: "missing data chunk" } }
+    let data_len = end - start
+    if !streaming && data_len % f.frame_bytes != 0 {
+        fail .BadWav { message: "data size $data_len is not a multiple of frame size ${f.frame_bytes}" }
+    }
+    let frames = data_len / f.frame_bytes
+    let samples: Vec<f32> = Vec.with_capacity(frames)
+    let step = sample_bytes(f.kind)
+    if f.channels == 1 {
+        let at = start
+        if f.kind == .Float32 {
+            for _ in 0..frames {
+                samples.push(std.f32.from_bits(u32_le(bytes, at)))
+                at += 4
+            }
+        } else {
+            for _ in 0..frames {
+                samples.push(decode_one(f.kind, bytes, at).to_f32())
+                at += step
+            }
+        }
+    } else {
+        let inv = 1.0 / f.channels.to_f64()
+        let at = start
+        for _ in 0..frames {
+            let sum: f64 = 0.0
+            for _c in 0..f.channels {
+                sum += decode_one(f.kind, bytes, at)
+                at += step
+            }
+            samples.push((sum * inv).to_f32())
+        }
+    }
+    Sound { rate: f.rate, samples: move samples }
+}
+
+/// Header for a 16-bit mono WAV file. Uses the streaming size `0xFFFFFFFF` when `samples` is `.None`
+/// or when the byte size does not fit in 32 bits.
+pub fn wav_header(rate: u32, samples: Option<u64>) -> Vec<u8> {
+    let max_samples: u64 = (STREAMING_SIZE.to_u64() - 36) / 2
+    let (riff_size, data_size): (u32, u32) = match samples {
+        .Some(n) if n <= max_samples => {
+            let db = (n * 2).to_u32()
+            (36u32 + db, db)
+        }
+        _ => (STREAMING_SIZE, STREAMING_SIZE)
+    }
+    let byte_rate: u32 = if rate <= std.u32.MAX / 2 { rate * 2 } else { std.u32.MAX }
+    let out = std.bytes.Bytes.with_capacity(44)
+    out.push_str("RIFF")
+    out.push_u32_le(riff_size)
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(FMT_PCM)
+    out.push_u16_le(1)
+    out.push_u32_le(rate)
+    out.push_u32_le(byte_rate)
+    out.push_u16_le(2)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(data_size)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes mono samples as a 16-bit PCM WAV file.
+pub fn write_wav(samples: [f32], rate: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(44 + samples.len() * 2)
+    let hdr = wav_header(rate, .Some(samples.len()))
+    out.push_bytes(hdr)
+    for x in samples {
+        let clamped = if x.is_nan() { 0.0 } else { std.f32.clamp(x, -1.0, 1.0) }
+        let scaled = (clamped.to_f64() * 32768.0).round()
+        let v: i16 = if scaled <= -32768.0 {
+            -32768
+        } else if scaled >= 32767.0 {
+            32767
+        } else {
+            scaled.to_i16()
+        }
+        out.push_u16_le(v.to_u16())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

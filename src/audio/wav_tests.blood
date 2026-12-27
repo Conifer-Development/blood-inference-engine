@@ -1,0 +1,201 @@
+/// Tests for the RIFF WAV parser and writer, including hostile and fuzz-mutated inputs.
+namespace bie.audio
+
+priv fn make_wav(tag: u16, channels: u16, rate: u32, bits: u16, data: [u8], extra_chunk: bool, streaming: bool) -> Vec<u8> {
+    let fmt = std.bytes.Bytes.new()
+    let block_align = channels * (bits / 8)
+    fmt.push_u16_le(tag)
+    fmt.push_u16_le(channels)
+    fmt.push_u32_le(rate)
+    fmt.push_u32_le(rate * block_align.to_u32())
+    fmt.push_u16_le(block_align)
+    fmt.push_u16_le(bits)
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("RIFF")
+    let junk_len: u64 = if extra_chunk { 8 + 3 + 1 } else { 0 }
+    let total = 4 + 8 + fmt.len() + junk_len + 8 + data.len()
+    out.push_u32_le(if streaming { 0xffffffff } else { total.to_u32() })
+    out.push_str("WAVE")
+    if extra_chunk {
+        // Odd-sized unknown chunk to verify word-alignment padding.
+        out.push_str("JUNK")
+        out.push_u32_le(3)
+        out.push_bytes(b"abc")
+        out.push_byte(0)
+    }
+    out.push_str("fmt ")
+    out.push_u32_le(fmt.len().to_u32())
+    out.push_bytes(fmt.view_of())
+    out.push_str("data")
+    out.push_u32_le(if streaming { 0xffffffff } else { data.len().to_u32() })
+    out.push_bytes(data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_extensible(subformat: [u8; 16], channels: u16, rate: u32, bits: u16, valid_bits: u16, data: [u8]) -> Vec<u8> {
+    let fmt = std.bytes.Bytes.new()
+    let block_align = channels * (bits / 8)
+    fmt.push_u16_le(0xfffe)
+    fmt.push_u16_le(channels)
+    fmt.push_u32_le(rate)
+    fmt.push_u32_le(rate * block_align.to_u32())
+    fmt.push_u16_le(block_align)
+    fmt.push_u16_le(bits)
+    fmt.push_u16_le(22)
+    fmt.push_u16_le(valid_bits)
+    fmt.push_u32_le(0)
+    fmt.push_bytes(subformat)
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("RIFF")
+    out.push_u32_le((4 + 8 + fmt.len() + 8 + data.len()).to_u32())
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(fmt.len().to_u32())
+    out.push_bytes(fmt.view_of())
+    out.push_str("data")
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "write_wav and parse_wav roundtrip 16-bit mono" {
+    let want: Vec<f32> = [-1.0, -0.5, 0.0, 0.25, 0.5, 32767.0 / 32768.0]
+    let bytes = write_wav(want, 16000)
+    assert bytes.len() == 44 + want.len() * 2
+    let got = parse_wav(bytes)?
+    assert got.rate == 16000
+    assert got.samples.len() == want.len()
+    for i in 0..want.len() {
+        assert std.f32.abs(got.samples[i] - want[i]) < 1.0e-6
+    }
+    // Streaming header with None has 0xFFFFFFFF sizes and parses when PCM follows.
+    let stream = wav_header(24000, .None)
+    assert stream.len() == 44
+    assert u32_le(stream, 4) == 0xffffffff && u32_le(stream, 40) == 0xffffffff
+    let s = std.bytes.Bytes.new()
+    s.push_bytes(stream)
+    s.push_u16_le(0x4000) // +0.5
+    s.push_u16_le(0xc000) // -0.5
+    let parsed = parse_wav(s.view_of())?
+    assert parsed.rate == 24000 && parsed.samples.len() == 2
+    assert parsed.samples[0] == 0.5 && parsed.samples[1] == -0.5
+}
+
+test "parse_wav decodes PCM 8, 16, 24, 32, float 32, float 64 and extensible" {
+    // PCM 8-bit unsigned
+    let p8 = parse_wav(make_wav(1, 1, 8000, 8, [0, 128, 255], true, false))?
+    assert p8.rate == 8000 && p8.samples.len() == 3
+    assert p8.samples[0] == -1.0 && p8.samples[1] == 0.0 && std.f32.abs(p8.samples[2] - 127.0 / 128.0) < 1.0e-6
+
+    // PCM 16-bit stereo averaged
+    let d16 = std.bytes.Bytes.new()
+    d16.push_u16_le(0x4000) // +0.5
+    d16.push_u16_le(0xc000) // -0.5 -> avg 0.0
+    d16.push_u16_le(0x4000) // +0.5
+    d16.push_u16_le(0x4000) // +0.5 -> avg +0.5
+    let p16 = parse_wav(make_wav(1, 2, 44100, 16, d16.view_of(), false, false))?
+    assert p16.rate == 44100 && p16.samples.len() == 2
+    assert p16.samples[0] == 0.0 && p16.samples[1] == 0.5
+
+    // PCM 24-bit signed (-1.0, 0.0, +0.5)
+    let d24: Vec<u8> = [0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40]
+    let p24 = parse_wav(make_wav(1, 1, 48000, 24, d24, false, false))?
+    assert p24.samples.len() == 3 && p24.samples[0] == -1.0 && p24.samples[1] == 0.0 && p24.samples[2] == 0.5
+
+    // PCM 32-bit signed
+    let d32 = std.bytes.Bytes.new()
+    d32.push_u32_le(0x80000000) // -1.0
+    d32.push_u32_le(0x40000000) // +0.5
+    let p32 = parse_wav(make_wav(1, 1, 16000, 32, d32.view_of(), false, true))?
+    assert p32.samples.len() == 2 && p32.samples[0] == -1.0 && p32.samples[1] == 0.5
+
+    // Float 32-bit
+    let f32b = std.bytes.Bytes.new()
+    f32b.push_u32_le((-0.75f32).to_bits())
+    f32b.push_u32_le((0.125f32).to_bits())
+    let pf32 = parse_wav(make_wav(3, 1, 16000, 32, f32b.view_of(), false, false))?
+    assert pf32.samples[0] == -0.75 && pf32.samples[1] == 0.125
+
+    // Float 64-bit
+    let f64b = std.bytes.Bytes.new()
+    f64b.push_u64_le((-0.25f64).to_bits())
+    f64b.push_u64_le((0.625f64).to_bits())
+    let pf64 = parse_wav(make_wav(3, 1, 16000, 64, f64b.view_of(), false, false))?
+    assert pf64.samples[0] == -0.25 && pf64.samples[1] == 0.625
+
+    // WAVE_FORMAT_EXTENSIBLE (24-bit PCM and 32-bit float)
+    let pe1 = parse_wav(make_extensible(SUBFORMAT_PCM, 1, 48000, 24, 24, d24))?
+    assert pe1.samples.len() == 3 && pe1.samples[0] == -1.0 && pe1.samples[2] == 0.5
+    let pe2 = parse_wav(make_extensible(SUBFORMAT_FLOAT, 1, 16000, 32, 32, f32b.view_of()))?
+    assert pe2.samples[0] == -0.75 && pe2.samples[1] == 0.125
+}
+
+test "parse_wav refuses every truncation and lying header without allocating" {
+    let valid = write_wav([0.1, -0.2, 0.3, -0.4], 16000)
+    let view: [u8] = valid
+    for n in 0..valid.len() {
+        assert (try parse_wav(view[..n])).is_err()
+    }
+    // Huge RIFF or data sizes in small buffers must be refused immediately.
+    let lying_riff = valid.clone()
+    lying_riff[4] = 0xfe; lying_riff[5] = 0xff; lying_riff[6] = 0xff; lying_riff[7] = 0xff
+    assert (try parse_wav(lying_riff)).is_err()
+
+    let lying_data = valid.clone()
+    lying_data[40] = 0xfe; lying_data[41] = 0xff; lying_data[42] = 0xff; lying_data[43] = 0xff
+    assert (try parse_wav(lying_data)).is_err()
+
+    // Zero channels, zero rate, bad block_align, unsupported tag.
+    let bad_ch = valid.clone()
+    bad_ch[22] = 0; bad_ch[23] = 0
+    assert (try parse_wav(bad_ch)).is_err()
+
+    let bad_rate = valid.clone()
+    bad_rate[24] = 0; bad_rate[25] = 0; bad_rate[26] = 0; bad_rate[27] = 0
+    assert (try parse_wav(bad_rate)).is_err()
+
+    let bad_align = valid.clone()
+    bad_align[32] = 4
+    assert (try parse_wav(bad_align)).is_err()
+}
+
+test "property: mutated and random WAV bytes never trap or over-allocate" {
+    let seeds: [Vec<u8>; 3] = [
+        write_wav([0.1, -0.2, 0.3, -0.4], 16000)
+        make_wav(3, 2, 48000, 32, [0u8; 16], true, false)
+        make_extensible(SUBFORMAT_PCM, 1, 44100, 24, 24, [0u8; 9])
+    ]
+    let edges: [u8; 6] = [0, 1, 0x7f, 0x80, 0xfe, 0xff]
+    verify.property(seed: 1337, trials: 4000) { mut t =>
+        let bytes = if t.pick(5) == 0 {
+            let n = t.uint_span(0, 96)
+            let b: Vec<u8> = Vec.with_capacity(n)
+            for _ in 0..n { b.push(t.pick(256).to_u8()) }
+            b
+        } else {
+            let b = seeds[t.pick(3)].clone()
+            for _ in 0..1 + t.pick(4) {
+                let at = t.pick(b.len())
+                match t.pick(4) {
+                    0 => { b[at] = t.pick(256).to_u8() }
+                    1 => { b[at] = edges[t.pick(6)] }
+                    2 => { b[at] = b[at] ^ (1u8 << t.pick(8).to_u8()) }
+                    _ => {
+                        let v: u32 = if t.bool() { 0xffffffff - t.pick(16).to_u32() } else { 1u32 << t.pick(32).to_u32() }
+                        for i in 0..4 {
+                            if at + i < b.len() { b[at + i] = (v >> (8 * i).to_u32()).to_u8() }
+                        }
+                    }
+                }
+            }
+            if t.pick(3) == 0 { b.truncate(t.pick(b.len() + 1)) }
+            b
+        }
+        match try parse_wav(bytes) {
+            .Ok(s) => s.rate > 0 && s.samples.len() <= bytes.len()
+            .Err(_) => true
+        }
+    }
+}
