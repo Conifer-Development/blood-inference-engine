@@ -53,6 +53,11 @@ llama.cpp's settings, chosen by trying them on an 8 vCPU Ryzen 9950X with Qwen2.
 The `portable` files measure `bie` without `BLOOD_CPU=native`. `ryzen-9950x-6t-...-q8-defaults` compares with
 llama.cpp's default settings, at an older commit of `bie`.
 
+The `voice` files are from `hear.py` and `speak.py`, on two 8 vCPU virtual machines: family 25, model 160
+for speech, and family 26, model 68 for transcription. In them `bie-4t` runs with
+`--threads 4`, and `qwentts.cpp-8t` is qwentts.cpp changed in one line to use every CPU. `voice-speak-q4` was made with a
+qwentts.cpp without OpenBLAS.
+
 ## What still favours one side
 
 - **For bie: temperature 0.** bie then only looks for the largest logit. Above 0 it runs a softmax over the whole

@@ -47,7 +47,14 @@ bench/speak.py --tts qwen-talker-0.6b-customvoice-Q8_0.gguf --codec qwen-tokeniz
 
 `bie quantize IN.gguf OUT.gguf` makes a Q4_0 file. For the 0.6B speech model it saves memory but hardly any time:
 
-SPEECHQ4
+| 0.6B speech model, 1 client | Q8_0 | Predictor in Q4_0 | All in Q4_0 |
+|---|---|---|---|
+| Times real time | 1.93 | 1.98 | 2.10 |
+| Peak memory | 1.08 GiB | 1.09 GiB | 0.88 GiB |
+| Wrong words, of 131 | 2 | 7 | 2 |
+
+Both were faster than Q8_0 in only 5 of 8 turns, so the speed difference isn't established. "Predictor" is
+`--only code_pred.`. This is one run at commit `59741a3` plus the faster sound decoder.
 
 Quantize from the F32 file if you can: these were made from Q8_0, which rounds twice.
 
