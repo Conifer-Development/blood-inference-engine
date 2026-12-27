@@ -1,3 +1,5 @@
+/// BIE_ORACLE=full compares every generated frame and tests streaming.
+/// BIE_CODEC_BENCH=all measures three 50-frame passes after a warmup call.
 namespace bie.codec
 
 fn close_codec(move map: std.ReadMap) needs { std.sys.Stdio } {
@@ -103,6 +105,12 @@ fn compare_codec(kind: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.
             for i in 0..out.len() { assert split[i].to_bits() == out[i].to_bits() }
         }
     }
+    out.clear()
+    c.decode(data, mut v, mut w, codes[0..BOOKS], mut out)
+    out.clear()
+    let before = std.perf.heap_allocs()
+    c.decode(data, mut v, mut w, codes[0..BOOKS], mut out)
+    assert std.perf.heap_allocs() == before
 }
 
 @timeout(ms: 240000)

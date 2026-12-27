@@ -125,7 +125,7 @@ priv fn snake(f: bie.gguf.File, data: [u8], name: str, dim: u64) -> Snake fails 
 }
 
 priv struct Conv {
-    weights: Vec<f32>, bias: Vec<f32>
+    weights: Vec<f32>, half: Vec<f16> = [], bias: Vec<f32>
     inputs: u64, outputs: u64, taps: u64, dilation: u64, history: u64
 }
 
@@ -134,13 +134,17 @@ priv struct Conv {
 priv fn conv(f: bie.gguf.File, data: [u8], name: str, inputs: u64, channels: u64, kernel: u64,
              dilation: u64, stride: u64, mut history: u64) -> Conv fails { Error } {
     let transposed = stride > 1
-    let raw = if transposed {
-        floats(f, data, "$name.weight", [kernel, channels, inputs])?
-    } else { floats(f, data, "$name.weight", [kernel, inputs, channels])? }
+    let matrix = if transposed {
+        tensor(f, data, "$name.weight", [kernel, channels, inputs])?
+    } else { tensor(f, data, "$name.weight", [kernel, inputs, channels])? }
+    let raw: Vec<f32> = Vec.filled(inputs * channels * kernel, 0.0)
+    bie.kernel.dequantize(matrix.t, data[matrix.at..matrix.at + matrix.bytes], mut raw)
     let b = floats(f, data, "$name.bias", [channels])?
     let taps = kernel / stride
     let outputs = channels * stride
-    let weights: Vec<f32> = Vec.filled(raw.len(), 0.0)
+    let compact = matrix.t is .F16 && outputs > 1
+    let weights: Vec<f32> = Vec.filled(if compact { 0 } else { raw.len() }, 0.0)
+    let half: Vec<f16> = Vec.filled(if compact { raw.len() } else { 0 }, 0.0)
     let panel = std.num.min(outputs, PANEL)
     for group in 0..outputs / panel {
         for k in 0..inputs {
@@ -150,7 +154,8 @@ priv fn conv(f: bie.gguf.File, data: [u8], name: str, inputs: u64, channels: u64
                     let at = if transposed {
                         (k * channels + r % channels) * kernel + (taps - 1 - j) * stride + r / channels
                     } else { (r * inputs + k) * kernel + j }
-                    weights[((group * taps + j) * inputs + k) * panel + lane] = raw[at]
+                    let dst = ((group * taps + j) * inputs + k) * panel + lane
+                    if compact { half[dst] = raw[at].to_f16() } else { weights[dst] = raw[at] }
                 }
             }
         }
@@ -158,7 +163,7 @@ priv fn conv(f: bie.gguf.File, data: [u8], name: str, inputs: u64, channels: u64
     let bias = [b[r % channels] for r in 0..outputs]
     let start = history
     history += (taps - 1) * dilation * inputs
-    Conv { weights: move weights, bias: move bias, inputs, outputs, taps, dilation, history: start }
+    Conv { weights: move weights, half: move half, bias: move bias, inputs, outputs, taps, dilation, history: start }
 }
 
 priv struct Upsample {
