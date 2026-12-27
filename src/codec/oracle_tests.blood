@@ -1,0 +1,30 @@
+namespace bie.codec
+
+fn close_codec(move map: std.ReadMap) needs { std.sys.Stdio } {
+    try { map.close()? } catch { e => std.sys.Stdio.eprintln("munmap: $e") }
+}
+
+fn compare_codec(kind: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, bie.gguf.Error, Error } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let dir = std.sys.Env.var("BIE_MODELS") ?? "$home/models"
+    let path = "$dir/qwen-tokenizer-12hz-$kind.gguf"
+    if !std.sys.Fs.exists(path)? {
+        std.sys.Stdio.eprintln("skipped: no $path")
+        return
+    }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    defer close_codec(move map)
+    let data = map.view_of()
+    let c = Codec.load(bie.gguf.parse(data)?, data)?
+    assert c.books.len() == BOOKS
+    assert speech_codes().len() % BOOKS == 0 && speech_samples().len() > 0
+}
+
+test "codec: official Qwen3-TTS float32 decoder" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { compare_codec("F32")? }
+}
+
+test "codec: Q8_0 decoder" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { compare_codec("Q8_0")? }
+}
