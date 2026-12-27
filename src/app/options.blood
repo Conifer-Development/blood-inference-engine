@@ -80,7 +80,7 @@ pub struct Options {
 pub struct Usage { pub message: str }
 
 /// The version in package.blood.
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 
 pub const HELP: str = "usage: bie <command> MODEL.gguf [text] [options]
 

@@ -22,7 +22,19 @@ Read [ARCHITECTURE.md](ARCHITECTURE.md) before you change code: it has the modul
 - A model file and a request body are untrusted. Bad input must give an error, never a crash.
 - Each SIMD kernel has a plain scalar version, and a test that compares them.
 
-## Check a change
+## Check a change to voice
+
+`scripts/setup.sh --voice` gets the voice models (2.3 GB). This speaks, listens, streams and hangs up on a real server, in about a minute:
+
+```bash
+blood build --release --lto full -o /tmp/bie
+python3 -m venv /tmp/venv && /tmp/venv/bin/pip install openai
+/tmp/venv/bin/python tests/voice_real.py /tmp/bie ASR.gguf MMPROJ.gguf TTS.gguf CODEC.gguf CHAT.gguf
+```
+
+`src/audio/oracle`, `src/codec/oracle` and `src/model/oracle` have the scripts that recorded what Qwen's own code gives.
+
+## Check any change
 
 ```bash
 blood check

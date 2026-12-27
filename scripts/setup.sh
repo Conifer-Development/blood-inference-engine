@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs Clang, Blood 0.0.23 and the test models on Ubuntu (1.2 GB). Safe to run again.
-#   scripts/setup.sh [--small]    with --small, only the 139 MB model
+#   scripts/setup.sh [--small | --voice]    with --small, only the 139 MB model; with --voice, only the voice models (2.3 GB)
 set -euo pipefail
 
 BLOOD_VERSION=0.0.23
@@ -32,11 +32,20 @@ fetch() { # url, renamed into place only when complete
 pids=()
 clang_job & pids+=($!)
 blood_job & pids+=($!)
-if [ "${1:-}" != --small ]; then
+if [ "${1:-}" = --voice ]; then
+  for f in Qwen3-ASR-0.6B-Q8_0.gguf mmproj-Qwen3-ASR-0.6B-Q8_0.gguf; do
+    fetch "ggml-org/Qwen3-ASR-0.6B-GGUF/resolve/main/$f" & pids+=($!)
+  done
+  for f in qwen-talker-0.6b-customvoice-Q8_0.gguf qwen-tokenizer-12hz-Q8_0.gguf; do
+    fetch "Serveurperso/Qwen3-TTS-GGUF/resolve/main/$f" & pids+=($!)
+  done
+elif [ "${1:-}" != --small ]; then
   fetch Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q8_0.gguf & pids+=($!)
   fetch Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_0.gguf & pids+=($!)
 fi
-fetch bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q8_0.gguf & pids+=($!)
+if [ "${1:-}" != --voice ]; then
+  fetch bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q8_0.gguf & pids+=($!)
+fi
 for pid in "${pids[@]}"; do wait "$pid"; done
 
 line='export PATH="$HOME/.blood/bin:$PATH"'

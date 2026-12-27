@@ -45,9 +45,9 @@ def command(kind, path, talker, a, slots):
     return [os.path.join(path, "tts-server"), "--model", talker, "--codec", a.codec, "--max-batch", slots]
 
 
-def say(port, i):
+def say(port, i, form):
     """Line `i` as 16-bit samples, the seconds until the first of them, and until the last."""
-    body = json.dumps({"input": LINES[i], "voice": VOICES[i % len(VOICES)], "language": "English", "seed": i, "response_format": "pcm"})
+    body = json.dumps({"input": LINES[i], "voice": VOICES[i % len(VOICES)], "language": "English", "seed": i, "response_format": form})
     r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/audio/speech", body.encode(), {"Content-Type": "application/json"})
     start = time.monotonic()
     with urllib.request.urlopen(r, timeout=300) as answer:
@@ -55,16 +55,18 @@ def say(port, i):
         first = time.monotonic() - start
         while piece := answer.read1():
             sound += piece
+    if form == "wav":
+        sound = sound[sound.index(b"data") + 8:]
     return sound, first, time.monotonic() - start
 
 
-def together(port, turn):
+def together(port, turn, form):
     """All lines of `turn` at once."""
     said, failed = {}, []
 
     def client(i):
         try:
-            said[i] = say(port, i)
+            said[i] = say(port, i, form)
         except Exception as e:
             failed.append(f"line {i}: {e} {e.read()[:500] if hasattr(e, 'read') else ''}")
 
@@ -96,6 +98,7 @@ def main():
     p.add_argument("--engine", action="append", required=True)
     p.add_argument("--clients", default="1,4")
     p.add_argument("--rounds", type=int, default=1)
+    p.add_argument("--format", choices=("pcm", "wav"), default="pcm", help="qwentts.cpp streams pcm, and makes a wav in one go")
     p.add_argument("--out")
     a = p.parse_args()
     engines = []
@@ -112,12 +115,12 @@ def main():
         with contextlib.ExitStack() as up:
             for e in engines:
                 e.pid, e.port = up.enter_context(hear.server(command(e.kind, e.path, e.talker, a, clients)))
-                say(e.port, 0)
+                say(e.port, 0, a.format)
                 e.turns, e.first, e.sounds = [], [], []
             turns = [range(i, min(i + clients, len(LINES))) for i in range(0, len(LINES), clients)] * a.rounds
             for i, turn in enumerate(turns):
                 for e in engines[:: -1 if i % 2 else 1]:
-                    said, took = together(e.port, turn)
+                    said, took = together(e.port, turn, a.format)
                     e.first += [first for _, first, _ in said.values()]
                     e.turns.append((took, sum(len(s) for s, _, _ in said.values()) / 2 / RATE))
                     e.sounds += [(k, s) for k, (s, _, _) in said.items()]

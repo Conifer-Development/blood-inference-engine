@@ -1,19 +1,74 @@
 # HTTP API
 
-`bie serve MODEL.gguf` answers the parts of OpenAI's API listed here. The base URL is
-`http://127.0.0.1:8080/v1` unless you change `--host` or `--port`. `--api-key-file FILE` makes every request but
+`bie serve` answers the parts of OpenAI's API listed here, for up to three models: one that transcribes (`--asr`), one that
+speaks (`--tts`) and one that chats (`MODEL.gguf`). The base URL is `http://127.0.0.1:8080/v1` unless you change `--host` or `--port`. `--api-key-file FILE` makes every request but
 `/health` need `Authorization: Bearer KEY`, with the key in that file. Without it, any key is accepted.
 
 | Method and path | Does |
 |---|---|
+| `POST /v1/audio/transcriptions` | Writes down a recording. Needs `--asr` and `--mmproj` |
+| `POST /v1/audio/speech` | Says a text. Needs `--tts` and `--codec` |
 | `POST /v1/chat/completions` | Answers a list of messages |
 | `POST /v1/completions` | Continues a text |
-| `GET /v1/models` | Lists the one loaded model |
+| `GET /v1/models` | Lists the loaded models |
 | `GET /v1/models/{name}` | Describes it, or 404 |
 | `GET /metrics` | Counters and histograms for Prometheus |
 | `GET /health` | Returns `{"status":"ok"}` while the server is up |
 
-## Request fields
+A request for a kind of model that isn't loaded gets a 404.
+
+## Transcriptions
+
+```bash
+curl http://127.0.0.1:8080/v1/audio/transcriptions -F file=@question.wav -F language=en
+```
+
+```json
+{"text":"What is the capital of France?"}
+```
+
+The body is a form (`multipart/form-data`) with these fields:
+
+| Field | Values | Default |
+|---|---|---|
+| `file` | Required. A WAV file: PCM of 8 to 32 bits or floats, any sample rate from 4 to 768 kHz, any number of channels. At most 20 minutes, and `--max-audio` MiB | |
+| `model` | The transcribing model's name | that model |
+| `language` | A name or code, such as `German` or `de`. A wrong one lists them all | the model tells |
+| `prompt` | Names and terms that may come up. The first 256 tokens count | none |
+| `response_format` | `json`, `text`, or `verbose_json` with `language` and `duration` | `json` |
+| `stream` | `true` sends `transcript.text.delta` events and one `transcript.text.done` | `false` |
+| `temperature` | Only 0: the model always takes the likeliest word | 0 |
+
+- Recordings over 40 seconds are cut at the quietest place between 25 and 40 seconds, and the parts run side by side.
+- Silence gives an empty text.
+- There are no timestamps, so `srt`, `vtt` and `timestamp_granularities` are refused.
+
+## Speech
+
+```bash
+curl http://127.0.0.1:8080/v1/audio/speech -o answer.wav \
+  -d '{"input": "The capital of France is Paris.", "voice": "ryan"}'
+```
+
+| Field | Values | Default |
+|---|---|---|
+| `input` | Required. Up to 4096 characters | |
+| `voice` | One of the model's voices. A wrong name lists them all | the first |
+| `model` | The speaking model's name | that model |
+| `response_format` | `wav` or `pcm` (16-bit little-endian, mono, 24 kHz). There is no MP3 encoder | `wav` |
+| `instructions` | How to say it. Only the 1.7B model takes this | none |
+| `language` | A name or code. Not part of OpenAI's API | the model tells |
+| `seed` | A 64-bit integer. The same seed gives the same sound. Not part of OpenAI's API | random |
+
+The reply is streamed as it is made, so a player can start at once. A streamed WAV header can't know the length and says
+the largest one. `speed` other than 1 is refused.
+
+```bash
+curl -sN http://127.0.0.1:8080/v1/audio/speech -d '{"input": "Hello there.", "response_format": "pcm"}' |
+  aplay -q -t raw -f S16_LE -r 24000
+```
+
+## Chat and completion fields
 
 | Field | Values | Default |
 |---|---|---|
@@ -91,9 +146,9 @@ Errors have OpenAI's shape:
 | 403 | A web page of another origin sent it, or its `Host` isn't this machine (see below) |
 | 404 | No such path, or no such model (`model_not_found`) |
 | 405 | Wrong method for the path |
-| 408 | The request took over 10 seconds to arrive |
-| 413 | The body is over 1 MiB, or `--max-body` |
-| 429 | Every slot is busy and the queue is full. `Retry-After` is set |
+| 408 | The request took over 10 seconds to arrive, or 60 on a server that transcribes |
+| 413 | The body is over `--max-body` (1 MiB), or `--max-audio` (25 MiB) for a recording |
+| 429 | Every slot is busy and the queue is full, or the recordings on hold fill their share of memory. `Retry-After` is set |
 | 500 | The engine couldn't run the request, for example when the model's chat template isn't known |
 
 ## Web pages
@@ -108,6 +163,7 @@ proxy passes on its own host name, use an API key or have the proxy send `Host: 
 
 ## Load and shutdown
 
-- `--slots` requests run at once and `--queue` more wait. The next one gets a 429.
+- `--slots` requests of each kind run at once and `--queue` more wait. The next one gets a 429.
+- The models take turns, so a transcription, a chat and a speech that run together slow each other down.
 - A client that disconnects cancels its request and frees its slot.
 - `SIGINT` (Ctrl-C) and `SIGTERM` stop new connections. Open requests get up to 30 seconds to finish.

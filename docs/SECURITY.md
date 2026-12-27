@@ -1,7 +1,7 @@
 # Security
 
 What an attacker can reach, what is still open, and what held when we attacked it. The review covers the
-tree at `4c27b30`, and the fixes came after it.
+tree at `4c27b30`, and the fixes came after it. The audio endpoints are newer: their tests are listed at the end.
 
 ## Who is trusted
 
@@ -33,6 +33,18 @@ enough. Replace a model by renaming a new file over it, or stop the server first
 A slot's cache is reused for any client whose prompt starts the same way. No text crosses over, but the time saved shows:
 on SmolLM2-135M Q8_0 a 900-word prompt that another client had sent took 17 ms, a new one 483 ms. Use `--isolate` when
 clients don't trust each other. It turns that reuse off, and conversations then compute their whole history every turn.
+
+### Recordings take memory
+
+A server with `--asr` holds up to four recordings of the largest size (`--max-audio`, 25 MiB) at once, or as many bytes of
+smaller ones, and answers the rest with a 429. They grow when they are unpacked to 16 kHz: 16-bit sound at 16 kHz to twice
+its size, and 8-bit sound at 4 kHz, the worst case, to 16 times. One recording is at most 20 minutes, 77 MB. So with the
+defaults, hostile clients can make the server use about 1.7 GB. Lower `--max-audio` if that is too much.
+
+### A voice can be made to say anything
+
+The server says whatever text a client sends, in one of the model's own voices. It adds no watermark. It can't copy a
+voice from a recording.
 
 ### Some chat formats mark turns with plain text
 
@@ -76,5 +88,6 @@ hang-up.
 
 ## Tests
 
-`src/app/hostile_fuzz_tests.blood`, `src/server/wire_abuse_tests.blood` and `src/sched/stops_abuse_tests.blood`, next to the
+For sound: `src/audio/wav_tests.blood` (damaged, endless and NaN files), `src/server/audio_tests.blood` and `src/codec` and
+`src/quant` with damaged model files. For the rest, `src/app/hostile_fuzz_tests.blood`, `src/server/wire_abuse_tests.blood` and `src/sched/stops_abuse_tests.blood`, next to the
 older mutation tests for the parser and the vocabulary. `src/server/e2e.py` has the slow, hostile and foreign clients.

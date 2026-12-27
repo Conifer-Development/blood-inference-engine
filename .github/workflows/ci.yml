@@ -47,3 +47,29 @@ jobs:
         run: |
           blood build --release bie.server.fake.main -o /tmp/bie-fake
           /tmp/venv/bin/python src/server/e2e.py /tmp/bie-fake
+
+  voice:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/models
+          key: voice-0.6b-q8_0
+      - run: scripts/setup.sh --voice
+      - run: echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood build --release --lto full -o /tmp/bie
+      - name: Speak, transcribe, stream and hang up with the openai client
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q openai
+          /tmp/venv/bin/python tests/voice_real.py /tmp/bie ~/models/Qwen3-ASR-0.6B-Q8_0.gguf \
+            ~/models/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf ~/models/qwen-talker-0.6b-customvoice-Q8_0.gguf \
+            ~/models/qwen-tokenizer-12hz-Q8_0.gguf

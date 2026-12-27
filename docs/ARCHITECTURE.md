@@ -12,8 +12,13 @@ functions in [Rattle](#the-rattle-track) sits beside it and is never needed to b
 | Model | `bie.model` | `src/model/` | Qwen2, Qwen3 and Llama forward pass: GQA, RoPE, KV cache |
 | Sampling | `bie.sample` | `src/sample/` | Greedy, temperature, top-k, top-p, seeded |
 | Scheduler | `bie.sched` | `src/sched/` | Continuous batching over KV cache slots |
+| Audio | `bie.audio` | `src/audio/` | WAV files, resampling, the mel spectrogram, and Qwen3-ASR's audio encoder |
+| Listening | `bie.listen` | `src/listen/` | Cuts recordings into parts, and transcribes them through the scheduler |
+| Speaking | `bie.speech` | `src/speech/` | Batches texts through Qwen3-TTS, one 80 ms frame per round |
+| Sound decoder | `bie.codec` | `src/codec/` | Turns the frames' codes into a 24 kHz wave |
+| Quantizer | `bie.quant` | `src/quant/` | Rewrites a GGUF file with Q4_0 weights |
 | Server | `bie.server` | `src/server/` | OpenAI-compatible HTTP API |
-| Commands | `bie.app` | `src/app/` | `inspect`, `tokenize`, `generate`, `bench`, `serve`, and the closure that joins server and scheduler |
+| Commands | `bie.app` | `src/app/` | The commands, and the closures that join the server and the engines |
 | Entry point | `bie` | `src/main.blood` | Reads the arguments, prints errors |
 
 ## Rules that cross modules
@@ -163,25 +168,65 @@ pub fn Engine.has_work(e: Engine) -> bool
 pub fn Engine.step(mut e: Engine, t: bie.tok.Tokenizer, mut events: Vec<Event>, forward: ([CacheCopy], [bie.model.Step], mut Vec<f32>) -> ())
 ```
 
+### Transcribing: `bie.audio` and `bie.listen`
+
+```blood
+pub fn parse_wav(bytes: [u8]) -> Sound fails { Error }                        // mono, any rate
+pub fn resample(x: [f32], from: u32, to: u32) -> Vec<f32> fails { Error }
+pub fn Encoder.load(f: bie.gguf.File) -> Encoder fails { Error }
+/// Appends one row of `dim()` numbers for every 80 ms of `x`, at 16 kHz.
+pub fn Encoder.encode(e: Encoder, data: [u8], x: [f32], mut w: Workspace, mut out: Vec<f32>)
+
+pub struct Request { id, samples, language, context }
+pub enum Event { Text { id, text }, Done { id, text, languages, prompt_tokens, completion_tokens } }
+pub fn Engine.step(mut e: Engine, data: [u8], sound: [u8], mut events: Vec<Event>)
+```
+
+1. A recording over 40 seconds is cut at the quietest 400 ms between 25 and 40 seconds. Each part is a prompt of its own.
+2. Each round encodes the sound of at most one part, so that a long recording doesn't stop the others.
+3. The encoder's rows stand in the prompt where the words of a chat would. They have token ids past the vocabulary, each
+   used once, so `bie.sched` batches parts like any other prompts and never takes two sounds for the same text.
+4. The model writes `language English<asr_text>` and then the words. The language goes to the caller apart from the text.
+   Text that repeats itself without end is cut back to one copy.
+
+### Speaking: `bie.speech` and `bie.codec`
+
+```blood
+pub struct Request { id, opening, pieces, voice, language, params, max_frames, hurry }
+pub enum Event { Sound { id, samples }, Done { id, finish, prompt_tokens, frames } }
+/// One round: the next 80 ms of every text. `sound` decodes one text's codes.
+pub fn Engine.step(mut e: Engine, data: [u8], mut events: Vec<Event>, sound: (u64, bool, [u16], mut Vec<f32>) -> ())
+
+pub fn Codec.load(f: bie.gguf.File, data: [u8]) -> Codec fails { Error }
+/// Appends 1,920 samples for every 16 codes. `v` is what came before, so any cut gives the same bits.
+pub fn Codec.decode(c: Codec, data: [u8], mut v: Voice, mut w: Workspace, codes: [u16], mut out: Vec<f32>)
+```
+
+1. A text is split between sentences into pieces of a few sentences, which are spoken one after the other.
+2. Each round, the talker (28 layers) reads the last frame of every text and picks the first of 16 codes.
+3. The predictor, a small network of 5 layers, picks the other 15, one after the other. It takes most of the time.
+4. The sound decoder turns codes into samples. A new text's first frames are decoded one by one, for a quick start, and
+   later ones a few at a time, which is cheaper.
+
 ### `bie.server`
 
 ```blood
-pub struct Options { host, port, slots, ctx, model_id, max_queue, drain_ms, api_key, cors, max_body, max_prompt }
+pub struct Options { host, port, slots, ctx, model_id, listener_id, speaker_id, max_queue, drain_ms, api_key, cors, max_body, max_audio, max_prompt }
 /// Serves until SIGINT or SIGTERM. `engine` runs on the calling thread, once per scheduling round.
-/// `tokenize` runs on a thread of its own.
-pub fn serve(o: Options, tokenize: (Input) -> Result<Vec<u32>, Refusal>, engine: (mut Turn) -> ()) fails { std.sys.IoError }
+/// `read` turns what a client sent into work, on a thread of its own.
+pub fn serve(o: Options, read: (Input) -> Result<Work, Refusal>, engine: (mut Turn) -> ()) fails { std.sys.IoError }
 pub struct Turn { pub cancels: Vec<u64>, pub jobs: Vec<Job>, pub replies: Vec<Reply>, pub busy: bool }
 ```
 
 The server knows nothing about tokenizers or models. `bie.app` gives it the closures that do.
 
-`GET /health`, `GET /metrics`, `GET /v1/models`, `GET /v1/models/{id}`, `POST /v1/chat/completions` and
-`POST /v1/completions`, with and without `"stream": true`. Errors use OpenAI's
+`GET /health`, `GET /metrics`, `GET /v1/models`, `GET /v1/models/{id}`, and `POST` to `/v1/chat/completions`,
+`/v1/completions`, `/v1/audio/transcriptions` and `/v1/audio/speech`. Errors use OpenAI's
 `{"error": {"message", "type", "param", "code"}}` shape. The `http` package refuses malformed requests by
 itself in plain text, so a layer over `std.sys.Net` turns those into the same JSON. With an API key set,
 everything but `/health` needs it.
 
-Requests go from the HTTP reactor to a reader thread, which tokenizes, and on to the one thread that owns
+Requests go from the HTTP reactor to a reader thread, which tokenizes texts and unpacks recordings, and on to the one thread that owns
 the engine, all over channels. The reactor never blocks on the engine, and no client can make the engine
 wait. A request for `n` choices becomes `n` jobs. A client that disconnects cancels its jobs and frees
 their slots. `http` closes the connection after a stream. Other replies keep it open.

@@ -20,6 +20,37 @@ HTTP:
 ./bie bench ~/models/qwen2.5-0.5b-instruct-q8_0.gguf --prompt 512 -n 128 --repeat 5
 ```
 
+## Voice
+
+The two voice benchmarks run every server at once and let them take turns every few sentences, so that a noisy machine
+hits all of them alike. Each needs Python 3.9 and nothing else.
+
+```bash
+bench/hear.py RECORDINGS --asr Qwen3-ASR-0.6B-Q8_0.gguf --mmproj mmproj-Qwen3-ASR-0.6B-Q8_0.gguf \
+  --engine bie=bie:./bie --engine llama.cpp=llama:LLAMA_BUILD/bin
+
+bench/speak.py --tts qwen-talker-0.6b-customvoice-Q8_0.gguf --codec qwen-tokenizer-12hz-Q8_0.gguf \
+  --asr Qwen3-ASR-0.6B-Q8_0.gguf --mmproj mmproj-Qwen3-ASR-0.6B-Q8_0.gguf \
+  --engine bie=bie:./bie --engine qwentts.cpp=qwentts:QWENTTS_BUILD
+```
+
+- **The recordings** are 40 from [LibriSpeech](https://www.openslr.org/12) `test-clean` (CC BY 4.0): the middle sentence of
+  the first chapter of each of its 40 speakers, 353 seconds in all. `RECORDINGS` holds them as WAV files, and
+  `refs.json` with what is said in each. The long ones are the first 14 sentences of the first chapter of speakers 1089,
+  1188 and 121, joined.
+- **Wrong words** are the fewest to change, add or drop, over the words in the reference. Case and punctuation don't
+  count, and numbers are spelled out, the same way for every engine.
+- **Speech** is 8 lines of two Harvard sentences each, in four voices. Voices are sampled, so engines say a line a little
+  differently, and times are compared per second of speech. Then `bie` transcribes what every engine said.
+
+### Smaller speech models
+
+`bie quantize IN.gguf OUT.gguf` makes a Q4_0 file. For the 0.6B speech model it saves memory but hardly any time:
+
+SPEECHQ4
+
+Quantize from the F32 file if you can: these were made from Q8_0, which rounds twice.
+
 ## Threads and memory
 
 Generating one token reads every weight once, so the speed of a single reply depends on how fast memory is. On the

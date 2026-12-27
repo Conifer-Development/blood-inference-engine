@@ -189,7 +189,8 @@ priv fn speak(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.Tasks,
     if to_file { std.sys.Fs.write(o.output, bie.audio.write_wav(all, bie.codec.RATE))? }
     if !whole { note("The speech was cut off: the model went on for longer than the text should take.") }
     let long = sound_seconds(frames * bie.codec.FRAME)
-    note("${fixed(long)} s of speech in ${fixed(took)} s (${fixed(long / took)} times real time), first sound after ${fixed(first * 1000.0)} ms")
+    let wait = if to_file { "" } else { ", first sound after ${fixed(first * 1000.0)} ms" }
+    note("${fixed(long)} s of speech in ${fixed(took)} s (${fixed(long / took)} times real time)$wait")
 }
 
 /// `transcribe`: writes down what is said in a sound file.
