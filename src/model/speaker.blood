@@ -94,6 +94,8 @@ pub fn Speaker.load(f: bie.gguf.File) -> Speaker fails { Error } {
     let wide = talker.config.dim
     let slim = predictor.config.dim
     let codes = talker.config.vocab
+    // Without it, `load_part` takes the embeddings, as models with tied weights want.
+    let _ = weight(f, "talker.codec_head.weight", wide, codes)?
     if codes <= CODES { fail .BadTensor { name: "talker.codec_embd.weight" } }
     if predictor.config.vocab != CODES { fail .BadTensor { name: "code_pred.lm_head.0.weight" } }
     let books: Vec<Weight> = []

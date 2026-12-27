@@ -1,0 +1,306 @@
+/// Speaks several texts at once, a frame of 80 ms each per round.
+///
+/// Like `bie.sched`, the engine has no threads or clocks of its own. A round runs the talker over one batch: a row for every
+/// text being spoken, and in the room that is left the prompts of new ones. Then the predictor completes all new frames
+/// together. Sound comes out in bursts that start with a single frame, so a listener hears something soon, and grow, since
+/// the sound decoder is faster on several frames at a time.
+namespace bie.speech
+
+/// One text to speak.
+pub struct Request {
+    /// The caller's name for this request, unique among the ones whose `Done` is still to come.
+    pub id: u64
+    /// Tokens before the text: directions, if any, and the assistant's header.
+    pub opening: Vec<u32>
+    /// The text in pieces, spoken one after the other. The model is at its best with a few sentences at a time.
+    pub pieces: Vec<Vec<u32>>
+    /// An index into `Speaker.voices`.
+    pub voice: u64
+    /// A name from `Speaker.languages`. The model tells by itself without one.
+    pub language: Option<str> = .None
+    pub params: bie.sample.Params = usual()
+    /// Frames at most, over all pieces.
+    pub max_frames: u64 = std.u64.MAX
+    /// Give out sound as soon as there is any.
+    pub hurry: bool = true
+}
+
+/// How Qwen's own code samples. Greedy speech tends to get stuck on a sound.
+pub fn usual() -> bie.sample.Params { bie.sample.Params { temperature: 0.9, top_k: 50, repetition_penalty: 1.05 } }
+
+@derive(Copy, Eq, Show)
+pub enum Finish {
+    /// All of the text is spoken.
+    Stop
+    /// `max_frames` reached, or a piece filled the context.
+    Length
+    Cancelled
+}
+
+pub enum Event {
+    Sound { id: u64, samples: Vec<f32> }
+    /// The last event of a request.
+    Done { id: u64, finish: Finish, prompt_tokens: u64, frames: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Refused {
+    EmptyText
+    /// A piece leaves no room in the context to speak it.
+    TextTooLong
+}
+
+/// Frames in the longest burst: one second.
+priv const LONGEST_BURST: u64 = 12
+
+/// Frames a piece has at least, as in Qwen's own code.
+priv const LEAST_FRAMES: u64 = 2
+
+/// An accepted request and how far it has come.
+priv struct Job {
+    ask: Request
+    piece: u64 = 0
+    /// Input rows of this piece's prompt that haven't run yet, and later the one row of the newest frame.
+    rows: Vec<f32> = []
+    /// Positions of this piece that ran.
+    pos: u64 = 0
+    /// Frames of this piece, and of all.
+    made: u64 = 0
+    total: u64 = 0
+    first: bie.sample.Sampler
+    rest: bie.sample.Sampler
+    /// Codes that haven't become sound yet.
+    unheard: Vec<u16> = []
+    burst: u64
+    /// The next sound starts a piece.
+    fresh: bool = true
+}
+
+priv struct Active { slot: u64, job: Job }
+
+/// The network with its caches and buffers.
+priv struct Net {
+    speaker: bie.model.Speaker
+    cache: bie.model.Cache
+    work: bie.model.Workspace
+    predictor: bie.model.Predictor
+    silence: Vec<f32>
+}
+
+pub struct Engine {
+    priv net: Net
+    priv ctx: u64
+    priv max_batch: u64
+    priv free: Vec<u64>
+    /// Oldest first, both of them.
+    priv waiting: Vec<Job>
+    priv active: Vec<Active>
+    priv owed: Vec<Event>
+    priv batch: Vec<bie.model.Step>
+    priv rows: Vec<f32>
+    priv hidden: Vec<f32>
+    priv scores: Vec<f32>
+    priv frames: Vec<u16>
+    /// Which active job each new frame belongs to.
+    priv owners: Vec<u64>
+}
+
+/// Room for `slots` texts at once, each piece with at most `ctx` rows of prompt and frames together. `data` is the file `speaker` was loaded from.
+pub fn Engine.new(move speaker: bie.model.Speaker, data: [u8], slots: u64, ctx: u64, max_batch: u64) -> Engine needs { std.tasks.Tasks }
+    requires slots > 0 && ctx > 0 && max_batch >= slots
+{
+    let work = bie.model.Workspace.new()
+    let silence: Vec<f32> = []
+    speaker.silence(data, mut work, mut silence)
+    let cache = bie.model.Cache.new(speaker.talker.config, slots, ctx)
+    let predictor = speaker.predictor(slots)
+    Engine {
+        net: Net { speaker, cache, work, predictor, silence }
+        ctx
+        max_batch
+        free: [slots - 1 - i for i in 0..slots]
+        waiting: [], active: [], owed: [], batch: [], rows: [], hidden: [], scores: [], frames: [], owners: []
+    }
+}
+
+pub fn Engine.speaker(e: Engine) -> view bie.model.Speaker { e.net.speaker }
+
+/// Queues `r`. Every accepted request ends in exactly one `Done`.
+pub fn Engine.submit(mut e: Engine, move r: Request) fails { Refused } {
+    r.pieces.retain { p => !p.is_empty() }
+    if r.pieces.is_empty() { fail .EmptyText }
+    for p in r.pieces {
+        if e.net.speaker.prompt_len(r.opening.len(), p.len()) + LEAST_FRAMES >= e.ctx { fail .TextTooLong }
+    }
+    let first = bie.sample.Sampler.new(r.params, [], [])
+    let rest = bie.sample.Sampler.new(rest_params(r.params), [], [])
+    let burst: u64 = if r.hurry { 1 } else { LONGEST_BURST }
+    e.waiting.push(Job { ask: r, first, rest, burst })
+}
+
+/// The penalties are for the first code of a frame. The other codebooks repeat by nature.
+priv fn rest_params(p: bie.sample.Params) -> bie.sample.Params {
+    bie.sample.Params { temperature: p.temperature, top_k: p.top_k, top_p: p.top_p, min_p: p.min_p, seed: std.rand.splitmix_mix(p.seed ^ 1) }
+}
+
+/// Ends a request, waiting or running. Its `Done` comes with the next round. An id that isn't in flight is ignored.
+pub fn Engine.cancel(mut e: Engine, id: u64) {
+    if e.waiting.find_index({ j => j.ask.id == id }) is .Some(i) {
+        e.owed.push(e.waiting[i].done(.Cancelled))
+        e.waiting.retain { j => j.ask.id != id }
+    }
+    if e.active.find_index({ a => a.job.ask.id == id }) is .Some(k) {
+        e.owed.push(e.active[k].job.done(.Cancelled))
+        e.free.push(e.active[k].slot)
+        e.active.retain { a => a.job.ask.id != id }
+    }
+}
+
+pub fn Engine.has_work(e: Engine) -> bool { !e.waiting.is_empty() || !e.active.is_empty() || !e.owed.is_empty() }
+
+priv fn Job.done(j: Job, finish: Finish) -> Event {
+    let tokens: u64 = 0
+    for p in j.ask.pieces { tokens += p.len() }
+    .Done { id: j.ask.id, finish, prompt_tokens: tokens, frames: j.total }
+}
+
+/// One round. `sound(slot, fresh, codes, out)` appends the samples for some frames to `out`. `fresh` says that they start a new piece, so
+/// the decoder must forget what this slot said before.
+pub fn Engine.step(mut e: Engine, data: [u8], mut events: Vec<Event>, sound: (u64, bool, [u16], mut Vec<f32>) -> ()) needs { std.tasks.Tasks } {
+    events.append_move(std.mem.take(mut e.owed))
+    while !e.waiting.is_empty() && !e.free.is_empty() {
+        let .Some(job) = e.waiting.try_remove(0) else { break }
+        let .Some(slot) = (try e.free.pop()).ok() else { break }
+        e.active.push(Active { slot, job })
+    }
+    if e.active.is_empty() { return }
+    fill_batch(mut e.net, data, e.max_batch, mut e.active, mut e.batch, mut e.rows)
+    e.net.speaker.talker.hidden(data, mut e.net.cache, mut e.net.work, e.batch, e.rows, mut e.hidden)
+    e.net.speaker.first_code(data, mut e.net.work, e.hidden, mut e.scores)
+    let ended = e.start_frames(mut events, sound)
+    finish_frames(e.net, mut e.net.predictor, data, e.hidden, mut e.frames, e.owners, mut e.active)
+    e.take_frames(data, mut ended, mut events, sound)
+    for (slot, finish) in ended {
+        if e.active.find_index({ a => a.slot == slot }) is .Some(k) { events.push(e.active[k].job.done(finish)) }
+        e.free.push(slot)
+        e.active.retain { a => a.slot != slot }
+    }
+}
+
+/// Builds the round's batch: a row for every text being spoken, then prompts, oldest first.
+priv fn fill_batch(mut n: Net, data: [u8], max_batch: u64, mut active: Vec<Active>, mut batch: Vec<bie.model.Step>, mut rows: Vec<f32>)
+    needs { std.tasks.Tasks }
+{
+    batch.clear()
+    rows.clear()
+    let d = n.speaker.talker.config.dim
+    for late in [false, true] {
+        for i in 0..active.len() {
+            let slot = active[i].slot.to_u32()
+            if (active[i].job.made == 0) != late { continue }
+            let room = max_batch - batch.len()
+            if room == 0 { return }
+            if late && active[i].job.pos == 0 { active[i].job.write_prompt(mut n, data) }
+            let left = active[i].job.rows.len() / d
+            let run = std.num.min(left, room)
+            let pos = active[i].job.pos
+            for r in 0..run { batch.push(bie.model.Step { token: 0, pos: (pos + r).to_u32(), slot, logits: r + 1 == left }) }
+            for x in active[i].job.rows[0..run * d] { rows.push(x) }
+            active[i].job.pos += run
+            let rest = active[i].job.rows.slice(run * d, left * d)
+            active[i].job.rows = rest
+        }
+    }
+}
+
+priv fn Job.write_prompt(mut j: Job, mut n: Net, data: [u8]) needs { std.tasks.Tasks } {
+    n.speaker.prompt(data, mut n.work, j.ask.opening, j.ask.pieces[j.piece], j.ask.voice, j.ask.language, mut j.rows)
+}
+
+/// Picks the first code of each new frame, and packs `hidden` and `owners` to match. A text whose piece ends goes on to the next one, or
+/// is reported as ended.
+priv fn Engine.start_frames(mut e: Engine, mut events: Vec<Event>, sound: (u64, bool, [u16], mut Vec<f32>) -> ()) -> Vec<(u64, Finish)> {
+    let d = e.net.speaker.talker.config.dim
+    let width = bie.model.CODES + 1
+    let ended: Vec<(u64, Finish)> = []
+    e.frames.clear()
+    e.owners.clear()
+    let row: u64 = 0
+    for ran in e.batch {
+        if !ran.logits { continue }
+        let slot = ran.slot.to_u64()
+        let k = e.active.find_index({ a => a.slot == slot }) ?? 0
+        let from = row
+        row += 1
+        if e.active[k].job.made < LEAST_FRAMES { e.scores[from * width + bie.model.CODES] = std.f32.NEG_INFINITY }
+        let code = e.active[k].job.first.pick(e.scores[from * width..(from + 1) * width])
+        if code == bie.model.END {
+            e.active[k].job.flush(slot, mut events, sound)
+            if !e.active[k].job.next_piece() { ended.push((slot, .Stop)) }
+            continue
+        }
+        e.active[k].job.first.accept(code)
+        std.slice.copy_within(mut e.hidden.view_of_mut(), e.owners.len() * d, from * d, d)
+        e.owners.push(k)
+        e.frames.push(code.to_u16())
+        for _ in 1..bie.model.BOOKS { e.frames.push(0) }
+    }
+    ended
+}
+
+// Apart from `step`, so that the closure borrows `active` alone.
+priv fn finish_frames(n: Net, mut p: bie.model.Predictor, data: [u8], hidden: [f32], mut frames: Vec<u16>, owners: [u64], mut active: Vec<Active>)
+    needs { std.tasks.Tasks }
+{
+    let d = n.speaker.talker.config.dim
+    n.speaker.finish_frames(data, mut p, hidden[0..owners.len() * d], mut frames.view_of_mut()) { i, logits =>
+        active[owners[i]].job.rest.pick(logits)
+    }
+}
+
+/// Hands each new frame to its text, makes sound of full bursts, and computes the talker's next rows.
+priv fn Engine.take_frames(mut e: Engine, data: [u8], mut ended: Vec<(u64, Finish)>, mut events: Vec<Event>, sound: (u64, bool, [u16], mut Vec<f32>) -> ()) {
+    let d = e.net.speaker.talker.config.dim
+    for i in 0..e.owners.len() {
+        let k = e.owners[i]
+        let slot = e.active[k].slot
+        let frame = e.frames[i * bie.model.BOOKS..(i + 1) * bie.model.BOOKS]
+        e.active[k].job.made += 1
+        e.active[k].job.total += 1
+        for c in frame { e.active[k].job.unheard.push(c) }
+        let full = e.active[k].job.pos >= e.ctx || e.active[k].job.total >= e.active[k].job.ask.max_frames
+        if full || e.active[k].job.unheard.len() >= e.active[k].job.burst * bie.model.BOOKS { e.active[k].job.flush(slot, mut events, sound) }
+        if full {
+            ended.push((slot, .Length))
+            continue
+        }
+        e.active[k].job.rows = Vec.filled(d, 0.0)
+        e.net.speaker.frame_row(data, frame, e.net.silence, mut e.net.work, mut e.active[k].job.rows.view_of_mut())
+    }
+}
+
+/// Makes sound of the codes that wait for it.
+priv fn Job.flush(mut j: Job, slot: u64, mut events: Vec<Event>, sound: (u64, bool, [u16], mut Vec<f32>) -> ()) {
+    if j.unheard.is_empty() { return }
+    let samples: Vec<f32> = []
+    sound(slot, j.fresh, j.unheard, mut samples)
+    j.fresh = false
+    j.unheard.clear()
+    j.burst = std.num.min(j.burst * 2, LONGEST_BURST)
+    events.push(.Sound { id: j.ask.id, samples })
+}
+
+/// Turns to the next piece of the text, if there is one.
+priv fn Job.next_piece(mut j: Job) -> bool {
+    if j.piece + 1 >= j.ask.pieces.len() { return false }
+    j.piece += 1
+    j.pos = 0
+    j.made = 0
+    j.rows.clear()
+    j.fresh = true
+    let p = j.ask.params
+    p.seed = std.rand.splitmix_mix(p.seed ^ (j.piece << 8))
+    j.first = bie.sample.Sampler.new(p, [], [])
+    j.rest = bie.sample.Sampler.new(rest_params(p), [], [])
+    true
+}

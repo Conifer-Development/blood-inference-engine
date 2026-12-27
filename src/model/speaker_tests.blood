@@ -126,12 +126,9 @@ fn compare_speech(file: str, gap: f32, least: u64) needs { std.sys.Env, std.sys.
     assert best_of(scores) == END
 }
 
-test "speech matches Qwen's own code, with 8-bit weights" {
-    provide { std.sys.Host, std.tasks.PoolTasks } { compare_speech("qwen-talker-0.6b-customvoice-Q8_0.gguf", 1.0, 700)? }
-}
-
-test "speech matches Qwen's own code, with exact weights" {
+test "speech matches Qwen's own code" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
+        compare_speech("qwen-talker-0.6b-customvoice-Q8_0.gguf", 1.0, 700)?
         if std.sys.Env.var("BIE_ORACLE") == .Some("full") { compare_speech("qwen-talker-0.6b-customvoice-F32.gguf", 0.01, 830)? }
     }
 }

@@ -105,6 +105,10 @@ fn tiny_with(name: str, omit: str, move swap: (str, u64)) -> Vec<u8> {
         f.tensor("$b.ffn_up.weight", [64, 96], -0.5, 0.5, false)
         f.tensor("$b.ffn_down.weight", [96, 64], -0.5, 0.5, false)
     }
+    f.finish()
+}
+
+fn TinyFile.finish(f: TinyFile) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     out.push_str("GGUF")
     out.push_u32_le(3)

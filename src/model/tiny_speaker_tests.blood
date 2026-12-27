@@ -1,0 +1,99 @@
+/// A tiny random Qwen3-TTS model built in memory, so that speech tests need no model file.
+namespace bie.model
+
+fn TinyFile.word(mut f: TinyFile, key: str, v: str) {
+    put_text(mut f.meta, key)
+    f.meta.push_u32_le(8)
+    put_text(mut f.meta, v)
+    f.keys += 1
+}
+
+fn TinyFile.words(mut f: TinyFile, key: str, vs: [str]) {
+    put_text(mut f.meta, key)
+    f.meta.push_u32_le(9)
+    f.meta.push_u32_le(8)
+    f.meta.push_u64_le(vs.len())
+    for v in vs { put_text(mut f.meta, v) }
+    f.keys += 1
+}
+
+fn TinyFile.ints(mut f: TinyFile, key: str, vs: [u32]) {
+    put_text(mut f.meta, key)
+    f.meta.push_u32_le(9)
+    f.meta.push_u32_le(5)
+    f.meta.push_u64_le(vs.len())
+    for v in vs { f.meta.push_u32_le(v) }
+    f.keys += 1
+}
+
+/// One of the two networks: 2 layers with 2 heads of 16.
+fn TinyFile.network(mut f: TinyFile, keys: str, prefix: str, width: u64) {
+    f.int("$keys.block_count", 2)
+    f.int("$keys.embedding_length", width)
+    f.int("$keys.attention.head_count", 2)
+    f.int("$keys.attention.head_count_kv", 1)
+    f.int("$keys.attention.key_length", 16)
+    f.int("$keys.feed_forward_length", 64)
+    f.int("$keys.context_length", 4096)
+    f.real("$keys.rope.freq_base", 10000.0)
+    f.real("$keys.attention.layer_norm_rms_epsilon", 0.00001)
+    f.tensor("$prefix.output_norm.weight", [width], 0.5, 1.5, false)
+    for i in 0..2 {
+        let b = "$prefix.blk.$i"
+        f.tensor("$b.attn_norm.weight", [width], 0.5, 1.5, false)
+        f.tensor("$b.attn_q.weight", [width, 32], -0.5, 0.5, false)
+        f.tensor("$b.attn_k.weight", [width, 16], -0.5, 0.5, false)
+        f.tensor("$b.attn_v.weight", [width, 16], -0.5, 0.5, false)
+        f.tensor("$b.attn_output.weight", [32, width], -0.5, 0.5, false)
+        f.tensor("$b.attn_q_norm.weight", [16], 0.5, 1.5, false)
+        f.tensor("$b.attn_k_norm.weight", [16], 0.5, 1.5, false)
+        f.tensor("$b.ffn_norm.weight", [width], 0.5, 1.5, false)
+        f.tensor("$b.ffn_gate.weight", [width, 64], -0.5, 0.5, false)
+        f.tensor("$b.ffn_up.weight", [width, 64], -0.5, 0.5, false)
+        f.tensor("$b.ffn_down.weight", [64, width], -0.5, 0.5, false)
+    }
+}
+
+/// The GGUF bytes of a talker `width` wide with a predictor 32 wide, less the key or tensor called `omit`, and with
+/// another value for the integer key `swap.0`. It knows 40 text tokens, the voices ann and bo, and two languages.
+fn tiny_speaker(width: u64, omit: str, move swap: (str, u64)) -> Vec<u8> {
+    let f = TinyFile {
+        meta: std.bytes.Bytes.new(), keys: 0, table: std.bytes.Bytes.new(), tensors: 0, data: std.bytes.Bytes.new()
+        seed: 7, omit: omit.clone(), swap: move swap
+    }
+    let k = "qwen3-tts"
+    f.word("general.architecture", k)
+    f.word("$k.model_type", "custom_voice")
+    f.word("$k.model_size", if width == 32 { "0b6" } else { "1b7" })
+    f.int("$k.num_code_groups", 16)
+    f.network("$k.talker", "talker", width)
+    f.network("$k.code_pred", "code_pred", 32)
+    f.int("$k.talker.text_vocab_size", 40)
+    f.int("$k.talker.text_hidden_size", 48)
+    f.words("$k.codec.language_names", ["chinese", "english", "sichuan"])
+    f.ints("$k.codec.language_ids", [2060, 2061, 2062])
+    f.words("$k.codec.speaker_names", ["ann", "bo"])
+    f.ints("$k.codec.speaker_ids", [2070, 2071])
+    f.words("$k.codec.speaker_dialects", ["", "sichuan"])
+    let marks: [(str, u64); 7] = [("pad", 2050), ("bos", 2051), ("eos", 2052), ("think", 2053), ("nothink", 2054), ("think_bos", 2055), ("think_eos", 2056)]
+    for (name, id) in marks { f.int("$k.codec.${name}_id", id) }
+    f.int("$k.text.tts_pad_id", 37)
+    f.int("$k.text.tts_bos_id", 38)
+    f.int("$k.text.tts_eos_id", 39)
+    f.tensor("talker.codec_embd.weight", [width, 2080], -0.5, 0.5, true)
+    f.tensor("talker.codec_head.weight", [width, 2080], -0.5, 0.5, true)
+    f.tensor("talker.text_embd.weight", [48, 40], -0.5, 0.5, true)
+    f.tensor("talker.text_proj.fc1.weight", [48, 48], -0.5, 0.5, false)
+    f.tensor("talker.text_proj.fc1.bias", [48], -0.5, 0.5, false)
+    f.tensor("talker.text_proj.fc2.weight", [48, width], -0.5, 0.5, false)
+    f.tensor("talker.text_proj.fc2.bias", [width], -0.5, 0.5, false)
+    for i in 0..15 {
+        f.tensor("code_pred.codec_embd.$i.weight", [width, 2048], -0.5, 0.5, true)
+        f.tensor("code_pred.lm_head.$i.weight", [32, 2048], -0.5, 0.5, true)
+    }
+    if width != 32 {
+        f.tensor("code_pred.mtp_proj.weight", [width, 32], -0.5, 0.5, false)
+        f.tensor("code_pred.mtp_proj.bias", [32], -0.5, 0.5, false)
+    }
+    f.finish()
+}
