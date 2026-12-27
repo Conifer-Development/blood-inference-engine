@@ -132,11 +132,11 @@ pub struct Workspace { .. }
 pub fn Workspace.new() -> Workspace
 ```
 
-A batch goes through the layers one matrix product at a time, and each product is a parallel section of its own.
-A single token takes another path, `src/model/solo.blood`, with the same bits. Its products are so short that
+A large batch goes through the layers one matrix product at a time, and each product is a parallel section of its own.
+Up to 16 tokens take another path, `src/model/crew.blood`, with the same bits. Their products are so short that
 starting a section, about 7 us with 7 threads, costs as much as some of them. So all layers form one section. The
 threads claim chunks from atomic counters, share results through atomic cells, and wait for each other by looking
-at a counter, about 1 us a phase. They only read the cache, and the new position goes in after the last layer.
+at a counter, about 1 us a phase. They only read the cache, and the new positions go in after the last layer.
 
 ### `bie.sample`
 
@@ -194,7 +194,7 @@ pub fn Engine.step(mut e: Engine, data: [u8], sound: [u8], mut events: Vec<Event
 ```blood
 pub struct Request { id, opening, pieces, voice, language, params, max_frames, hurry }
 pub enum Event { Sound { id, samples }, Done { id, finish, prompt_tokens, frames } }
-/// One round: the next 80 ms of every text. `sound` decodes one text's codes.
+/// One round: the next 80 ms of every piece that runs. `sound` decodes one text's codes.
 pub fn Engine.step(mut e: Engine, data: [u8], mut events: Vec<Event>, sound: (u64, bool, [u16], mut Vec<f32>) -> ())
 
 pub fn Codec.load(f: bie.gguf.File, data: [u8]) -> Codec fails { Error }
@@ -202,8 +202,11 @@ pub fn Codec.load(f: bie.gguf.File, data: [u8]) -> Codec fails { Error }
 pub fn Codec.decode(c: Codec, data: [u8], mut v: Voice, mut w: Workspace, codes: [u16], mut out: Vec<f32>)
 ```
 
-1. A text is split between sentences into pieces of a few sentences, which are spoken one after the other.
-2. Each round, the talker (28 layers) reads the last frame of every text and picks the first of 16 codes.
+1. A text is split between sentences into pieces of about equal length, a few sentences each. They are heard one after the
+   other, but made side by side while slots are free, since four pieces take the networks hardly longer than one. Someone who
+   listens along gets one piece in advance, and a file all of them. A new text takes the slot of the piece that is furthest ahead.
+   Every piece has its own seed, so the sound is the same bits either way.
+2. Each round, the talker (28 layers) reads the last frame of every piece and picks the first of 16 codes.
 3. The predictor, a small network of 5 layers, picks the other 15, one after the other. It takes most of the time.
 4. The sound decoder turns codes into samples. A new text's first frames are decoded one by one, for a quick start, and
    later ones a few at a time, which is cheaper.

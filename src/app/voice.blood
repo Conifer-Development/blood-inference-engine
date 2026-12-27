@@ -63,7 +63,7 @@ struct Mouth {
     priv voices: Voices
 }
 
-priv struct Voices { codec: bie.codec.Codec, slots: Vec<bie.codec.Voice>, work: bie.codec.Workspace }
+priv struct Voices { codec: bie.codec.Codec, seats: Vec<bie.codec.Voice>, work: bie.codec.Workspace }
 
 /// What it takes to read a text for the speaker, apart from the network.
 struct Script { tok: bie.tok.Tokenizer, voices: Vec<str>, languages: Vec<str>, directed: bool }
@@ -87,7 +87,7 @@ fn Mouth.new(f: bie.gguf.File, data: [u8], tables: bie.gguf.File, sound: [u8], s
         directed: speaker.directed
     }
     let engine = bie.speech.Engine.new(move speaker, data, slots, SPEECH_CTX, std.num.max(batch, slots))
-    let voices = Voices { slots: [codec.voice() for _ in 0..slots], codec, work: bie.codec.Workspace.new() }
+    let voices = Voices { seats: [codec.voice() for _ in 0..slots], codec, work: bie.codec.Workspace.new() }
     Mouth { engine, script, voices }
 }
 
@@ -98,9 +98,9 @@ fn Mouth.step(mut m: Mouth, data: [u8], sound: [u8], mut events: Vec<bie.speech.
 
 // Apart from `step`, so that the closure borrows `voices` alone.
 priv fn speak_round(mut e: bie.speech.Engine, mut v: Voices, data: [u8], sound: [u8], mut events: Vec<bie.speech.Event>) needs { std.tasks.Tasks } {
-    e.step(data, mut events) { slot, fresh, codes, mut out =>
-        if fresh { v.slots[slot] = v.codec.voice() }
-        v.codec.decode(sound, mut v.slots[slot], mut v.work, codes, mut out)
+    e.step(data, mut events) { seat, fresh, codes, mut out =>
+        if fresh { v.seats[seat] = v.codec.voice() }
+        v.codec.decode(sound, mut v.seats[seat], mut v.work, codes, mut out)
     }
 }
 
@@ -171,7 +171,9 @@ priv fn speak(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.Tasks,
     let map = open_model(o.codec)?
     defer std.ReadMap.close(move map) ?? ()
     let sound = map.view_of()
-    let m = Mouth.new(f, data, read_tables(o.codec, sound)?, sound, 1, o.batch)?
+    // Someone who listens needs no more than the next piece in advance.
+    let slots = std.num.min(std.num.min(o.slots, if to_file { o.slots } else { 2 }), std.num.max(bie.speech.pieces(text).len(), 1))
+    let m = Mouth.new(f, data, read_tables(o.codec, sound)?, sound, slots, o.batch)?
     let lines = m.script.read(Part { text, voice: o.voice.clone(), language: o.language.clone(), directions: o.directions.clone() }) catch { Misread { message, .. } => fail Failure { message } }
     let request = lines.request(0, o.seed)
     request.hurry = !to_file

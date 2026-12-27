@@ -5,6 +5,9 @@ namespace bie.speech
 /// a piece has to fit the context, and a long one drifts.
 priv const PIECE: u64 = 400
 
+/// What to plan with when there are several, since sentences don't end where a share does.
+priv const SHARE: u64 = 340
+
 /// How long a character takes to say, compared with a Latin letter. Its length in UTF-8 comes close: one byte for Latin letters, two for
 /// Cyrillic, three for Chinese characters, which are syllables. A digit is a word.
 priv fn weight(c: std.text.Char) -> u64 {
@@ -28,20 +31,30 @@ priv fn cut_after(c: std.text.Char, next: std.text.Char) -> u64 {
     }
 }
 
-/// `text` in pieces to be spoken one after the other, cut between sentences where possible. Without text to speak there are none.
+/// `text` in pieces, cut between sentences where possible, and about equally long, so that they take equally long side by side and none
+/// is a leftover word. Without text to speak there are none.
 pub fn pieces(text: str) -> Vec<str> {
     let s: Vec<std.text.Char> = [c for c in text.chars()]
     let out: Vec<str> = []
     let from: u64 = 0
+    let rest: u64 = 0
+    for c in s { rest += weight(c) }
     while from < s.len() {
         let end = from
         let load: u64 = 0
-        // The last place for a cut of each kind.
+        let want = if rest <= PIECE { rest } else { rest / ((rest + SHARE - 1) / SHARE) }
+        // The best place for a cut of each kind, and how far it is from an even share.
         let places: [u64; 4] = [0, 0, 0, 0]
+        let off: [u64; 4] = [PIECE, PIECE, PIECE, PIECE]
         while end < s.len() && load + weight(s[end]) <= PIECE {
             load += weight(s[end])
             end += 1
-            places[cut_after(s[end - 1], if end < s.len() { s[end] } else { '\n' })] = end
+            let kind = cut_after(s[end - 1], if end < s.len() { s[end] } else { '\n' })
+            let far = if load > want { load - want } else { want - load }
+            if far <= off[kind] {
+                off[kind] = far
+                places[kind] = end
+            }
         }
         let cut = end
         if end < s.len() {
@@ -51,7 +64,10 @@ pub fn pieces(text: str) -> Vec<str> {
             }
         }
         let piece = std.text.with_capacity(cut - from)
-        for c in s[from..cut] { std.text.push_scalar(mut piece, c) }
+        for c in s[from..cut] {
+            std.text.push_scalar(mut piece, c)
+            rest -= weight(c)
+        }
         let said = piece.trim()
         if can_be_said(said) { out.push(said) }
         from = cut

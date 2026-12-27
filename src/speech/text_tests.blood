@@ -16,6 +16,24 @@ test "long text is cut between sentences and nothing is lost" {
     assert std.text.join(out, " ") == all.trim()
 }
 
+test "the pieces of a text are about equally long" {
+    let one = "The quick brown fox jumped over the lazy dog. "
+    for count in 9..40u64 {
+        let all = ""
+        for _ in 0..count { all.push(one) }
+        let out = pieces(all)
+        let least = std.u64.MAX
+        let most: u64 = 0
+        for p in out {
+            least = std.num.min(least, p.len())
+            most = std.num.max(most, p.len())
+        }
+        // A cut is at most half a sentence off, and the last piece gets what the others left.
+        assert most - least <= 2 * one.len()
+        assert out.len() <= all.len() / SHARE + 2
+    }
+}
+
 test "text without sentences is cut at clauses, words, or anywhere" {
     let words = ""
     for _ in 0..300 { words.push("word ") }

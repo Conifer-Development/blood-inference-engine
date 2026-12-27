@@ -24,8 +24,8 @@ priv fn speak(data: [u8], move todo: Vec<Request>, slots: u64, max_batch: u64) -
     }
     while e.has_work() {
         let events: Vec<Event> = []
-        e.step(data, mut events) { _, fresh, codes, mut samples =>
-            assert codes.len() > 0 && codes.len() % bie.model.BOOKS == 0
+        e.step(data, mut events) { seat, fresh, codes, mut samples =>
+            assert seat < slots && codes.len() > 0 && codes.len() % bie.model.BOOKS == 0
             samples.push(if fresh { 1.0 } else { 0.0 })
             for c in codes { samples.push(c.to_f32()) }
         }
@@ -90,6 +90,65 @@ test "every piece of a text is spoken, each from a fresh start" {
         }
         assert turns > 0
         assert ends > 0
+    }
+}
+
+test "pieces spoken side by side sound as they do one after the other" {
+    provide { std.tasks.PoolTasks } {
+        let plain = bie.model.tiny_speaker(32, "", ("", 0))
+        let r = ask(2, [[4, 5], [4, 5], [4, 5], [4, 5]], 0, 200)
+        r.params = bie.sample.Params { temperature: 0.1, seed: 3 }
+        let liked = speak(plain, [r.clone()], 1, 64)?[0].codes[bie.model.BOOKS * 8]
+        let data = bie.model.tiny_speaker(32, "", ("qwen3-tts.codec.eos_id", liked.to_u64()))
+        let other = ask(7, [[13, 14], [15, 16]], 1, 20)
+        let lone = speak(data, [other.clone()], 1, 64)?
+        let ends: Vec<Option<Finish>> = []
+        // All pieces end by themselves, a limit falls inside a later piece, and a later piece fills the context.
+        for (seed, most) in [(0u64, 200u64), (0, 20), (1, 200)] {
+            r.params.seed = seed
+            r.max_frames = most
+            let one = speak(data, [r.clone()], 1, 64)?
+            assert one[0].starts.len() == 4
+            assert one[0].codes.len() == one[0].frames * bie.model.BOOKS
+            ends.push(one[0].finish)
+            for (slots, hurry) in [(2u64, false), (3, true), (8, false)] {
+                r.hurry = hurry
+                let many = speak(data, [r.clone(), other.clone()], slots, 64)?
+                for (a, b) in [(one[0].clone(), many[0].clone()), (lone[0].clone(), many[1].clone())] {
+                    assert a.codes == b.codes
+                    assert a.starts == b.starts
+                    assert a.frames == b.frames
+                    assert a.finish == b.finish
+                }
+            }
+        }
+        assert ends == [.Some(.Stop), .Some(.Length), .Some(.Length)]
+    }
+}
+
+test "a new text doesn't wait for one that is ahead of itself" {
+    provide { std.tasks.PoolTasks } {
+        let data = bie.model.tiny_speaker(32, "", ("", 0))
+        let e = Engine.new(bie.model.Speaker.load(bie.gguf.parse(data)?)?, data, 3, 64, 64)
+        let long = ask(3, [[4, 5], [6], [7], [8], [9]], 0, 200)
+        long.hurry = false
+        e.submit(move long)?
+        let heard: Vec<u64> = []
+        for round in 0..6 {
+            if round == 2 {
+                assert e.jobs.len() == 3
+                e.submit(ask(1, [[9, 10]], 0, 8))?
+                e.submit(ask(2, [[9, 10]], 0, 8))?
+            }
+            let events: Vec<Event> = []
+            e.step(data, mut events) { _, _, _, mut samples => samples.push(0.0) }
+            for ev in events { if ev is .Sound { id, .. } { heard.push(id) } }
+            if round == 2 { assert heard == [1, 2] }
+        }
+        e.cancel(3)
+        e.cancel(1)
+        e.cancel(2)
+        assert e.jobs.is_empty() && e.free.len() == 3 && e.seats.len() == 3
     }
 }
 

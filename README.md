@@ -247,6 +247,7 @@ speak MODEL.gguf --codec FILE [text]
   --language NAME   (the model tells by the text)
   --instructions T  how to say it, for the 1.7B model
   --seed N          the same seed gives the same speech (0)
+  --slots N         parts of a long text that are made at once (4)
 
 transcribe MODEL.gguf SOUND.wav --mmproj FILE
   --mmproj FILE     the audio encoder that belongs to the model
