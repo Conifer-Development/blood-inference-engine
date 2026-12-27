@@ -42,26 +42,28 @@ pub fn pieces(text: str) -> Vec<str> {
     while from < s.len() {
         let end = from
         let load: u64 = 0
-        let want = if rest <= PIECE { rest } else { rest / ((rest + SHARE - 1) / SHARE) }
-        // The best place for a cut of each kind, and how far it is from an even share.
-        let places: [u64; 4] = [0, 0, 0, 0]
-        let off: [u64; 4] = [PIECE, PIECE, PIECE, PIECE]
         while end < s.len() && load + weight(s[end]) <= PIECE {
             load += weight(s[end])
             end += 1
-            let kind = cut_after(s[end - 1], if end < s.len() { s[end] } else { '\n' })
-            let far = if load > want { load - want } else { want - load }
-            if far <= off[kind] {
-                off[kind] = far
-                places[kind] = end
-            }
         }
         let cut = end
         if end < s.len() {
-            for kind in 1u64..4 {
-                // A sentence that ends early on makes a short piece, which is fine unless the piece is hardly worth it.
-                if places[kind] > from + (end - from) / 4 { cut = places[kind] }
+            let want = rest / ((rest + SHARE - 1) / SHARE)
+            // The best place for a cut of each kind, and how far it is from an even share. None early on, where the piece is hardly worth it.
+            let places: [u64; 4] = [0, 0, 0, 0]
+            let off: [u64; 4] = [PIECE, PIECE, PIECE, PIECE]
+            load = 0
+            for i in from..end {
+                load += weight(s[i])
+                if i < from + (end - from) / 4 { continue }
+                let kind = cut_after(s[i], s[i + 1])
+                let far = if load > want { load - want } else { want - load }
+                if far <= off[kind] {
+                    off[kind] = far
+                    places[kind] = i + 1
+                }
             }
+            for kind in 1u64..4 { if places[kind] > 0 { cut = places[kind] } }
         }
         let piece = std.text.with_capacity(cut - from)
         for c in s[from..cut] {
@@ -75,10 +77,13 @@ pub fn pieces(text: str) -> Vec<str> {
     out
 }
 
+/// Whether `c` is one of `²³¹¼½¾`.
+priv fn number(c: std.text.Char) -> bool { c == 0xb2 || c == 0xb3 || c == 0xb9 || (c >= 0xbc && c <= 0xbe) }
+
 /// Whether there is a letter or digit. The model makes up a sound for a lone `...`.
 priv fn can_be_said(s: str) -> bool {
     for c in s.chars() {
-        let mark = c < '0' || (c > '9' && c < 'A') || (c > 'Z' && c < 'a') || (c > 'z' && c < 0xc0) || (c >= 0x2000 && c < 0x2070) || (c >= 0x3000 && c < 0x3005) || (c >= 0x3008 && c < 0x3020) || (c >= 0xff00 && c < 0xff10)
+        let mark = c < '0' || (c > '9' && c < 'A') || (c > 'Z' && c < 'a') || (c > 'z' && c < 0xc0 && !number(c)) || (c >= 0x2000 && c < 0x2070) || (c >= 0x3000 && c < 0x3005) || (c >= 0x3008 && c < 0x3020) || (c >= 0xff00 && c < 0xff10)
         if !mark { return true }
     }
     false

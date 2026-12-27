@@ -68,3 +68,24 @@ test "any text gives pieces that fit" {
         for c in ["a", "9", "字"] { assert text.count(c) == kept.count(c) }
     }
 }
+
+test "a fraction on its own is spoken" {
+    assert pieces("½.") == ["½."]
+    let text = ""
+    for _ in 0..50 { text.push("½. ") }
+    text.push("Hello there. ")
+    for _ in 0..190 { text.push("a") }
+    assert std.text.join(pieces(text), " ").count("½") == 50
+}
+
+test "a sentence end too early for a cut doesn't hide a later one" {
+    let text = ""
+    for _ in 0..45 { text.push("9") }
+    text.push(". ")
+    for _ in 0..9 { text.push("These are words. ") }
+    text.push("This is internationalization.")
+    let out = pieces(text)
+    assert out.len() == 2
+    for p in out { assert p.ends_with(".") }
+    assert std.text.join(out, " ") == text
+}
