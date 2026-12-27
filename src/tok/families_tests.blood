@@ -36,8 +36,8 @@ priv fn check_corpus(file: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, 
             texts += 1
             let special = t.encode(c.text, true)
             let plain = t.encode(c.text, false)
-            let want: [u32] = if c.plain.len() == 0 { c.ids.view_of() } else { c.plain.view_of() }
-            if !same(special, c.ids) || !same(plain, want) {
+            let want: view Vec<u32> = if c.plain.len() == 0 { c.ids } else { c.plain }
+            if special != c.ids || plain != want {
                 bad += 1
                 if bad <= 5 { std.sys.Stdio.eprintln("${line[..line.floor_char_boundary(std.num.min(line.len(), 600))]}\n  got ${std.json.encode(special)}\n  plain ${std.json.encode(plain)}") }
             }
@@ -48,7 +48,7 @@ priv fn check_corpus(file: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, 
         let messages: Vec<ChatMessage> = [ChatMessage { role: m.role.clone(), content: m.content.clone() } for m in c.messages]
         let got = (try t.encode_chat(messages, o)).ok() ?? []
         if c.ids.len() == 0 { refused += 1 }
-        if !same(got, c.ids) {
+        if got != c.ids {
             bad += 1
             if bad <= 5 { std.sys.Stdio.eprintln("$line\n  got ${std.json.encode(got)}\n  ${shown(t, got)}") }
         }
@@ -307,7 +307,7 @@ test "SentencePiece ids match Hugging Face with a small vocabulary" {
     for line in SPM_IDS.lines() {
         let c: Case = std.json.decode(line)?
         for x in [t.encode(c.text, true), whole.encode(c.text, true)] {
-            if !same(x, c.ids) { std.test.fail_msg("$line got ${std.json.encode(x)}") }
+            if x != c.ids { std.test.fail_msg("$line got ${std.json.encode(x)}") }
         }
     }
     assert t.bos() == .Some(1) && t.is_eog(2) && !t.is_eog(1)
@@ -333,26 +333,26 @@ test "SentencePiece vocabularies with odd contents" {
     let t = Tokenizer.from_gguf(file_of(tiny_spm())?)?
     // "a▁b" needs "a▁" or "▁b", so no merge makes it, but it still rules out cutting at spaces.
     assert t.pre == .Whole
-    assert same(t.encode("a b", false), [7, 3, 5])
-    assert same(t.encode("aaa", false), [3, 6, 4])
+    assert t.encode("a b", false) == [7, 3, 5]
+    assert t.encode("aaa", false) == [3, 6, 4]
     // One unknown token for a run of characters without a token or byte tokens.
-    assert same(t.encode("éx😀bq", false), [3, 0, 5, 0])
-    assert same(t.encode("<s>a</s>", true), [1, 4, 2])
-    assert same(t.encode("</s>", false), [3, 0])
+    assert t.encode("éx😀bq", false) == [3, 0, 5, 0]
+    assert t.encode("<s>a</s>", true) == [1, 4, 2]
+    assert t.encode("</s>", false) == [3, 0]
 
     // With "a▁" in it, words do join over a space.
     let joined = tiny_spm()
     joined.tokens[3] = "a▁"
     joined.tokens[7] = "▁"
     let j = Tokenizer.from_gguf(file_of(joined)?)?
-    assert same(j.encode("a b", false), [7, 8])
+    assert j.encode("a b", false) == [7, 8]
 
     // A merge list is used instead of the scores.
     let listed = Tokenizer.from_gguf(file_of(Vocab { merges: ["▁ a", "a a"], ..tiny_spm() })?)?
-    assert same(listed.encode("aaa", false), [7, 6])
+    assert listed.encode("aaa", false) == [7, 6]
     let plain = Tokenizer.from_gguf(file_of(Vocab { tokens: ["<unk>", "<s>", "</s>", "▁", "a", "b", "aa", "▁a", "bb"], ..tiny_spm() })?)?
     assert plain.pre == .Words
-    assert same(plain.encode("bb a", false), [3, 8, 7])
+    assert plain.encode("bb a", false) == [3, 8, 7]
 }
 
 test "SentencePiece vocabularies that contradict themselves are refused" {

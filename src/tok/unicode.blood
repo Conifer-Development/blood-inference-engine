@@ -199,7 +199,7 @@ priv fn compose(mut v: Vec<u64>) {
         let class = e >> 32
         if starter is .Some(at) {
             // A mark is blocked by one of the same or a higher class since the starter.
-            let open = n == at + 1 || (last_class < class && last_class != 0)
+            let open = n == at + 1 || last_class < class
             if open {
                 if pair_of(v[at].to_u32(), e.to_u32()) is .Some(c) {
                     v[at] = c.to_u64()

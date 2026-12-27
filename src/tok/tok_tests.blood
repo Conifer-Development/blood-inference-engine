@@ -16,21 +16,9 @@ struct Turn { role: str, content: str }
 @derive(std.Json)
 struct ChatCase { messages: Vec<Turn>, ids: Vec<u32> }
 
-priv fn same(a: [u32], b: [u32]) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() { if a[i] != b[i] { return false } }
-    true
-}
-
 /// Loads a tokenizer from the models directory, or `.None` with a note if the file is absent.
 priv fn load(file: str) -> Option<Tokenizer> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno, bie.gguf.Error, Error } {
-    let dir = std.sys.Env.var("BIE_MODELS") ?? "${std.sys.Env.var("HOME") ?? ""}/models"
-    let path = "$dir/$file"
-    if !std.sys.Fs.exists(path)? {
-        std.sys.Stdio.eprintln("skipped: $path is absent")
-        return .None
-    }
-    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    let .Some(map) = bie.model.open_model(file)? else { return .None }
     defer std.ReadMap.close(move map)?
     let f = bie.gguf.parse(map.view_of())?
     .Some(Tokenizer.from_gguf(f)?)
@@ -42,17 +30,17 @@ priv fn check_against_reference(t: Tokenizer, ids: str, chats: str) -> u64 needs
     for line in ids.lines() {
         let c: IdCase = std.json.decode(line)?
         let special = t.encode(c.text, true)
-        if !same(special, c.ids) { std.test.fail_msg("special: $line got ${std.json.encode(special)}") }
+        if special != c.ids { std.test.fail_msg("special: $line got ${std.json.encode(special)}") }
         let plain = t.encode(c.text, false)
-        let want: [u32] = if c.plain.len() == 0 { c.ids.view_of() } else { c.plain.view_of() }
-        if !same(plain, want) { std.test.fail_msg("plain: $line got ${std.json.encode(plain)}") }
+        let want: view Vec<u32> = if c.plain.len() == 0 { c.ids } else { c.plain }
+        if plain != want { std.test.fail_msg("plain: $line got ${std.json.encode(plain)}") }
         n += 1
     }
     for line in chats.lines() {
         let c: ChatCase = std.json.decode(line)?
         let messages: Vec<ChatMessage> = [ChatMessage { role: m.role.clone(), content: m.content.clone() } for m in c.messages]
         let got = t.encode_chat(messages)?
-        if !same(got, c.ids) { std.test.fail_msg("chat: $line got ${std.json.encode(got)}") }
+        if got != c.ids { std.test.fail_msg("chat: $line got ${std.json.encode(got)}") }
     }
     n
 }
@@ -116,7 +104,7 @@ priv fn check_cuts(pre: Pre, cases: str) -> u64 needs { std.test.Asserts } fails
             at = piece_end(pre, table, c.text, at, c.text.len())
             cuts.push(at)
         }
-        if std.json.encode(cuts) != std.json.encode(c.cuts) { std.test.fail_msg("$line got ${std.json.encode(cuts)}") }
+        if cuts != c.cuts { std.test.fail_msg("$line got ${std.json.encode(cuts)}") }
         n += 1
     }
     n
@@ -265,21 +253,21 @@ priv fn refusal(v: Vocab) -> str fails { bie.gguf.Error } {
 
 test "merges run by rank, then left to right" {
     let t = Tokenizer.from_gguf(file_of(small())?)?
-    assert same(t.encode("abc", false), [5])
-    assert same(t.encode("ab", false), [3])
-    assert same(t.encode("aaa", false), [6, 0])
-    assert same(t.encode("aaaaa", false), [7, 0])
-    assert same(t.encode("aabbc", false), [0, 3, 4])
-    assert same(t.encode("", true), [])
+    assert t.encode("abc", false) == [5]
+    assert t.encode("ab", false) == [3]
+    assert t.encode("aaa", false) == [6, 0]
+    assert t.encode("aaaaa", false) == [7, 0]
+    assert t.encode("aabbc", false) == [0, 3, 4]
+    assert t.encode("", true) == []
 }
 
 test "marked tokens match longest first, and control tokens only on request" {
     let t = Tokenizer.from_gguf(file_of(small())?)?
-    assert same(t.encode("a<x>b", true), [0, 8, 1])
-    assert same(t.encode("<x>y<x><u>", true), [9, 8, 10])
-    assert same(t.encode("<x>", false), [12, 13, 14])
-    assert same(t.encode("<u><x", false), [10, 12, 13])
-    assert same(t.encode("<<x>", true), [12, 8])
+    assert t.encode("a<x>b", true) == [0, 8, 1]
+    assert t.encode("<x>y<x><u>", true) == [9, 8, 10]
+    assert t.encode("<x>", false) == [12, 13, 14]
+    assert t.encode("<u><x", false) == [10, 12, 13]
+    assert t.encode("<<x>", true) == [12, 8]
     assert t.piece(8).len() == 0 && t.piece(10).to_str()? == "<u>" && t.piece(11).to_str()? == " "
 }
 
@@ -296,7 +284,7 @@ test "the heap and the scan merge alike" (seed: u64) {
         let y: Vec<u32> = []
         merge_by_scan(t.pairs, mut a, mut x)
         merge_by_heap(t.pairs, mut b, mut y)
-        assert same(x, y)
+        assert x == y
     }
 }
 

@@ -87,13 +87,11 @@ pub fn parse(bytes: [u8]) -> File fails { Error } {
     let keys: Vec<str> = Vec.with_capacity(kv_count)
     let values: Vec<Value> = Vec.with_capacity(kv_count)
     for _i in 0..kv_count {
-        let start = at
         keys.push(take_name(bytes, mut at, "a metadata key")?)
         let kind = take(bytes, mut at, 4, "a value type")?.to_u32()
         values.push(take_value(bytes, mut at, kind) catch {
             Error { message, at: where_ } => fail Error { message: "${keys[keys.len() - 1]}: $message", at: where_ }
         })
-        if at <= start { fail Error { message: "metadata did not advance", at } }
     }
     let key_order = sorted_by_name(kv_count) { i => keys[i] }
     if first_repeat(key_order, { i => keys[i] }) is .Some(i) {
@@ -339,8 +337,7 @@ priv fn take_array(bytes: [u8], mut at: u64) -> Value fails { Error } {
         return .F32s(move floats)
     }
     let signed = elem == T_I8 || elem == T_I16 || elem == T_I32 || elem == T_I64
-    let out: Vec<i32> = []
-    if len <= (bytes.len() - from) / width { out.reserve(len) }
+    let out: Vec<i32> = Vec.with_capacity(len)
     let p = from
     for _i in 0..len {
         let raw = take(bytes, mut p, width, "an array")?

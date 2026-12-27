@@ -101,7 +101,7 @@ priv fn find(f: bie.gguf.File, name: str, cols: u64, rows: u64) -> Option<Weight
         info.dims.len() == 2 && info.dims[0] == cols && info.dims[1] == rows
     }
     let t = info.dtype
-    if !shaped || cols % t.block_len() != 0 || info.bytes != rows * t.row_bytes(cols) {
+    if !shaped {
         fail .BadTensor { name: name.clone() }
     }
     .Some(Weight { t, at: info.offset, bytes: info.bytes, rows, cols })

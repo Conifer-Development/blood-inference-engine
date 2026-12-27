@@ -63,12 +63,7 @@ priv fn high_pair(v: [f32; 4]) -> simd<f32, 2> { std.simd.f32x2.from_array([v[2]
 priv fn nibbles(w: [u8], at: u64) -> simd<u8, 32> {
     let v = std.simd.u8x16.load(w, at + 2)
     let mask = std.simd.u8x16.splat(15)
-    let l = (v & mask).to_array()
-    let h = ((v >> std.simd.u8x16.splat(4)) & mask).to_array()
-    std.simd.u8x32.from_array([
-        l[0], l[1], l[2], l[3], l[4], l[5], l[6], l[7], l[8], l[9], l[10], l[11], l[12], l[13], l[14], l[15],
-        h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15],
-    ])
+    join_u8(v & mask, (v >> std.simd.u8x16.splat(4)) & mask)
 }
 
 /// One block's products in eight partial sums, before the input's offset correction.
