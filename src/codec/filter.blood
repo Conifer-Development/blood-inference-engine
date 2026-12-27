@@ -3,9 +3,13 @@ namespace bie.codec
 priv const PANEL: u64 = 16
 priv const TIMES: u64 = 8
 
-/// Each vector holds eight adjacent output channels. Reuse the same weights at 8 times.
-@inline(never)
-priv fn tile(weights: [f32], input: [f32], d: u64, taps: u64, step: u64, bias: [f32], mut y: [f32], pitch: u64) {
+/// Each vector holds eight adjacent output channels. The eight time steps share weights.
+@inline(always)
+priv fn tile(m: Conv, row: u64, half: bool, input: [f32], mut y: [f32], pitch: u64) {
+    let d = m.inputs
+    let taps = m.taps
+    let step = d * m.dilation
+    let bias = m.bias[row..]
     let b0 = std.simd.f32x8.load_slice(bias, 0)
     let b1 = std.simd.f32x8.load_slice(bias, 8)
     let (s0_0, s0_1) = (b0, b1)
@@ -26,11 +30,14 @@ priv fn tile(weights: [f32], input: [f32], d: u64, taps: u64, step: u64, bias: [
         let row5 = input[at + 5 * d..at + 6 * d]
         let row6 = input[at + 6 * d..at + 7 * d]
         let row7 = input[at + 7 * d..at + 8 * d]
-        let block = weights[j * d * PANEL..(j + 1) * d * PANEL]
+        let base = (row * taps + j * PANEL) * d
+        let end = base + PANEL * d
+        let fp16 = if half { m.half[base..end] } else { m.half[0..0] }
+        let fp32 = if half { m.weights[0..0] } else { m.weights[base..end] }
         for i in 0..d {
             let k = i * PANEL
-            let w0 = std.simd.f32x8.load_slice(block, k)
-            let w1 = std.simd.f32x8.load_slice(block, k + 8)
+            let w0 = if half { std.simd.f16x8.load_slice(fp16, k).to_f32() } else { std.simd.f32x8.load_slice(fp32, k) }
+            let w1 = if half { std.simd.f16x8.load_slice(fp16, k + 8).to_f32() } else { std.simd.f32x8.load_slice(fp32, k + 8) }
             let x0 = std.simd.f32x8.splat(row0[i])
             s0_0 = std.simd.f32x8.fma(x0, w0, s0_0)
             s0_1 = std.simd.f32x8.fma(x0, w1, s0_1)
@@ -59,42 +66,33 @@ priv fn tile(weights: [f32], input: [f32], d: u64, taps: u64, step: u64, bias: [
     }
     std.simd.f32x8.store_slice(s0_0, mut y, 0)
     std.simd.f32x8.store_slice(s0_1, mut y, 8)
-    std.simd.f32x8.store_slice(s1_0, mut y, pitch + 0)
+    std.simd.f32x8.store_slice(s1_0, mut y, pitch)
     std.simd.f32x8.store_slice(s1_1, mut y, pitch + 8)
-    std.simd.f32x8.store_slice(s2_0, mut y, 2 * pitch + 0)
+    std.simd.f32x8.store_slice(s2_0, mut y, 2 * pitch)
     std.simd.f32x8.store_slice(s2_1, mut y, 2 * pitch + 8)
-    std.simd.f32x8.store_slice(s3_0, mut y, 3 * pitch + 0)
+    std.simd.f32x8.store_slice(s3_0, mut y, 3 * pitch)
     std.simd.f32x8.store_slice(s3_1, mut y, 3 * pitch + 8)
-    std.simd.f32x8.store_slice(s4_0, mut y, 4 * pitch + 0)
+    std.simd.f32x8.store_slice(s4_0, mut y, 4 * pitch)
     std.simd.f32x8.store_slice(s4_1, mut y, 4 * pitch + 8)
-    std.simd.f32x8.store_slice(s5_0, mut y, 5 * pitch + 0)
+    std.simd.f32x8.store_slice(s5_0, mut y, 5 * pitch)
     std.simd.f32x8.store_slice(s5_1, mut y, 5 * pitch + 8)
-    std.simd.f32x8.store_slice(s6_0, mut y, 6 * pitch + 0)
+    std.simd.f32x8.store_slice(s6_0, mut y, 6 * pitch)
     std.simd.f32x8.store_slice(s6_1, mut y, 6 * pitch + 8)
-    std.simd.f32x8.store_slice(s7_0, mut y, 7 * pitch + 0)
+    std.simd.f32x8.store_slice(s7_0, mut y, 7 * pitch)
     std.simd.f32x8.store_slice(s7_1, mut y, 7 * pitch + 8)
 }
 
-/// Same reduction when only a few times remain, including one frame at the head of the decoder.
-priv fn single(weights: [f32], input: [f32], d: u64, taps: u64, step: u64, bias: [f32], mut y: [f32]) {
-    let a0 = std.simd.f32x8.load_slice(bias, 0)
-    let a1 = std.simd.f32x8.load_slice(bias, 8)
-    let k: u64 = 0
-    for j in 0..taps {
-        for i in 0..d {
-            let x = std.simd.f32x8.splat(input[j * step + i])
-            a0 = std.simd.f32x8.fma(x, std.simd.f32x8.load_slice(weights, k), a0)
-            a1 = std.simd.f32x8.fma(x, std.simd.f32x8.load_slice(weights, k + 8), a1)
-            k += PANEL
-        }
+@inline(never)
+priv fn multiply(m: Conv, row: u64, input: [f32], mut y: [f32], pitch: u64) {
+    if m.half.is_empty() {
+        tile(m, row, false, input, mut y, pitch)
+    } else {
+        tile(m, row, true, input, mut y, pitch)
     }
-    std.simd.f32x8.store_slice(a0, mut y, 0)
-    std.simd.f32x8.store_slice(a1, mut y, 8)
 }
 
 priv fn run_filter(m: Conv, input: [f32], n: u64, mut y: [f32], mut panels: [f32]) needs { std.tasks.Tasks } {
     let d = m.inputs
-    let step = d * m.dilation
     let pitch = m.outputs
     let width = std.tasks.Tasks.width()
     if pitch == 1 {
@@ -108,16 +106,16 @@ priv fn run_filter(m: Conv, input: [f32], n: u64, mut y: [f32], mut panels: [f32
         return
     }
     // A few wide steps leave too few time tiles to fill the pool. Split the
-    // channels instead, then put the results back into time order.
+    // channels instead, then put the results back into time order. For a partial
+    // tile the extra inputs come from unused scratch and their outputs are discarded.
     let rows = (n + TIMES - 1) / TIMES * TIMES
-    if pitch >= 768 && n <= 128 && rows * pitch <= panels.len() {
+    if n % TIMES != 0 || (pitch >= 768 && n <= 128) {
         let block = rows * PANEL
         std.tasks.par_for_chunks_mut(mut panels[0..rows * pitch], block) { part, mut out =>
             let row = part * PANEL
-            let weights = m.weights[row * m.taps * d..]
             for i in 0..rows / TIMES {
                 let t = i * TIMES
-                tile(weights, input[t * d..], d, m.taps, step, m.bias[row..], mut out[t * PANEL..], PANEL)
+                multiply(m, row, input[t * d..], mut out[t * PANEL..], PANEL)
             }
         }
         for i in 0..n {
@@ -129,34 +127,15 @@ priv fn run_filter(m: Conv, input: [f32], n: u64, mut y: [f32], mut panels: [f32
         }
         return
     }
-    if n < TIMES {
-        let groups = n * pitch / PANEL
-        let chunk = (groups + width - 1) / width * PANEL
-        std.tasks.par_for_chunks_mut(mut y, chunk) { part, mut out =>
-            for i in 0..out.len() / PANEL {
-                let off = part * chunk + i * PANEL
-                let row = off % pitch
-                single(m.weights[row * m.taps * d..], input[off / pitch * d..], d, m.taps, step, m.bias[row..], mut out[i * PANEL..])
-            }
-        }
-        return
-    }
     let chunk = std.num.min(12 * TIMES, (n + width * TIMES - 1) / (width * TIMES) * TIMES)
     std.tasks.par_for_chunks_mut(mut y, chunk * pitch) { part, mut out =>
         let count = out.len() / pitch
         let base = part * chunk
         for panel in 0..pitch / PANEL {
             let row = panel * PANEL
-            let weights = m.weights[row * m.taps * d..]
-            let bias = m.bias[row..]
-            let i: u64 = 0
-            while i + TIMES <= count {
-                tile(weights, input[(base + i) * d..], d, m.taps, step, bias, mut out[i * pitch + row..], pitch)
-                i += TIMES
-            }
-            while i < count {
-                single(weights, input[(base + i) * d..], d, m.taps, step, bias, mut out[i * pitch + row..])
-                i += 1
+            for i in 0..count / TIMES {
+                let t = i * TIMES
+                multiply(m, row, input[(base + t) * d..], mut out[t * pitch + row..], pitch)
             }
         }
     }

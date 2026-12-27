@@ -28,13 +28,15 @@ priv fn Workspace.prepare(mut w: Workspace, n: u64) {
     grow(mut w.x, size)
     grow(mut w.y, size)
     grow(mut w.a, size)
-    grow(mut w.b, std.num.max(4096 * 4 * n, 256 * 1024))
+    // The first stride-8 expansion produces 4 * 6144 values per frame.
+    // Allow an extra time tile and space for later short channel-parallel passes.
+    grow(mut w.b, std.num.max(24576 * n + TIMES * 6144, 256 * 1024))
     grow(mut w.padded, size + 54 * 768)
     grow(mut w.values, n * 1024)
     grow(mut w.phase, n * 64)
 }
 
-/// Save the last 'len' inputs, including part of the old tail when a call is short.
+/// Save the last `len` inputs, including part of the old tail when a call is short.
 priv fn pad(mut v: Voice, at: u64, len: u64, x: [f32], mut padded: [f32]) {
     let _ = std.slice.copy_from(mut padded[0..len], v.history[at..at + len])
     let _ = std.slice.copy_from(mut padded[len..len + x.len()], x)

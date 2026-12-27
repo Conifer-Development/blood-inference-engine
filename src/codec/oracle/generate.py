@@ -1,4 +1,5 @@
-"""Run with qwen-tts and a local Qwen3-TTS-12Hz-0.6B-CustomVoice directory.
+"""Run with a local Qwen3-TTS-12Hz-0.6B-CustomVoice directory.
+Reference versions were qwen-tts 0.1.1, transformers 4.57.3 and torch 2.16.0+cpu.
 
 python generate.py ~/hf/tts /tmp/codec.f32 > ../expected_tests.blood
 Set BIE_CODEC_REFERENCE to the raw file to compare every sample in Blood.

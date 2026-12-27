@@ -7,7 +7,8 @@ fn scalar_filter(m: Conv, x: [f32], t: u64, row: u64) -> f32 {
         for i in 0..m.inputs {
             let k = ((row / PANEL * m.taps + tap) * m.inputs + i) * PANEL + row % PANEL
             let a = x[(t + tap * m.dilation) * m.inputs + i]
-            sum = a.fma(m.weights[k], sum)
+            let weight = if m.half.is_empty() { m.weights[k] } else { m.half[k].to_f32() }
+            sum = a.fma(weight, sum)
         }
     }
     sum
@@ -23,15 +24,21 @@ fn compare_filter(d: u64, pitch: u64, n: u64, dilation: u64) needs { std.tasks.T
     let x: Vec<f32> = [((i * 17 % 43).to_f32() - 20.0) / 31.0 for i in 0..(n + taps * dilation + TIMES) * d]
     let y: Vec<f32> = Vec.filled(n * pitch, 0.0)
     let temp: Vec<f32> = Vec.filled((n + TIMES) * pitch, 0.0)
-    run_filter(m, x, n, mut y, mut temp)
-    for i in 0..n {
-        for row in 0..pitch { assert y[i * pitch + row] == scalar_filter(m, x, i, row) }
+    for half in [false, true] {
+        if half {
+            m.half = [a.to_f16() for a in m.weights]
+            m.weights.clear()
+        }
+        run_filter(m, x, n, mut y, mut temp)
+        for i in 0..n {
+            for row in 0..pitch { assert y[i * pitch + row] == scalar_filter(m, x, i, row) }
+        }
     }
 }
 
-test "codec: tiled, short and channel-parallel filters agree with scalar convolution" {
+test "codec: F16 and F32 tiled filters agree with scalar convolution" {
     provide { std.tasks.PoolTasks } {
-        compare_filter(11, 64, TIMES * 8 + 3, 3)
+        compare_filter(11, 64, TIMES * 8, 3)
         compare_filter(9, 96, 3, 9)
         compare_filter(7, 768, TIMES + 1, 1)
     }
@@ -58,4 +65,28 @@ test "codec: a short call retains the older part of the convolution tail" {
     pad(mut v, 0, 4, [5.0, 6.0], mut scratch)
     for i in 0..6 { assert scratch[i] == (i + 1).to_f32() }
     for i in 0..4 { assert v.history[i] == (i + 3).to_f32() }
+}
+
+test "codec: reject a different architecture, malformed dimensions and truncated weights" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(1)
+    b.push_u64_le(0)
+    let name = "tok_dec.example"
+    b.push_u64_le(name.len())
+    b.push_str(name)
+    b.push_u32_le(2)
+    b.push_u64_le(4)
+    b.push_u64_le(3)
+    b.push_u32_le(0)
+    b.push_u64_le(0)
+    while b.len() % 32 != 0 { b.push_byte(0) }
+    for _i in 0..48 { b.push_byte(0) }
+    let f = bie.gguf.parse(b)?
+    assert (try Codec.load(f, b)).is_err()
+    assert (try tensor(f, b, "missing", [4, 3])).is_err()
+    assert (try tensor(f, b, "example", [3, 4])).is_err()
+    assert (try tensor(f, b.view_of()[0..b.len() - 1], "example", [4, 3])).is_err()
+    assert tensor(f, b, "example", [4, 3])?.bytes == 48
 }
