@@ -29,6 +29,23 @@ This is real output from a virtual machine with 8 vCPUs (AMD Ryzen 9 9950X). You
 
 ## Install
 
+### Download
+
+One archive holds builds for x86-64 with AVX2, x86-64 with AVX-512 VNNI, and arm64 with dot-product instructions. `bie`
+starts the one that suits your CPU. They are static, so they run on any 64-bit Linux.
+
+```bash
+curl -fLO https://github.com/Conifer-Development/blood-inference-engine/releases/download/v0.1.0/bie-0.1.0-linux.tar.gz
+curl -fLO https://github.com/Conifer-Development/blood-inference-engine/releases/download/v0.1.0/bie-0.1.0-linux.tar.gz.sha256
+sha256sum -c bie-0.1.0-linux.tar.gz.sha256
+tar xzf bie-0.1.0-linux.tar.gz
+bie-0.1.0-linux/install.sh          # into ~/.local, or name another directory
+```
+
+Then go to step 3 below for a model.
+
+### Build from source
+
 You need 64-bit Linux and about 2.5 GB of disk. These steps start from a bare Ubuntu 24.04 with `sudo`.
 
 **1. Install Clang, LLD and Blood 0.0.23.** Blood compiles through Clang, version 16 or newer.
