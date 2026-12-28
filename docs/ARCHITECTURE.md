@@ -25,6 +25,12 @@ functions in [Rattle](#the-rattle-track) sits beside it and is never needed to b
 
 - **The model file stays mapped.** `bie.app.run` owns the `std.ReadMap` and lends `data: [u8]` down. Modules
   store byte offsets and lengths, never views, so no struct borrows the file.
+- **The matrices that every token multiplies are copied once.** `Model.arrange` and `Speaker.arrange` in
+  `src/model/tiles.blood` put them into tiles of 16 rows in the order the layers use them, and then the file's pages
+  are given back to the system as the copy grows, so the two never stand in memory side by side. Every thread copies, while others
+  read the tokenizer and the sound decoder. If the machine is short of memory, the weights stay in the file, and `bie` says
+  so. Embeddings, norms and formats without a tile always stay there. Because the copy touches every weight, a server needs no
+  request to warm it up: one that did so was no faster for its first client, and took 0.4 s longer to start.
 - **A file is untrusted input.** Bad GGUF bytes return an error. They never trap, over-allocate from
   a length field, or index past the end.
 - **`Tasks` is the only authority compute code needs.** `main` provides `std.tasks.PoolTasks`.
@@ -133,10 +139,14 @@ pub fn Workspace.new() -> Workspace
 ```
 
 A large batch goes through the layers one matrix product at a time, and each product is a parallel section of its own.
-Up to 16 tokens take another path, `src/model/crew.blood`, with the same bits. Their products are so short that
+Up to 32 tokens take another path, `src/model/crew.blood`, with the same bits. Their products are so short that
 starting a section, about 7 us with 7 threads, costs as much as some of them. So all layers form one section. The
 threads claim chunks from atomic counters, share results through atomic cells, and wait for each other by looking
-at a counter, about 1 us a phase. They only read the cache, and the new positions go in after the last layer.
+at a counter, about 1 us a phase. They only read the cache, and the new positions go in after the last layer. Each thread first takes the share it had
+the last time, so that its weights are often still in its core's own cache.
+
+The predictor of the speaking model runs 15 times for each frame. For up to 8 frames, `src/model/together.blood` makes all
+15 passes, with the choice of each code, in one section. Otherwise threads fall asleep between the passes and wake up on other cores.
 
 ### `bie.sample`
 
@@ -206,10 +216,15 @@ pub fn Codec.decode(c: Codec, data: [u8], mut v: Voice, mut w: Workspace, codes:
    other, but made side by side while slots are free, since four pieces take the networks hardly longer than one. Someone who
    listens along gets one piece in advance, and a file all of them. A new text takes the slot of the piece that is furthest ahead.
    Every piece has its own seed, so the sound is the same bits either way.
-2. Each round, the talker (28 layers) reads the last frame of every piece and picks the first of 16 codes.
+2. The prompt starts with the directions, the language and the voice. If any slot still has the same
+   start in its cache, that part isn't computed again. Each round, the talker (28 layers) reads the last frame of every piece and picks the first of 16 codes.
 3. The predictor, a small network of 5 layers, picks the other 15, one after the other. It takes most of the time.
 4. The sound decoder turns codes into samples. A new text's first frames are decoded one by one, for a quick start, and
    later ones a few at a time, which is cheaper.
+5. With 4 threads or more, one or two workers decode sound while the networks make the next frames. `Engine.step_net` runs
+   the networks, `Engine.take_bursts` hands out the codes that are ready, and `Workers` in `src/app/voice.blood` takes them.
+   A seat always goes to the same worker, which keeps its sound in order, and every burst gets one answer, also one that
+   nobody wants any more. `Reel` puts the pieces of a file in order. A burst that is alone gets every thread. With fewer threads, `Engine.step` does both in turn.
 
 ### `bie.server`
 

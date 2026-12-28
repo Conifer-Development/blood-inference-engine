@@ -1,0 +1,1121 @@
+{
+ "machine": {
+  "cpu": "AMD EPYC",
+  "cpus": 8,
+  "simd": [
+   "avx2",
+   "fma",
+   "f16c",
+   "avx_vnni",
+   "avx512f",
+   "avx512bw",
+   "avx512vl",
+   "avx512_vnni",
+   "avx512_bf16"
+  ],
+  "flags": [
+   "fpu",
+   "vme",
+   "de",
+   "pse",
+   "tsc",
+   "msr",
+   "pae",
+   "mce",
+   "cx8",
+   "apic",
+   "sep",
+   "mtrr",
+   "pge",
+   "mca",
+   "cmov",
+   "pat",
+   "pse36",
+   "clflush",
+   "mmx",
+   "fxsr",
+   "sse",
+   "sse2",
+   "ht",
+   "syscall",
+   "nx",
+   "mmxext",
+   "fxsr_opt",
+   "pdpe1gb",
+   "rdtscp",
+   "lm",
+   "constant_tsc",
+   "rep_good",
+   "nopl",
+   "xtopology",
+   "nonstop_tsc",
+   "cpuid",
+   "extd_apicid",
+   "tsc_known_freq",
+   "pni",
+   "pclmulqdq",
+   "ssse3",
+   "fma",
+   "cx16",
+   "sse4_1",
+   "sse4_2",
+   "x2apic",
+   "movbe",
+   "popcnt",
+   "tsc_deadline_timer",
+   "aes",
+   "xsave",
+   "avx",
+   "f16c",
+   "rdrand",
+   "hypervisor",
+   "lahf_lm",
+   "cmp_legacy",
+   "svm",
+   "cr8_legacy",
+   "abm",
+   "sse4a",
+   "misalignsse",
+   "3dnowprefetch",
+   "osvw",
+   "topoext",
+   "perfctr_core",
+   "ssbd",
+   "perfmon_v2",
+   "ibrs",
+   "ibpb",
+   "stibp",
+   "ibrs_enhanced",
+   "vmmcall",
+   "fsgsbase",
+   "tsc_adjust",
+   "bmi1",
+   "avx2",
+   "smep",
+   "bmi2",
+   "erms",
+   "invpcid",
+   "avx512f",
+   "avx512dq",
+   "adx",
+   "smap",
+   "avx512ifma",
+   "clflushopt",
+   "clwb",
+   "avx512cd",
+   "sha_ni",
+   "avx512bw",
+   "avx512vl",
+   "xsaveopt",
+   "xsavec",
+   "xgetbv1",
+   "xsaves",
+   "avx_vnni",
+   "avx512_bf16",
+   "clzero",
+   "xsaveerptr",
+   "wbnoinvd",
+   "arat",
+   "npt",
+   "lbrv",
+   "nrip_save",
+   "tsc_scale",
+   "vmcb_clean",
+   "flushbyasid",
+   "pausefilter",
+   "pfthreshold",
+   "v_vmsave_vmload",
+   "vgif",
+   "vnmi",
+   "avx512vbmi",
+   "umip",
+   "pku",
+   "ospke",
+   "avx512_vbmi2",
+   "gfni",
+   "vaes",
+   "vpclmulqdq",
+   "avx512_vnni",
+   "avx512_bitalg",
+   "avx512_vpopcntdq",
+   "rdpid",
+   "movdiri",
+   "movdir64b",
+   "fsrm",
+   "avx512_vp2intersect",
+   "flush_l1d"
+  ],
+  "virtual": true,
+  "memory_gb": 15.6,
+  "kernel": "7.0.0-44-generic",
+  "huge_pages": "always [madvise] never"
+ },
+ "runs": [
+  {
+   "engine": "bie",
+   "clients": 1,
+   "times_real_time": 1.5834361631927762,
+   "seconds": 95.2,
+   "median_first": 0.07660912449955504,
+   "worst_first": 0.12188097100079176,
+   "words": 262,
+   "errors": 4,
+   "peak_bytes": 1103110144,
+   "private_bytes": 953708544,
+   "turns": [
+    [
+     4.149862383999789,
+     6.8
+    ],
+    [
+     4.403299337000135,
+     6.64
+    ],
+    [
+     3.8022074509999584,
+     5.6
+    ],
+    [
+     4.374231159999908,
+     6.48
+    ],
+    [
+     3.64920213699952,
+     5.76
+    ],
+    [
+     4.227168636999522,
+     5.76
+    ],
+    [
+     4.0856856519994835,
+     5.28
+    ],
+    [
+     4.150923240000338,
+     5.28
+    ],
+    [
+     4.680644448999374,
+     6.8
+    ],
+    [
+     3.69984194799963,
+     6.64
+    ],
+    [
+     3.2676106680000885,
+     5.6
+    ],
+    [
+     3.5469265300007464,
+     6.48
+    ],
+    [
+     3.158602182999857,
+     5.76
+    ],
+    [
+     3.12642337699981,
+     5.76
+    ],
+    [
+     2.9048265030005496,
+     5.28
+    ],
+    [
+     2.8949554729997544,
+     5.28
+    ]
+   ],
+   "heard": [
+    [
+     "The birch canoe slid on the smooth planks. Glue the sheet to the dark blue background.",
+     "The birch canoe slid on the smooth planks, glued the sheet to the dark blue background."
+    ],
+    [
+     "It is easy to tell the depth of a well. These days a chicken leg is a rare dish.",
+     "It is easy to tell the depth of a well. These days, a chicken leg is a rare dish."
+    ],
+    [
+     "Rice is often served in round bowls. The juice of lemons makes fine punch.",
+     "Rice is often served in round bowls. The juice of lemons makes fine punch."
+    ],
+    [
+     "The box was thrown beside the parked truck. The hogs were fed chopped corn and garbage.",
+     "The box was thrown beside the park truck. The hogs were fed chopped corn and garbage."
+    ],
+    [
+     "Four hours of steady work faced us. A large size in stockings is hard to sell.",
+     "Four hours of steady work faced us. A large size in stockings is hard to sell."
+    ],
+    [
+     "The boy was there when the sun rose. A rod is used to catch pink salmon.",
+     "The boy was there when the sun rose. A rod is used to catch pink salmon."
+    ],
+    [
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through.",
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through."
+    ],
+    [
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening.",
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening."
+    ],
+    [
+     "The birch canoe slid on the smooth planks. Glue the sheet to the dark blue background.",
+     "The birch canoe slid on the smooth planks, glued the sheet to the dark blue background."
+    ],
+    [
+     "It is easy to tell the depth of a well. These days a chicken leg is a rare dish.",
+     "It is easy to tell the depth of a well. These days, a chicken leg is a rare dish."
+    ],
+    [
+     "Rice is often served in round bowls. The juice of lemons makes fine punch.",
+     "Rice is often served in round bowls. The juice of lemons makes fine punch."
+    ],
+    [
+     "The box was thrown beside the parked truck. The hogs were fed chopped corn and garbage.",
+     "The box was thrown beside the park truck. The hogs were fed chopped corn and garbage."
+    ],
+    [
+     "Four hours of steady work faced us. A large size in stockings is hard to sell.",
+     "Four hours of steady work faced us. A large size in stockings is hard to sell."
+    ],
+    [
+     "The boy was there when the sun rose. A rod is used to catch pink salmon.",
+     "The boy was there when the sun rose. A rod is used to catch pink salmon."
+    ],
+    [
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through.",
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through."
+    ],
+    [
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening.",
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening."
+    ]
+   ]
+  },
+  {
+   "engine": "v0.2.0",
+   "clients": 1,
+   "times_real_time": 1.4211922893134812,
+   "seconds": 95.2,
+   "median_first": 0.07926910449941715,
+   "worst_first": 0.1331747849999374,
+   "words": 262,
+   "errors": 4,
+   "peak_bytes": 1174302720,
+   "private_bytes": 323543040,
+   "turns": [
+    [
+     5.130022770999858,
+     6.8
+    ],
+    [
+     4.3625438280005255,
+     6.64
+    ],
+    [
+     4.345244228000411,
+     5.6
+    ],
+    [
+     4.458570571000564,
+     6.48
+    ],
+    [
+     4.266080307000266,
+     5.76
+    ],
+    [
+     5.036276350999287,
+     5.76
+    ],
+    [
+     4.28388368800006,
+     5.28
+    ],
+    [
+     4.819834544000514,
+     5.28
+    ],
+    [
+     5.40369473499959,
+     6.8
+    ],
+    [
+     4.087467592000394,
+     6.64
+    ],
+    [
+     3.443279785999948,
+     5.6
+    ],
+    [
+     3.825781186000313,
+     6.48
+    ],
+    [
+     3.3661481409999396,
+     5.76
+    ],
+    [
+     3.615797303999898,
+     5.76
+    ],
+    [
+     3.4795838290001484,
+     5.28
+    ],
+    [
+     3.061800503000086,
+     5.28
+    ]
+   ],
+   "heard": [
+    [
+     "The birch canoe slid on the smooth planks. Glue the sheet to the dark blue background.",
+     "The birch canoe slid on the smooth planks, glued the sheet to the dark blue background."
+    ],
+    [
+     "It is easy to tell the depth of a well. These days a chicken leg is a rare dish.",
+     "It is easy to tell the depth of a well. These days, a chicken leg is a rare dish."
+    ],
+    [
+     "Rice is often served in round bowls. The juice of lemons makes fine punch.",
+     "Rice is often served in round bowls. The juice of lemons makes fine punch."
+    ],
+    [
+     "The box was thrown beside the parked truck. The hogs were fed chopped corn and garbage.",
+     "The box was thrown beside the park truck. The hogs were fed chopped corn and garbage."
+    ],
+    [
+     "Four hours of steady work faced us. A large size in stockings is hard to sell.",
+     "Four hours of steady work faced us. A large size in stockings is hard to sell."
+    ],
+    [
+     "The boy was there when the sun rose. A rod is used to catch pink salmon.",
+     "The boy was there when the sun rose. A rod is used to catch pink salmon."
+    ],
+    [
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through.",
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through."
+    ],
+    [
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening.",
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening."
+    ],
+    [
+     "The birch canoe slid on the smooth planks. Glue the sheet to the dark blue background.",
+     "The birch canoe slid on the smooth planks, glued the sheet to the dark blue background."
+    ],
+    [
+     "It is easy to tell the depth of a well. These days a chicken leg is a rare dish.",
+     "It is easy to tell the depth of a well. These days, a chicken leg is a rare dish."
+    ],
+    [
+     "Rice is often served in round bowls. The juice of lemons makes fine punch.",
+     "Rice is often served in round bowls. The juice of lemons makes fine punch."
+    ],
+    [
+     "The box was thrown beside the parked truck. The hogs were fed chopped corn and garbage.",
+     "The box was thrown beside the park truck. The hogs were fed chopped corn and garbage."
+    ],
+    [
+     "Four hours of steady work faced us. A large size in stockings is hard to sell.",
+     "Four hours of steady work faced us. A large size in stockings is hard to sell."
+    ],
+    [
+     "The boy was there when the sun rose. A rod is used to catch pink salmon.",
+     "The boy was there when the sun rose. A rod is used to catch pink salmon."
+    ],
+    [
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through.",
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through."
+    ],
+    [
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening.",
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening."
+    ]
+   ],
+   "time_against_first": 1.123794805889637
+  },
+  {
+   "engine": "qwentts.cpp",
+   "clients": 1,
+   "times_real_time": 0.8421417152801922,
+   "seconds": 99.68,
+   "median_first": 0.21341363650026324,
+   "worst_first": 0.25030578400037484,
+   "words": 262,
+   "errors": 0,
+   "peak_bytes": 3491692544,
+   "private_bytes": 2318794752,
+   "turns": [
+    [
+     8.485253904000274,
+     7.2
+    ],
+    [
+     6.848717459999534,
+     6.16
+    ],
+    [
+     7.985998146999918,
+     5.92
+    ],
+    [
+     7.993250907999936,
+     6.8
+    ],
+    [
+     8.91742870500002,
+     7.36
+    ],
+    [
+     9.207003552999595,
+     6.16
+    ],
+    [
+     6.667801726000107,
+     5.2
+    ],
+    [
+     6.788785018999988,
+     5.04
+    ],
+    [
+     9.557615026000349,
+     7.2
+    ],
+    [
+     6.544703485999889,
+     6.16
+    ],
+    [
+     6.387313153999457,
+     5.92
+    ],
+    [
+     7.247236821000115,
+     6.8
+    ],
+    [
+     7.896479566999915,
+     7.36
+    ],
+    [
+     6.6765640180001355,
+     6.16
+    ],
+    [
+     5.681942596999761,
+     5.2
+    ],
+    [
+     5.478782260999651,
+     5.04
+    ]
+   ],
+   "heard": [
+    [
+     "The birch canoe slid on the smooth planks. Glue the sheet to the dark blue background.",
+     "The birch canoe slid on the smooth planks. Glue the sheet to the dark blue background."
+    ],
+    [
+     "It is easy to tell the depth of a well. These days a chicken leg is a rare dish.",
+     "It is easy to tell the depth of a well. These days, a chicken leg is a rare dish."
+    ],
+    [
+     "Rice is often served in round bowls. The juice of lemons makes fine punch.",
+     "Rice is often served in round bowls. The juice of lemons makes fine punch."
+    ],
+    [
+     "The box was thrown beside the parked truck. The hogs were fed chopped corn and garbage.",
+     "The box was thrown beside the parked truck. The hogs were fed chopped corn and garbage."
+    ],
+    [
+     "Four hours of steady work faced us. A large size in stockings is hard to sell.",
+     "Four hours of steady work faced us. A large size in stockings is hard to sell."
+    ],
+    [
+     "The boy was there when the sun rose. A rod is used to catch pink salmon.",
+     "The boy was there when the sun rose. A rod is used to catch pink salmon."
+    ],
+    [
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through.",
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through."
+    ],
+    [
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening.",
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening."
+    ],
+    [
+     "The birch canoe slid on the smooth planks. Glue the sheet to the dark blue background.",
+     "The birch canoe slid on the smooth planks. Glue the sheet to the dark blue background."
+    ],
+    [
+     "It is easy to tell the depth of a well. These days a chicken leg is a rare dish.",
+     "It is easy to tell the depth of a well. These days, a chicken leg is a rare dish."
+    ],
+    [
+     "Rice is often served in round bowls. The juice of lemons makes fine punch.",
+     "Rice is often served in round bowls. The juice of lemons makes fine punch."
+    ],
+    [
+     "The box was thrown beside the parked truck. The hogs were fed chopped corn and garbage.",
+     "The box was thrown beside the parked truck. The hogs were fed chopped corn and garbage."
+    ],
+    [
+     "Four hours of steady work faced us. A large size in stockings is hard to sell.",
+     "Four hours of steady work faced us. A large size in stockings is hard to sell."
+    ],
+    [
+     "The boy was there when the sun rose. A rod is used to catch pink salmon.",
+     "The boy was there when the sun rose. A rod is used to catch pink salmon."
+    ],
+    [
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through.",
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through."
+    ],
+    [
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening.",
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening."
+    ]
+   ],
+   "time_against_first": 1.9298076763559164
+  },
+  {
+   "engine": "qwentts.cpp-8t",
+   "clients": 1,
+   "times_real_time": 0.8583944013493733,
+   "seconds": 99.68,
+   "median_first": 0.21327361349995044,
+   "worst_first": 0.23962782899980084,
+   "words": 262,
+   "errors": 0,
+   "peak_bytes": 3492175872,
+   "private_bytes": 2318798848,
+   "turns": [
+    [
+     8.264382431999366,
+     7.2
+    ],
+    [
+     7.636094675000095,
+     6.16
+    ],
+    [
+     6.986987170000248,
+     5.92
+    ],
+    [
+     8.369992679999996,
+     6.8
+    ],
+    [
+     8.95549031200062,
+     7.36
+    ],
+    [
+     7.504989813000066,
+     6.16
+    ],
+    [
+     6.832525349000207,
+     5.2
+    ],
+    [
+     6.530650178000542,
+     5.04
+    ],
+    [
+     9.5530484410001,
+     7.2
+    ],
+    [
+     7.4054295269997965,
+     6.16
+    ],
+    [
+     6.309554131999903,
+     5.92
+    ],
+    [
+     7.290242188000775,
+     6.8
+    ],
+    [
+     7.658349408000504,
+     7.36
+    ],
+    [
+     6.175437922999663,
+     6.16
+    ],
+    [
+     5.438729597999554,
+     5.2
+    ],
+    [
+     5.211873127000217,
+     5.04
+    ]
+   ],
+   "heard": [
+    [
+     "The birch canoe slid on the smooth planks. Glue the sheet to the dark blue background.",
+     "The birch canoe slid on the smooth planks. Glue the sheet to the dark blue background."
+    ],
+    [
+     "It is easy to tell the depth of a well. These days a chicken leg is a rare dish.",
+     "It is easy to tell the depth of a well. These days, a chicken leg is a rare dish."
+    ],
+    [
+     "Rice is often served in round bowls. The juice of lemons makes fine punch.",
+     "Rice is often served in round bowls. The juice of lemons makes fine punch."
+    ],
+    [
+     "The box was thrown beside the parked truck. The hogs were fed chopped corn and garbage.",
+     "The box was thrown beside the parked truck. The hogs were fed chopped corn and garbage."
+    ],
+    [
+     "Four hours of steady work faced us. A large size in stockings is hard to sell.",
+     "Four hours of steady work faced us. A large size in stockings is hard to sell."
+    ],
+    [
+     "The boy was there when the sun rose. A rod is used to catch pink salmon.",
+     "The boy was there when the sun rose. A rod is used to catch pink salmon."
+    ],
+    [
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through.",
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through."
+    ],
+    [
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening.",
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening."
+    ],
+    [
+     "The birch canoe slid on the smooth planks. Glue the sheet to the dark blue background.",
+     "The birch canoe slid on the smooth planks. Glue the sheet to the dark blue background."
+    ],
+    [
+     "It is easy to tell the depth of a well. These days a chicken leg is a rare dish.",
+     "It is easy to tell the depth of a well. These days, a chicken leg is a rare dish."
+    ],
+    [
+     "Rice is often served in round bowls. The juice of lemons makes fine punch.",
+     "Rice is often served in round bowls. The juice of lemons makes fine punch."
+    ],
+    [
+     "The box was thrown beside the parked truck. The hogs were fed chopped corn and garbage.",
+     "The box was thrown beside the parked truck. The hogs were fed chopped corn and garbage."
+    ],
+    [
+     "Four hours of steady work faced us. A large size in stockings is hard to sell.",
+     "Four hours of steady work faced us. A large size in stockings is hard to sell."
+    ],
+    [
+     "The boy was there when the sun rose. A rod is used to catch pink salmon.",
+     "The boy was there when the sun rose. A rod is used to catch pink salmon."
+    ],
+    [
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through.",
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through."
+    ],
+    [
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening.",
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening."
+    ]
+   ],
+   "time_against_first": 1.8750758928556488
+  },
+  {
+   "engine": "bie",
+   "clients": 4,
+   "times_real_time": 4.028177040003262,
+   "seconds": 95.19999999999999,
+   "median_first": 0.20822913649999464,
+   "worst_first": 0.24030563799988158,
+   "words": 262,
+   "errors": 4,
+   "peak_bytes": 1270439936,
+   "private_bytes": 1122156544,
+   "turns": [
+    [
+     5.3393865279995225,
+     25.52
+    ],
+    [
+     5.231437907999862,
+     22.08
+    ],
+    [
+     6.475898075000259,
+     25.52
+    ],
+    [
+     6.58679683399987,
+     22.08
+    ]
+   ],
+   "heard": [
+    [
+     "Rice is often served in round bowls. The juice of lemons makes fine punch.",
+     "Rice is often served in round bowls. The juice of lemons makes fine punch."
+    ],
+    [
+     "It is easy to tell the depth of a well. These days a chicken leg is a rare dish.",
+     "It is easy to tell the depth of a well. These days, a chicken leg is a rare dish."
+    ],
+    [
+     "The box was thrown beside the parked truck. The hogs were fed chopped corn and garbage.",
+     "The box was thrown beside the park truck. The hogs were fed chopped corn and garbage."
+    ],
+    [
+     "The birch canoe slid on the smooth planks. Glue the sheet to the dark blue background.",
+     "The birch canoe slid on the smooth planks, glued the sheet to the dark blue background."
+    ],
+    [
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening.",
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening."
+    ],
+    [
+     "The boy was there when the sun rose. A rod is used to catch pink salmon.",
+     "The boy was there when the sun rose. A rod is used to catch pink salmon."
+    ],
+    [
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through.",
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through."
+    ],
+    [
+     "Four hours of steady work faced us. A large size in stockings is hard to sell.",
+     "Four hours of steady work faced us. A large size in stockings is hard to sell."
+    ],
+    [
+     "Rice is often served in round bowls. The juice of lemons makes fine punch.",
+     "Rice is often served in round bowls. The juice of lemons makes fine punch."
+    ],
+    [
+     "The box was thrown beside the parked truck. The hogs were fed chopped corn and garbage.",
+     "The box was thrown beside the park truck. The hogs were fed chopped corn and garbage."
+    ],
+    [
+     "It is easy to tell the depth of a well. These days a chicken leg is a rare dish.",
+     "It is easy to tell the depth of a well. These days, a chicken leg is a rare dish."
+    ],
+    [
+     "The birch canoe slid on the smooth planks. Glue the sheet to the dark blue background.",
+     "The birch canoe slid on the smooth planks, glued the sheet to the dark blue background."
+    ],
+    [
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening.",
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening."
+    ],
+    [
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through.",
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through."
+    ],
+    [
+     "Four hours of steady work faced us. A large size in stockings is hard to sell.",
+     "Four hours of steady work faced us. A large size in stockings is hard to sell."
+    ],
+    [
+     "The boy was there when the sun rose. A rod is used to catch pink salmon.",
+     "The boy was there when the sun rose. A rod is used to catch pink salmon."
+    ]
+   ]
+  },
+  {
+   "engine": "v0.2.0",
+   "clients": 4,
+   "times_real_time": 3.106432777665076,
+   "seconds": 95.19999999999999,
+   "median_first": 0.22358060650003608,
+   "worst_first": 0.32992562999970687,
+   "words": 262,
+   "errors": 4,
+   "peak_bytes": 1276522496,
+   "private_bytes": 428138496,
+   "turns": [
+    [
+     6.635279234999871,
+     25.52
+    ],
+    [
+     6.325750246000098,
+     22.08
+    ],
+    [
+     8.798474115000317,
+     25.52
+    ],
+    [
+     8.886580454000068,
+     22.08
+    ]
+   ],
+   "heard": [
+    [
+     "Rice is often served in round bowls. The juice of lemons makes fine punch.",
+     "Rice is often served in round bowls. The juice of lemons makes fine punch."
+    ],
+    [
+     "The box was thrown beside the parked truck. The hogs were fed chopped corn and garbage.",
+     "The box was thrown beside the park truck. The hogs were fed chopped corn and garbage."
+    ],
+    [
+     "It is easy to tell the depth of a well. These days a chicken leg is a rare dish.",
+     "It is easy to tell the depth of a well. These days, a chicken leg is a rare dish."
+    ],
+    [
+     "The birch canoe slid on the smooth planks. Glue the sheet to the dark blue background.",
+     "The birch canoe slid on the smooth planks, glued the sheet to the dark blue background."
+    ],
+    [
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening.",
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening."
+    ],
+    [
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through.",
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through."
+    ],
+    [
+     "Four hours of steady work faced us. A large size in stockings is hard to sell.",
+     "Four hours of steady work faced us. A large size in stockings is hard to sell."
+    ],
+    [
+     "The boy was there when the sun rose. A rod is used to catch pink salmon.",
+     "The boy was there when the sun rose. A rod is used to catch pink salmon."
+    ],
+    [
+     "Rice is often served in round bowls. The juice of lemons makes fine punch.",
+     "Rice is often served in round bowls. The juice of lemons makes fine punch."
+    ],
+    [
+     "The box was thrown beside the parked truck. The hogs were fed chopped corn and garbage.",
+     "The box was thrown beside the park truck. The hogs were fed chopped corn and garbage."
+    ],
+    [
+     "It is easy to tell the depth of a well. These days a chicken leg is a rare dish.",
+     "It is easy to tell the depth of a well. These days, a chicken leg is a rare dish."
+    ],
+    [
+     "The birch canoe slid on the smooth planks. Glue the sheet to the dark blue background.",
+     "The birch canoe slid on the smooth planks, glued the sheet to the dark blue background."
+    ],
+    [
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through.",
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through."
+    ],
+    [
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening.",
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening."
+    ],
+    [
+     "Four hours of steady work faced us. A large size in stockings is hard to sell.",
+     "Four hours of steady work faced us. A large size in stockings is hard to sell."
+    ],
+    [
+     "The boy was there when the sun rose. A rod is used to catch pink salmon.",
+     "The boy was there when the sun rose. A rod is used to catch pink salmon."
+    ]
+   ],
+   "time_against_first": 1.2959274757720798
+  },
+  {
+   "engine": "qwentts.cpp",
+   "clients": 4,
+   "times_real_time": 1.0688928240154554,
+   "seconds": 99.68,
+   "median_first": 0.6987015350000547,
+   "worst_first": 0.7373069400000531,
+   "words": 262,
+   "errors": 2,
+   "peak_bytes": 6677258240,
+   "private_bytes": 5536956416,
+   "turns": [
+    [
+     22.984256350000578,
+     26.08
+    ],
+    [
+     22.144513294000717,
+     23.76
+    ],
+    [
+     25.69727703999979,
+     26.08
+    ],
+    [
+     22.42932725099945,
+     23.76
+    ]
+   ],
+   "heard": [
+    [
+     "Rice is often served in round bowls. The juice of lemons makes fine punch.",
+     "Rice is often served in round bowls. The juice of lemons makes fine punch."
+    ],
+    [
+     "It is easy to tell the depth of a well. These days a chicken leg is a rare dish.",
+     "It is easy to tell the depth of a well. These days, a chicken leg is a rare dish."
+    ],
+    [
+     "The box was thrown beside the parked truck. The hogs were fed chopped corn and garbage.",
+     "The box was thrown beside the parked truck. The hogs were fed chopped corn and garbage."
+    ],
+    [
+     "The birch canoe slid on the smooth planks. Glue the sheet to the dark blue background.",
+     "The birch canoe slid on the smooth planks, glued the sheet to the dark blue background."
+    ],
+    [
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening.",
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening."
+    ],
+    [
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through.",
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through."
+    ],
+    [
+     "The boy was there when the sun rose. A rod is used to catch pink salmon.",
+     "The boy was there when the sun rose. A rod is used to catch pink salmon."
+    ],
+    [
+     "Four hours of steady work faced us. A large size in stockings is hard to sell.",
+     "Four hours of steady work faced us. A large size in stockings is hard to sell."
+    ],
+    [
+     "Rice is often served in round bowls. The juice of lemons makes fine punch.",
+     "Rice is often served in round bowls. The juice of lemons makes fine punch."
+    ],
+    [
+     "It is easy to tell the depth of a well. These days a chicken leg is a rare dish.",
+     "It is easy to tell the depth of a well. These days, a chicken leg is a rare dish."
+    ],
+    [
+     "The box was thrown beside the parked truck. The hogs were fed chopped corn and garbage.",
+     "The box was thrown beside the parked truck. The hogs were fed chopped corn and garbage."
+    ],
+    [
+     "The birch canoe slid on the smooth planks. Glue the sheet to the dark blue background.",
+     "The birch canoe slid on the smooth planks, glued the sheet to the dark blue background."
+    ],
+    [
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening.",
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening."
+    ],
+    [
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through.",
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through."
+    ],
+    [
+     "The boy was there when the sun rose. A rod is used to catch pink salmon.",
+     "The boy was there when the sun rose. A rod is used to catch pink salmon."
+    ],
+    [
+     "Four hours of steady work faced us. A large size in stockings is hard to sell.",
+     "Four hours of steady work faced us. A large size in stockings is hard to sell."
+    ]
+   ],
+   "time_against_first": 3.9083017622507246
+  },
+  {
+   "engine": "qwentts.cpp-8t",
+   "clients": 4,
+   "times_real_time": 1.2153644822204872,
+   "seconds": 99.68,
+   "median_first": 0.7240739004996612,
+   "worst_first": 0.7483066430004328,
+   "words": 262,
+   "errors": 2,
+   "peak_bytes": 6706262016,
+   "private_bytes": 5538508800,
+   "turns": [
+    [
+     20.718443617000048,
+     26.08
+    ],
+    [
+     20.178486958000576,
+     23.76
+    ],
+    [
+     21.64989681499992,
+     26.08
+    ],
+    [
+     19.469721109000602,
+     23.76
+    ]
+   ],
+   "heard": [
+    [
+     "Rice is often served in round bowls. The juice of lemons makes fine punch.",
+     "Rice is often served in round bowls. The juice of lemons makes fine punch."
+    ],
+    [
+     "It is easy to tell the depth of a well. These days a chicken leg is a rare dish.",
+     "It is easy to tell the depth of a well. These days, a chicken leg is a rare dish."
+    ],
+    [
+     "The box was thrown beside the parked truck. The hogs were fed chopped corn and garbage.",
+     "The box was thrown beside the parked truck. The hogs were fed chopped corn and garbage."
+    ],
+    [
+     "The birch canoe slid on the smooth planks. Glue the sheet to the dark blue background.",
+     "The birch canoe slid on the smooth planks, glued the sheet to the dark blue background."
+    ],
+    [
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening.",
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening."
+    ],
+    [
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through.",
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through."
+    ],
+    [
+     "The boy was there when the sun rose. A rod is used to catch pink salmon.",
+     "The boy was there when the sun rose. A rod is used to catch pink salmon."
+    ],
+    [
+     "Four hours of steady work faced us. A large size in stockings is hard to sell.",
+     "Four hours of steady work faced us. A large size in stockings is hard to sell."
+    ],
+    [
+     "Rice is often served in round bowls. The juice of lemons makes fine punch.",
+     "Rice is often served in round bowls. The juice of lemons makes fine punch."
+    ],
+    [
+     "It is easy to tell the depth of a well. These days a chicken leg is a rare dish.",
+     "It is easy to tell the depth of a well. These days, a chicken leg is a rare dish."
+    ],
+    [
+     "The box was thrown beside the parked truck. The hogs were fed chopped corn and garbage.",
+     "The box was thrown beside the parked truck. The hogs were fed chopped corn and garbage."
+    ],
+    [
+     "The birch canoe slid on the smooth planks. Glue the sheet to the dark blue background.",
+     "The birch canoe slid on the smooth planks, glued the sheet to the dark blue background."
+    ],
+    [
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening.",
+     "Help the woman get back to her feet. A pot of tea helps to pass the evening."
+    ],
+    [
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through.",
+     "The source of the huge river is the clear spring. Kick the ball straight and follow through."
+    ],
+    [
+     "The boy was there when the sun rose. A rod is used to catch pink salmon.",
+     "The boy was there when the sun rose. A rod is used to catch pink salmon."
+    ],
+    [
+     "Four hours of steady work faced us. A large size in stockings is hard to sell.",
+     "Four hours of steady work faced us. A large size in stockings is hard to sell."
+    ]
+   ],
+   "time_against_first": 3.4278973639571904
+  }
+ ]
+}

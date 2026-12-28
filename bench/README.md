@@ -53,9 +53,11 @@ llama.cpp's settings, chosen by trying them on an 8 vCPU Ryzen 9950X with Qwen2.
 The `portable` files measure `bie` without `BLOOD_CPU=native`. `ryzen-9950x-6t-...-q8-defaults` compares with
 llama.cpp's default settings, at an older commit of `bie`.
 
-The `voice` files are from `hear.py` and `speak.py`, on 8 vCPU virtual machines. `voice-speak-desktop` and the transcription
-of sentences ran on family 26, model 68, `voice-hear-long-2` on family 26, model 2, and the other `voice-speak` files on
-family 25, model 160, with an earlier `bie`. `bie-before` is commit `4258107`. In them `bie-4t` runs with
+The `voice` files are from `hear.py` and `speak.py`, on 8 vCPU virtual machines. `voice-speak-desktop`, `voice-speak-desktop-2` and the transcription
+of sentences ran on family 26, model 68, `voice-speak-server` and `voice-hear-long-2` on family 26, model 2, and the other `voice-speak` files on
+family 25, model 160, with an earlier `bie`. `bie-before` is commit `4258107`. The `voice-speak-desktop` files
+with a number of clients in their name are from v0.2.0; `-desktop`, `-desktop-2` and `-server` have v0.3.0 or a build shortly before it, and v0.2.0 next to it. The `-server` one is from
+before the work on memory and start-up. In them `bie-4t` runs with
 `--threads 4`, and `qwentts.cpp-8t` is qwentts.cpp changed in one line to use every CPU. `voice-speak-4-bit`,
 `voice-speak-long` and `voice-hear-cuts` say in the file how they were made.
 
