@@ -18,21 +18,38 @@ priv fn sine_squared(x: simd<f32, 8>) -> simd<f32, 8> {
     b * b
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn activate_slice(s: Snake, x: [f32], mut out: [f32]) {
+    let d = s.alpha.len()
+    let rows = out.len() / d
+    assert x.len() >= rows * d && s.inverse.len() >= d
+    for row in 0..rows {
+        let base = row * d
+        let i: u64 = 0
+        while i < d {
+            let at = base + i
+            let a = std.simd.f32x8.load_slice(x, at)
+            let b = sine_squared(a * std.simd.f32x8.load_slice(s.alpha, i))
+            let z = std.simd.f32x8.fma(b, std.simd.f32x8.load_slice(s.inverse, i), a)
+            std.simd.f32x8.store_slice(z, mut out, at)
+            i += 8
+        }
+    }
+}
+
 priv fn activate(s: Snake, x: [f32], mut y: [f32]) needs { std.tasks.Tasks } {
     let d = s.alpha.len()
     let width = std.tasks.Tasks.width()
-    let chunk = (x.len() / d + width - 1) / width * d
+    let min_chunk: u64 = 131072
+    if width <= 1 || x.len() <= min_chunk {
+        activate_slice(s, x, mut y[0..x.len()])
+        return
+    }
+    let min_rows = (min_chunk + d - 1) / d
+    let per_worker = (x.len() / d + width - 1) / width
+    let chunk = std.num.max(min_rows, per_worker) * d
     std.tasks.par_for_chunks_mut(mut y[0..x.len()], chunk) { part, mut out =>
-        for row in 0..out.len() / d {
-            let i: u64 = 0
-            while i < d {
-                let at = row * d + i
-                let a = std.simd.f32x8.load_slice(x, part * chunk + at)
-                let b = sine_squared(a * std.simd.f32x8.load_slice(s.alpha, i))
-                let z = std.simd.f32x8.fma(b, std.simd.f32x8.load_slice(s.inverse, i), a)
-                std.simd.f32x8.store_slice(z, mut out, at)
-                i += 8
-            }
-        }
+        activate_slice(s, x[part * chunk..part * chunk + out.len()], mut out)
     }
 }

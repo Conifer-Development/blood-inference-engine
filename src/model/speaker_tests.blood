@@ -72,6 +72,18 @@ priv const FRAMES: [u16; 832] = [
     1687, 1746, 199, 1176, 625, 69, 1943, 1215, 1025, 1179, 645, 1615, 896, 1759, 586, 803,
 ]
 
+/// Gives the codes of a frame whatever the scores say, and counts how often they were the best.
+struct Script { codes: Vec<u16>, at: u64, hits: u64 }
+
+impl Chooser for Script {
+    fn choose(mut c: Script, scores: [f32]) -> u32 {
+        c.at += 1
+        let code = c.codes[c.at].to_u32()
+        if best_of(scores) == code { c.hits += 1 }
+        code
+    }
+}
+
 priv fn best_of(xs: [f32]) -> u32 { argmax(xs).to_u32() }
 
 /// Speaks the text, feeding back the expected frames, so that one near tie doesn't hide what follows.
@@ -110,12 +122,9 @@ fn compare_speech(file: str, gap: f32, least: u64) needs { std.sys.Env, std.sys.
         let want = FRAMES[t * BOOKS..(t + 1) * BOOKS]
         if best_of(scores) == want[0].to_u32() { firsts += 1 }
         let frame: Vec<u16> = Vec.filled(BOOKS, want[0])
-        let b: u64 = 0
-        s.finish_frames(data, mut p, hidden, mut frame.view_of_mut()) { _, logits =>
-            b += 1
-            if best_of(logits) == want[b].to_u32() { same += 1 }
-            want[b].to_u32()
-        }
+        let states: Vec<Script> = [Script { codes: want.to_vec(), hits: 0, at: 0 }]
+        s.finish_frames(data, mut p, hidden, mut frame.view_of_mut(), mut states)
+        same += states[0].hits
         s.frame_row(data, want, silence, mut w, mut row.view_of_mut())
         s.talker.hidden(data, mut c, mut w, [Step { token: 0, pos: (n + t).to_u32(), slot: 0, logits: true }], row, mut hidden)
         s.first_code(data, mut w, hidden, mut scores)

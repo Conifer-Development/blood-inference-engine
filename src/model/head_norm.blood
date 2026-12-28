@@ -7,10 +7,16 @@ priv const HEADS_PER_PIECE: u64 = 256
 /// Replaces each `w.cols`-wide head of `heads` with its RMS norm times the weights in `w`.
 fn normalize_heads(w: Weight, data: [u8], eps: f32, mut heads: [f32], mut vector: Vec<f32>) needs { std.tasks.Tasks } {
     let hd = w.cols
-    bie.kernel.dequantize(w.t, span(w, data), mut vector.slice_mut(0, hd))
+    bie.kernel.dequantize(w.t, span(w, data, []), mut vector.slice_mut(0, hd))
     std.tasks.par_for_chunks_mut(mut heads, HEADS_PER_PIECE * hd) { _, mut piece =>
         for h in 0..piece.len() / hd { rms_scale(mut piece[h * hd..(h + 1) * hd], vector[0..hd], eps) }
     }
+}
+
+/// [[normalize_heads]] for a single head.
+fn normalize_head(w: Weight, data: [u8], eps: f32, mut head: [f32], mut vector: Vec<f32>) {
+    bie.kernel.dequantize(w.t, span(w, data, []), mut vector.slice_mut(0, w.cols))
+    rms_scale(mut head, vector[0..w.cols], eps)
 }
 
 /// `bie.kernel.rms_norm` in place, with the same bits.

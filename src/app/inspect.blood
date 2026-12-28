@@ -58,7 +58,7 @@ priv fn named(mut out: str, f: bie.gguf.File, name: str, key: str) {
 }
 
 /// One screen about the file. Works for models this engine can't run, and says why it can't.
-fn summary(path: str, data: [u8], f: bie.gguf.File) -> str {
+fn summary(path: str, data: [u8], f: bie.gguf.File) -> str needs { std.tasks.Tasks } {
     let arch = (f.get_str("general.architecture") ?? "").to_owned()
     let out = "$path: ${size_text(data.len())}, GGUF version ${f.version}\n\n"
     named(mut out, f, "name", "general.name")
@@ -87,7 +87,7 @@ fn summary(path: str, data: [u8], f: bie.gguf.File) -> str {
 }
 
 /// "yes" and what for, or what stands in the way.
-priv fn verdict(f: bie.gguf.File, data: [u8]) -> str {
+priv fn verdict(f: bie.gguf.File, data: [u8]) -> str needs { std.tasks.Tasks } {
     try {
         match f.get_str("general.architecture") ?? "" {
             "clip" => {

@@ -161,17 +161,17 @@ priv fn pack_tile_base(u: Unit, q4: bool, w: [u8], row: u64, blocks: u64, mut we
 }
 
 /// One input's running lanes for the low and high eight rows of a tile.
-priv struct Lanes16 { a0: simd<f32, 8>, a1: simd<f32, 8>, b0: simd<f32, 8>, b1: simd<f32, 8> }
+struct Lanes16 { a0: simd<f32, 8>, a1: simd<f32, 8>, b0: simd<f32, 8>, b1: simd<f32, 8> }
 
 @inline(always)
-priv fn Lanes16.zero() -> Lanes16 {
+fn Lanes16.zero() -> Lanes16 {
     let z = std.simd.f32x8.splat(0.0)
     Lanes16 { a0: z, a1: z, b0: z, b1: z }
 }
 
 /// Adds one block and swaps the two lanes, so the next block goes to the other one.
 @inline(always)
-priv fn Lanes16.add(l: Lanes16, lo: simd<i32, 8>, hi: simd<i32, 8>, sw0: simd<f32, 8>, sw1: simd<f32, 8>, sx: simd<f32, 8>) -> Lanes16 {
+fn Lanes16.add(l: Lanes16, lo: simd<i32, 8>, hi: simd<i32, 8>, sw0: simd<f32, 8>, sw1: simd<f32, 8>, sx: simd<f32, 8>) -> Lanes16 {
     Lanes16 {
         a0: l.a1
         a1: std.simd.f32x8.fma(sw0 * sx, lo.to_f32(), l.a0)
@@ -194,7 +194,7 @@ priv fn high_half(v: simd<i32, 16>) -> simd<i32, 8> {
 
 @inline(always)
 @overflow(wrap)
-priv fn Lanes16.put(l: Lanes16, mut out: [f32], at: u64) {
+fn Lanes16.put(l: Lanes16, mut out: [f32], at: u64) {
     std.simd.f32x8.store_slice(l.a0 + l.a1, mut out, at)
     std.simd.f32x8.store_slice(l.b0 + l.b1, mut out, at + 8)
 }
@@ -239,10 +239,10 @@ priv fn tile1_sdot(weights: [u8], scales: [f32], x: [u8], blocks: u64, mut out: 
 
 /// Four inputs times two running lanes for all 16 rows would consume all 32 NEON registers.
 @derive(Copy)
-priv struct Lanes8 { even: simd<f32, 8>, odd: simd<f32, 8> }
+struct Lanes8 { even: simd<f32, 8>, odd: simd<f32, 8> }
 
 @inline(always)
-priv fn Lanes8.zero() -> Lanes8 {
+fn Lanes8.zero() -> Lanes8 {
     let z = std.simd.f32x8.splat(0.0)
     Lanes8 { even: z, odd: z }
 }

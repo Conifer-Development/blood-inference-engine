@@ -5,6 +5,7 @@ namespace bie.kernel
 priv fn few_unit(t: DType, u: Unit, n: u64) -> Unit {
     match t {
         .Q4_0 | .Q8_0 => if n < PACK_MIN { u } else { tile_unit(u, t is .Q4_0) }
+        .Q8_0x16 | .Q8_0x16s | .Q4_0x16 => stored_unit(t, u)
         // K packing only understands the original two layouts.
         _ => if u is .Sdot { .Madd } else { u }
     }
@@ -27,6 +28,7 @@ pub fn ready(t: DType, unit: Unit, x: [f32], n: u64, mut out: [u8]) requires out
     match t {
         .F32 | .F16 => {}
         .Q4_0 | .Q8_0 => quantize_row(u, weight_offset(u, t is .Q4_0), x, mut out)
+        .Q8_0x16 | .Q8_0x16s | .Q4_0x16 => quantize_row(u, stored_offset(t, u), x, mut out)
         .Q5_0 | .Q4_K | .Q5_K | .Q6_K => input_k(t, u, x, mut out)
     }
 }
@@ -37,15 +39,21 @@ pub struct Pack { priv lane: Lane }
 pub fn Pack.new() -> Pack { Pack { lane: Lane { weights: [], scales: [], out: [] } } }
 
 /// `y[i * rows + r] = dot(w.row(first + r), x.row(i))` for `n` inputs of `cols` floats and `rows` rows, with the bits
-/// `matmul` gives. `bytes` holds the inputs one after the other as `ready` left them.
+/// `matmul` gives. `bytes` holds the inputs one after the other as `ready` left them. Weights in stored tiles need
+/// `first` and `rows` to be multiples of [[TILE]].
 pub fn ready_rows(t: DType, unit: Unit, w: [u8], first: u64, rows: u64, x: [f32], bytes: [u8], cols: u64, n: u64, mut p: Pack, mut y: [f32])
     requires w.len() >= (first + rows) * t.row_bytes(cols) && x.len() == n * cols && y.len() == n * rows
         && bytes.len() == n * ready_bytes(t, unit, cols, n)
 {
+    assert readable(t, unit)
     let u = few_unit(t, unit, n)
     let row = t.row_bytes(cols)
     let blocks = few_blocks(t, cols)
     let stride = ready_bytes(t, unit, cols, n)
+    if t.is_tiled() {
+        stored_rows(t, u, w, row, first, rows, bytes, stride, n, blocks, mut y, rows)
+        return
+    }
     if n == 1 {
         one_input(t, u, w, row, first, x, bytes, blocks, mut y)
         return
@@ -75,6 +83,7 @@ priv fn one_input(t: DType, u: Unit, w: [u8], row: u64, first: u64, x: [f32], by
     match t {
         .F32 | .F16 => float_rows(t is .F16, w, row, first, x, mut y)
         .Q4_0 | .Q8_0 => rows_direct(u, t is .Q4_0, w, row, first, bytes, blocks, mut y)
+        .Q8_0x16 | .Q8_0x16s | .Q4_0x16 => {}
         .Q5_0 | .Q4_K | .Q5_K | .Q6_K => rows_k(t, u, w, row, first, bytes, blocks, mut y)
     }
 }

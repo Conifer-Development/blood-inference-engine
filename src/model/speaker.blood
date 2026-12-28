@@ -49,6 +49,8 @@ pub struct Speaker {
     priv heads: Vec<Weight>
     /// From the talker's width to the predictor's, where they differ.
     priv narrow: Option<(Weight, Weight)>
+    /// The `heads` after [[Speaker.arrange]].
+    priv tiles: Vec<u8>
 }
 
 /// A metadata integer below `limit`.
@@ -151,11 +153,12 @@ pub fn Speaker.load(f: bie.gguf.File) -> Speaker fails { Error } {
         narrow: if wide == slim { .None } else {
             .Some((weight(f, "code_pred.mtp_proj.weight", wide, slim)?, weight(f, "code_pred.mtp_proj.bias", slim, 1)?))
         }
+        tiles: []
     }
 }
 
 /// Unpacks row `i` of `w`.
-priv fn unpack_row(w: Weight, data: [u8], i: u64, mut out: [f32]) {
+fn unpack_row(w: Weight, data: [u8], i: u64, mut out: [f32]) {
     assert i < w.rows
     let bytes = w.t.row_bytes(w.cols)
     let at = w.at + i * bytes
@@ -170,12 +173,12 @@ priv fn Speaker.text_rows(s: Speaker, data: [u8], mut w: Workspace, tokens: [u32
     grow(mut w.up, n * inner)
     grow(mut w.vector, std.num.max(inner, s.text_out.rows))
     for i in 0..n { unpack_row(s.text, data, tokens[i].to_u64(), mut w.up.slice_mut(i * inner, (i + 1) * inner)) }
-    project(s.text_in, .Some(s.text_in_bias), data, w.up[0..n * inner], n, mut w.gate.slice_mut(0, n * inner), mut w.vector, mut w.kernel)
+    project(s.text_in, .Some(s.text_in_bias), data, [], w.up[0..n * inner], n, mut w.gate.slice_mut(0, n * inner), mut w.vector, mut w.kernel)
     for i in 0..n * inner { w.up[i] = 1.0 }
     bie.kernel.silu_mul(mut w.gate.slice_mut(0, n * inner), w.up[0..n * inner])
     out.truncate(n * s.text_out.rows)
     grow(mut out, n * s.text_out.rows)
-    project(s.text_out, .Some(s.text_out_bias), data, w.gate[0..n * inner], n, mut out.view_of_mut(), mut w.vector, mut w.kernel)
+    project(s.text_out, .Some(s.text_out_bias), data, [], w.gate[0..n * inner], n, mut out.view_of_mut(), mut w.vector, mut w.kernel)
 }
 
 /// The language code for `name`, or nothing to let the model tell from the text. A voice with a dialect speaks that instead of Mandarin.
@@ -221,6 +224,11 @@ pub fn Speaker.prompt(s: Speaker, data: [u8], mut w: Workspace, opening: [u32], 
     }
 }
 
+/// How many of the rows of [[Speaker.prompt]] come before the text. They are the same for every text with these settings.
+pub fn Speaker.preface_len(s: Speaker, opening: u64, voice: u64, language: Option<str>) -> u64 {
+    opening + (if s.language_code(voice, language).is_some() { 6 } else { 5 })
+}
+
 /// How many rows [[Speaker.prompt]] makes at most.
 pub fn Speaker.prompt_len(_s: Speaker, opening: u64, text: u64) -> u64 { opening + text + 8 }
 
@@ -255,6 +263,14 @@ pub fn Speaker.first_code(s: Speaker, data: [u8], mut w: Workspace, hidden: [f32
     out.truncate(n * (CODES + 1))
 }
 
+/// Chooses a frame's next code from its scores.
+pub trait Chooser {
+    fn choose(mut c: Self, scores: [f32]) -> u32
+}
+
+/// The most frames that are made in one parallel section.
+priv const TOGETHER: u64 = 8
+
 /// The predictor's buffers, for a number of frames at once.
 pub struct Predictor {
     priv cache: Cache
@@ -265,22 +281,28 @@ pub struct Predictor {
     priv slim: Vec<f32>
     priv hidden: Vec<f32>
     priv logits: Vec<f32>
+    priv crew: Crew
+    priv desks: Vec<Desk>
 }
 
 /// Room for `most` frames at once.
 pub fn Speaker.predictor(s: Speaker, most: u64) -> Predictor {
-    Predictor { cache: Cache.new(s.predictor.config, most, BOOKS), work: Workspace.new(), batch: [], wide: [], slim: [], hidden: [], logits: [] }
+    Predictor { cache: Cache.new(s.predictor.config, most, BOOKS), work: Workspace.new(), batch: [], wide: [], slim: [], hidden: [], logits: [], crew: Crew.new(), desks: [] }
 }
 
 /// Fills in codes 1 to 15 of the frames in `frames`, whose first codes are there already. `hidden` is the talker's row for each
-/// frame. `pick(i, logits)` chooses the next code of frame `i`.
-pub fn Speaker.finish_frames(s: Speaker, data: [u8], mut p: Predictor, hidden: [f32], mut frames: [u16], pick: (u64, [f32]) -> u32)
-    needs { std.tasks.Tasks }
+/// frame. `states[i]` chooses the codes of frame `i`, on any thread.
+pub fn Speaker.finish_frames<P: Chooser + std.Portable + std.Storable>(s: Speaker, data: [u8], mut p: Predictor, hidden: [f32], mut frames: [u16],
+    mut states: Vec<P>) needs { std.tasks.Tasks }
 {
     let d = s.talker.config.dim
     let n = frames.len() / BOOKS
-    assert hidden.len() == n * d
+    assert hidden.len() == n * d && states.len() == n
     if n == 0 { return }
+    if n <= TOGETHER && std.tasks.Tasks.width() > 1 {
+        s.frames_together(data, mut p, hidden, mut frames, mut states)
+        return
+    }
     grow(mut p.wide, 2 * n * d)
     p.batch.clear()
     for i in 0..n {
@@ -294,15 +316,15 @@ pub fn Speaker.finish_frames(s: Speaker, data: [u8], mut p: Predictor, hidden: [
         if s.narrow is .Some((w, bias)) {
             grow(mut p.slim, rows * slim)
             grow(mut p.work.vector, slim)
-            project(w, .Some(bias), data, p.wide[0..rows * d], rows, mut p.slim.slice_mut(0, rows * slim), mut p.work.vector, mut p.work.kernel)
+            project(w, .Some(bias), data, [], p.wide[0..rows * d], rows, mut p.slim.slice_mut(0, rows * slim), mut p.work.vector, mut p.work.kernel)
             s.predictor.hidden(data, mut p.cache, mut p.work, p.batch, p.slim[0..rows * slim], mut p.hidden)
         } else {
             s.predictor.hidden(data, mut p.cache, mut p.work, p.batch, p.wide[0..rows * d], mut p.hidden)
         }
         grow(mut p.logits, n * CODES)
-        project(s.heads[b - 1], .None, data, p.hidden[0..n * slim], n, mut p.logits.slice_mut(0, n * CODES), mut p.work.vector, mut p.work.kernel)
+        project(s.heads[b - 1], .None, data, s.tiles, p.hidden[0..n * slim], n, mut p.logits.slice_mut(0, n * CODES), mut p.work.vector, mut p.work.kernel)
         for i in 0..n {
-            let code = pick(i, p.logits[i * CODES..(i + 1) * CODES])
+            let code = states[i].choose(p.logits[i * CODES..(i + 1) * CODES])
             frames[i * BOOKS + b] = code.to_u16()
         }
         if b + 1 == BOOKS { return }

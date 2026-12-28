@@ -24,6 +24,10 @@ fn open_model(path: str) -> std.ReadMap needs { std.sys.Fs } fails { Failure } {
     }
 }
 
+/// Gives back the memory of the pages that were read so far, once a model has copied its weights out of them. Whatever is read
+/// again comes from the file. This only saves memory, so a system that won't is fine.
+fn release(map: std.ReadMap) { map.advise(.DontNeed) ?? () }
+
 /// Reads the tables of the model file `path`, whose bytes are `data`.
 fn read_tables(path: str, data: [u8]) -> bie.gguf.File fails { Failure } {
     let magic: [u8] = "GGUF"

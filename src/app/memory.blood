@@ -49,3 +49,11 @@ fn free_bytes() -> Option<u64> needs { std.sys.Fs } {
 
 /// Whether a cache of `bytes` fits in `free`.
 priv fn fits(bytes: u64, free: u64) -> bool { free >= SPARE_BYTES && bytes <= free - SPARE_BYTES }
+
+/// Whether a copy of all weights in `f` fits in memory next to `bytes` of caches and buffers. Without a copy they are read from the file, which is
+/// slower but lets the system drop them when memory is short.
+fn room_to_copy(f: bie.gguf.File, bytes: u64) -> bool needs { std.sys.Fs } {
+    let weights: u64 = 0
+    for t in f.tensors() { weights += t.bytes }
+    if free_bytes() is .Some(free) { fits(weights, free) && fits(bytes, free - weights) } else { true }
+}

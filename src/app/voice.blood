@@ -43,14 +43,21 @@ fn heard_language(asked: str) -> Option<str> fails { Failure } {
     .Some(bie.listen.language(asked) ?? fail Failure { message: "the language \"$asked\" is not one of ${bie.listen.languages()}" })
 }
 
-/// Loads the listener from its two files.
-fn new_ears(f: bie.gguf.File, encoder: bie.gguf.File, slots: u64, batch: u64) -> bie.listen.Engine needs { std.sys.Fs } fails {
+/// Loads the listener from its two files. `f` and `data` are the tables and the bytes of the first. `copied` is for
+/// [[bie.model.Model.arrange]].
+fn new_ears(f: bie.gguf.File, data: [u8], encoder: bie.gguf.File, slots: u64, batch: u64, copied: () -> ()) -> bie.listen.Engine needs { std.tasks.Tasks, std.sys.Fs } fails {
     Failure, bie.model.Error, bie.tok.Error
 } {
     let model = bie.model.Model.load(f)?
-    let tok = bie.tok.Tokenizer.from_gguf(f)?
     let enc = bie.audio.Encoder.load(encoder) catch { e => fail Failure { message: "can't use the --mmproj file: ${sound_error(e)}" } }
-    check_room(bie.listen.cache_bytes(model, slots), "transcribing ${many(slots, "part")} at once")?
+    let cache = bie.listen.cache_bytes(model, slots)
+    check_room(cache, "transcribing ${many(slots, "part")} at once")?
+    let roomy = room_to_copy(f, cache + model.board_bytes())
+    let tok = scope {
+        let words = fork { bie.tok.Tokenizer.from_gguf(f)? }
+        if roomy { model.arrange(data, copied) }
+        std.tasks.Task.join(move words)
+    }?
     bie.listen.Engine.new(move model, move tok, move enc, slots, std.num.max(batch, slots)) catch {
         bie.listen.Mismatch { message } => fail Failure { message }
     }
@@ -61,6 +68,7 @@ struct Mouth {
     engine: bie.speech.Engine
     script: Script
     priv voices: Voices
+    priv slots: u64
 }
 
 priv struct Voices { codec: bie.codec.Codec, seats: Vec<bie.codec.Voice>, work: bie.codec.Workspace }
@@ -71,15 +79,29 @@ struct Script { tok: bie.tok.Tokenizer, voices: Vec<str>, languages: Vec<str>, d
 /// Positions one piece of a text has, for its tokens and its frames: more than a minute.
 priv const SPEECH_CTX: u64 = 1024
 
-/// Loads the speaker from its two files. `tables` are the decoder's, and `data` and `sound` the bytes of the two.
-fn Mouth.new(f: bie.gguf.File, data: [u8], tables: bie.gguf.File, sound: [u8], slots: u64, batch: u64) -> Mouth needs { std.tasks.Tasks, std.sys.Fs } fails {
+/// Samples of later pieces that may wait for their turn: 240 frames, or 1.8 MiB.
+priv const MAX_AHEAD: u64 = 240 * bie.codec.FRAME
+
+/// Loads the speaker from its two files. `tables` are the decoder's, and `data` and `sound` the bytes of the two. `copied` is for
+/// [[bie.model.Speaker.arrange]], and what was read of `sound` isn't needed at the end either.
+fn Mouth.new(f: bie.gguf.File, data: [u8], tables: bie.gguf.File, sound: [u8], slots: u64, batch: u64, copied: () -> ()) -> Mouth needs { std.tasks.Tasks, std.sys.Fs } fails {
     Failure, bie.model.Error, bie.tok.Error
 } {
     let speaker = bie.model.Speaker.load(f)?
-    let tok = bie.tok.Tokenizer.from_gguf(f)?
-    let codec = bie.codec.Codec.load(tables, sound) catch { e => fail Failure { message: "can't use the --codec file: ${codec_error(e)}" } }
     let c = speaker.talker.config
-    check_room(slots * SPEECH_CTX * c.layers * c.kv_heads * c.head_dim * 8, "speaking ${many(slots, "text")} at once")?
+    let cache = slots * SPEECH_CTX * c.layers * c.kv_heads * c.head_dim * 8
+    check_room(cache, "speaking ${many(slots, "text")} at once")?
+    // The decoder's filters take about as much as their file.
+    let roomy = room_to_copy(f, cache + speaker.talker.board_bytes() + sound.len())
+    // The three don't depend on each other, and reading the words is mostly a single thread's work.
+    let (words, filters) = scope {
+        let words = fork { bie.tok.Tokenizer.from_gguf(f)? }
+        let filters = fork { bie.codec.Codec.load(tables, sound)? }
+        if roomy { speaker.arrange(data, copied) }
+        (std.tasks.Task.join(move words), std.tasks.Task.join(move filters))
+    }
+    let tok = words?
+    let codec = filters? catch { e => fail Failure { message: "can't use the --codec file: ${codec_error(e)}" } }
     let script = Script {
         tok
         voices: [v.name.clone() for v in speaker.voices]
@@ -88,8 +110,12 @@ fn Mouth.new(f: bie.gguf.File, data: [u8], tables: bie.gguf.File, sound: [u8], s
     }
     let engine = bie.speech.Engine.new(move speaker, data, slots, SPEECH_CTX, std.num.max(batch, slots))
     let voices = Voices { seats: [codec.voice() for _ in 0..slots], codec, work: bie.codec.Workspace.new() }
-    Mouth { engine, script, voices }
+    Mouth { engine, script, voices, slots }
 }
+
+fn Mouth.has_work(m: Mouth) -> bool { m.engine.has_work() }
+
+fn Mouth.cancel(mut m: Mouth, id: u64) { m.engine.cancel(id) }
 
 /// One round: the next 80 ms of every text, and some of their sound.
 fn Mouth.step(mut m: Mouth, data: [u8], sound: [u8], mut events: Vec<bie.speech.Event>) needs { std.tasks.Tasks } {
@@ -102,6 +128,172 @@ priv fn speak_round(mut e: bie.speech.Engine, mut v: Voices, data: [u8], sound: 
         if fresh { v.seats[seat] = v.codec.voice() }
         v.codec.decode(sound, mut v.seats[seat], mut v.work, codes, mut out)
     }
+}
+
+/// The sound of one burst, back from a worker. It is empty if the request was cancelled.
+struct Decoded { id: u64, piece: u64, samples: Vec<f32> }
+
+/// What the networks' thread and the one or two workers that decode sound beside it share. Whoever makes one forks [[Workers.run]] for
+/// 0 and for 1, and calls [[Workers.close]] before it joins them.
+struct Workers {
+    /// A seat always goes to the same queue, which keeps its sound in order.
+    queues: Vec<std.sync.Channel<bie.speech.Burst>>
+    back: std.sync.Channel<Decoded>
+    /// Bursts that no worker has finished.
+    decoding: std.sync.Atomic<u64>
+    /// Whether the workers may use all CPUs, because the networks have nothing to do.
+    full_speed: std.sync.Atomic<bool>
+    /// Requests whose sound nobody wants any more.
+    cancelled: std.sync.Mutex<Vec<u64>>
+    seats: u64
+    /// Threads in all, and those of one worker while the networks run.
+    width: u64
+    each: u64
+}
+
+fn Workers.new(count: u64, seats: u64, width: u64) -> Workers {
+    Workers {
+        queues: [std.sync.Channel.new<bie.speech.Burst>(std.num.max(4, seats * 2)) for _ in 0..count]
+        back: std.sync.Channel.new<Decoded>(std.num.max(16, seats * 4))
+        decoding: std.sync.Atomic.new(0u64), full_speed: std.sync.Atomic.new(false), cancelled: std.sync.Mutex.new<Vec<u64>>([])
+        seats, width, each: std.num.max(1, width / 4 / count)
+    }
+}
+
+/// Lets the workers go. Sound that is still queued isn't made.
+fn Workers.close(w: Workers) {
+    for q in w.queues {
+        q.close()
+        while q.try_recv() is .Ok(_) {}
+    }
+    w.back.close()
+}
+
+fn Workers.release(move w: Workers) {
+    let Workers { queues, back, cancelled, .. } = move w
+    for q in move queues { q.release() }
+    back.release()
+    let _ = std.sync.Mutex.into_inner(move cancelled)
+}
+
+/// Threads for the networks now.
+fn Workers.left(w: Workers) -> u64 {
+    if w.decoding.load(.Acquire) > 0 { std.num.max(1, w.width - w.each * w.queues.len()) } else { w.width }
+}
+
+/// Answers each burst of queue `i` with one [[Decoded]], in order, until the queue closes. Who sends counts on an answer to every
+/// burst, so one of a cancelled request gets an empty one.
+fn Workers.answer(w: Workers, i: u64, decode: (bie.speech.Burst) -> Vec<f32>) {
+    loop {
+        let .Ok(b) = try w.queues[i].recv() else { return }
+        let skip = std.sync.Mutex.with(w.cancelled) { mut c => c.contains(b.id) }
+        let samples: Vec<f32> = if skip { [] } else { decode(b) }
+        let _ = w.decoding.fetch_sub(1, .AcqRel)
+        let _ = w.back.send(Decoded { id: b.id, piece: b.piece, samples })
+    }
+}
+
+/// The work of worker `i`, if there is one.
+fn Workers.run(w: Workers, i: u64, codec: bie.codec.Codec, sound: [u8]) needs { std.tasks.Tasks } {
+    if i >= w.queues.len() { return }
+    let seats: Vec<Option<bie.codec.Voice>> = [.None for _ in 0..w.seats]
+    let work = bie.codec.Workspace.new()
+    w.answer(i) { b =>
+        let voice = if b.fresh { codec.voice() } else { std.mem.replace(mut seats[b.seat], .None) ?? codec.voice() }
+        let samples: Vec<f32> = []
+        // With one burst in all, the other worker has nothing to do.
+        let busy = std.num.min(std.num.max(w.decoding.load(.Acquire), 1), w.queues.len())
+        let threads = if w.full_speed.load(.Acquire) { std.num.max(1, w.width / busy) } else { w.each }
+        decode_on(threads, codec, sound, mut voice, mut work, b.codes, mut samples)
+        seats[b.seat] = .Some(voice)
+        samples
+    }
+}
+
+priv fn decode_on(threads: u64, codec: bie.codec.Codec, sound: [u8], mut voice: bie.codec.Voice, mut work: bie.codec.Workspace, codes: [u16], mut out: Vec<f32>)
+    needs { std.tasks.Tasks }
+{
+    provide { Threads(threads) } { codec.decode(sound, mut voice, mut work, codes, mut out) }
+}
+
+/// Sends `b` to its worker. While the queue is full, it takes answers into `back`, so that neither side waits for the other.
+fn Workers.send(w: Workers, move b: bie.speech.Burst, mut back: Vec<Decoded>) {
+    let i = b.seat % w.queues.len()
+    let _ = w.decoding.fetch_add(1, .AcqRel)
+    let item = move b
+    loop {
+        match w.queues[i].try_send(move item) {
+            .Ok(_) => return
+            .Err(.Closed { .. }) => return
+            .Err(.Full { item: again }) => {
+                item = move again
+                let .Ok(d) = try w.back.recv() else { return }
+                back.push(d)
+            }
+        }
+    }
+}
+
+/// Keeps an id that was cancelled, so that the workers skip what is left of it. An id that falls out costs only the work.
+fn Workers.forget(w: Workers, id: u64) {
+    std.sync.Mutex.with(w.cancelled) { mut c =>
+        if c.contains(id) { return }
+        if c.len() >= 64 { let _ = c.try_remove(0) }
+        c.push(id)
+    }
+}
+
+/// Passes on the sound in `d`, unless its request was cancelled.
+priv fn hand_over(move d: Decoded, mut in_flight: Vec<u64>, mut events: Vec<bie.speech.Event>) {
+    let .Some(i) = in_flight.find_index({ x => x == d.id }) else { return }
+    let _ = in_flight.try_remove(i)
+    events.push(.Sound { id: d.id, samples: d.samples })
+}
+
+priv fn drain_decoded(w: Workers, mut in_flight: Vec<u64>, mut events: Vec<bie.speech.Event>) {
+    loop {
+        let .Ok(d) = w.back.try_recv() else { return }
+        hand_over(move d, mut in_flight, mut events)
+    }
+}
+
+/// Reports the requests that are done and have all their sound.
+priv fn flush_done(in_flight: [u64], mut done: Vec<bie.speech.PendingDone>, mut events: Vec<bie.speech.Event>) {
+    for d in done {
+        if !in_flight.any({ x => x == d.id }) { events.push(.Done { id: d.id, finish: d.finish, prompt_tokens: d.prompt_tokens, frames: d.frames }) }
+    }
+    done.retain { d => in_flight.any({ x => x == d.id }) }
+}
+
+/// One round of the server's speech, with sound decoded by `w`. `in_flight` has the id of every burst
+/// that a live request still waits for.
+fn step_overlapped(
+    mut engine: bie.speech.Engine, mut done: Vec<bie.speech.PendingDone>, data: [u8], w: Workers, mut in_flight: Vec<u64>, mut events: Vec<bie.speech.Event>
+) needs { std.tasks.Tasks } {
+    drain_decoded(w, mut in_flight, mut events)
+    if !engine.has_net_work() && !in_flight.is_empty() {
+        w.full_speed.store(true, .Release)
+        if (try w.back.recv()) is .Ok(d) { hand_over(move d, mut in_flight, mut events) }
+        drain_decoded(w, mut in_flight, mut events)
+    }
+    w.full_speed.store(!engine.has_net_work(), .Release)
+    provide { Threads(w.left()) } { engine.step_net(data, mut events) }
+    let bursts: Vec<bie.speech.Burst> = []
+    engine.take_bursts(false, mut bursts, mut done)
+    // Someone waits for the first sound of a text, so it doesn't share the CPUs with another round.
+    let urgent = in_flight.is_empty() && bursts.any({ b => b.urgent })
+    if urgent { w.full_speed.store(true, .Release) }
+    let back: Vec<Decoded> = []
+    for b in move bursts {
+        in_flight.push(b.id)
+        w.send(move b, mut back)
+    }
+    for d in move back { hand_over(move d, mut in_flight, mut events) }
+    while urgent && !in_flight.is_empty() {
+        let .Ok(d) = try w.back.recv() else { break }
+        hand_over(move d, mut in_flight, mut events)
+    }
+    flush_done(in_flight, mut done, mut events)
 }
 
 /// A text ready to be spoken.
@@ -160,8 +352,91 @@ priv fn keep_inputs(output: str, inputs: [str]) needs { std.sys.Fs } fails { Fai
     }
 }
 
+/// Puts the sound of a text's pieces in order. They are made side by side, and come back in any order.
+struct Reel {
+    to_file: bool
+    /// Samples the text may have, and those that are out.
+    limit: u64
+    played: u64 = 0
+    start: u64
+    /// The piece that is heard now, the sound of all from there on, and how many bursts of each are with the workers.
+    at: u64 = 0
+    parts: Vec<Vec<Vec<f32>>>
+    waiting: Vec<u64>
+    /// Samples that wait for the pieces before them.
+    ahead: u64 = 0
+    /// Seconds until the first sound, and what a file gets.
+    first: f64 = 0.0
+    all: Vec<f32> = []
+}
+
+fn Reel.new(pieces: u64, max_frames: u64, to_file: bool, start: u64) -> Reel {
+    Reel { to_file, limit: max_frames * bie.codec.FRAME, start, parts: [[] for _ in 0..pieces], waiting: [0 for _ in 0..pieces] }
+}
+
+fn Reel.take(mut r: Reel, move d: Decoded) {
+    r.waiting[d.piece] -= 1
+    r.ahead += d.samples.len()
+    r.parts[d.piece].push(d.samples)
+}
+
+/// The text is over after `frames`. A piece that filled its context ends the text early, and those after it are not heard.
+fn Reel.end(mut r: Reel, frames: u64) { r.limit = std.num.max(std.num.min(r.limit, frames * bie.codec.FRAME), r.played) }
+
+/// Puts out all sound whose turn it is. `turn` is the first piece that may still get bursts: a piece can't tell with its last burst that
+/// it is over, since the model says so only after it.
+fn Reel.play(mut r: Reel, turn: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    while r.at < r.parts.len() {
+        for samples in std.mem.take(mut r.parts[r.at]) {
+            r.ahead -= samples.len()
+            let n = std.num.min(samples.len(), r.limit - r.played)
+            if n == 0 { continue }
+            if r.first == 0.0 { r.first = seconds(r.start) }
+            r.played += n
+            if r.to_file { r.all.append_copy(samples.slice(0, n)) } else { std.sys.Stdio.write_out(sample_bytes(samples[0..n]))? }
+        }
+        if r.at >= turn || r.waiting[r.at] > 0 { return }
+        r.at += 1
+    }
+}
+
+/// `bie speak` with sound decoded by `w` beside the networks.
+fn speak_overlapped(
+    mut e: bie.speech.Engine, data: [u8], w: Workers, mut r: Reel, mut done: Vec<bie.speech.PendingDone>
+) needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let in_flight: u64 = 0
+    while e.has_work() || in_flight > 0 {
+        w.full_speed.store(!e.has_net_work(), .Release)
+        if e.has_net_work() {
+            let events: Vec<bie.speech.Event> = []
+            provide { Threads(w.left()) } { e.step_net(data, mut events) }
+        }
+        let bursts: Vec<bie.speech.Burst> = []
+        e.take_bursts(r.to_file && w.queues.len() > 1 && r.ahead < MAX_AHEAD, mut bursts, mut done)
+        let urgent = in_flight == 0 && bursts.any({ b => b.urgent })
+        if urgent { w.full_speed.store(true, .Release) }
+        let back: Vec<Decoded> = []
+        in_flight += bursts.len()
+        for b in move bursts {
+            r.waiting[b.piece] += 1
+            w.send(move b, mut back)
+        }
+        if (urgent || !e.has_net_work()) && back.len() < in_flight {
+            if (try w.back.recv()) is .Ok(d) { back.push(d) }
+        }
+        loop {
+            let .Ok(d) = w.back.try_recv() else { break }
+            back.push(d)
+        }
+        in_flight -= back.len()
+        for d in move back { r.take(move d) }
+        for d in done { r.end(d.frames) }
+        r.play(e.turn_of(0))?
+    }
+}
+
 /// `speak`: says a text into a file, or to standard output as it comes.
-priv fn speak(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails {
+priv fn speak(f: bie.gguf.File, model: std.ReadMap, o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails {
     std.sys.IoError, bie.model.Error, bie.tok.Error, Usage, Failure
 } {
     let to_file = o.output != "" && o.output != "-"
@@ -173,29 +448,61 @@ priv fn speak(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.Tasks,
     let sound = map.view_of()
     // Someone who listens needs no more than the next piece in advance.
     let slots = std.num.min(std.num.min(o.slots, if to_file { o.slots } else { 2 }), std.num.max(bie.speech.pieces(text).len(), 1))
-    let m = Mouth.new(f, data, read_tables(o.codec, sound)?, sound, slots, o.batch)?
+    let data = model.view_of()
+    let m = Mouth.new(f, data, read_tables(o.codec, sound)?, sound, slots, o.batch) { release(model) }?
+    release(model)
+    release(map)
     let lines = m.script.read(Part { text, voice: o.voice.clone(), language: o.language.clone(), directions: o.directions.clone() }) catch { Misread { message, .. } => fail Failure { message } }
+    let num_pieces = lines.pieces.len()
     let request = lines.request(0, o.seed)
+    let max_frames = request.max_frames
     request.hurry = !to_file
     let start = std.perf.now_ns()
     if (try m.engine.submit(move request)) is .Err(_) { fail Failure { message: "the text is too long" } }
+    let Mouth { engine, script: _, voices, slots: _ } = move m
     let all: Vec<f32> = []
     let first: f64 = 0.0
     let frames: u64 = 0
     let whole = true
     if !to_file { std.sys.Stdio.write_out(bie.audio.wav_header(bie.codec.RATE, .None))? }
-    while m.engine.has_work() {
-        let events: Vec<bie.speech.Event> = []
-        m.step(data, sound, mut events)
-        for e in events {
-            match e {
-                .Sound { samples, .. } => {
-                    if first == 0.0 { first = seconds(start) }
-                    if to_file { all.append_copy(samples) } else { std.sys.Stdio.write_out(sample_bytes(samples))? }
-                }
-                .Done { finish, frames: n, .. } => {
-                    frames = n
-                    whole = finish is .Stop
+    let width = std.tasks.Tasks.width()
+    if width >= 4 {
+        let reel = Reel.new(num_pieces, max_frames, to_file, start)
+        let done: Vec<bie.speech.PendingDone> = []
+        // A second worker only helps with pieces that are made in advance.
+        let w = Workers.new(if to_file && slots > 1 { 2 } else { 1 }, slots, width)
+        let err: Option<std.sys.IoError> = .None
+        let codec = voices.codec
+        scope {
+            let one = fork { w.run(0, codec, sound) }
+            let two = fork { w.run(1, codec, sound) }
+            if (try speak_overlapped(mut engine, data, w, mut reel, mut done)) is .Err(e) { err = .Some(e) }
+            w.close()
+            std.tasks.Task.join_ok(move one)
+            std.tasks.Task.join_ok(move two)
+        }
+        w.release()
+        if err is .Some(e) { fail e }
+        for d in done {
+            frames = d.frames
+            whole = d.finish is .Stop
+        }
+        first = reel.first
+        all = std.mem.take(mut reel.all)
+    } else {
+        while engine.has_work() {
+            let events: Vec<bie.speech.Event> = []
+            speak_round(mut engine, mut voices, data, sound, mut events)
+            for e in events {
+                match e {
+                    .Sound { samples, .. } => {
+                        if first == 0.0 { first = seconds(start) }
+                        if to_file { all.append_copy(samples) } else { std.sys.Stdio.write_out(sample_bytes(samples))? }
+                    }
+                    .Done { finish, frames: n, .. } => {
+                        frames = n
+                        whole = finish is .Stop
+                    }
                 }
             }
         }
@@ -209,7 +516,7 @@ priv fn speak(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.Tasks,
 }
 
 /// `transcribe`: writes down what is said in a sound file.
-priv fn transcribe(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails {
+priv fn transcribe(f: bie.gguf.File, model: std.ReadMap, o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails {
     std.sys.IoError, bie.model.Error, bie.tok.Error, Failure
 } {
     let language = heard_language(o.language)?
@@ -221,7 +528,9 @@ priv fn transcribe(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.T
     let map = open_model(o.encoder)?
     defer std.ReadMap.close(move map) ?? ()
     let sound = map.view_of()
-    let e = new_ears(f, read_tables(o.encoder, sound)?, o.slots, o.batch)?
+    let data = model.view_of()
+    let e = new_ears(f, data, read_tables(o.encoder, sound)?, o.slots, o.batch) { release(model) }?
+    release(model)
     let context = e.tok.encode(o.context, false)
     let long = samples.len().to_f64() / bie.listen.RATE.to_f64()
     let start = std.perf.now_ns()

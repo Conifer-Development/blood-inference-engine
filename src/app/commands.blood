@@ -78,21 +78,23 @@ priv fn on_model(o: Options) -> u8 needs {
             let ids = tok.encode(read_prompt(o)?, true)
             say("$ids")?
         }
-        "generate" => generate(f, data, o)?
-        "bench" => bench(f, data, o)?
-        "speak" => speak(f, data, o)?
-        "transcribe" => transcribe(f, data, o)?
-        _ => return chat(f, data, o)?
+        "generate" => generate(f, map, o)?
+        "bench" => bench(f, map, o)?
+        "speak" => speak(f, map, o)?
+        "transcribe" => transcribe(f, map, o)?
+        _ => return chat(f, map, o)?
     }
     0
 }
 
 /// Ctrl-C keeps its usual meaning here and ends the process at once.
-priv fn generate(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails {
+priv fn generate(f: bie.gguf.File, map: std.ReadMap, o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails {
     std.sys.IoError, bie.model.Error, bie.tok.Error, Usage, Failure
 } {
     let text = read_prompt(o)?
-    let r = Runner.new(f, o, 1)?
+    let data = map.view_of()
+    let r = Runner.open(f, data, o, 1) { release(map) }?
+    release(map)
     let talk = Talk.new(o.system)
     talk.add("user", text)
     let prompt = if o.raw { encode_raw(r.tok, text) } else { r.encode_talk(talk.messages, o)? }
@@ -150,11 +152,17 @@ priv fn serve(o: Options) -> u8 needs {
         mouth: if mouth is .Some(m) { m.view_of() } else { none }
         codec: if codec is .Some(m) { m.view_of() } else { none }
     }
-    serve_files(shelf, o)?
+    serve_files(shelf, o) {
+        if writer is .Some(m) { release(m) }
+        if ears is .Some(m) { release(m) }
+        if mouth is .Some(m) { release(m) }
+        if codec is .Some(m) { release(m) }
+    }?
     0
 }
 
-priv fn serve_files(s: Shelf, o: Options) needs {
+/// `loaded` runs when the pages of the files that were read so far aren't needed for a while.
+priv fn serve_files(s: Shelf, o: Options, loaded: () -> ()) needs {
     std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random
 } fails { std.sys.IoError, bie.model.Error, bie.tok.Error, Usage, Failure } {
     // The pool's threads must start with these blocked, or a signal would end the process at once.
@@ -173,7 +181,7 @@ priv fn serve_files(s: Shelf, o: Options) needs {
         max_audio: o.max_audio << 20
     }
     if o.model != "" {
-        let r = Runner.new(read_tables(o.model, s.writer)?, o, o.slots)?
+        let r = Runner.open(read_tables(o.model, s.writer)?, s.writer, o, o.slots, loaded)?
         options.model_id = if o.id == "" { file_stem(o.model) } else { o.id.clone() }
         options.ctx = r.ctx
         options.max_prompt = prompt_bytes(r.tok, r.ctx)
@@ -181,20 +189,20 @@ priv fn serve_files(s: Shelf, o: Options) needs {
         house.writer.push(move r)
     }
     if o.listener != "" {
-        let e = new_ears(read_tables(o.listener, s.ears)?, read_tables(o.encoder, s.encoder)?, o.slots, o.batch)?
+        let e = new_ears(read_tables(o.listener, s.ears)?, s.ears, read_tables(o.encoder, s.encoder)?, o.slots, o.batch, loaded)?
         options.listener_id = file_stem(o.listener)
         desk.ears = .Some(e.tok.clone())
         house.ears.push(move e)
     }
     if o.speaker != "" {
-        let m = Mouth.new(read_tables(o.speaker, s.mouth)?, s.mouth, read_tables(o.codec, s.codec)?, s.codec, o.slots, o.batch)?
+        let m = Mouth.new(read_tables(o.speaker, s.mouth)?, s.mouth, read_tables(o.codec, s.codec)?, s.codec, o.slots, o.batch, loaded)?
         options.speaker_id = file_stem(o.speaker)
         options.wav_head = bie.audio.wav_header(bie.codec.RATE, .None)
         desk.mouth = .Some(m.script.clone())
         house.mouth.push(move m)
     }
-    house.warm_up(s)
-    bie.server.serve(options, { input => desk.read(input) }, { mut t => house.turn(s, mut t) })?
+    loaded()
+    house.run_server(s, options, desk)?
 }
 
 /// `a/b.gguf` as `b`.

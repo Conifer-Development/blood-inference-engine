@@ -44,6 +44,30 @@ pub enum Event {
     Done { id: u64, finish: Finish, prompt_tokens: u64, frames: u64 }
 }
 
+/// One batch of frames ready for the sound decoder, in order for its piece.
+pub struct Burst {
+    pub id: u64
+    /// Decoder voice slot (`0..slots`). Each piece decoded concurrently uses a distinct seat.
+    pub seat: u64
+    /// Piece index within the text (`0..pieces.len()`).
+    pub piece: u64
+    /// Starts a new piece, so the decoder must reset this seat's voice state.
+    pub fresh: bool
+    /// First sound of a `hurry` text: decode without delaying behind another network round.
+    pub urgent: bool
+    /// Frame codes, a non-empty multiple of `bie.model.BOOKS`.
+    pub codes: Vec<u16>
+}
+
+/// A finished request waiting until its queued bursts finish decoding.
+@derive(Copy, Eq)
+pub struct PendingDone {
+    pub id: u64
+    pub finish: Finish
+    pub prompt_tokens: u64
+    pub frames: u64
+}
+
 @derive(Copy, Eq, Show)
 pub enum Refused {
     EmptyText
@@ -64,6 +88,12 @@ priv struct Piece {
     stage: Stage = .Waiting
     /// Frames that haven't become sound yet.
     codes: Vec<u16> = []
+    /// Decoder seat assigned while decoding ahead of `Text.turn` (for `!hurry` multi-piece files).
+    ahead_seat: Option<u64> = .None
+    /// Whether the next burst from this piece starts a fresh codec voice.
+    fresh: bool = true
+    /// Frames already handed to the decoder ahead of `Text.turn`.
+    sent: u64 = 0
 }
 
 /// An accepted request and how far it has come.
@@ -79,6 +109,12 @@ priv struct Text {
     burst: u64
     /// The next sound starts a piece.
     fresh: bool = true
+    /// True before the first burst of this text has been taken.
+    first_burst: bool = true
+}
+
+impl bie.model.Chooser for bie.sample.Sampler {
+    fn choose(mut c: bie.sample.Sampler, scores: [f32]) -> u32 { c.pick(scores) }
 }
 
 /// A piece that is running.
@@ -102,7 +138,13 @@ priv struct Net {
     work: bie.model.Workspace
     predictor: bie.model.Predictor
     silence: Vec<f32>
+    /// What the first positions of every slot in `cache` hold, once they are known to have run.
+    prefaces: Vec<Option<Preface>>
 }
+
+/// What the rows before a text depend on.
+@derive(Eq)
+priv struct Preface { opening: Vec<u32>, voice: u64, language: Option<str> }
 
 pub struct Engine {
     priv net: Net
@@ -133,7 +175,7 @@ pub fn Engine.new(move speaker: bie.model.Speaker, data: [u8], slots: u64, ctx: 
     let cache = bie.model.Cache.new(speaker.talker.config, slots, ctx)
     let predictor = speaker.predictor(slots)
     Engine {
-        net: Net { speaker, cache, work, predictor, silence }
+        net: Net { speaker, cache, work, predictor, silence, prefaces: [.None for _ in 0..slots] }
         ctx
         max_batch
         free: [slots - 1 - i for i in 0..slots]
@@ -170,12 +212,27 @@ pub fn Engine.cancel(mut e: Engine, id: u64) {
 
 pub fn Engine.has_work(e: Engine) -> bool { !e.texts.is_empty() || !e.owed.is_empty() }
 
+/// Whether any text still needs talker/predictor rounds.
+pub fn Engine.has_net_work(e: Engine) -> bool {
+    if !e.jobs.is_empty() { return true }
+    for t in e.texts {
+        for p in t.pieces {
+            if p.stage == .Waiting || p.stage == .Running { return true }
+        }
+    }
+    false
+}
+
+/// The first piece of text `id` that may still get a burst from [[Engine.take_bursts]]. Past the last one if the text is over.
+pub fn Engine.turn_of(e: Engine, id: u64) -> u64 { e.texts[e.texts.find_index({ t => t.ask.id == id }) ?? return std.u64.MAX].turn }
+
 /// Forgets text `t` with all that runs for it, and answers its last event.
 priv fn Engine.finish(mut e: Engine, t: u64, finish: Finish) -> Event {
     let id = e.texts[t].ask.id
     for j in e.jobs { if j.id == id { e.free.push(j.slot) } }
     e.jobs.retain { j => j.id != id }
     if e.texts[t].seat is .Some(seat) { e.seats.push(seat) }
+    for p in e.texts[t].pieces { if p.ahead_seat is .Some(seat) { e.seats.push(seat) } }
     let tokens: u64 = 0
     for p in e.texts[t].ask.pieces { tokens += p.len() }
     let frames = e.texts[t].heard
@@ -183,9 +240,8 @@ priv fn Engine.finish(mut e: Engine, t: u64, finish: Finish) -> Event {
     .Done { id, finish, prompt_tokens: tokens, frames }
 }
 
-/// One round. `sound(seat, fresh, codes, out)` appends the samples for some frames to `out`. `fresh` says that they start a new piece, so
-/// the decoder must forget what this seat said before.
-pub fn Engine.step(mut e: Engine, data: [u8], mut events: Vec<Event>, sound: (u64, bool, [u16], mut Vec<f32>) -> ()) needs { std.tasks.Tasks } {
+/// Runs the network half of one round (talker and predictor) and emits any owed cancel events.
+pub fn Engine.step_net(mut e: Engine, data: [u8], mut events: Vec<Event>) needs { std.tasks.Tasks } {
     events.append_move(std.mem.take(mut e.owed))
     e.start_pieces()
     if !e.jobs.is_empty() {
@@ -197,6 +253,12 @@ pub fn Engine.step(mut e: Engine, data: [u8], mut events: Vec<Event>, sound: (u6
         e.take_frames(data)
         e.end_pieces()
     }
+}
+
+/// One round. `sound(seat, fresh, codes, out)` appends the samples for some frames to `out`. `fresh` says that they start a new piece, so
+/// the decoder must forget what this seat said before.
+pub fn Engine.step(mut e: Engine, data: [u8], mut events: Vec<Event>, sound: (u64, bool, [u16], mut Vec<f32>) -> ()) needs { std.tasks.Tasks } {
+    e.step_net(data, mut events)
     e.speak(mut events, sound)
 }
 
@@ -249,6 +311,7 @@ priv fn Engine.drop_extra(mut e: Engine) {
     }
     let .Some((k, t)) = best else { return }
     let Job { slot, piece, id, .. } = e.jobs[k]
+    if e.texts[t].pieces[piece].ahead_seat is .Some(s) { e.seats.push(s) }
     e.texts[t].pieces[piece] = Piece {}
     e.jobs.retain { j => j.id != id || j.piece != piece }
     e.free.push(slot)
@@ -267,6 +330,19 @@ priv fn Engine.start(mut e: Engine, t: u64, piece: u64) {
     e.jobs.push(Job { slot, id: e.texts[t].ask.id, piece, first: bie.sample.Sampler.new(p, [], []), rest: bie.sample.Sampler.new(rest_params(p), [], []) })
 }
 
+/// Gets the keys and values of `preface` into the first positions of `slot`, if any slot still has them. Answers how many positions
+/// that saves.
+priv fn Net.recall(mut n: Net, slot: u64, preface: Preface) -> u64 {
+    let len = n.speaker.preface_len(preface.opening.len(), preface.voice, preface.language)
+    let same = [p is .Some(x) && x == preface for p in n.prefaces]
+    if same[slot] { return len }
+    n.prefaces[slot] = .None
+    let from = same.find_index({ s => s }) ?? return 0
+    n.cache.copy_range(from, slot, 0, len)
+    n.prefaces[slot] = .Some(preface.clone())
+    len
+}
+
 /// Builds the round's batch: a row for every piece being spoken, then prompts, oldest first.
 priv fn fill_batch(mut n: Net, data: [u8], max_batch: u64, texts: [Text], mut jobs: Vec<Job>, mut batch: Vec<bie.model.Step>, mut rows: Vec<f32>)
     needs { std.tasks.Tasks }
@@ -280,10 +356,19 @@ priv fn fill_batch(mut n: Net, data: [u8], max_batch: u64, texts: [Text], mut jo
             if (jobs[i].made == 0) != late { continue }
             let room = max_batch - batch.len()
             if room == 0 { return }
-            if late && jobs[i].pos == 0 {
+            if jobs[i].pos == 0 || (!late && n.prefaces[jobs[i].slot].is_none()) {
                 let id = jobs[i].id
                 let ask = texts[texts.find_index({ t => t.ask.id == id }) ?? 0].ask
-                n.speaker.prompt(data, mut n.work, ask.opening, ask.pieces[jobs[i].piece], ask.voice, ask.language, mut jobs[i].rows)
+                let preface = Preface { opening: ask.opening.clone(), voice: ask.voice, language: ask.language.clone() }
+                if late {
+                    n.speaker.prompt(data, mut n.work, ask.opening, ask.pieces[jobs[i].piece], ask.voice, ask.language, mut jobs[i].rows)
+                    let ready = n.recall(jobs[i].slot, preface)
+                    jobs[i].pos = ready
+                    jobs[i].rows = jobs[i].rows.slice(ready * d, jobs[i].rows.len())
+                } else {
+                    // A frame was made, so the whole prompt has run.
+                    n.prefaces[jobs[i].slot] = .Some(preface)
+                }
             }
             let left = jobs[i].rows.len() / d
             let run = std.num.min(left, room)
@@ -326,14 +411,15 @@ priv fn Engine.start_frames(mut e: Engine) {
     }
 }
 
-// Apart from `step`, so that the closure borrows `jobs` alone.
 priv fn finish_frames(n: Net, mut p: bie.model.Predictor, data: [u8], hidden: [f32], mut frames: Vec<u16>, owners: [u64], mut jobs: Vec<Job>)
     needs { std.tasks.Tasks }
 {
     let d = n.speaker.talker.config.dim
-    n.speaker.finish_frames(data, mut p, hidden[0..owners.len() * d], mut frames.view_of_mut()) { i, logits =>
-        jobs[owners[i]].rest.pick(logits)
-    }
+    // The threads take turns at a frame, so its sampler leaves the job for a while.
+    let samplers: Vec<bie.sample.Sampler> = []
+    for k in owners { samplers.push(std.mem.replace(mut jobs[k].rest, bie.sample.Sampler.new(bie.sample.Params {}, [], []))) }
+    n.speaker.finish_frames(data, mut p, hidden[0..owners.len() * d], mut frames.view_of_mut(), mut samplers)
+    for i in 0..owners.len() { std.mem.swap(mut jobs[owners[i]].rest, mut samplers[i]) }
 }
 
 /// Hands each new frame to its piece, and computes the talker's next rows.
@@ -402,6 +488,102 @@ priv fn Text.next_burst(mut t: Text) -> Vec<u16> {
     t.heard += count
     t.burst = std.num.min(t.burst * 2, LONGEST_BURST)
     all.slice(0, at)
+}
+
+/// Collects ready bursts for asynchronous decoding without running the codec.
+/// When `decode_ahead` is true for a lone `!hurry` text, later pieces running side by side also
+/// yield 12-frame bursts on spare seats so their decoding overlaps with the networks.
+pub fn Engine.take_bursts(mut e: Engine, decode_ahead: bool, mut bursts: Vec<Burst>, mut done: Vec<PendingDone>) {
+    let ends: Vec<(u64, Finish)> = []
+    let ahead_ok = decode_ahead && e.texts.len() == 1
+    for ti in 0..e.texts.len() {
+        let .Some(seat) = e.texts[ti].seat else { continue }
+        let id = e.texts[ti].ask.id
+        let turn = e.texts[ti].turn
+        let codes = e.texts[ti].next_burst()
+        if !codes.is_empty() {
+            let fresh = e.texts[ti].fresh
+            let urgent = e.texts[ti].ask.hurry && e.texts[ti].first_burst
+            e.texts[ti].fresh = false
+            e.texts[ti].first_burst = false
+            bursts.push(Burst { id, seat, piece: turn, fresh, urgent, codes })
+        }
+        if e.advance_turn(ti) is .Some(finish) {
+            ends.push((id, finish))
+            continue
+        }
+        if ahead_ok && !e.texts[ti].ask.hurry {
+            let from = e.texts[ti].turn + 1
+            let total_pieces = e.texts[ti].pieces.len()
+            // Total frames committed across pieces up to each ahead piece, to avoid decoding past max_frames.
+            let committed = e.texts[ti].heard + e.texts[ti].pieces[e.texts[ti].turn].codes.len() / bie.model.BOOKS
+            for p in from..total_pieces {
+                let stage = e.texts[ti].pieces[p].stage
+                let ready = e.texts[ti].pieces[p].codes.len() / bie.model.BOOKS
+                let finished = stage == .Spoken || stage == .CutOff
+                if ready >= LONGEST_BURST || (ready > 0 && finished) {
+                    if committed + e.texts[ti].pieces[p].sent < e.texts[ti].ask.max_frames {
+                        if e.texts[ti].pieces[p].ahead_seat is .None {
+                            if (try e.seats.pop()).ok() is .Some(s) { e.texts[ti].pieces[p].ahead_seat = .Some(s) }
+                        }
+                        if e.texts[ti].pieces[p].ahead_seat is .Some(aseat) {
+                            let count = std.num.min(ready, LONGEST_BURST)
+                            let all = std.mem.take(mut e.texts[ti].pieces[p].codes)
+                            let at = count * bie.model.BOOKS
+                            e.texts[ti].pieces[p].codes = all.slice(at, all.len())
+                            let fresh = e.texts[ti].pieces[p].fresh
+                            e.texts[ti].pieces[p].fresh = false
+                            e.texts[ti].pieces[p].sent += count
+                            let p_done = finished && e.texts[ti].pieces[p].codes.is_empty()
+                            if p_done {
+                                e.texts[ti].pieces[p].ahead_seat = .None
+                                e.seats.push(aseat)
+                            }
+                            bursts.push(Burst { id, seat: aseat, piece: p, fresh, urgent: false, codes: all.slice(0, at) })
+                        }
+                    }
+                }
+                committed += e.texts[ti].pieces[p].sent + e.texts[ti].pieces[p].codes.len() / bie.model.BOOKS
+            }
+        }
+    }
+    for (id, finish) in ends {
+        let .Some(t) = e.texts.find_index({ t => t.ask.id == id }) else { continue }
+        let .Done { id: did, finish: fin, prompt_tokens, frames } = e.finish(t, finish) else { continue }
+        done.push(PendingDone { id: did, finish: fin, prompt_tokens, frames })
+    }
+}
+
+/// Advances `turn` across finished pieces, handing over any ahead-of-turn seat and accounting for frames already sent.
+priv fn Engine.advance_turn(mut e: Engine, ti: u64) -> Option<Finish> {
+    loop {
+        if e.texts[ti].heard >= e.texts[ti].ask.max_frames { return .Some(.Length) }
+        let turn = e.texts[ti].turn
+        if !e.texts[ti].pieces[turn].codes.is_empty() { return .None }
+        match e.texts[ti].pieces[turn].stage {
+            .Waiting | .Running => return .None
+            .CutOff => return .Some(.Length)
+            .Spoken => {}
+        }
+        if turn + 1 == e.texts[ti].pieces.len() { return .Some(.Stop) }
+        e.texts[ti].turn = turn + 1
+        let next = turn + 1
+        let sent = e.texts[ti].pieces[next].sent
+        let left = e.texts[ti].ask.max_frames - e.texts[ti].heard
+        if sent >= left {
+            e.texts[ti].heard = e.texts[ti].ask.max_frames
+            e.texts[ti].pieces[next].codes.clear()
+            return .Some(.Length)
+        }
+        e.texts[ti].heard += sent
+        e.texts[ti].pieces[next].sent = 0
+        e.texts[ti].fresh = e.texts[ti].pieces[next].fresh
+        if e.texts[ti].pieces[next].ahead_seat is .Some(aseat) {
+            if e.texts[ti].seat is .Some(old) { e.seats.push(old) }
+            e.texts[ti].seat = .Some(aseat)
+            e.texts[ti].pieces[next].ahead_seat = .None
+        }
+    }
 }
 
 /// Turns to the next piece once all of this one was heard. Answers how the text ended, if it did.

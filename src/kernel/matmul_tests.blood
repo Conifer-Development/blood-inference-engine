@@ -261,9 +261,14 @@ test "shared tiles take several passes over a large matrix" {
             let s = scratch_for(u)
             let alone: Vec<f32> = Vec.filled(rows * n, 0.0)
             matmul_quant(false, w, rows, cols, x, n, mut alone, mut s, 1)
-            let shared: Vec<f32> = Vec.filled(rows * n, 0.0)
-            matmul_quant(false, w, rows, cols, x, n, mut shared, mut s, 2)
-            assert same_bits(shared, alone)
+            // One and two threads share tiles with different pass sizes. Three still
+            // take the private-buffer path, giving an independent reference.
+            assert 2 * SHARE_MIN <= n && n < 3 * SHARE_MIN
+            for threads in [2u64, 3] {
+                let other: Vec<f32> = Vec.filled(rows * n, 0.0)
+                matmul_quant(false, w, rows, cols, x, n, mut other, mut s, threads)
+                assert same_bits(other, alone)
+            }
         }
     }
 }

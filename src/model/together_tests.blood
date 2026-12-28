@@ -1,0 +1,131 @@
+/// The section for a whole frame against one thread, on small made-up speakers.
+namespace bie.model
+
+/// Chooses codes that depend on every bit of the scores.
+@derive(Copy)
+priv struct Dice { seed: u64 }
+
+impl Chooser for Dice {
+    fn choose(mut c: Dice, scores: [f32]) -> u32 {
+        assert scores.len() == CODES
+        for v in scores { c.seed = std.rand.splitmix_mix(c.seed ^ v.to_bits().to_u64()) }
+        (c.seed % CODES).to_u32()
+    }
+}
+
+/// A speaker as wide as `wide`, whose predictor is `slim` wide with heads of `hd`. Matrices have the ggml type `id`. Only what the
+/// predictor uses is there.
+priv fn small_speaker(wide: u64, slim: u64, hd: u64, id: u32) -> (Vec<u8>, Speaker) fails { bie.gguf.Error, Error } {
+    let f = TinyFile {
+        meta: std.bytes.Bytes.new(), keys: 0, table: std.bytes.Bytes.new(), tensors: 0, data: std.bytes.Bytes.new()
+        seed: 11, omit: "-", swap: ("", 0)
+    }
+    let ffn: u64 = 96
+    for (part, d) in [("talk", wide), ("pred", slim)] {
+        f.int("$part.block_count", 2)
+        f.int("$part.embedding_length", d)
+        f.int("$part.attention.head_count", 2)
+        f.int("$part.attention.head_count_kv", 1)
+        f.int("$part.feed_forward_length", ffn)
+        f.int("$part.context_length", 128)
+        f.int("$part.attention.key_length", hd)
+        f.int("$part.attention.value_length", hd)
+        f.int("$part.rope.dimension_count", hd)
+        f.real("$part.rope.freq_base", 10000.0)
+        f.real("$part.attention.layer_norm_rms_epsilon", 0.00001)
+        f.tensor("$part.output_norm.weight", [d], 0.5, 1.5, false)
+        for i in 0..2 {
+            let b = "$part.blk.$i"
+            f.tensor("$b.attn_norm.weight", [d], 0.5, 1.5, false)
+            for (name, cols, rows) in [("attn_q", d, 2 * hd), ("attn_k", d, hd), ("attn_v", d, hd), ("attn_output", 2 * hd, d), ("ffn_gate", d, ffn), ("ffn_up", d, ffn), ("ffn_down", ffn, d)] {
+                f.blocks("$b.$name.weight", cols, rows, id)
+            }
+            f.tensor("$b.attn_q_norm.weight", [hd], 0.5, 1.5, false)
+            f.tensor("$b.attn_k_norm.weight", [hd], 0.5, 1.5, false)
+            f.tensor("$b.ffn_norm.weight", [d], 0.5, 1.5, false)
+        }
+    }
+    f.blocks("book.0", wide, CODES, 8)
+    f.blocks("book.1", wide, CODES, 8)
+    for i in 0..BOOKS - 1 { f.blocks("head.$i", slim, CODES, id) }
+    f.blocks("narrow", wide, slim, 8)
+    f.tensor("narrow_bias", [slim], -0.5, 0.5, false)
+    let out = std.bytes.Bytes.new()
+    out.push_str("GGUF")
+    out.push_u32_le(3)
+    out.push_u64_le(f.tensors)
+    out.push_u64_le(f.keys)
+    out.push_bytes(f.meta)
+    out.push_bytes(f.table)
+    while out.len() % 32 != 0 { out.push_byte(0) }
+    out.push_bytes(f.data)
+    let data = out.into_vec()
+    let g = bie.gguf.parse(data)?
+    let talker = Model.load_part(g, Part { arch: .Qwen3, keys: "talk", tensors: "talk.", embd: "book.0", output: "book.0" })?
+    let predictor = Model.load_part(g, Part { arch: .Qwen3, keys: "pred", tensors: "pred.", embd: "head.0", output: "head.0" })?
+    let any = weight(g, "book.0", wide, CODES)?
+    let books: Vec<Weight> = []
+    let heads: Vec<Weight> = []
+    for i in 0..BOOKS - 1 {
+        books.push(weight(g, "book.${i % 2}", wide, CODES)?)
+        heads.push(weight(g, "head.$i", slim, CODES)?)
+    }
+    let s = Speaker {
+        talker, predictor, voices: [], languages: [], directed: false
+        marks: Marks { pad: 0, bos: 0, eos: 0, think: 0, nothink: 0, think_bos: 0, think_eos: 0 }
+        text_pad: 0, text_bos: 0, text_eos: 0, text: any, text_in: any, text_in_bias: any, text_out: any, text_out_bias: any
+        books, heads
+        narrow: if wide == slim { .None } else { .Some((weight(g, "narrow", wide, slim)?, weight(g, "narrow_bias", slim, 1)?)) }
+        tiles: []
+    }
+    (move data, move s)
+}
+
+/// Three rounds of frames for one speaker after another, with `n` at a time.
+priv fn frames_of(s: Speaker, data: [u8], unit: bie.kernel.Unit, sizes: [u64]) -> Vec<u16> needs { std.tasks.Tasks } {
+    let most: u64 = 0
+    for n in sizes { most = std.num.max(most, n) }
+    let p = s.predictor(most)
+    p.work.kernel = bie.kernel.scratch_with(unit)
+    let out: Vec<u16> = []
+    let d = s.talker.config.dim
+    for r in 0..sizes.len() {
+        let n = sizes[r]
+        let hidden = [((i * 7919 + r * 131) % 2003).to_f32() / 1001.0 - 1.0 for i in 0..n * d]
+        let frames: Vec<u16> = [if i % BOOKS == 0 { ((i * 37 + r) % CODES).to_u16() } else { 0 } for i in 0..n * BOOKS]
+        let dice: Vec<Dice> = [Dice { seed: i * 100 + r } for i in 0..n]
+        s.finish_frames(data, mut p, hidden, mut frames.view_of_mut(), mut dice)
+        assert dice.len() == n
+        for c in frames { out.push(c) }
+        // The state after a frame depends on all of its scores.
+        for x in dice { out.push((x.seed & 65535).to_u16()) }
+    }
+    out
+}
+
+test "frames made in one section keep their bits" {
+    provide { std.tasks.PoolTasks } {
+        // Nine frames are more than a section takes.
+        let sizes: [u64; 6] = [1, 3, 1, 8, 9, 2]
+        for (wide, slim, hd) in [(64u64, 64u64, 32u64), (96, 32, 80), (32, 32, 80)] {
+            for (id, unit) in [(8u32, bie.kernel.Unit.Dot), (8, .Madd), (8, .Sdot), (2, .Madd), (2, .Dot), (1, .Dot)] {
+                let (data, s) = small_speaker(wide, slim, hd, id)?
+                let one = provide { std.tasks.Tasks.Deterministic } { frames_of(s, data, unit, sizes) }
+                assert std.tasks.Tasks.width() > 1
+                assert frames_of(s, data, unit, sizes) == one
+                s.arrange_for(data, unit) {}
+                assert s.tiles.is_empty() == (id == 1)
+                assert frames_of(s, data, unit, [1]) == one[0..BOOKS + 1]
+                assert frames_of(s, data, unit, sizes) == one
+            }
+        }
+    }
+}
+
+test "a file whose tensors overlap doesn't get more tiles than it has bytes" {
+    provide { std.tasks.PoolTasks } {
+        let (data, s) = small_speaker(64, 64, 32, 8)?
+        s.arrange_for(data[0..4096], .Dot) {}
+        assert s.tiles.is_empty() && s.talker.tiles.is_empty() && s.predictor.tiles.is_empty()
+    }
+}

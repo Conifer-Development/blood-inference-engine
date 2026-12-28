@@ -95,6 +95,7 @@ pub fn matmul(t: DType, w: [u8], rows: u64, cols: u64, x: [f32], n: u64, mut y: 
             s.unit = unit
         }
         .Q4_0 | .Q8_0 => matmul_quant(t is .Q4_0, w, rows, cols, x, n, mut y, mut s, threads)
+        .Q8_0x16 | .Q8_0x16s | .Q4_0x16 => matmul_stored(t, w, rows, cols, x, n, mut y, mut s, threads)
     }
 }
 
@@ -152,7 +153,8 @@ priv fn matmul_quant(q4: bool, w: [u8], rows: u64, cols: u64, x: [f32], n: u64, 
         }
         return
     }
-    if threads > 1 && n >= SHARE_MIN * threads {
+    // Even one thread can write straight into y and reuse each tile across input passes.
+    if n >= SHARE_MIN * threads && rows * cols * n >= INLINE_WORK {
         shared_tiles(q4, w, row, rows, blocks, n, mut y, mut s, threads)
         return
     }
@@ -178,7 +180,9 @@ priv fn shared_tiles(q4: bool, w: [u8], row: u64, rows: u64, blocks: u64, n: u64
     let u = tile_unit(s.unit, q4)
     let stride = quantized_bytes(u, blocks * BLOCK)
     let whole = rows / TILE
-    let pass = std.num.clamp(PASS_PACKED / (blocks * tile_block(u)), threads, std.num.max(whole, threads))
+    // On one thread keep both the packed weights and an input chunk in L2.
+    let budget = if threads == 1 { PASS_BYTES } else { PASS_PACKED }
+    let pass = std.num.clamp(budget / (blocks * tile_block(u)), threads, std.num.max(whole, threads))
     reserve_lanes(mut s, std.num.min(pass, whole))
     for k in 0..std.num.min(pass, whole) {
         grow(mut s.lanes[k].weights, blocks * tile_block(u), 0)

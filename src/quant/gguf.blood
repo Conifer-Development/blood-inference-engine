@@ -229,6 +229,8 @@ priv fn ggml_id(t: bie.kernel.DType) -> u32 {
         .Q4_K => 12
         .Q5_K => 13
         .Q6_K => 14
+        // Only in memory.
+        .Q8_0x16 | .Q8_0x16s | .Q4_0x16 => std.u32.MAX
     }
 }
 

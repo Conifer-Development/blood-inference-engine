@@ -71,7 +71,7 @@ pub enum Error {
     Unsupported { what: str }
 }
 
-/// Where one weight matrix (or vector, with `rows == 1`) lies in the file.
+/// Where one weight matrix (or vector, with `rows == 1`) lies: in the file, or among the tiles if `t` is a form of those.
 @derive(Copy)
 priv struct Weight { t: bie.kernel.DType, at: u64, bytes: u64, rows: u64, cols: u64 }
 
@@ -94,7 +94,7 @@ priv struct Layer {
     down: Weight
 }
 
-/// A loaded model: where its tensors lie, not the bytes themselves.
+/// A loaded model: where its tensors lie in the file, and the weights [[Model.arrange]] took out of it.
 pub struct Model {
     pub config: Config
     priv embd: Weight
@@ -106,6 +106,7 @@ pub struct Model {
     priv freqs: Vec<f64>
     /// Divisors for `freqs` (`rope_freqs.weight`), which Llama 3.1 and later files carry.
     priv freq_factors: Option<Weight>
+    priv tiles: Vec<u8>
 }
 
 /// Larger dimensions are refused, so products of two of them can't overflow.
@@ -240,5 +241,6 @@ pub fn Model.load_part(f: bie.gguf.File, part: Part) -> Model fails { Error } {
         layers: move layers
         freqs: move freqs
         freq_factors: find(f, "rope_freqs.weight", half, 1)?
+        tiles: []
     }
 }

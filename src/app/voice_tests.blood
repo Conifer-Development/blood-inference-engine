@@ -1,0 +1,140 @@
+/// The order of sound that workers decode, and what happens to what nobody waits for.
+namespace bie.app
+
+priv fn burst(id: u64, piece: u64) -> bie.speech.Burst {
+    bie.speech.Burst { id, seat: 0, piece, fresh: false, urgent: false, codes: [id.to_u16()] }
+}
+
+priv fn part(piece: u64, n: u64) -> Decoded { Decoded { id: 0, piece, samples: Vec.filled(bie.codec.FRAME, (piece * 10 + n).to_f32()) } }
+
+test "a full queue of cancelled sound doesn't block the server" {
+    provide { std.tasks.PoolTasks } {
+        let w = Workers.new(1, 2, 4)
+        w.forget(7)
+        let back: Vec<Decoded> = []
+        scope {
+            let hand = fork { w.answer(0) { b => [b.codes[0].to_f32()] } }
+            for i in 0..200 { w.send(burst(if i % 50 == 49 { 8 } else { 7 }, i), mut back) }
+            while back.len() < 200 {
+                let .Ok(d) = try w.back.recv() else { break }
+                back.push(d)
+            }
+            w.close()
+            std.tasks.Task.join_ok(move hand)
+        }
+        assert back.len() == 200 && w.decoding.load(.Acquire) == 0
+        for i in 0..200 { assert back[i].piece == i && back[i].samples.len() == (if i % 50 == 49 { 1 } else { 0 }) }
+        w.release()
+    }
+}
+
+test "sound that comes back in any order is played in order, and none is lost" {
+    provide { std.sys.Stdio.Capture } {
+        let r = Reel.new(3, 100, true, 0)
+        r.waiting = [2, 1, 1]
+        r.take(part(2, 0))
+        r.take(part(0, 0))
+        r.play(0)?
+        assert r.all.len() == bie.codec.FRAME && r.at == 0
+        // The first piece is over, but its last sound is still with a worker.
+        r.take(part(1, 0))
+        r.play(1)?
+        assert r.all.len() == bie.codec.FRAME && r.ahead == 2 * bie.codec.FRAME
+        r.take(part(0, 1))
+        r.play(1)?
+        assert r.at == 1 && r.all.len() == 3 * bie.codec.FRAME
+        r.play(std.u64.MAX)?
+        assert r.ahead == 0 && [r.all[i * bie.codec.FRAME] for i in 0..4] == [0.0, 1.0, 10.0, 20.0]
+    }
+}
+
+test "no more sound comes out than the text may have" {
+    provide { std.sys.Stdio.Capture } {
+        let r = Reel.new(2, 3, true, 0)
+        for p in 0..2 {
+            r.waiting[p] = 1
+            r.take(Decoded { id: 0, piece: p, samples: Vec.filled(2 * bie.codec.FRAME, 0.5) })
+        }
+        r.play(std.u64.MAX)?
+        assert r.all.len() == 3 * bie.codec.FRAME && r.ahead == 0
+    }
+}
+
+priv fn first_codes(b: bie.speech.Burst) -> Vec<f32> {
+    [b.codes[i / bie.codec.FRAME * bie.model.BOOKS].to_f32() for i in 0..b.codes.len() / bie.model.BOOKS * bie.codec.FRAME]
+}
+
+/// What a text sounds like if each frame's sound is its first code over and over. First from [[bie.speech.Engine.step]], then with workers.
+priv fn both_ways(data: [u8], r: bie.speech.Request, slots: u64, workers: u64) -> (Vec<f32>, Vec<f32>, bool, u64) needs { std.tasks.Tasks, std.sys.Stdio } fails {
+    bie.gguf.Error, bie.model.Error, bie.speech.Refused, std.sys.IoError
+} {
+    let plain: Vec<f32> = []
+    let e = bie.speech.Engine.new(bie.model.Speaker.load(bie.gguf.parse(data)?)?, data, 1, 64, 64)
+    e.submit(r.clone())?
+    let whole = true
+    let frames: u64 = 0
+    while e.has_work() {
+        let events: Vec<bie.speech.Event> = []
+        e.step(data, mut events) { _, _, codes, mut out => for i in 0..codes.len() / bie.model.BOOKS { out.push(codes[i * bie.model.BOOKS].to_f32()) } }
+        for ev in events {
+            match ev {
+                .Sound { samples, .. } => plain.append_copy(samples)
+                .Done { finish, frames: n, .. } => {
+                    whole = finish is .Stop
+                    frames = n
+                }
+            }
+        }
+    }
+    let e = bie.speech.Engine.new(bie.model.Speaker.load(bie.gguf.parse(data)?)?, data, slots, 64, 64)
+    e.submit(r.clone())?
+    let reel = Reel.new(r.pieces.len(), r.max_frames, true, 0)
+    let done: Vec<bie.speech.PendingDone> = []
+    let w = Workers.new(workers, slots, 4)
+    let err: Option<std.sys.IoError> = .None
+    scope {
+        let one = fork { w.answer(0) { b => first_codes(b) } }
+        let two = fork { if workers > 1 { w.answer(1) { b => first_codes(b) } } }
+        if (try speak_overlapped(mut e, data, w, mut reel, mut done)) is .Err(x) { err = .Some(x) }
+        w.close()
+        std.tasks.Task.join_ok(move one)
+        std.tasks.Task.join_ok(move two)
+    }
+    w.release()
+    if err is .Some(x) { fail x }
+    assert done.len() == 1 && done[0].frames == frames && reel.all.len() == frames * bie.codec.FRAME
+    (move plain, [reel.all[i * bie.codec.FRAME] for i in 0..reel.all.len() / bie.codec.FRAME], whole, frames)
+}
+
+/// Speaks texts whose pieces end at the code that a text without ends has at `at`, which decides how long the pieces get.
+/// Returns how many texts stopped by themselves and how many were cut.
+fn ends_alike(at: u64) -> (u64, u64) needs { std.tasks.Tasks, std.sys.Stdio } fails {
+    bie.gguf.Error, bie.model.Error, bie.speech.Refused, std.sys.IoError
+} {
+    let params = bie.sample.Params { temperature: 0.1, seed: 3 }
+    let r = bie.speech.Request { id: 0, opening: [1, 2, 3], pieces: [[4, 5], [4, 5], [4, 5], [4, 5]], voice: 0, language: .None, params, max_frames: 200, hurry: false }
+    let (usual, _, _, _) = both_ways(bie.model.tiny_speaker(32, "", ("", 0)), r, 1, 1)?
+    let stopped: u64 = 0
+    let cut: u64 = 0
+    let data = bie.model.tiny_speaker(32, "", ("qwen3-tts.codec.eos_id", usual[at].to_u64()))
+    for seed in 0..10 {
+        r.params.seed = seed
+        let n: u64 = if seed < 5 { 2 } else { 4 }
+        r.pieces = [[4u32, 5] for _ in 0..n]
+        r.max_frames = if seed == 9 { 20 } else { 200 }
+        let slots: u64 = if seed % 2 == 0 { 4 } else { 2 }
+        let (plain, joined, whole, _) = both_ways(data, r, slots, 2)?
+        assert joined == plain
+        if whole { stopped += 1 } else { cut += 1 }
+    }
+    (stopped, cut)
+}
+
+test "a text sounds the same with workers when its pieces end early" { provide { std.tasks.PoolTasks, std.sys.Stdio.Capture } { assert ends_alike(4)?.1 > 0 } }
+test "a text sounds the same with workers when its pieces end later" { provide { std.tasks.PoolTasks, std.sys.Stdio.Capture } { assert ends_alike(8)?.1 > 0 } }
+test "a text sounds the same with workers when its pieces end late" {
+    provide { std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let (stopped, cut) = ends_alike(12)?
+        assert stopped > 0 && cut > 0
+    }
+}

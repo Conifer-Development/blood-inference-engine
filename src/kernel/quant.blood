@@ -101,7 +101,7 @@ priv fn put_word(mut out: [u8], at: u64, v: u32) {
 }
 
 /// Writes `out.len()` weights from `src` as floats. `src` is that many weights in format `t`.
-pub fn dequantize(t: DType, src: [u8], mut out: [f32]) requires src.len() == t.row_bytes(out.len()) {
+pub fn dequantize(t: DType, src: [u8], mut out: [f32]) requires !t.is_tiled() && src.len() == t.row_bytes(out.len()) {
     let n = out.len()
     match t {
         .F32 => for i in 0..n { out[i] = std.f32.from_bits(word_at(src, i * 4)) }
@@ -121,5 +121,6 @@ pub fn dequantize(t: DType, src: [u8], mut out: [f32]) requires src.len() == t.r
             let s = half_at(src, at).to_f32()
             for j in 0..BLOCK { out[b * BLOCK + j] = s * src[at + 2 + j].to_i8().to_f32() }
         }
+        .Q8_0x16 | .Q8_0x16s | .Q4_0x16 => {}
     }
 }

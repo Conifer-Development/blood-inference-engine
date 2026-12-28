@@ -23,10 +23,12 @@ priv fn Rates.line(r: Rates) -> str {
 
 /// Times forward passes alone, over made-up tokens: a prompt that wants one row of logits, then
 /// `parallel` sequences that each grow a token at a time from an empty cache.
-fn bench(f: bie.gguf.File, data: [u8], o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails {
+fn bench(f: bie.gguf.File, map: std.ReadMap, o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails {
     std.sys.IoError, bie.model.Error, bie.tok.Error, Usage, Failure
 } {
-    let r = Runner.new(f, o, o.parallel)?
+    let data = map.view_of()
+    let r = Runner.open(f, data, o, o.parallel) { release(map) }?
+    release(map)
     if o.prompt_tokens > r.ctx || o.max_tokens > r.ctx { fail Usage { message: "--prompt and -n must fit --ctx ${r.ctx}" } }
     let vocab = r.net.model.config.vocab
     let rng = std.rand.seeded(o.seed)

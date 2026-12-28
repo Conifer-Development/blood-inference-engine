@@ -60,13 +60,15 @@ priv fn prompt(mark: str) needs { std.sys.Stdio, std.sys.Env } fails { std.sys.I
     std.sys.Stdio.write_err_bytes(if colour_on(2) { "\x1b[1m$mark\x1b[0m" } else { mark.clone() })?
 }
 
-fn chat(f: bie.gguf.File, data: [u8], o: Options) -> u8 needs {
+fn chat(f: bie.gguf.File, map: std.ReadMap, o: Options) -> u8 needs {
     std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Poll, std.sys.Signals, std.sys.Clock
 } fails { std.sys.IoError, bie.model.Error, bie.tok.Error, Usage, Failure } {
     // Before the pool starts: its threads must have the signal blocked, or it would end the process.
     let signals = std.sys.Signals.open([.Int])?
     defer signals.close() ?? ()
-    let r = Runner.new(f, o, 1)?
+    let data = map.view_of()
+    let r = Runner.open(f, data, o, 1) { release(map) }?
+    release(map)
     let talk = Talk.new(o.system)
     // Say so now if the model has no chat template, not after the first question.
     let _ = r.encode_talk([bie.tok.ChatMessage { role: "user", content: "" }], o)?

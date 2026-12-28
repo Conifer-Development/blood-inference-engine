@@ -68,6 +68,39 @@ test "texts spoken together sound like each one alone" {
     }
 }
 
+test "a voice that spoke before sounds the same" {
+    provide { std.tasks.PoolTasks } {
+        let data = bie.model.tiny_speaker(32, "", ("", 0))
+        // Voices and languages alternate, and texts are longer than the ones before them in the slot.
+        let todo: Vec<Request> = [
+            ask(1, [[4, 5, 6]], 0, 5), ask(3, [[7, 8, 9, 10]], 0, 5), ask(4, [[7, 8]], 0, 5), ask(5, [[9, 9, 9, 9, 9]], 1, 5)
+            ask(7, [[4, 5], [6]], 1, 5), ask(9, [[4, 5, 6, 7, 8, 9]], 0, 5), ask(6, [[11]], 0, 5), ask(11, [[4]], 0, 5)
+        ]
+        todo[7].opening = [1, 2]
+        let alone: Vec<Heard> = []
+        for r in todo { for h in move speak(data, [r.clone()], 1, 64)? { alone.push(move h) } }
+        // One slot in a row, slots that copy from each other, and prompts cut in the middle of what they share.
+        for (slots, batch) in [(1u64, 64u64), (3, 64), (3, 4), (8, 64)] {
+            let all = speak(data, todo.clone(), slots, batch)?
+            for i in 0..todo.len() { assert all[i].codes == alone[i].codes }
+        }
+        // The rows that count as shared are those that the text leaves alone.
+        let s = bie.model.Speaker.load(bie.gguf.parse(data)?)?
+        let d = s.talker.config.dim
+        let work = bie.model.Workspace.new()
+        for voice in [0u64, 1] {
+            for language in [Option.Some("english"), .None] {
+                let a: Vec<f32> = []
+                let b: Vec<f32> = []
+                s.prompt(data, mut work, [1, 2, 3], [4, 5], voice, language, mut a)
+                s.prompt(data, mut work, [1, 2, 3], [6, 7, 8], voice, language, mut b)
+                let n = s.preface_len(3, voice, language) * d
+                assert a[..n] == b[..n] && a[n..n + d] != b[n..n + d]
+            }
+        }
+    }
+}
+
 test "every piece of a text is spoken, each from a fresh start" {
     provide { std.tasks.PoolTasks } {
         // The end mark shares its row with a code the model likes, so it comes up often.
@@ -185,5 +218,112 @@ test "a speech model that lacks something or lies is refused" {
     for key in ["codec.eos_id", "codec.pad_id", "text.tts_pad_id", "num_code_groups", "talker.text_vocab_size", "code_pred.block_count"] {
         assert (try bie.model.Speaker.load(bie.gguf.parse(bie.model.tiny_speaker(48, "qwen3-tts.$key", ("", 0)))?)) is .Err(_)
         assert (try bie.model.Speaker.load(bie.gguf.parse(bie.model.tiny_speaker(48, "", ("qwen3-tts.$key", 1 << 20)))?)) is .Err(_)
+    }
+}
+
+/// Speaks `todo` via split `step_net` + `take_bursts`, assembling per-piece bursts in piece order.
+priv fn speak_split(data: [u8], move todo: Vec<Request>, slots: u64, decode_ahead: bool) -> Vec<Heard> needs { std.tasks.Tasks } fails {
+    bie.gguf.Error, bie.model.Error, Refused
+} {
+    let e = Engine.new(bie.model.Speaker.load(bie.gguf.parse(data)?)?, data, slots, 64, 64)
+    let out: Vec<Heard> = []
+    let piece_codes: Vec<Vec<Vec<u16>>> = []
+    let piece_fresh: Vec<Vec<u64>> = []
+    for r in move todo {
+        let np = r.pieces.len()
+        out.push(Heard { id: r.id, codes: [], starts: [], samples: 0, finish: .None, frames: 0 })
+        piece_codes.push([[] for _ in 0..np])
+        piece_fresh.push([0 for _ in 0..np])
+        e.submit(move r)?
+    }
+    let done: Vec<PendingDone> = []
+    while e.has_work() {
+        let events: Vec<Event> = []
+        e.step_net(data, mut events)
+        let bursts: Vec<Burst> = []
+        let before = [e.turn_of(h.id) for h in out]
+        e.take_bursts(decode_ahead, mut bursts, mut done)
+        for b in move bursts {
+            // Once a piece's turn is over, there is no more of it.
+            assert b.piece >= before[out.find_index({ h => h.id == b.id }) ?? 0]
+            assert b.seat < slots && b.codes.len() > 0 && b.codes.len() % bie.model.BOOKS == 0
+            let k = out.find_index({ h => h.id == b.id }) ?? 0
+            if b.fresh { piece_fresh[k][b.piece] += 1 }
+            piece_codes[k][b.piece].append_copy(b.codes)
+        }
+    }
+    assert e.jobs.is_empty() && e.free.len() == slots && e.seats.len() == slots
+    for d in done {
+        let k = out.find_index({ h => h.id == d.id }) ?? 0
+        out[k].finish = .Some(d.finish)
+        out[k].frames = d.frames
+        let limit = d.frames * bie.model.BOOKS
+        for p in 0..piece_codes[k].len() {
+            if out[k].codes.len() >= limit { break }
+            if !piece_codes[k][p].is_empty() {
+                assert piece_fresh[k][p] == 1
+                let at = out[k].codes.len()
+                out[k].starts.push(at)
+                let take = std.num.min(piece_codes[k][p].len(), limit - at)
+                for c in piece_codes[k][p][0..take] { out[k].codes.push(c) }
+            }
+        }
+    }
+    out
+}
+
+test "split net and burst decoding matches synchronous step, including ahead-of-turn pieces and max_frames" {
+    provide { std.tasks.PoolTasks } {
+        let plain = bie.model.tiny_speaker(32, "", ("", 0))
+        let r = ask(2, [[4, 5], [4, 5], [4, 5], [4, 5]], 0, 200)
+        r.params = bie.sample.Params { temperature: 0.1, seed: 3 }
+        let liked = speak(plain, [r.clone()], 1, 64)?[0].codes[bie.model.BOOKS * 8]
+        let data = bie.model.tiny_speaker(32, "", ("qwen3-tts.codec.eos_id", liked.to_u64()))
+        for (seed, most) in [(0u64, 200u64), (0, 20), (1, 200)] {
+            r.params.seed = seed
+            r.max_frames = most
+            r.hurry = false
+            let sync = speak(data, [r.clone()], 1, 64)?
+            for slots in [2u64, 4] {
+                for ahead in [false, true] {
+                    let split = speak_split(data, [r.clone()], slots, ahead)?
+                    assert split[0].codes == sync[0].codes
+                    assert split[0].starts == sync[0].starts
+                    assert split[0].frames == sync[0].frames
+                    assert split[0].finish == sync[0].finish
+                }
+            }
+        }
+        // Multiple concurrent hurry texts in split mode match synchronous step.
+        let sync_many = speak(data, asks(), 3, 64)?
+        let split_many = speak_split(data, asks(), 3, false)?
+        for i in 0..3 {
+            assert split_many[i].codes == sync_many[i].codes
+            assert split_many[i].frames == sync_many[i].frames
+            assert split_many[i].finish == sync_many[i].finish
+        }
+    }
+}
+
+test "split mode releases ahead-of-turn seats on cancel" {
+    provide { std.tasks.PoolTasks } {
+        let data = bie.model.tiny_speaker(32, "", ("", 0))
+        let e = Engine.new(bie.model.Speaker.load(bie.gguf.parse(data)?)?, data, 3, 64, 64)
+        let r = ask(10, [[4, 5], [6, 7], [8, 9]], 0, 200)
+        r.hurry = false
+        e.submit(move r)?
+        for _ in 0..14 {
+            let ev: Vec<Event> = []
+            e.step_net(data, mut ev)
+            let bursts: Vec<Burst> = []
+            let done: Vec<PendingDone> = []
+            e.take_bursts(true, mut bursts, mut done)
+        }
+        e.cancel(10)
+        assert e.jobs.is_empty() && e.free.len() == 3 && e.seats.len() == 3
+        let ev: Vec<Event> = []
+        e.step_net(data, mut ev)
+        assert ev.len() == 1
+        assert ev[0] is .Done { id: 10, finish: .Cancelled, .. }
     }
 }

@@ -213,10 +213,16 @@ priv fn attend_four(mut w: [f32], at: u64, stride: u64, scores: u64, pitch: u64,
 }
 
 @inline priv fn put_scores(mut w: [f32], at: u64, a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8>) {
-    w[at] = std.simd.f32x8.reduce_add(a) * 0.125
-    w[at + 1] = std.simd.f32x8.reduce_add(b) * 0.125
-    w[at + 2] = std.simd.f32x8.reduce_add(c) * 0.125
-    w[at + 3] = std.simd.f32x8.reduce_add(d) * 0.125
+    // Reduce four scores together, still adding each one's lanes in reduce_add order.
+    let x = a.to_array()
+    let y = b.to_array()
+    let z = c.to_array()
+    let t = d.to_array()
+    let sum = std.simd.f32x4.from_array([x[0], y[0], z[0], t[0]])
+    for i in 1..8 {
+        sum = sum + std.simd.f32x4.from_array([x[i], y[i], z[i], t[i]])
+    }
+    std.simd.f32x4.store_slice(sum * std.simd.f32x4.splat(0.125), mut w, at)
 }
 
 @inline(always)

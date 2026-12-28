@@ -1,0 +1,73 @@
+/// Stored tiles against the scalar twin that the other kernels answer to.
+namespace bie.kernel
+
+const STORED: [(DType, Unit); 6] = [(.Q8_0, .Dot), (.Q8_0, .Madd), (.Q8_0, .Sdot), (.Q4_0, .Dot), (.Q4_0, .Madd), (.Q4_0, .Sdot)]
+
+fn tiles_of(t: DType, w: [u8], cols: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(w.len(), 0)
+    store_tiles(t, w, cols, mut out)
+    out
+}
+
+/// `matmul` and `ready_rows` over tiles of `w`, for several thread counts.
+fn stored_matches(t: DType, u: Unit, w: [u8], rows: u64, cols: u64, x: [f32], n: u64) -> bool needs { std.tasks.Tasks } {
+    let want = twin_matmul(t, w, rows, cols, x, n)
+    let .Some(form) = t.tiled(u) else { return false }
+    let tiles = tiles_of(form, w, cols)
+    let s = scratch_for(u)
+    for threads in [1u64, 2, 7] {
+        let y: Vec<f32> = Vec.filled(rows * n, 7.0)
+        matmul_stored(form, tiles, rows, cols, x, n, mut y, mut s, threads)
+        if !same_bits(y, want) { return false }
+    }
+    let size = ready_bytes(form, u, cols, n)
+    let bytes: Vec<u8> = Vec.filled(n * size, 0)
+    for i in 0..n { ready(form, u, x[i * cols..(i + 1) * cols], n, mut bytes.slice_mut(i * size, (i + 1) * size)) }
+    let y: Vec<f32> = Vec.filled(rows * n, 7.0)
+    ready_rows(form, u, tiles, 0, rows, x, bytes, cols, n, mut Pack.new(), mut y)
+    same_bits(y, want)
+}
+
+test "stored tiles equal the scalar twin for all units, shapes and thread counts" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        for (t, u) in STORED {
+            for (rows, cols, n) in [(16u64, 32u64, 1u64), (32, 64, 2), (16, 96, 3), (48, 160, 4), (112, 224, 1), (64, 288, 9), (16, 1024, 17)] {
+                let w = random_weights(mut r, t, rows, cols)
+                let x = random_floats(mut r, n * cols)
+                assert stored_matches(t, u, w, rows, cols, x, n)
+            }
+        }
+    }
+}
+
+// 368 rows are more than one thread takes in a pass, and 113 inputs are enough for seven threads to share the tiles.
+test "stored tiles equal the scalar twin when many inputs share a pass" {
+    provide { std.tasks.PoolTasks } {
+        let r = std.rand.seeded(5)
+        for (t, u) in STORED {
+            let w = random_weights(mut r, t, 368, 1024)
+            let x = random_floats(mut r, 113 * 1024)
+            assert stored_matches(t, u, w, 368, 1024, x, 113)
+        }
+    }
+}
+
+test "extreme weights and inputs don't overflow in stored tiles" {
+    provide { std.tasks.PoolTasks } {
+        for (t, u) in STORED {
+            for fill in [0x80u8, 0x7F, 0x00, 0xFF, 0x81] {
+                for sign in [1.0f32, -1.0] {
+                    let (rows, cols, n) = (16u64, 160u64, 5u64)
+                    let w: Vec<u8> = Vec.filled(rows * t.row_bytes(cols), fill)
+                    for b in 0..rows * cols / 32 {
+                        w[b * t.block_bytes()] = 0
+                        w[b * t.block_bytes() + 1] = 0x3C
+                    }
+                    let x: Vec<f32> = Vec.filled(n * cols, sign * 3.0)
+                    assert stored_matches(t, u, w, rows, cols, x, n)
+                }
+            }
+        }
+    }
+}

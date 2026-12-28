@@ -129,47 +129,80 @@ priv struct Conv {
     inputs: u64, outputs: u64, taps: u64, dilation: u64, history: u64
 }
 
+/// How the weights of a convolution lie in the file, and how it uses them.
+@derive(Copy)
+priv struct Layout { t: bie.kernel.DType, inputs: u64, channels: u64, kernel: u64, stride: u64, taps: u64, panel: u64, square: bool }
+
+/// Part `c` of the weights in the order of `tile`: one point, or one tap, of `panel` rows. `bytes` are those of the tensor.
+priv fn arrange(l: Layout, bytes: [u8], c: u64, mut out: [f32]) {
+    if l.square {
+        let groups = l.channels / l.panel
+        let row = l.t.row_bytes(l.inputs * 7)
+        let raw: Vec<f32> = Vec.filled(l.inputs * 7, 0.0)
+        for lane in 0..l.panel {
+            let r = c % groups * l.panel + lane
+            bie.kernel.dequantize(l.t, bytes[r * row..(r + 1) * row], mut raw)
+            transform_row(raw, c / groups, lane, mut out)
+        }
+        return
+    }
+    let j = c % l.taps
+    let transposed = l.stride > 1
+    let step = if transposed { l.channels * l.kernel } else { l.kernel }
+    for lane in 0..l.panel {
+        let r = c / l.taps * l.panel + lane
+        let first = if transposed {
+            r % l.channels * l.kernel + (l.taps - 1 - j) * l.stride + r / l.channels
+        } else { r * l.inputs * l.kernel + j }
+        for k in 0..l.inputs { out[k * l.panel + lane] = float_at(bytes, first + k * step, l.t is .F32) }
+    }
+}
+
+/// Number `i` of a list of F32, or of F16 if not `wide`.
+@inline(always)
+priv fn float_at(b: [u8], i: u64, wide: bool) -> f32 {
+    if wide {
+        let v = b[i * 4..i * 4 + 4]
+        return std.f32.from_bits(v[0].to_u32() | v[1].to_u32() << 8 | v[2].to_u32() << 16 | v[3].to_u32() << 24)
+    }
+    let v = b[i * 2..i * 2 + 2]
+    std.f16.from_bits(v[0].to_u16() | v[1].to_u16() << 8).to_f32()
+}
+
+/// `n` weights that stay floats, or that are halves as in the file.
+priv fn arrange_all(l: Layout, bytes: [u8], n: u64, half: bool) -> (Vec<f32>, Vec<f16>) needs { std.tasks.Tasks } {
+    let full: Vec<f32> = Vec.filled(if half { 0 } else { n }, 0.0)
+    let short: Vec<f16> = Vec.filled(if half { n } else { 0 }, 0.0)
+    let size = l.inputs * l.panel
+    std.tasks.par_for_chunks_mut(mut full.view_of_mut(), size) { c, mut out => arrange(l, bytes, c, mut out) }
+    std.tasks.par_for_chunks_mut(mut short.view_of_mut(), size) { c, mut out =>
+        let part: Vec<f32> = Vec.filled(out.len(), 0.0)
+        arrange(l, bytes, c, mut part)
+        // Rows come in groups of 16.
+        for i in 0..out.len() / 8 {
+            std.simd.f16x8.store_slice(std.simd.f32x8.load_slice(part, i * 8).to_f16(), mut out, i * 8)
+        }
+    }
+    (move full, move short)
+}
+
 /// A transposed convolution becomes a causal convolution with one row per output phase.
 /// For kernel 2s, phase j reads tap s+j of the previous input and tap j of this one.
 priv fn conv(f: bie.gguf.File, data: [u8], name: str, inputs: u64, channels: u64, kernel: u64,
-             dilation: u64, stride: u64, mut history: u64) -> Conv fails { Error } {
-    let transposed = stride > 1
-    let matrix = if transposed {
+             dilation: u64, stride: u64, mut history: u64) -> Conv needs { std.tasks.Tasks } fails { Error } {
+    // No kernel here has a multiple of 32 taps, so the weights are F32 or F16.
+    let matrix = if stride > 1 {
         tensor(f, data, "$name.weight", [kernel, channels, inputs])?
     } else { tensor(f, data, "$name.weight", [kernel, inputs, channels])? }
-    let raw: Vec<f32> = Vec.filled(inputs * channels * kernel, 0.0)
-    bie.kernel.dequantize(matrix.t, data[matrix.at..matrix.at + matrix.bytes], mut raw)
     let b = floats(f, data, "$name.bias", [channels])?
     let taps = kernel / stride
     let outputs = channels * stride
     let start = history
     history += (taps - 1) * dilation * inputs
-    if taps == 7 && inputs == outputs {
-        let weights = transform_weights(raw, inputs)
-        if matrix.t is .F16 {
-            let half = [w.to_f16() for w in weights]
-            return Conv { weights: [], half: move half, bias: move b, inputs, outputs, taps, dilation, history: start }
-        }
-        return Conv { weights: move weights, bias: move b, inputs, outputs, taps, dilation, history: start }
-    }
-    let compact = matrix.t is .F16 && outputs > 1
-    let weights: Vec<f32> = Vec.filled(if compact { 0 } else { raw.len() }, 0.0)
-    let half: Vec<f16> = Vec.filled(if compact { raw.len() } else { 0 }, 0.0)
-    let panel = std.num.min(outputs, PANEL)
-    for group in 0..outputs / panel {
-        for k in 0..inputs {
-            for j in 0..taps {
-                for lane in 0..panel {
-                    let r = group * panel + lane
-                    let at = if transposed {
-                        (k * channels + r % channels) * kernel + (taps - 1 - j) * stride + r / channels
-                    } else { (r * inputs + k) * kernel + j }
-                    let dst = ((group * taps + j) * inputs + k) * panel + lane
-                    if compact { half[dst] = raw[at].to_f16() } else { weights[dst] = raw[at] }
-                }
-            }
-        }
-    }
+    let square = taps == 7 && inputs == outputs
+    let layout = Layout { t: matrix.t, inputs, channels, kernel, stride, taps, panel: std.num.min(outputs, PANEL), square }
+    let n = inputs * outputs * (if square { POINTS } else { taps })
+    let (weights, half) = arrange_all(layout, data[matrix.at..matrix.at + matrix.bytes], n, matrix.t is .F16 && outputs > 1)
     let bias = [b[r % channels] for r in 0..outputs]
     Conv { weights: move weights, half: move half, bias: move bias, inputs, outputs, taps, dilation, history: start }
 }
@@ -199,7 +232,7 @@ pub struct Codec {
     priv history: u64
 }
 
-pub fn Codec.load(f: bie.gguf.File, data: [u8]) -> Codec fails { Error } {
+pub fn Codec.load(f: bie.gguf.File, data: [u8]) -> Codec needs { std.tasks.Tasks } fails { Error } {
     check_config(f)?
     let books: Vec<Weight> = [tensor(f, data, "vq_first.0.codebook", [256, 2048])?]
     for i in 0..BOOKS - 1 { books.push(tensor(f, data, "vq_rest.$i.codebook", [256, 2048])?) }

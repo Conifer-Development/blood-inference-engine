@@ -88,7 +88,7 @@ priv fn new_work() -> Work { Work { ids: [], values: [], prev: [], next: [], hea
 
 /// Builds a tokenizer from `tokenizer.ggml.*`. Fails on a tokenizer model or pre-tokenizer it doesn't know,
 /// or a vocabulary that contradicts itself. A chat template it doesn't know only fails `encode_chat`.
-pub fn Tokenizer.from_gguf(f: bie.gguf.File) -> Tokenizer fails { Error } {
+pub fn Tokenizer.from_gguf(f: bie.gguf.File) -> Tokenizer needs { std.tasks.Tasks } fails { Error } {
     let model = f.get_str("tokenizer.ggml.model") ?? ""
     if model != "gpt2" && model != "llama" {
         fail Error { message: "tokenizer model \"$model\" is not supported, only \"gpt2\" and \"llama\"" }
@@ -341,33 +341,55 @@ priv fn find_pair(pairs: [u64], left: u32, right: u32) -> u64 {
     NO_PAIR
 }
 
-priv fn add_merges(mut t: Tokenizer, f: bie.gguf.File, decode: [u16]) fails { Error } {
+priv const NOT_TWO: u64 = NO_PAIR
+priv const NO_SUCH: u64 = NO_PAIR - 1
+
+/// Merges, or tokens, that one thread looks up at a time.
+priv const AT_ONCE: u64 = 4096
+
+/// The two tokens that a line of the merge list joins, as the key of the pair, and the token they make. The first is `NOT_TWO`
+/// or `NO_SUCH` if there is something wrong with it.
+priv fn read_merge(t: Tokenizer, decode: [u16], m: [u8], mut text: Vec<u8>) -> (u64, u64) {
+    let cut = std.bytes.find_byte(m, 0, m.len(), ' ')
+    if cut == 0 || cut + 1 >= m.len() { return (NOT_TWO, 0) }
+    text.clear()
+    push_decoded(t.pre, decode, m[..cut], mut text)
+    let split = text.len()
+    push_decoded(t.pre, decode, m[cut + 1..], mut text)
+    let both: [u8] = text
+    let .Some(l) = find_token(t, both[..split]) else { return (NO_SUCH, 0) }
+    let .Some(r) = find_token(t, both[split..]) else { return (NO_SUCH, 0) }
+    let .Some(id) = find_token(t, both) else { return (NO_SUCH, 0) }
+    ((l.to_u64() << 32) | r.to_u64(), id.to_u64())
+}
+
+priv fn add_merges(mut t: Tokenizer, f: bie.gguf.File, decode: [u16]) needs { std.tasks.Tasks } fails { Error } {
     let .Some(merges) = f.get_strs("tokenizer.ggml.merges") else {
         fail Error { message: "tokenizer.ggml.merges is missing" }
     }
     if merges.len() >= 1 << 31 { fail Error { message: "too many merges" } }
+    let found: Vec<u64> = Vec.filled(merges.len() * 2, 0)
+    find_merges(t, merges.view_of(), decode, mut found)
     let size = table_size(merges.len())
     let pairs: Vec<u64> = Vec.filled(2 * size, NO_PAIR)
-    let text: Vec<u8> = []
     for rank in 0..merges.len() {
-        let m: [u8] = merges[rank]
-        let cut = std.bytes.find_byte(m, 0, m.len(), ' ')
-        if cut == 0 || cut + 1 >= m.len() { fail Error { message: "merge $rank is not two tokens" } }
-        text.clear()
-        push_decoded(t.pre, decode, m[..cut], mut text)
-        let split = text.len()
-        push_decoded(t.pre, decode, m[cut + 1..], mut text)
-        let both: [u8] = text
-        let left = find_token(t, both[..split])
-        let right = find_token(t, both[split..])
-        let merged = find_token(t, both)
-        if left is .Some(l) && right is .Some(r) && merged is .Some(id) {
-            add_pair(mut pairs, (l.to_u64() << 32) | r.to_u64(), (rank << 32) | id.to_u64())?
-        } else {
-            fail Error { message: "merge $rank uses a token that is not in the vocabulary" }
-        }
+        let key = found[rank * 2]
+        if key == NOT_TWO { fail Error { message: "merge $rank is not two tokens" } }
+        if key == NO_SUCH { fail Error { message: "merge $rank uses a token that is not in the vocabulary" } }
+        add_pair(mut pairs, key, (rank << 32) | found[rank * 2 + 1])?
     }
     t.pairs = move pairs
+}
+
+priv fn find_merges(t: Tokenizer, merges: [Vec<u8>], decode: [u16], mut found: Vec<u64>) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut found.view_of_mut(), 2 * AT_ONCE) { c, mut out =>
+        let text: Vec<u8> = []
+        for i in 0..out.len() / 2 {
+            let (key, id) = read_merge(t, decode, merges[c * AT_ONCE + i], mut text)
+            out[2 * i] = key
+            out[2 * i + 1] = id
+        }
+    }
 }
 
 priv fn push_decoded(pre: Pre, decode: [u16], text: [u8], mut out: Vec<u8>) {
@@ -395,18 +417,27 @@ priv fn is_text(kind: i32) -> bool {
 
 /// Marks the normal tokens that stand for a piece with their bytes: in Llama 3 all of them, elsewhere those
 /// that BPE gives back for their own bytes.
-priv fn find_whole(mut t: Tokenizer, kinds: [i32]) {
-    let w = new_work()
-    let out: Vec<u32> = []
-    for i in 0..t.whole.len() {
-        if !is_text(kinds[i]) { continue }
-        if t.pre == .Llama3 {
-            t.whole[i] = true
-            continue
+priv fn find_whole(mut t: Tokenizer, kinds: [i32]) needs { std.tasks.Tasks } {
+    let whole = std.mem.take(mut t.whole)
+    mark_whole(t, kinds, mut whole)
+    t.whole = move whole
+}
+
+priv fn mark_whole(t: Tokenizer, kinds: [i32], mut whole: Vec<bool>) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut whole.view_of_mut(), AT_ONCE) { c, mut out =>
+        let w = new_work()
+        let ids: Vec<u32> = []
+        for i in 0..out.len() {
+            let id = c * AT_ONCE + i
+            if !is_text(kinds[id]) { continue }
+            if t.pre == .Llama3 {
+                out[i] = true
+                continue
+            }
+            ids.clear()
+            merge(t, token_bytes(t, id.to_u32()), mut w, mut ids)
+            out[i] = ids.len() == 1 && ids[0] == id.to_u32()
         }
-        out.clear()
-        merge(t, token_bytes(t, i.to_u32()), mut w, mut out)
-        if out.len() == 1 && out[0] == i.to_u32() { t.whole[i] = true }
     }
 }
 

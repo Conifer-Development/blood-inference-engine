@@ -15,6 +15,12 @@ pub enum DType {
     Q4_K
     Q5_K
     Q6_K
+    /// Q8_0 in the tiles of `stored.blood`, its weights offset by 128. No file has the types from here on.
+    Q8_0x16
+    /// The same with the weights signed.
+    Q8_0x16s
+    /// Q4_0 in tiles.
+    Q4_0x16
 }
 
 /// Weights per quantized block.
@@ -39,7 +45,7 @@ pub fn DType.from_ggml(id: u32) -> Option<DType> {
 pub fn DType.block_len(t: DType) -> u64 {
     match t {
         .F32 | .F16 => 1
-        .Q4_0 | .Q5_0 | .Q8_0 => BLOCK
+        .Q4_0 | .Q5_0 | .Q8_0 | .Q8_0x16 | .Q8_0x16s | .Q4_0x16 => BLOCK
         .Q4_K | .Q5_K | .Q6_K => 256
     }
 }
@@ -49,8 +55,9 @@ pub fn DType.block_bytes(t: DType) -> u64 {
     match t {
         .F32 => 4
         .F16 => 2
-        .Q4_0 => 18
-        .Q8_0 => 34
+        // A tile has the bytes of its rows.
+        .Q4_0 | .Q4_0x16 => 18
+        .Q8_0 | .Q8_0x16 | .Q8_0x16s => 34
         .Q5_0 => 22
         .Q4_K => 144
         .Q5_K => 176

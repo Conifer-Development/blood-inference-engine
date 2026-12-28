@@ -30,7 +30,7 @@ fn Model.angles(m: Model, data: [u8], batch: [Step], mut w: Workspace) {
     grow(mut w.cos, batch.len() * half)
     grow(mut w.sin, batch.len() * half)
     for i in 0..half { w.vector[i] = 1.0 }
-    if m.freq_factors is .Some(f) { bie.kernel.dequantize(f.t, span(f, data), mut w.vector.slice_mut(0, half)) }
+    if m.freq_factors is .Some(f) { bie.kernel.dequantize(f.t, span(f, data, []), mut w.vector.slice_mut(0, half)) }
     for i in 0..batch.len() {
         for j in 0..half {
             let (sin, cos) = std.f64.sin_cos(batch[i].pos.to_f64() * m.freqs[j] / w.vector[j].to_f64())

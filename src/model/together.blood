@@ -1,0 +1,136 @@
+/// Codes 1 to 15 of a few frames, as one parallel section.
+///
+/// The predictor runs 15 times a frame, for half a millisecond each. With a section for each pass, threads fell asleep in between
+/// and woke up late, some on another core, away from the weights in their cache. Here they stay awake for the whole frame.
+/// Each pass goes through the phases of the crew, then the product with the pass's output matrix, then the choice of the codes.
+namespace bie.model
+
+/// One thread's vectors, and its copy of the predictor's cache.
+struct Desk { seat: Seat, cache: Cache }
+
+/// Where the parts of a pass after the layers start on the board, and how much of the board and how many phases a pass takes.
+@derive(Copy)
+priv struct Sheet { narrow: u64, scores: u64, codes: u64, end: u64, phases: u64 }
+
+priv fn Speaker.sheet(s: Speaker, n: u64, rows: u64) -> Sheet {
+    let c = s.predictor.config
+    let narrow = rows * c.layers * places(c).end
+    let scores = narrow + if s.narrow is .None { 0 } else { rows * c.dim }
+    let codes = scores + n * CODES
+    Sheet { narrow, scores, codes, end: whole(codes + n, 16), phases: c.layers * PHASES + 3 }
+}
+
+/// [[Speaker.finish_frames]] for so few frames that a crew can take them.
+fn Speaker.frames_together<P: Chooser + std.Portable + std.Storable>(s: Speaker, data: [u8], mut p: Predictor, hidden: [f32], mut frames: [u16],
+    mut states: Vec<P>) needs { std.tasks.Tasks }
+{
+    let cfg = s.predictor.config
+    let d = s.talker.config.dim
+    let n = states.len()
+    let threads = std.tasks.Tasks.width()
+    let unit = p.work.kernel.unit()
+
+    // The steps of all passes: two for each frame in the first, then one.
+    p.batch.clear()
+    for i in 0..n { for pos in 0..2u32 { p.batch.push(Step { token: 0, pos, slot: i.to_u32(), logits: pos == 1 }) } }
+    for b in 2..BOOKS { for i in 0..n { p.batch.push(Step { token: 0, pos: b.to_u32(), slot: i.to_u32(), logits: true }) } }
+    grow(mut p.work.vector, std.num.max(std.num.max(d, cfg.dim), cfg.head_dim / 2))
+    s.predictor.angles(data, p.batch, mut p.work)
+
+    let first = s.sheet(n, 2 * n)
+    let later = s.sheet(n, n)
+    let phases = (BOOKS - 1) * first.phases
+    let lane = whole(phases, APART)
+    if p.crew.done.len() < lane * APART { p.crew.done = Vec.zeroed_atomic_u64(lane * APART) }
+    if p.crew.claimed.len() < lane * threads { p.crew.claimed = Vec.zeroed_atomic_u64(lane * threads) }
+    // Every pass has its own part of the board, so no thread has to wait until all have read what is there.
+    p.crew.board.fit(first.end + (BOOKS - 2) * later.end)
+    while p.desks.len() < threads { p.desks.push(Desk { seat: Seat.new(), cache: Cache.new(cfg, p.cache.slots, BOOKS) }) }
+    for i in 0..threads { p.desks[i].seat.fit(cfg, 2 * n, BOOKS, std.num.max(d, CODES), unit) }
+
+    let claimed = p.crew.claimed.view_of()
+    let done = p.crew.done.view_of()
+    for i in 0..lane * threads { claimed[i].store(0, .Relaxed) }
+    for i in 0..phases { done[i * APART].store(0, .Relaxed) }
+    let faces = p.crew.faces.view_of()
+    let board = p.crew.board
+    let batch = p.batch.view_of()
+    let half = cfg.head_dim / 2
+    let cos = p.work.cos.view_of()
+    let sin = p.work.sin.view_of()
+    let given: Vec<u32> = [frames[i * BOOKS].to_u32() for i in 0..n]
+    // A frame's state is out of here while a thread uses it.
+    let held: Vec<Option<P>> = []
+    std.mem.take(mut states).drain_with { move x => held.push(.Some(x)) }
+    let shelf = std.sync.Mutex.new(move held)
+    let picks = split_of(n, SMALL, 1, threads)
+    std.tasks.par_for_chunks_mut(mut p.desks[0..threads], 1) { _, mut desk =>
+        let turns = Turns { claimed, done, lane, me: place_of(faces) }
+        // Where the current pass starts on the board, and the codes of the one before it.
+        let at: u64 = 0
+        let codes: u64 = 0
+        for b in 1..BOOKS {
+            // A thread that comes after the last code has nothing left to do.
+            if done[(phases - 1) * APART].load(.Acquire) == picks.count() { break }
+            let sheet = if b == 1 { first } else { later }
+            let rows = if b == 1 { 2 * n } else { n }
+            let from = if b == 1 { 0 } else { b * n }
+            let steps = batch[from..from + rows]
+            for i in 0..n {
+                if b == 1 {
+                    let _ = std.slice.copy_from(mut desk[0].seat.wide.slice_mut(2 * i * d, (2 * i + 1) * d), hidden[i * d..(i + 1) * d])
+                    s.talker.embed(data, given[i], mut desk[0].seat.wide.slice_mut((2 * i + 1) * d, (2 * i + 2) * d))
+                } else {
+                    unpack_row(s.books[b - 2], data, board.code(codes + i).to_u64(), mut desk[0].seat.wide.slice_mut(i * d, (i + 1) * d))
+                }
+            }
+            let ph = (b - 1) * first.phases
+            s.pass(data, b, steps, cos[from * half..(from + rows) * half], sin[from * half..(from + rows) * half], unit, turns, ph, board, at, sheet, threads, mut desk[0])
+            let choice = ph + first.phases - 1
+            let helped: u64 = 0
+            while turns.claim(choice, picks, mut helped) is .Some((low, high)) {
+                for i in low..high {
+                    board.get(at + sheet.scores + i * CODES, mut desk[0].seat.part.slice_mut(0, CODES))
+                    if std.sync.Mutex.with(shelf, { mut all => std.mem.replace(mut all[i], .None) }) is .Some(state) {
+                        board.put_code(at + sheet.codes + i, state.choose(desk[0].seat.part[0..CODES]))
+                        std.sync.Mutex.with(shelf, { mut all => { all[i] = .Some(state) } })
+                    }
+                }
+                turns.finish(choice)
+            }
+            turns.wait(choice, picks)
+            codes = at + sheet.codes
+            at += sheet.end
+        }
+    }
+    let back = std.sync.Mutex.into_inner(move shelf)
+    (move back).drain_with { move x => if x is .Some(state) { states.push(state) } }
+    let at: u64 = 0
+    for b in 1..BOOKS {
+        let sheet = if b == 1 { first } else { later }
+        for i in 0..n { frames[i * BOOKS + b] = board.code(at + sheet.codes + i).to_u16() }
+        at += sheet.end
+    }
+}
+
+/// One thread's way from the input rows of pass `b`, in `k.seat.wide`, to the scores of its codes on the board.
+priv fn Speaker.pass(s: Speaker, data: [u8], b: u64, steps: [Step], cos: [f32], sin: [f32], unit: bie.kernel.Unit, turns: Turns, ph: u64,
+    board: Board, at: u64, sheet: Sheet, threads: u64, mut k: Desk) needs { std.tasks.Tasks }
+{
+    let m = s.predictor
+    let slim = m.config.dim
+    let rows = steps.len()
+    if s.narrow is .Some((w, bias)) {
+        crew_product(w, data, [], unit, rows, turns, ph, board, at + sheet.narrow, threads, mut k.seat)
+        add_bias(.Some(bias), data, rows, slim, mut k.seat.normed.slice_mut(0, rows * slim), mut k.seat.vector)
+        let _ = std.slice.copy_from(mut k.seat.x.slice_mut(0, rows * slim), k.seat.normed[0..rows * slim])
+    } else {
+        let _ = std.slice.copy_from(mut k.seat.x.slice_mut(0, rows * slim), k.seat.wide[0..rows * slim])
+    }
+    m.crew_layers(data, k.cache, steps, cos, sin, unit, turns, ph + 1, board, at, threads, mut k.seat)
+    if b + 1 < BOOKS { board.remember(m.config, steps, at, mut k.cache) }
+    keep_wanted(steps, mut k.seat.x, slim)
+    let n = if b == 1 { rows / 2 } else { rows }
+    normalize(m.norm, data, m.config.rms_eps, k.seat.x, n, mut k.seat.wide.slice_mut(0, n * slim), mut k.seat.vector)
+    crew_board(s.heads[b - 1], data, s.tiles, unit, n, turns, ph + sheet.phases - 2, board, at + sheet.scores, threads, mut k.seat)
+}

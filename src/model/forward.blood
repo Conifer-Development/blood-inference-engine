@@ -49,15 +49,16 @@ fn grow(mut v: Vec<f32>, n: u64) {
     while v.len() < n { v.push(0.0) }
 }
 
-fn span(w: Weight, data: [u8]) -> [u8] { data[w.at..w.at + w.bytes] }
+/// The bytes of `w`, which is in the file `data` or in `tiles`.
+fn span(w: Weight, data: [u8], tiles: [u8]) -> [u8] { if w.t.is_tiled() { tiles[w.at..w.at + w.bytes] } else { data[w.at..w.at + w.bytes] } }
 
 /// `y[i] = w * x[i]` for `n` rows, plus the bias if there is one.
-priv fn project(w: Weight, bias: Option<Weight>, data: [u8], x: [f32], n: u64, mut y: [f32], mut vector: Vec<f32>, mut s: bie.kernel.Scratch)
+priv fn project(w: Weight, bias: Option<Weight>, data: [u8], tiles: [u8], x: [f32], n: u64, mut y: [f32], mut vector: Vec<f32>, mut s: bie.kernel.Scratch)
     needs { std.tasks.Tasks }
 {
-    bie.kernel.matmul(w.t, span(w, data), w.rows, w.cols, x, n, mut y, mut s)
+    bie.kernel.matmul(w.t, span(w, data, tiles), w.rows, w.cols, x, n, mut y, mut s)
     if bias is .Some(b) {
-        bie.kernel.dequantize(b.t, span(b, data), mut vector.slice_mut(0, b.cols))
+        bie.kernel.dequantize(b.t, span(b, data, []), mut vector.slice_mut(0, b.cols))
         for i in 0..n { bie.kernel.axpy(1.0, vector[0..b.cols], mut y[i * b.cols..(i + 1) * b.cols]) }
     }
 }
@@ -65,7 +66,7 @@ priv fn project(w: Weight, bias: Option<Weight>, data: [u8], x: [f32], n: u64, m
 /// `out[i] = rms_norm(x[i])` for `n` rows.
 priv fn normalize(w: Weight, data: [u8], eps: f32, x: [f32], n: u64, mut out: [f32], mut vector: Vec<f32>) {
     let d = w.cols
-    bie.kernel.dequantize(w.t, span(w, data), mut vector.slice_mut(0, d))
+    bie.kernel.dequantize(w.t, span(w, data, []), mut vector.slice_mut(0, d))
     for i in 0..n { bie.kernel.rms_norm(x[i * d..(i + 1) * d], vector[0..d], eps, mut out[i * d..(i + 1) * d]) }
 }
 
@@ -120,7 +121,7 @@ pub fn Model.forward_mixed(m: Model, data: [u8], mut c: Cache, mut w: Workspace,
     let n = m.layers_over(data, mut c, mut w, batch)
     out.truncate(n * m.config.vocab)
     grow(mut out, n * m.config.vocab)
-    if n > 0 { project(m.output, .None, data, w.normed[0..n * d], n, mut out.view_of_mut(), mut w.vector, mut w.kernel) }
+    if n > 0 { project(m.output, .None, data, m.tiles, w.normed[0..n * d], n, mut out.view_of_mut(), mut w.vector, mut w.kernel) }
 }
 
 /// Runs the layers over `rows`, `dim` floats a step, in place of embeddings, and ignores each step's token. Replaces `out` with the `dim`
@@ -143,7 +144,7 @@ pub fn Model.logits(m: Model, data: [u8], mut w: Workspace, hidden: [f32], mut o
     let n = hidden.len() / m.config.dim
     out.truncate(n * m.config.vocab)
     grow(mut out, n * m.config.vocab)
-    if n > 0 { project(m.output, .None, data, hidden, n, mut out.view_of_mut(), mut w.vector, mut w.kernel) }
+    if n > 0 { project(m.output, .None, data, m.tiles, hidden, n, mut out.view_of_mut(), mut w.vector, mut w.kernel) }
 }
 
 /// The embedding of `token`, `dim` floats.
@@ -195,9 +196,9 @@ priv fn Model.layers_over(m: Model, data: [u8], mut c: Cache, mut w: Workspace, 
     for l in 0..cfg.layers {
         let layer = m.layers[l]
         normalize(layer.attn_norm, data, cfg.rms_eps, w.x, n, mut w.normed.slice_mut(0, n * d), mut w.vector)
-        project(layer.k, layer.k_bias, data, w.normed[0..n * d], n, mut w.k.slice_mut(0, n * kvdim), mut w.vector, mut w.kernel)
+        project(layer.k, layer.k_bias, data, m.tiles, w.normed[0..n * d], n, mut w.k.slice_mut(0, n * kvdim), mut w.vector, mut w.kernel)
         if layer.k_norm is .Some(norm) { normalize_heads(norm, data, cfg.rms_eps, mut w.k.slice_mut(0, n * kvdim), mut w.vector) }
-        project(layer.v, layer.v_bias, data, w.normed[0..n * d], n, mut w.v.slice_mut(0, n * kvdim), mut w.vector, mut w.kernel)
+        project(layer.v, layer.v_bias, data, m.tiles, w.normed[0..n * d], n, mut w.v.slice_mut(0, n * kvdim), mut w.vector, mut w.kernel)
         c.store(l, batch, mut w.k.slice_mut(0, n * kvdim), w.v, w.cos, w.sin)
         if l + 1 == cfg.layers && wanted < n {
             // Nothing after the cache reads the other steps' rows.
@@ -209,17 +210,17 @@ priv fn Model.layers_over(m: Model, data: [u8], mut c: Cache, mut w: Workspace, 
             n = wanted
             if n == 0 { return 0 }
         }
-        project(layer.q, layer.q_bias, data, w.normed[0..n * d], n, mut w.q.slice_mut(0, n * qdim), mut w.vector, mut w.kernel)
+        project(layer.q, layer.q_bias, data, m.tiles, w.normed[0..n * d], n, mut w.q.slice_mut(0, n * qdim), mut w.vector, mut w.kernel)
         if layer.q_norm is .Some(norm) { normalize_heads(norm, data, cfg.rms_eps, mut w.q.slice_mut(0, n * qdim), mut w.vector) }
         attend(c, l, w.live, w.q, w.cos, w.sin, mut w.work, mut w.mixed)
-        project(layer.o, layer.o_bias, data, w.mixed[0..n * qdim], n, mut w.normed.slice_mut(0, n * d), mut w.vector, mut w.kernel)
+        project(layer.o, layer.o_bias, data, m.tiles, w.mixed[0..n * qdim], n, mut w.normed.slice_mut(0, n * d), mut w.vector, mut w.kernel)
         bie.kernel.axpy(1.0, w.normed[0..n * d], mut w.x.slice_mut(0, n * d))
 
         normalize(layer.ffn_norm, data, cfg.rms_eps, w.x, n, mut w.normed.slice_mut(0, n * d), mut w.vector)
-        project(layer.gate, .None, data, w.normed[0..n * d], n, mut w.gate.slice_mut(0, n * ffn), mut w.vector, mut w.kernel)
-        project(layer.up, .None, data, w.normed[0..n * d], n, mut w.up.slice_mut(0, n * ffn), mut w.vector, mut w.kernel)
+        project(layer.gate, .None, data, m.tiles, w.normed[0..n * d], n, mut w.gate.slice_mut(0, n * ffn), mut w.vector, mut w.kernel)
+        project(layer.up, .None, data, m.tiles, w.normed[0..n * d], n, mut w.up.slice_mut(0, n * ffn), mut w.vector, mut w.kernel)
         activate(mut w.gate.slice_mut(0, n * ffn), w.up[0..n * ffn], n, ffn)
-        project(layer.down, .None, data, w.gate[0..n * ffn], n, mut w.normed.slice_mut(0, n * d), mut w.vector, mut w.kernel)
+        project(layer.down, .None, data, m.tiles, w.gate[0..n * ffn], n, mut w.normed.slice_mut(0, n * d), mut w.vector, mut w.kernel)
         bie.kernel.axpy(1.0, w.normed[0..n * d], mut w.x.slice_mut(0, n * d))
     }
     normalize(m.norm, data, cfg.rms_eps, w.x, n, mut w.normed.slice_mut(0, n * d), mut w.vector)

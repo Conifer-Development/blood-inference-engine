@@ -27,9 +27,9 @@ priv fn Workspace.prepare(mut w: Workspace, n: u64) {
     let size = n * FRAME * 96
     grow(mut w.x, size)
     grow(mut w.y, size)
-    // At most 488 groups per frame at 96 channels, each with 11 points.
-    // Bound the two transform buffers even on long calls.
-    let scratch = std.num.min(n, 4) * 488 * 96 * POINTS
+    // Stages 0 and 1 use w.a/w.b for Winograd (at most min(n, 4) * 48 * 384 * 11 floats);
+    // stages 2 and 3 use core-local fused Winograd.
+    let scratch = std.num.min(n, 4) * 48 * 384 * POINTS
     grow(mut w.a, std.num.max(size, scratch))
     grow(mut w.b, std.num.max(24576 * n + TIMES * 6144, scratch))
     grow(mut w.padded, size + 54 * 768)
@@ -117,8 +117,7 @@ priv fn synthesize(c: Codec, mut v: Voice, n: u64, mut w: Workspace, mut out: Ve
                 i += take
             }
             activate(unit.second, w.x[0..size], mut w.a)
-            convolve(unit.point, mut v, w.a, rows, mut w.x, mut w.padded, mut w.b)
-            bie.kernel.axpy(1.0, w.x[0..size], mut w.y[0..size])
+            run_filter_add(unit.point, w.a, rows, mut w.y[0..size], mut w.b)
         }
     }
     activate(c.last, w.y[0..size], mut w.a)
