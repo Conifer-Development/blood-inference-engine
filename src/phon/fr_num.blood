@@ -1,0 +1,221 @@
+/// Metropolitan French numbers. Cent and vingt agree when they end
+/// a quantity, and mille never takes an s. See Académie française.
+namespace bie.phon
+
+priv fn fr_group(n: u64, female: bool, final: bool, mut out: Vec<str>) {
+    let units = ["zéro", "un", "deux", "trois", "quatre", "cinq", "six", "sept", "huit", "neuf",
+                 "dix", "onze", "douze", "treize", "quatorze", "quinze", "seize"]
+    if n >= 100 {
+        if n >= 200 { out.push(units[n / 100].clone()) }
+        out.push(if n >= 200 && n % 100 == 0 && final { "cents" } else { "cent" })
+        if n % 100 == 0 { return }
+    }
+    let r = n % 100
+    if r >= 80 {
+        out.push("quatre")
+        out.push(if r == 80 && final { "vingts" } else { "vingt" })
+        r -= 80
+    } else if r >= 20 {
+        let tens = ["", "", "vingt", "trente", "quarante", "cinquante", "soixante", "soixante"]
+        out.push(tens[r / 10].clone())
+        r -= if r >= 70 { 60 } else { r / 10 * 10 }
+        if r == 1 || r == 11 { out.push("et") }
+    }
+    if r >= 17 { out.push("dix")
+        r -= 10 }
+    if r == 1 && female { out.push("une") }
+    else if r != 0 || n == 0 { out.push(units[r].clone()) }
+}
+
+priv fn fr_number(n: u64, female: bool, mut out: Vec<str>) {
+    for scale in [1000000000u64, 1000000, 1000] {
+        let k = n / scale % 1000
+        if k == 0 { continue }
+        if k != 1 || scale != 1000 { fr_group(k, false, scale != 1000, mut out) }
+        if scale == 1000 { out.push("mille") }
+        else if scale == 1000000 { out.push(if k == 1 { "million" } else { "millions" }) }
+        else { out.push(if k == 1 { "milliard" } else { "milliards" }) }
+    }
+    if n == 0 || n % 1000 != 0 { fr_group(n % 1000, female, true, mut out) }
+}
+
+priv fn fr_ordinal(n: u64, female: bool, mut out: Vec<str>) {
+    if n == 1 { out.push(if female { "première" } else { "premier" })
+        return }
+    fr_number(n, false, mut out)
+    let i = out.len() - 1
+    let w = out[i].clone()
+    if w == "neuf" { w = "neuv" }
+    else if w == "cinq" { w = "cinqu" }
+    else if w.ends_with("e") || w == "vingts" || w == "cents" { w = w[..w.len() - 1].clone() }
+    out[i] = "${w}ième"
+}
+
+priv fn fr_space(text: str, end: u64) -> u64 {
+    if text[end..].starts_with(" ") { return end + 2 }
+    if text[end..].starts_with(" ") { return end + 3 }
+    if letter(text, end) == ' ' { end + 1 } else { end }
+}
+
+priv fn fr_feminine(noun: str) -> bool {
+    let w = if noun.ends_with("s") { noun[..noun.len() - 1] } else { noun }
+    if in_cs(w, ["musée", "lycée", "marché", "comité", "côté", "été", "génie", "incendie"]) { return false }
+    for ending in ["tion", "sion", "ure", "té", "ée", "ie", "esse", "ette", "elle", "eille", "ille", "ine",
+                   "ère", "ance", "ence", "ade", "euse", "aise", "ise", "otte"] {
+        if w.ends_with(ending) { return true }
+    }
+    in_cs(w, ["minute", "seconde", "heure", "foi", "tasse", "personne", "place", "nuit", "femme", "semaine",
+              "pomme", "orange", "poire", "banane", "maison", "table", "carte", "lettre", "ligne", "page", "part",
+              "robe", "montre", "offre", "finale", "tarte", "chambre", "école", "classe", "boîte", "date", "équipe",
+              "faute", "photo", "fleur", "clé", "route", "salle", "gare", "rue", "ville", "livraison", "saison", "leçon"])
+}
+
+priv fn fr_fraction(text: str, b: u64, n: u64, d: u64, mut out: Vec<str>) -> u64 {
+    let noun = following_word(text, b)
+    let hour = in_cs(noun, ["h", "heure", "heures"])
+    if d == 2 {
+        if out.len() >= 2 && out[out.len() - 1] == "et" {
+            out.push(if fr_feminine(out[out.len() - 2]) { "demie" } else { "demi" })
+        } else {
+            fr_number(1, hour || fr_feminine(noun), mut out)
+            out.push("demi")
+        }
+    } else {
+        fr_number(n, false, mut out)
+        out.push(if d == 3 { "tiers" } else if n == 1 { "quart" } else { "quarts" })
+    }
+    if !hour { return b }
+    out.push(if d == 2 { "heure" } else { "d'heure" })
+    b + 1 + noun.len()
+}
+
+priv fn fr_calendar(text: str, i: u64, end: u64, n: u64, mut out: Vec<str>) -> u64 {
+    let a = fr_space(text, end)
+    let c = ascii_lower_byte(letter(text, a))
+    if c == 'h' || c == ':' {
+        if n > 99 || a + 1 < text.len() && fr_letter(std.text.decode_char(text, a + 1).c.to_u64()) { return i }
+        let b = fr_space(text, a + 1)
+        let stop = digit_end(text, b)
+        let m = std.num.parse_u64(text[b..stop]) ?? 0
+        if stop - b > 2 || m >= 60 || c == ':' && b == stop { return i }
+        fr_number(n, true, mut out)
+        out.push(if n < 2 { "heure" } else { "heures" })
+        if m > 0 { fr_number(m, false, mut out) }
+        return if b == stop { a + 1 } else { stop }
+    }
+    if a != end || c != '/' && c != '-' && c != '.' { return i }
+    let b = digit_end(text, a + 1)
+    if b == a + 1 || b > a + 3 { return i }
+    let short = letter(text, b) != c
+    if short && (c != '/' || end - i > 2) { return i }
+    let stop = if short { b } else { digit_end(text, b + 1) }
+    let iso = end - i == 4
+    if !short && stop != b + (if iso { 3 } else { 5 }) { return i }
+    let m = std.num.parse_u64(text[a + 1..b]) ?? 0
+    // Leading zeroes or an article favour a calendar date even for 1/2.
+    if short && end == i + 1 && b == a + 2 && n > 0 && n < m && m <= 4 &&
+        (out.is_empty() || !in_cs(out[out.len() - 1], ["le", "du", "au", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"])) {
+        return fr_fraction(text, b, n, m, mut out)
+    }
+    let last = if short { 0 } else { std.num.parse_u64(text[b + 1..stop]) ?? 0 }
+    let day = if iso { last } else { n }
+    if day == 0 || day > 31 || m == 0 || m > 12 { return i }
+    if day == 1 { out.push("premier") } else { fr_number(day, false, mut out) }
+    let months = ["", "janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"]
+    out.push(months[m].clone())
+    if !short { fr_number(if iso { n } else { last }, false, mut out) }
+    stop
+}
+
+priv fn fr_unit(w: str, plural: bool) -> str {
+    let s = if plural { "s" } else { "" }
+    match w {
+        "€" | "eur" => "euro$s", "$" => "dollar$s", "%" => "pour cent", "°c" => "degré$s celsius"
+        "m" => "mètre$s", "cm" => "centimètre$s", "km" => "kilomètre$s", "mm" => "millimètre$s"
+        "km/h" => "kilomètre$s par heure", "m²" => "mètre$s carré$s", "°" => "degré$s"
+        "min" => "minute$s", "s" | "sec" => "seconde$s", "g" => "gramme$s", "kg" => "kilogramme$s"
+        "mg" => "milligramme$s", "l" => "litre$s", "ml" => "millilitre$s", "cl" => "centilitre$s"
+        "mo" => "mégaoctet$s", "go" => "gigaoctet$s", "ko" => "kilooctet$s"
+        _ => ""
+    }
+}
+
+priv fn fr_digits(text: str, mut out: Vec<str>) {
+    for i in 0..text.len() { fr_group((text.byte(i) - '0').to_u64(), false, true, mut out) }
+}
+
+priv fn fr_quantity(text: str, start: u64, mut out: Vec<str>) -> u64 {
+    let unit = currency(text, start, .French)
+    let i = if unit == "" { start } else { fr_space(text, start + unit.len()) }
+    let end = digit_end(text, i)
+    if end == i { return start }
+    let n = std.num.parse_u64(text[i..end]) ?? 0
+    if end - i <= 4 && unit == "" {
+        let stop = fr_calendar(text, i, end, n, mut out)
+        if stop > i { return stop }
+        for suffix in ["ère", "ème", "ième", "er", "re", "e"] {
+            let b = end + suffix.len()
+            if text[end..].starts_with(suffix) && !is_ascii_alpha(letter(text, b)) {
+                fr_ordinal(n, suffix == "re" || suffix == "ère", mut out)
+                return b
+            }
+        }
+    }
+    if end - i > 12 || end - i > 1 && text.byte(i) == '0' {
+        if end - i == 10 && text.byte(i) == '0' {
+            fr_digits(text[i..i + 2], mut out)
+            let j = i + 2
+            while j < end {
+                if text.byte(j) == '0' { fr_digits(text[j..j + 2], mut out) }
+                else { fr_number(std.num.parse_u64(text[j..j + 2]) ?? 0, false, mut out) }
+                j += 2
+            }
+        } else { fr_digits(text[i..end], mut out) }
+        return end
+    }
+    if end - i <= 3 {
+        while n > 0 && n < 1000000000 {
+            let a = fr_space(text, end)
+            if a == end || digit_end(text, a) != a + 3 { break }
+            n = n * 1000 + (std.num.parse_u64(text[a..a + 3]) ?? 0)
+            end = a + 3
+        }
+    }
+    let fraction = ""
+    if (letter(text, end) == ',' || letter(text, end) == '.') && is_ascii_digit(letter(text, end + 1)) {
+        let a = end + 1
+        end = digit_end(text, a)
+        fraction = text[a..end].clone()
+    }
+    if unit == "" {
+        let a = fr_space(text, end)
+        let b = a
+        if text[a..].starts_with("km/h") { b += 4 }
+        else if text[a..].starts_with("m²") { b += 3 }
+        else if text[a..].starts_with("€") { b += 3 }
+        else if letter(text, a) == '%' || letter(text, a) == 36 { b += 1 }
+        else {
+            if text[a..].starts_with("°") { b += 2 }
+            while b < a + 5 && is_ascii_alpha(letter(text, b)) { b += 1 }
+        }
+        let key = text[a..b].lower()
+        if fr_unit(key, false) != "" && (b == text.len() || !fr_letter(std.text.decode_char(text, b).c.to_u64())) {
+            unit = move key
+            end = b
+        }
+    }
+    let label = fr_unit(unit, n >= 2)
+    let noun = if label == "" { following_word(text, end) } else { label.clone() }
+    fr_number(n, fr_feminine(noun), mut out)
+    if fraction.len() == 2 && in_cs(unit, ["€", "eur", "$"]) {
+        out.push(label)
+        let cents = std.num.parse_u64(fraction) ?? 0
+        if cents != 0 { fr_number(cents, false, mut out)
+            out.push(if cents == 1 { "centime" } else { "centimes" }) }
+    } else {
+        if fraction != "" { out.push("virgule")
+            fr_digits(fraction, mut out) }
+        if label != "" { out.append_move(label.split(" ")) }
+    }
+    end
+}

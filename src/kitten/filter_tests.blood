@@ -1,0 +1,67 @@
+namespace bie.kitten
+
+test "direct convolution against scalar, including boundary, stride, dilation and output tails" {
+    provide { std.tasks.PoolTasks } {
+        let n: u64 = 103
+        let c: u64 = 24
+        let x: Vec<f32> = [(i % 29).to_f32() * 0.1 for i in 0..n*c]
+        for d in [1u64, 22u64, 64u64] {
+            let bias: Vec<f32> = [i.to_f32() for i in 0..d]
+            let raw: Vec<f32> = [(i % 7).to_f32() * 0.005 - 0.02 for i in 0..d*c*5]
+            let m = pack(raw.clone(), bias.clone(), c, d, 5, 3)?
+            for s in [1u64, 2u64] {
+                let y: Vec<f32> = []
+                convolve(m, x, n, n/s, s, 6, mut y)
+                let skip: Vec<f32> = [(i % 31).to_f32() * 0.1 for i in 0..y.len()]
+                let residual = skip.clone()
+                range(m, x, n, s, 6, 0, true, mut residual.view_of_mut())
+                for t in 0..n/s {
+                    for j in 0..d {
+                        let v = bias[j]
+                        for k in 0..5u64 {
+                            let p = t*s + k*3
+                            if p >= 6 && p < n + 6 {
+                                for i in 0..c { v = x[(p-6)*c+i].fma(raw[(j*c+i)*5+k], v) }
+                            }
+                        }
+                        assert y[t*d+j] == v
+                        assert residual[t*d+j].to_bits() == (skip[t*d+j] + v).to_bits()
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "time blocks include the filter halo, even at the last partial block" {
+    provide { std.tasks.PoolTasks } {
+        let n: u64 = 579
+        let d: u64 = 16
+        let w: Vec<f32> = [(i % 11).to_f32() * 0.01 for i in 0..d*d*3]
+        let m = pack(move w, Vec.filled<f32>(d, 1.0), d, d, 3, 1)?
+        let x: Vec<f32> = [(i % 17).to_f32() for i in 0..n*d]
+        let buf: Vec<f32> = []
+        let expected: Vec<f32> = []
+        provide { Workers(1) } { apply(m, x, n, mut expected) }
+        apply(m, x, n, mut buf)
+        assert expected == buf
+    }
+}
+
+test "direct-from-bytes filter packing matches Vec<f32> pack across full, partial, and multi-tap shapes" {
+    provide { std.tasks.PoolTasks } {
+        for (c, d, taps) in [(24u64, 32u64, 1u64), (24u64, 22u64, 1u64), (17u64, 19u64, 1u64), (24u64, 22u64, 5u64)] {
+            let count = c * d * taps
+            let raw: Vec<f32> = [((i * 73 + 11) % 251).to_f32() * 0.0125 - 1.5 for i in 0..count]
+            let bytes = std.bytes.Bytes.with_capacity(count * 4)
+            for v in raw { bytes.push_u32_le(v.to_bits()) }
+            let bias: Vec<f32> = [i.to_f32() * 0.1 for i in 0..d]
+            let ref_f = pack(raw.clone(), bias.clone(), c, d, taps, 1)?
+            let direct_f = pack_bytes(bytes.view_of(), move bias, c, d, taps, 1)?
+            assert direct_f.weights.len() == ref_f.weights.len()
+            for i in 0..ref_f.weights.len() {
+                assert direct_f.weights[i].to_bits() == ref_f.weights[i].to_bits()
+            }
+        }
+    }
+}

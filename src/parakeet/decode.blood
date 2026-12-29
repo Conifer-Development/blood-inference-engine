@@ -1,0 +1,251 @@
+namespace bie.parakeet
+
+/// Decoder weights packed to signed bytes in output order for one-row products.
+priv struct Table { unit: bie.kernel.Unit, q: Vec<u8>, scale: Vec<f32>, offset: Vec<i32>, bias: Vec<f32> }
+priv struct Cell { input: Table, recurrent: Table }
+
+pub struct Front {
+    priv filter: Bank, priv pieces: Vec<str>, priv embedding: Table
+    priv cells: Vec<Cell>, priv projection: Table, priv joint: Table
+}
+
+pub struct Scratch {
+    priv scoring: bool = false
+    priv scores: Vec<f64> = []
+    priv padded: Vec<f32> = []
+}
+pub fn Scratch.new() -> Scratch { Scratch {} }
+
+@overflow(wrap)
+priv fn table(f: Index, data: [u8], key: str, bias: str, d: u64) -> Table fails { Error } {
+    let rec = record(f, key)?
+    let bytes = data[rec.at..rec.end]
+    if bytes.len() != 482*d { fail Error { message: "bad decoder table $key" } }
+    let q = Vec.filled<u8>(640*d, 0)
+    let dst = q.view_of_mut()
+    let scale = Vec.with_capacity<f32>(d)
+    let offset = Vec.with_capacity<i32>(d)
+    for r in 0..d {
+        let sum: i32 = 0
+        let src_row = r * 480
+        let dst_row = r * 640
+        for g in 0..160u64 {
+            let (packed, s) = six4(bytes, src_row + g * 3)
+            sum += s
+            std.bytes.store_u32_le_slice(mut dst, dst_row + g * 4, packed)
+        }
+        scale.push(half(bytes, 480*d+2*r))
+        offset.push(-128*sum)
+    }
+    Table { unit: f.unit, q: move q, scale: move scale, offset: move offset,
+        bias: if bias.is_empty() { [] } else { vector(f, data, bias, d)? } }
+}
+
+priv fn labels(config: [u8]) -> Vec<str> fails { std.json.Bad } {
+    let list = std.json.Cursor.new(config).field("labels")?
+    let pieces: Vec<str> = []
+    while list.next_elem()? is .Some(s) {
+        let p = s.as_str()?
+        pieces.push(if p.starts_with("<") { "" } else { p.replace("▁", " ") })
+    }
+    pieces
+}
+
+priv fn front(f: Index, config: [u8], weights: [u8]) -> Front fails { Error } {
+    let pieces = labels(config) ?? fail Error { message: "invalid labels" }
+    if pieces.len() != 8192 { fail Error { message: "incorrect vocabulary size" } }
+    let cells: Vec<Cell> = []
+    for i in 0..2u64 {
+        cells.push(Cell {
+            input: table(f, weights, "decoder.lstm.weight_ih_l$i", "decoder.lstm.bias_ih_l$i", 2560)?,
+            recurrent: table(f, weights, "decoder.lstm.weight_hh_l$i", "decoder.lstm.bias_hh_l$i", 2560)?,
+        })
+    }
+    Front { filter: bank(), pieces: move pieces, cells: move cells,
+        embedding: table(f, weights, "decoder.embedding.weight", "", 8193)?,
+        projection: table(f, weights, "decoder.decoder_projector.weight", "decoder.decoder_projector.bias", 640)?,
+        joint: table(f, weights, "joint.head.weight", "joint.head.bias", 8198)? }
+}
+
+pub fn Front.features(f: Front, pcm: [f32], mut s: Scratch, mut features: Vec<f32>) fails { Error } {
+    analyze(f.filter, pcm, mut s.padded, mut features)?
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pairs(s: simd<i32, 8>, w: simd<i8, 16>, x: simd<u8, 16>) -> simd<i32, 8> {
+    s + std.simd.i16x16.madd(std.simd.i16x16.widen_i8(w), std.simd.i16x16.widen_u8(x))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn decoder_sum(unit: bie.kernel.Unit, q: [u8], w: [u8], offset: i32) -> i32 {
+    if unit is .Sdot {
+        let a = std.simd.i32x8.splat(0)
+        let b = a
+        for i in 0..10u64 {
+            a = std.simd.i8x32.sdot(a, std.simd.i8x32.load(q, i*64), std.simd.i8x32.load(w, i*64))
+            b = std.simd.i8x32.sdot(b, std.simd.i8x32.load(q, i*64+32), std.simd.i8x32.load(w, i*64+32))
+        }
+        return (a+b).reduce_add()
+    }
+    if unit is .Dot {
+        let a = std.simd.i32x16.splat(0)
+        let b = a
+        for i in 0..5u64 {
+            a = std.simd.u8x64.usdot(a, std.simd.u8x64.load(q, i*128), std.simd.i8x64.load(w, i*128))
+            b = std.simd.u8x64.usdot(b, std.simd.u8x64.load(q, i*128+64), std.simd.i8x64.load(w, i*128+64))
+        }
+        return (a+b).reduce_add()+offset
+    }
+    let a = std.simd.i32x8.splat(0)
+    let b = a
+    for i in 0..20u64 {
+        a = pairs(a, std.simd.i8x16.load(w, i*32), std.simd.u8x16.load(q, i*32))
+        b = pairs(b, std.simd.i8x16.load(w, i*32+16), std.simd.u8x16.load(q, i*32+16))
+    }
+    (a+b).reduce_add()+offset
+}
+
+@overflow(wrap)
+priv fn matvec(m: Table, x: [f32], mut y: [f32], add: bool, start: u64) {
+    let q: [u8; 640] = [0; 640]
+    let scale = encode_row(x, mut q, m.unit is .Sdot)
+    for j in 0..y.len() {
+        let r = start+j
+        let w = m.q.view_of()[r*640..r*640+640]
+        let sum = decoder_sum(m.unit, q, w, m.offset[r])
+        y[j] = sum.to_f32()*(m.scale[r]*scale)+m.bias[r]+(if add { y[j] } else { 0.0 })
+    }
+}
+
+priv fn lstm(g: [f32], mut h: [f32], mut c: [f32]) {
+    for j in 0..80u64 {
+        let k = 8*j
+        let i = sigmoid(load8(g, k))
+        let f = sigmoid(load8(g, 640+k))
+        let a = hyperbolic(load8(g, 1280+k))
+        let o = sigmoid(load8(g, 1920+k))
+        let state = f*load8(c, k)+i*a
+        store8(mut c, k, state)
+        store8(mut h, k, o*hyperbolic(state))
+    }
+}
+
+priv fn predict(f: Front, id: u64, mut hidden: [f32], mut state: [f32], mut y: [f32]) needs { std.tasks.Tasks } {
+    let x: [f32; 640] = [0.0; 640]
+    let g: [f32; 2560] = [0.0; 2560]
+    for k in 0..640u64 { x[k] = f.embedding.q[id*640+k].to_i8().to_f32()*f.embedding.scale[id] }
+    for j in 0..2u64 {
+        let h = hidden[j*640..j*640+640]
+        let width = std.tasks.Tasks.width()
+        let step = (2560+width-1)/width
+        std.tasks.par_for_chunks_mut(mut g, step) { i, mut part =>
+            matvec(f.cells[j].input, x, mut part, false, i*step)
+            matvec(f.cells[j].recurrent, h, mut part, true, i*step)
+        }
+        lstm(g, mut hidden[j*640..j*640+640], mut state[j*640..j*640+640])
+        for k in 0..640u64 { x[k] = hidden[j*640+k] }
+    }
+    matvec(f.projection, x, mut y, false, 0)
+}
+
+priv fn best(x: [f32]) -> u64 {
+    let r: u64 = 0
+    for i in 1..x.len() { if x[i] > x[r] { r = i } }
+    r
+}
+
+priv fn advance(token: u64, duration: u64, mut count: u64) -> u64 {
+    count += 1
+    if duration != 0 || token == 8192 || count == 10 {
+        count = 0
+        return std.num.max(1u64, duration)
+    }
+    0
+}
+
+/// Cache the prediction across blanks. Only a label changes either LSTM.
+/// Emission times index 80 ms encoder rows, including duration-zero repeats.
+pub fn Front.decode(f: Front, rows: [f32], mut s: Scratch, mut ids: Vec<u32>, mut frames: Vec<u32>)
+    needs { std.tasks.Tasks } fails { Error }
+{
+    s.scores.clear()
+    ids.clear()
+    frames.clear()
+    let n = rows.len()/640
+    if n > MAX_ROWS || rows.len() != n*640 { fail Error { message: "invalid TDT input" } }
+    for v in rows { if !v.is_finite() { fail Error { message: "non-finite encoder output" } } }
+    let hidden: [f32; 1280] = [0.0; 1280]
+    let state: [f32; 1280] = [0.0; 1280]
+    let prediction: [f32; 640] = [0.0; 640]
+    let x: [f32; 640] = [0.0; 640]
+    let logits: [f32; 8198] = [0.0; 8198]
+    let t: u64 = 0
+    let count: u64 = 0
+    let token: u64 = 8192
+    let update = true
+    while t < n {
+        if update { predict(f, token, mut hidden, mut state, mut prediction) }
+        for j in 0..640u64 { x[j] = std.num.max(0.0, rows[t*640+j]+prediction[j]) }
+        let width = std.tasks.Tasks.width()
+        let step = (8198+width-1)/width
+        std.tasks.par_for_chunks_mut(mut logits, step) { i, mut part =>
+            matvec(f.joint, x, mut part, false, i*step)
+        }
+        token = best(logits[0..8193])
+        update = token != 8192
+        if update {
+            ids.push(token.to_u32())
+            frames.push(t.to_u32())
+            if s.scoring { s.scores.push(bie.hear.logprob(logits[0..8193], token)) }
+        }
+        t += advance(token, best(logits[8193..8198]), mut count)
+    }
+}
+
+priv fn render(pieces: [str], ids: [u32]) -> str fails { Error } {
+    if ids.len() > 3200 { fail Error { message: "too many TDT labels" } }
+    let out = ""
+    for id in ids {
+        if id.to_u64() >= pieces.len() { fail Error { message: "invalid TDT label" } }
+        out.push(pieces[id.to_u64()])
+    }
+    out.trim()
+}
+
+pub fn Front.text(f: Front, ids: [u32]) -> str fails { Error } { render(f.pieces, ids)? }
+
+/// A label may open a word, continue it, or be just a space. Keep the original
+/// spelling (including quotes, digits, and contractions) and ignore control labels.
+priv fn words(pieces: [str], ids: [u32], frames: [u32], clock: bie.hear.Clock) -> Vec<bie.hear.Word> {
+    let out: Vec<bie.hear.Word> = []
+    let space = true
+    let from: u64 = 0
+    for i in 0..ids.len() {
+        let piece = pieces[ids[i].to_u64()]
+        if piece.starts_with(" ") { space = true }
+        let label = piece.trim()
+        if label.is_empty() { continue }
+        let ms = frames[i].to_u64() * 80
+        let mark = match label { "." | "," | "!" | "?" | ":" | "%" | ",." | ",-" => true, _ => false }
+        if out.is_empty() || (space && !mark) {
+            if !out.is_empty() {
+                let last = out.len() - 1
+                out[last].tokens = ids[from..i].to_vec()
+                from = i
+            }
+            out.push(bie.hear.Word { text: "", start: ms, end: ms })
+        }
+        let last = out.len() - 1
+        out[last].text.push(label)
+        if !mark { out[last].end = ms }
+        space = false
+    }
+    if !out.is_empty() {
+        let last = out.len() - 1
+        out[last].tokens = ids[from..].to_vec()
+    }
+    clock.place(mut out, -30)
+    out
+}

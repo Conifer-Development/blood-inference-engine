@@ -1,0 +1,54 @@
+namespace bie.phon
+
+priv fn pt_group(n: u64, female: bool) -> str {
+    let small = ["zero", "um", "dois", "três", "quatro", "cinco", "seis", "sete", "oito", "nove", "dez", "onze",
+                 "doze", "treze", "quatorze", "quinze", "dezesseis", "dezessete", "dezoito", "dezenove"]
+    let tens = ["", "", "vinte", "trinta", "quarenta", "cinquenta", "sessenta", "setenta", "oitenta", "noventa"]
+    let hundreds = ["", "cento", "duzentos", "trezentos", "quatrocentos", "quinhentos", "seiscentos", "setecentos", "oitocentos", "novecentos"]
+    if n == 0 { return "zero" }
+    if n == 100 { return "cem" }
+    let parts: Vec<str> = []
+    let r = n % 100
+    if n >= 100 {
+        let h = hundreds[n / 100]
+        parts.push(if female && n >= 200 { "${h[..h.len() - 2]}as" } else { h.clone() })
+    }
+    if r >= 20 { parts.push(tens[r / 10].clone())
+        r %= 10 }
+    if r > 0 { parts.push(if female && r == 1 { "uma" } else if female && r == 2 { "duas" } else { small[r].clone() }) }
+    std.text.join(parts, " e ")
+}
+
+/// Join the final group with e for tens or exact hundreds (mil e cem,
+/// mil cento e um). Milhão and bilhão are masculine regardless of the noun.
+priv fn pt_number(n: u64, female: bool) -> str {
+    if n < 1000 { return pt_group(n, female) }
+    let out = ""
+    for scale in [1000000000u64, 1000000, 1000, 1] {
+        let part = n / scale % 1000
+        if part == 0 { continue }
+        if out != "" { out.push(if n % scale == 0 && (part < 100 || part % 100 == 0) { " e " } else { " " }) }
+        if scale == 1000 && part == 1 { out.push("mil")
+            continue }
+        out.push(pt_group(part, female && scale <= 1000))
+        if scale == 1000 { out.push(" mil") }
+        if scale == 1000000 { out.push(if part == 1 { " milhão" } else { " milhões" }) }
+        if scale == 1000000000 { out.push(if part == 1 { " bilhão" } else { " bilhões" }) }
+    }
+    out
+}
+
+priv fn pt_unit(word: str, one: bool) -> str {
+    let base = match word {
+        "r$" | "brl" => return if one { "real" } else { "reais" }
+        "$" | "usd" => return if one { "dólar" } else { "dólares" }
+        "€" | "eur" => "euro", "kg" => "quilo", "km" => "quilômetro", "h" => "hora", "min" => "minuto"
+        "m" => "metro", "cm" => "centímetro", "mm" => "milímetro", "l" => "litro", "ml" => "mililitro"
+        "g" => "grama", "mg" => "miligrama", "mb" => "megabyte", "gb" => "gigabyte", "tb" => "terabyte"
+        "km/h" => return if one { "quilômetro por hora" } else { "quilômetros por hora" }
+        "°c" => return if one { "grau celsius" } else { "graus celsius" }
+        "°f" => return if one { "grau fahrenheit" } else { "graus fahrenheit" }
+        _ => return ""
+    }
+    if one { base } else { "${base}s" }
+}

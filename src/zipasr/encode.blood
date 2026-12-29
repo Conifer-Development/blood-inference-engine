@@ -1,0 +1,119 @@
+namespace bie.zipasr
+
+/// Reusable for any part. A single full-rate buffer retains earlier stacks'
+/// upper channels while the narrower final stacks update only their prefix.
+pub struct Workspace {
+    priv a: Vec<f32> = [], priv b: Vec<f32> = []
+    priv full: Vec<f32> = [], priv x: Vec<f32> = [], priv original: Vec<f32> = []
+    priv scores: Vec<f32> = []
+    priv q: Vec<u8> = [], priv scales: Vec<f32> = []
+}
+
+pub fn Workspace.new() -> Workspace { Workspace {} }
+
+priv fn pool(x: [f32], u: u64, d: u64, weights: [f32], mut y: Vec<f32>) -> u64 {
+    let s = weights.len()
+    let n = (u+s-1)/s
+    grow(mut y, n*d)
+    for i in 0..n {
+        for k in 0..d { y[i*d+k] = 0.0 }
+        for j in 0..s {
+            let z = std.num.min(i*s+j, u-1)*512
+            bie.kernel.axpy(weights[j], x[z..z+d], mut y.slice_mut(i*d, (i+1)*d))
+        }
+    }
+    n
+}
+
+priv fn combine(m: Stack, u: u64, x: [f32], mut full: Vec<f32>) {
+    let d = m.d
+    for i in 0..u {
+        let loc = i/m.pool.len()*d
+        for p in 0..d/8 {
+            let k = p*8
+            let b = load8(x, loc+k)
+            let a = load8(full, i*512+k)
+            let y = if m.mix.is_empty() { b } else { a+(b-a)*load8(m.mix, k) }
+            store8(mut full.view_of_mut(), i*512+k, y)
+        }
+        for k in d/8*8..d {
+            let b = x[loc+k]
+            let a = full[i*512+k]
+            full[i*512+k] = if m.mix.is_empty() { b } else { a+(b-a)*m.mix[k] }
+        }
+    }
+}
+
+/// F x 80 Kaldi features -> ceil(floor((F-7)/2)/2) x 512 projected rows.
+/// Use [] after load_indexed, otherwise the same weights as at load. Each concurrent caller owns
+/// its workspace and output. A Tasks width of one runs a lane sequentially.
+pub fn Encoder.encode(e: Encoder, weights: [u8], features: [f32], mut w: Workspace, mut rows: Vec<f32>) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    rows.clear()
+    let frames = features.len()/80
+    if frames < 100 || frames > 2000 || frames*80 != features.len() || weights.len() != e.bytes {
+        fail Error { message: "expected one 1–20 second part and original SpeedASR weights" }
+    }
+    for v in features {
+        if !v.is_finite() { fail Error { message: "non-finite feature" } }
+    }
+    let u = (frames-7)/2
+    grow(mut w.x, 512*((u+1)/2))
+    grow(mut w.a, 640*u)
+    grow(mut w.original, 192*u)
+    embed(e.embed, features, frames, u, mut w)
+    grow(mut w.full, 512*u)
+    for i in 0..512*u { w.full[i] = 0.0 }
+    for m in e.stacks {
+        let n = if m.mix.is_empty() { u } else { pool(w.full, u, m.d, m.pool, mut w.x) }
+        for layer in m.layers {
+            if std.tasks.Tasks.width() >= 3 && n <= STRIPE_MAX_N && m.d >= 256 && !layer.qkp.bytes.is_empty() {
+                forward_striped(layer, n, mut w)
+            } else {
+                forward(layer, n, mut w)
+            }
+        }
+        combine(m, u, w.x, mut w.full)
+    }
+    let t = pool(w.full, u, 512, e.pool, mut w.x)
+    for _i in 0..512*t { rows.push(0.0) }
+    project(e.output, w.x, t, mut rows, false, .None)
+    for v in rows {
+        if !v.is_finite() { fail Error { message: "non-finite SpeedASR output" } }
+    }
+    t
+}
+
+/// One independent part. Fill features before encode_many. The stored
+/// workspace and rows can be reused for the next wave.
+pub struct Lane {
+    pub features: Vec<f32> = []
+    pub rows: Vec<f32> = []
+    priv workspace: Workspace = Workspace.new()
+    priv failed: bool = false
+}
+
+pub fn Lane.new() -> Lane { Lane {} }
+
+priv layer Workers(limit: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { std.num.min(limit, std.tasks.Tasks.width()) }
+    ..
+}
+
+priv fn encode_lane(e: Encoder, weights: [u8], mut lane: Lane, width: u64) needs { std.tasks.Tasks } {
+    provide { Workers(width) } {
+        lane.failed = (try e.encode(weights, lane.features, mut lane.workspace, mut lane.rows)).is_err()
+    }
+}
+
+/// Divide the available Tasks width between parts, sharing packed weights.
+/// Results stay in input order. On error discard the whole wave.
+pub fn Encoder.encode_many(e: Encoder, weights: [u8], mut lanes: [Lane]) needs { std.tasks.Tasks } fails { Error } {
+    if lanes.is_empty() { return }
+    let width = std.num.max(1u64, std.tasks.Tasks.width()/lanes.len())
+    std.tasks.par_for_chunks_mut(mut lanes, 1) { _, mut part =>
+        encode_lane(e, weights, mut part[0], width)
+    }
+    for lane in lanes {
+        if lane.failed { fail Error { message: "invalid part or non-finite SpeedASR output" } }
+    }
+}

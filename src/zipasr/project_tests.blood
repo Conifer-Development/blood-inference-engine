@@ -1,0 +1,204 @@
+namespace bie.zipasr
+
+test "packed projections and partial tiles match scalar sums including the input zero point" {
+    let raw = Vec.filled<f32>(32*48, 0.0)
+    let x = Vec.filled<f32>(35*48, 0.0)
+    for i in 0..raw.len() { raw[i] = ((i*31+9)%255).to_f32()-127.0 }
+    for i in 0..x.len() { x[i] = ((i*11+3)%255).to_f32()-127.0 }
+    // Force unit scales, including both signed endpoints, and one zero row.
+    for i in 0..32u64 { raw[i*48] = -127.0 }
+    for i in 0..34u64 { x[i*48] = 127.0 }
+    for j in 0..48u64 { x[34*48+j] = 0.0 }
+    let m = pack(raw, Vec.filled<f32>(32, 0.5), 1)
+    let y = Vec.filled<f32>(35*32, 0.0)
+    let z = Vec.filled<f32>(35*32, 1.0)
+    run_float(m, x, mut y.view_of_mut(), false)
+    for unit in [bie.kernel.Unit.Dot, bie.kernel.Unit.Madd, bie.kernel.Unit.Sdot] {
+        let packed = int_matrix(48, Vec.filled<f32>(32, 0.5), unit)
+        pack_rows(mut packed, 0, raw[0..768], 1)
+        pack_rows(mut packed, 16, raw[768..], 1)
+        for v in mut z { v = 1.0 }
+        run_int(packed, x, mut z.view_of_mut(), true)
+        for i in 0..35u64 {
+            for j in 0..32u64 {
+                let s: f32 = 0.5
+                for k in 0..48u64 { s += x[i*48+k]*raw[j*48+k] }
+                assert y[i*32+j] == s
+                assert z[i*32+j] == s+1.0
+            }
+        }
+    }
+}
+
+test "activation bytes keep signed zero and unsigned 255 through widening" {
+    let x: [f32; 16] = [-127.0, 0.0, 127.0, 127.0, -1.0, 1.0, 0.0, -127.0, 127.0, 1.0, 2.0, 3.0, 0.0, 4.0, -1.0, 127.0]
+    let q: [u8; 32] = [0; 32]
+    for unit in [bie.kernel.Unit.Dot, bie.kernel.Unit.Madd, bie.kernel.Unit.Sdot] {
+        assert encode_row(x, mut q, unit) == 1.0
+        for i in 0..16u64 {
+            let expected = x[i].to_i32() + (if unit is .Sdot { 0 } else { 128 })
+            if unit is .Madd {
+                assert q[2*i] == expected.to_u8() && q[2*i+1] == 0
+            } else {
+                assert q[i] == expected.to_u8()
+            }
+        }
+    }
+}
+
+test "extreme byte pairs and the last half panel match a scalar i32 dot" {
+    // The longest projection, with 255 as both unsigned input bytes of a
+    // pair. A saturating i16 stage would lose nearly half of each product.
+    let (c, d, n) = (2432u64, 48u64, 5u64)
+    let x = Vec.filled<f32>(n*c, 0.0)
+    let w = Vec.filled<f32>(d*c, 0.0)
+    for k in 0..c {
+        x[k] = 127.0
+        x[c+k] = -127.0
+        x[2*c+k] = if k%2 == 0 { 127.0 } else { -127.0 }
+        x[4*c+k] = if k%3 == 0 { 127.0 } else { 0.0 }
+        for r in 0..d {
+            w[r*c+k] = if r%3 == 0 { 127.0 } else if r%3 == 1 { -127.0 } else { 0.0 }
+        }
+    }
+    let y = Vec.filled<f32>(n*d, 0.0)
+    for unit in [bie.kernel.Unit.Dot, bie.kernel.Unit.Madd, bie.kernel.Unit.Sdot] {
+        let m = int_matrix(c, Vec.filled<f32>(d, 0.0), unit)
+        pack_rows(mut m, 0, w, 1)
+        run_int(m, x, mut y.view_of_mut(), false)
+        for t in 0..n {
+            for r in 0..d {
+                let sum: i32 = 0
+                for k in 0..c { sum += x[t*c+k].to_i32()*w[r*c+k].to_i32() }
+                assert y[t*d+r] == sum.to_f32()
+            }
+        }
+    }
+}
+
+test "stable vector activations agree with scalar Swoosh" {
+    for left in [true, false] {
+        let x = Vec.filled<f32>(2048, 0.0)
+        for i in 0..x.len() { x[i] = i.to_f32()/8.0-128.0 }
+        activate(mut x.view_of_mut(), left)
+        for i in 0..x.len() {
+            let expected = swoosh(i.to_f32()/8.0-128.0, left)
+            assert (x[i]-expected).abs() <= 0.000002*(1.0+expected.abs())
+        }
+    }
+}
+
+test "tiled scores and both value branches match scalar attention on a partial panel" {
+    provide { std.tasks.PoolTasks } {
+        let n: u64 = 11
+        let h: u64 = 4
+        let x = Vec.filled<f32>(n*h*68, 0.0)
+        let r = Vec.filled<f32>(h*8000, 0.0)
+        for i in 0..x.len() { x[i] = ((7*i+3)%61).to_f32()/61.0-0.5 }
+        for i in 0..r.len() { r[i] = ((13*i+2)%29).to_f32()/29.0-0.5 }
+        let tmp: Vec<f32> = []
+        let a: Vec<f32> = []
+        probabilities(x, r, n, h, mut tmp, mut a)
+        for i in 0..n {
+            for k in 0..h {
+                let row = Vec.filled<f32>(n, 0.0)
+                for j in 0..n {
+                    for p in 0..32u64 { row[j] += x[i*h*68+32*k+p]*x[j*h*68+32*(h+k)+p] }
+                    for p in 0..4u64 { row[j] += x[i*h*68+64*h+4*k+p]*r[k*8000+2000*p+995+j-i] }
+                }
+                bie.kernel.softmax(mut row.view_of_mut())
+                for j in 0..n { assert (row[j]-a[(i*h+k)*n+j]).abs() < 0.000001 }
+            }
+        }
+        for nonlinear in [false, true] {
+            let d: u64 = if nonlinear { 32 } else { 48 }
+            let step = if nonlinear { 3*d } else { d }
+            attend(x, a, h, n, d, nonlinear, mut tmp)
+            for i in 0..n {
+                for k in 0..d {
+                    let head = if nonlinear { 0u64 } else { k/12 }
+                    let s: f32 = 0.0
+                    for j in 0..n { s = a[(i*h+head)*n+j].fma(x[j*step+k], s) }
+                    if nonlinear { s *= x[i*step+2*d+k] }
+                    assert s == tmp[i*d+k]
+                }
+            }
+        }
+    }
+}
+
+test "INT8 packing transposes filter taps and uses one scale per output" {
+    let raw = Vec.filled<f32>(16*9*32, 0.0)
+    for row in 0..16u64 {
+        for i in 0..288u64 { raw[row*288+i] = ((i%255).to_f32()-127.0)*row.to_f32() }
+    }
+    let m = int_matrix(288, Vec.filled<f32>(16, 0.0), .Dot)
+    pack_rows(mut m, 0, raw, 9)
+    for row in 0..16u64 {
+        assert m.scale[row] == row.to_f32()
+        let sum: i32 = 0
+        for k in 0..288u64 {
+            let q = if row == 0 { 0i32 } else { ((k%32*9+k/32)%255).to_i32()-127 }
+            assert m.bytes[k/4*64+row*4+k%4] == q.to_u8()
+            sum += q
+        }
+        assert m.offset[row] == -128*sum
+    }
+}
+
+test "nonfinite projections reach the SpeedASR output check on every unit" {
+    let x: [f32; 16] = [1.0; 16]
+    let q: [u8; 32] = [0; 32]
+    x[0] = std.f32.from_bits(0x7fc00180)
+    for unit in [bie.kernel.Unit.Dot, .Madd, .Pairs, .Sdot] {
+        assert encode_row(x, mut q, unit).is_nan()
+    }
+}
+
+test "SIMD panel16 byte quantization matches scalar pack_rows bit for bit across all units" {
+    let c: u64 = 96
+    let d: u64 = 32
+    let raw = Vec.filled<f32>(d * c, 0.0)
+    let bytes = std.bytes.Bytes.with_capacity(d * c * 4)
+    for r in 0..d {
+        for k in 0..c {
+            let v: f32 = if r == 0 {
+                0.0
+            } else if r == 1 {
+                -0.0
+            } else if r == 2 {
+                (k.to_f32() - 48.0) * 0.5
+            } else if r == 3 {
+                1.0e-38 * (k.to_f32() - 40.0)
+            } else {
+                (((r * 97 + k * 31 + 7) % 511).to_f32() - 255.0) * 0.0137
+            }
+            raw[r * c + k] = v
+            bytes.push_u32_le(v.to_bits())
+        }
+    }
+    let raw_bytes = bytes.view_of()
+    for unit in [bie.kernel.Unit.Dot, .Madd, .Sdot] {
+        let m_ref = int_matrix(c, Vec.filled<f32>(d, 0.0), unit)
+        pack_rows(mut m_ref, 0, raw, 1)
+        let m_simd = int_matrix(c, Vec.filled<f32>(d, 0.0), unit)
+        pack_panel16(mut m_simd, 0, raw_bytes[0..16 * c * 4], "w")?
+        pack_panel16(mut m_simd, 16, raw_bytes[16 * c * 4..32 * c * 4], "w")?
+        assert m_simd.bytes == m_ref.bytes
+        assert m_simd.offset == m_ref.offset
+        for r in 0..d {
+            assert m_simd.scale[r].to_bits() == m_ref.scale[r].to_bits()
+        }
+    }
+    let raw_vec = std.bytes.Bytes.into_vec(move bytes)
+    for lane in [0u64, 7, 8, 15, c * 15 + 95] {
+        for bad in [0x7fc00000u32, 0x7f800000u32, 0xff800000u32] {
+            let b = raw_vec.clone()
+            for k in 0..4u64 {
+                b[lane * 4 + k] = ((bad >> (k * 8).to_u32()) & 0xff).to_u8()
+            }
+            let m_bad = int_matrix(c, Vec.filled<f32>(d, 0.0), .Dot)
+            assert (try pack_panel16(mut m_bad, 0, b.view_of()[0..16 * c * 4], "w")).is_err()
+        }
+    }
+}

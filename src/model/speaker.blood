@@ -81,7 +81,7 @@ priv fn ids_of(f: bie.gguf.File, key: str, count: u64, limit: u64) -> Vec<u32> f
 
 pub fn Speaker.load(f: bie.gguf.File) -> Speaker fails { Error } {
     let k = "qwen3-tts"
-    if f.get_str("general.architecture") != .Some(k) { fail .Unsupported { what: "a speech model that is not qwen3-tts" } }
+    if f.get_str("general.architecture") != .Some(k) { fail .Unsupported { what: "speaking with a model other than Qwen3-TTS" } }
     if f.get_str("$k.model_type") != .Some("custom_voice") {
         fail .Unsupported { what: "a Qwen3-TTS model without built-in voices (only CustomVoice files have them)" }
     }
@@ -269,7 +269,7 @@ pub trait Chooser {
 }
 
 /// The most frames that are made in one parallel section.
-priv const TOGETHER: u64 = 8
+priv const TOGETHER: u64 = 32
 
 /// The predictor's buffers, for a number of frames at once.
 pub struct Predictor {

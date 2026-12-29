@@ -1,0 +1,165 @@
+namespace bie.parakeet
+
+priv struct Filter { taps: Vec<f32>, bias: Vec<f32> }
+priv struct Stem { first: Filter, depth: Filter, point: Matrix, last: Filter, mix: Matrix, out: Matrix }
+priv struct Norm { gain: Vec<f32>, bias: Vec<f32> }
+priv struct Pair { up: Matrix, down: Matrix, norm: Norm }
+priv struct Attention {
+    qkv: Matrix, out: Matrix, norm: Norm
+    u: Vec<f32>, v: Vec<f32>
+}
+priv struct Block {
+    ff1: Pair, ff2: Pair, conv: Pair, depth: Filter, attention: Attention, norm: Norm
+}
+pub struct Encoder {
+    priv stem: Stem
+    priv blocks: Vec<Block>
+    priv projection: Matrix
+    priv rel: Vec<Matrix>
+}
+
+priv const MAX_ROWS: u64 = 320
+
+priv fn transpose9(x: [f32], d: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(9 * d, 0.0)
+    for i in 0..9u64 {
+        let base = i * d
+        for j in 0..d { out[base + j] = x[j * 9 + i] }
+    }
+    out
+}
+
+priv fn fuse_depthwise(move x: Vec<f32>, mean: [f32], variance: [f32], move norm: Norm) -> Filter {
+    for k in 0..1024u64 {
+        let gain = norm.gain[k] / (variance[k] + 0.00001).sqrt()
+        norm.bias[k] -= gain * mean[k]
+        for j in 0..9u64 { x[9 * k + j] *= gain }
+    }
+    Filter { taps: transpose9(x, 1024), bias: move norm.bias }
+}
+
+priv fn filter(f: Index, data: [u8], i: u64) -> Filter fails { Error } {
+    let key = "encoder.subsampling.layers.$i"
+    let x = vector(f, data, "$key.weight", 9 * 256)?
+    Filter { taps: transpose9(x, 256), bias: vector(f, data, "$key.bias", 256)? }
+}
+
+priv fn depthwise(f: Index, data: [u8], key: str) -> Filter fails { Error } {
+    let x = dense(f, data, "$key.depthwise_conv.weight", 9, 1024)?
+    let mean = vector(f, data, "$key.norm.running_mean", 1024)?
+    let variance = vector(f, data, "$key.norm.running_var", 1024)?
+    let norm = norm_weights(f, data, "$key.norm")?
+    fuse_depthwise(move x, mean, variance, move norm)
+}
+
+priv fn norm_weights(f: Index, data: [u8], key: str) -> Norm fails { Error } {
+    Norm { gain: vector(f, data, "$key.weight", 1024)?, bias: vector(f, data, "$key.bias", 1024)? }
+}
+
+fn StreamReader.next_five(mut r: StreamReader, f: Index, fd: std.os.Fd, name: str, c: u64, d: u64, scale: f32, luts: FiveLuts) -> Matrix
+    needs { std.sys.Fs } fails { Error }
+{
+    r.read_rec(f, fd, name)?
+    five(r.buf.view_of(), c, d, scale, f.unit, luts)?
+}
+
+priv fn feed(mut r: StreamReader, f: Index, fd: std.os.Fd, tf: Index, tail: [u8], key: str, i: u64, luts: FiveLuts) -> Pair
+    needs { std.sys.Fs } fails { Error }
+{
+    Pair {
+        up: r.next_five(f, fd, "$key.feed_forward$i.linear1", 1024, 4096, 1.0, luts)?,
+        down: r.next_five(f, fd, "$key.feed_forward$i.linear2", 4096, 1024, 0.5, luts)?,
+        norm: norm_weights(tf, tail, "$key.norm_feed_forward$i")?,
+    }
+}
+
+/// The three projections share an input and whole output panels; unpack into one `d = 3072` matrix.
+priv fn qkv(mut r: StreamReader, f: Index, fd: std.os.Fd, key: str, luts: FiveLuts) -> Matrix needs { std.sys.Fs } fails { Error } {
+    let m = Matrix {
+        unit: f.unit, c: 1024, d: 3072,
+        bytes: Vec.filled<u8>(1024 * 3072 / 2, 0), codes: Vec.filled<u8>(3072 * 4, 0),
+        offset: Vec.filled<i32>(3072, 0), scale: Vec.filled<f32>(3072, 0.0), bias: Vec.filled<f32>(3072, 0.0),
+    }
+    let idx: u64 = 0
+    for name in ["q_proj", "k_proj", "v_proj"] {
+        r.read_rec(f, fd, "$key.$name")?
+        five_into(r.buf.view_of(), 1024, 1024, 1.0, idx * 1024, luts, mut m)?
+        idx += 1
+    }
+    m
+}
+
+/// Streams layer `i`'s 11 five-value records in file order through one ~1.14 MiB buffer,
+/// hashing and unpacking each matrix while hot in L2 cache, then verifies the layer digest.
+priv fn block(f: Index, tf: Index, tail: [u8], fd: std.os.Fd, i: u64, luts: FiveLuts) -> (Block, Matrix)
+    needs { std.sys.Fs } fails { Error }
+{
+    let key = "encoder.layers.$i"
+    let a = "$key.self_attn"
+    let r = StreamReader.new(PIECE_OFFSETS[i + 1], 1_200_000)
+    let ff1 = feed(mut r, f, fd, tf, tail, key, 1, luts)?
+    let attention = Attention {
+        qkv: qkv(mut r, f, fd, a, luts)?,
+        out: r.next_five(f, fd, "$a.o_proj", 1024, 1024, 1.0, luts)?,
+        u: vector(tf, tail, "$a.bias_u", 1024)?, v: vector(tf, tail, "$a.bias_v", 1024)?,
+        norm: norm_weights(tf, tail, "$key.norm_self_att")?,
+    }
+    let rel = r.next_five(f, fd, "$a.relative_k_proj", 1024, 1024, 1.0, luts)?
+    let conv = Pair {
+        up: r.next_five(f, fd, "$key.conv.pointwise_conv1", 1024, 2048, 1.0, luts)?,
+        down: r.next_five(f, fd, "$key.conv.pointwise_conv2", 1024, 1024, 1.0, luts)?,
+        norm: norm_weights(tf, tail, "$key.norm_conv")?,
+    }
+    let ff2 = feed(mut r, f, fd, tf, tail, key, 2, luts)?
+    r.finish(PIECE_OFFSETS[i + 2], PIECE_HASHES[i + 1])?
+    let blk = Block {
+        ff1: move ff1, ff2: move ff2, conv: move conv, depth: depthwise(tf, tail, "$key.conv")?,
+        attention: move attention, norm: norm_weights(tf, tail, "$key.norm_out")?,
+    }
+    (move blk, move rel)
+}
+
+priv fn load_stem_and_proj(f: Index, data: [u8]) -> (Stem, Matrix) fails { Error } {
+    let stem = Stem {
+        first: filter(f, data, 0)?, depth: filter(f, data, 2)?, last: filter(f, data, 5)?,
+        point: linear(f, data, "encoder.subsampling.layers.3", 256, 256)?,
+        mix: linear(f, data, "encoder.subsampling.layers.6", 256, 256)?,
+        out: linear(f, data, "encoder.subsampling.linear", 4096, 1024)?,
+    }
+    let projection = linear(f, data, "encoder_projector", 1024, 640)?
+    (move stem, move projection)
+}
+
+priv fn assemble_encoder(move stem: Stem, move projection: Matrix, move loaded: Vec<Result<(Block, Matrix), Error>>) -> Encoder fails { Error } {
+    let blocks: Vec<Block> = Vec.with_capacity(24)
+    let rel: Vec<Matrix> = Vec.with_capacity(24)
+    for r in move loaded {
+        let (blk, m) = r?
+        blocks.push(move blk)
+        rel.push(move m)
+    }
+    Encoder { stem: move stem, blocks: move blocks, projection: move projection, rel: move rel }
+}
+
+/// Everything of the release streamed via `pread` from an open descriptor so `model.fermion`
+/// never faults its 169 MiB into process RSS. Every byte is SHA-256 verified before return.
+pub fn load(config: [u8], fd: std.os.Fd) -> (Front, Encoder) needs { std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let f = open_header(config, fd)?
+    let tail_a_buf = read_piece_fd(fd, TAIL_A_PIECE)?
+    let tail_a = tail_a_buf.view_of()
+    let tail_f = rebase_index(f, PIECE_OFFSETS[TAIL_A_PIECE], PIECE_OFFSETS[TAIL_A_PIECE + 1])
+    let front_f = rebase_index(f, PIECE_OFFSETS[TAIL_B_PIECE], PIECE_OFFSETS[TAIL_B_PIECE + 1])
+    let luts = five_luts()
+    let (fr, sp, loaded) = scope {
+        let fr = fork {
+            let tail_b = read_piece_fd(fd, TAIL_B_PIECE)?
+            front(front_f, config, tail_b.view_of())?
+        }
+        let sp = fork { load_stem_and_proj(tail_f, tail_a)? }
+        let ids: Vec<u64> = [i for i in 0..24u64]
+        let loaded = std.tasks.par_map_dynamic(ids, 1) { i => try block(f, tail_f, tail_a, fd, i, luts) }
+        (std.tasks.Task.join(move fr), std.tasks.Task.join(move sp), move loaded)
+    }
+    let (stem, projection) = sp?
+    (fr?, assemble_encoder(move stem, move projection, move loaded)?)
+}

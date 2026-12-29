@@ -1,0 +1,170 @@
+namespace bie.zipasr
+
+priv fn normalize(m: Norm, n: u64, mut x: Vec<f32>) {
+    let d = m.bias.len()
+    for i in 0..n {
+        let sum = broadcast(0.0)
+        for k in 0..d/8 {
+            let v = load8(x, i*d+8*k)-load8(m.bias, 8*k)
+            sum = madd(v, v, sum)
+        }
+        let scale = m.scale / (sum.reduce_add()/d.to_f32()).sqrt()
+        for p in 0..d/8 {
+            let at = i*d+p*8
+            let v = load8(x, at)*broadcast(scale)
+            store8(mut x.view_of_mut(), at, v)
+        }
+    }
+}
+
+priv fn mix(input: [f32], gate: [f32], mut dst: [f32]) {
+    for p in 0..gate.len()/8 {
+        let k = 8*p
+        let a = load8(input, k)
+        store8(mut dst, k, a+(load8(dst, k)-a)*load8(gate, k))
+    }
+    for k in gate.len()/8*8..gate.len() { dst[k] = input[k]+(dst[k]-input[k])*gate[k] }
+}
+
+priv fn bypass(gate: [f32], n: u64, mut w: Workspace) {
+    let d = gate.len()
+    for i in 0..n { mix(w.original.view_of()[i*d..(i+1)*d], gate, mut w.x.slice_mut(i*d, (i+1)*d)) }
+}
+
+priv fn attend(x: [f32], scores: [f32], heads: u64, n: u64, d: u64, nonlinear: bool, mut y: Vec<f32>) needs { std.tasks.Tasks } {
+    let count = if nonlinear { 1u64 } else { heads }
+    let width = d/count
+    let step = if nonlinear { d*3 } else { d }
+    grow(mut y, n*d)
+    std.tasks.par_for_chunks_mut(mut y.slice_mut(0, n*d), 8*d) { part, mut dst =>
+        let tiled = if width%16 == 0 || (!nonlinear && width == 12) { dst.len()/d/4 } else { 0u64 }
+        for p in 0..tiled {
+            let i = part*8+p*4
+            values4(x, scores[i*heads*n..(i+4)*heads*n], n, heads, d, nonlinear, mut dst[p*4*d..(p+1)*4*d])
+        }
+        for k in tiled*4*d..dst.len() { dst[k] = 0.0 }
+        for t in tiled*4..dst.len()/d {
+            let i = part*8+t
+            for h in 0..count {
+                let a = (i*heads+h)*n
+                let b = t*d+h*width
+                for j in 0..n {
+                    let c = j*step+h*width
+                    bie.kernel.axpy(scores[a+j], x[c..c+width], mut dst[b..b+width])
+                }
+            }
+        }
+        if nonlinear {
+            for t in 0..dst.len()/d {
+                for k in 0..d { dst[t*d+k] *= x[(part*8+t)*step+2*d+k] }
+            }
+        }
+    }
+}
+
+priv fn attention(m: Pair, n: u64, heads: u64, nonlinear: bool, mut w: Workspace) needs { std.tasks.Tasks } {
+    project(m.up, w.x, n, mut w.a, false, if nonlinear { .Nonlinear } else { .None })
+    let d = m.down.c
+    attend(w.a, w.scores, heads, n, d, nonlinear, mut w.b)
+    project(m.down, w.b, n, mut w.x, true, .None)
+}
+
+@overflow(wrap)
+priv fn depthwise_rows(f: Depth, x: [f32], x_stride: u64, n: u64, start: u64, mut dst: [f32]) {
+    let d = f.bias.len()
+    let taps = f.taps.len()/d
+    let half = taps/2
+    let rows = dst.len()/d
+    for j in 0..rows {
+        let i = start+j
+        let lo = if i < half { half-i } else { 0u64 }
+        let hi = std.num.min(taps, n+half-i)
+        let p: u64 = 0
+        while p+32 <= d {
+            let s0 = load8(f.bias, p)
+            let s1 = load8(f.bias, p+8)
+            let s2 = load8(f.bias, p+16)
+            let s3 = load8(f.bias, p+24)
+            for t in lo..hi {
+                let a = (i+t-half)*x_stride+p
+                let w = t*d+p
+                s0 = madd(load8(x, a), load8(f.taps, w), s0)
+                s1 = madd(load8(x, a+8), load8(f.taps, w+8), s1)
+                s2 = madd(load8(x, a+16), load8(f.taps, w+16), s2)
+                s3 = madd(load8(x, a+24), load8(f.taps, w+24), s3)
+            }
+            store8(mut dst, j*d+p, swoosh8(s0, false))
+            store8(mut dst, j*d+p+8, swoosh8(s1, false))
+            store8(mut dst, j*d+p+16, swoosh8(s2, false))
+            store8(mut dst, j*d+p+24, swoosh8(s3, false))
+            p += 32
+        }
+        while p+8 <= d {
+            let s = load8(f.bias, p)
+            for t in lo..hi {
+                let a = (i+t-half)*x_stride+p
+                s = madd(load8(x, a), load8(f.taps, t*d+p), s)
+            }
+            store8(mut dst, j*d+p, swoosh8(s, false))
+            p += 8
+        }
+    }
+}
+
+priv fn convolve(m: Pair, f: Depth, n: u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    project(m.up, w.x, n, mut w.a, false, .Glu)
+    let d = f.bias.len()
+    grow(mut w.b, n*d)
+    let x = w.a.view_of()
+    let width = std.tasks.Tasks.width()
+    let tile = if width <= 1 { n } else { std.num.max(4u64, (n+width-1)/width) }
+    std.tasks.par_for_chunks_mut(mut w.b.slice_mut(0, n*d), tile*d) { part, mut dst =>
+        depthwise_rows(f, x, 2*d, n, part*tile, mut dst)
+    }
+    project(m.down, w.b, n, mut w.x, true, .None)
+}
+
+/// Hold a complete feed-forward expansion in the owning worker's cache.
+/// The next projection can consume it there, without another team barrier.
+@inline(never)
+priv fn feed_tile(m: Pair, mut x: [f32]) {
+    let tmp: [f32; 30720] = [0.0; 30720]
+    let n = x.len()/m.up.c
+    let hidden = n*m.up.d
+    run_int(m.up, x, mut tmp[0..hidden], false)
+    activate(mut tmp[0..hidden], true)
+    run_int(m.down, tmp[0..hidden], mut x, true)
+}
+
+priv fn feed(m: Pair, n: u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    if !m.up.bytes.is_empty() {
+        let d = m.up.c
+        let width = std.tasks.Tasks.width()
+        let tile = if width <= 1 { 16u64 } else { std.num.min(16u64, std.num.max(8u64, (n+width-1)/width)) }
+        std.tasks.par_for_chunks_mut(mut w.x.slice_mut(0, n*d), tile*d) { _, mut rows =>
+            feed_tile(m, mut rows)
+        }
+        return
+    }
+    project(m.up, w.x, n, mut w.a, false, .Swoosh)
+    project(m.down, w.a, n, mut w.x, true, .None)
+}
+
+priv fn forward(m: Block, n: u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    let d = m.qkp.c
+    grow(mut w.original, n*d)
+    for k in 0..n*d { w.original[k] = w.x[k] }
+    project(m.qkp, w.x, n, mut w.a, false, .None)
+    probabilities(w.a, m.positions, n, m.heads, mut w.b, mut w.scores)
+    feed(m.ff[0], n, mut w)
+    attention(m.nonlinear, n, m.heads, true, mut w)
+    attention(m.attention[0], n, m.heads, false, mut w)
+    convolve(m.conv[0], m.depth[0], n, mut w)
+    feed(m.ff[1], n, mut w)
+    bypass(m.mid, n, mut w)
+    attention(m.attention[1], n, m.heads, false, mut w)
+    convolve(m.conv[1], m.depth[1], n, mut w)
+    feed(m.ff[2], n, mut w)
+    normalize(m.norm, n, mut w.x)
+    bypass(m.end, n, mut w)
+}

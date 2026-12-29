@@ -1,0 +1,2077 @@
+/// English grapheme-to-phoneme conversion producing the misaki/KittenTTS 2 IPA alphabet.
+///
+/// Pipeline: tokenize normalized text -> resolve right-to-left phonetic context (following vowel
+/// and following "to") -> apply English function-word, stress, and heteronym rules -> dictionary
+/// lookup with morphological suffix rules (-s/-es/-ies, -ed/-d, -ing) -> acronym spelling and
+/// accent folding -> optional BART unknown-word fallback -> flap/glottal folding and vocab filter.
+namespace bie.phon
+
+// Stress codes for `apply_stress`:
+// 0 = none, 1 = strip all (<-1), 2 = downgrade (-1/-0.5), 3 = cap_add_sec (+0.5), 4 = upgrade_pri (+2)
+priv const STRESS_NONE: i8 = 0
+priv const STRESS_STRIP: i8 = 1
+priv const STRESS_DOWN: i8 = 2
+priv const STRESS_CAP_TITLE: i8 = 3
+priv const STRESS_CAP_ALL: i8 = 4
+
+// `future_vowel` values:
+priv const FV_NONE: i8 = -1
+priv const FV_CONS: i8 = 0
+priv const FV_VOWEL: i8 = 1
+
+priv struct Tok {
+    text: str
+    /// Lowercased ASCII form for fast rule matching (empty for punctuation).
+    lower: str
+    is_punct: bool
+    /// True if trailing space follows this token in the output.
+    space_after: bool
+    /// True if directly attached (no space) to the previous token in the same compound group.
+    joined_prev: bool
+    phonemes: str
+    resolved: bool
+}
+
+// ---------------------------------------------------------------------------
+// IPA symbol classification and stress manipulation
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn is_ipa_vowel(cp: u32) -> bool {
+    match cp {
+        'A' | 'I' | 'O' | 'Q' | 'W' | 'Y' | 'a' | 'i' | 'u' |
+        0x00e6 | // æ
+        0x0251 | // ɑ
+        0x0252 | // ɒ
+        0x0254 | // ɔ
+        0x0259 | // ə
+        0x025b | // ɛ
+        0x025c | // ɜ
+        0x026a | // ɪ
+        0x028a | // ʊ
+        0x028c | // ʌ
+        0x1d7b   // ᵻ
+        => true
+        _ => false
+    }
+}
+
+@inline
+priv fn is_ipa_consonant(cp: u32) -> bool {
+    match cp {
+        'b' | 'd' | 'f' | 'h' | 'j' | 'k' | 'l' | 'm' | 'n' | 'p' |
+        's' | 't' | 'v' | 'w' | 'z' | 'T' |
+        0x00f0 | // ð
+        0x014b | // ŋ
+        0x0261 | // ɡ
+        0x0279 | // ɹ
+        0x027e | // ɾ
+        0x0283 | // ʃ
+        0x0292 | // ʒ
+        0x02a4 | // ʤ
+        0x02a7 | // ʧ
+        0x03b8   // θ
+        => true
+        _ => false
+    }
+}
+
+@inline
+priv fn is_non_quote_punct(cp: u32) -> bool {
+    match cp {
+        ';' | ':' | ',' | '.' | '!' | '?' | 0x2014 | 0x2026 => true
+        _ => false
+    }
+}
+
+@inline
+priv fn is_us_tau(cp: u32) -> bool {
+    match cp {
+        'A' | 'I' | 'O' | 'W' | 'Y' | 'i' | 'u' |
+        0x00e6 | // æ
+        0x0251 | // ɑ
+        0x0259 | // ə
+        0x025b | // ɛ
+        0x026a | // ɪ
+        0x0279 | // ɹ
+        0x028a | // ʊ
+        0x028c   // ʌ
+        => true
+        _ => false
+    }
+}
+
+@inline
+priv fn is_diphthong(cp: u32) -> bool {
+    match cp {
+        'A' | 'I' | 'O' | 'Q' | 'W' | 'Y' | 0x02a4 | 0x02a7 => true
+        _ => false
+    }
+}
+
+priv fn stress_weight(ps: str) -> u64 {
+    let w: u64 = 0
+    for ch in ps.chars() {
+        let cp = ch.to_u64().to_u32()
+        w += if is_diphthong(cp) { 2 } else { 1 }
+    }
+    w
+}
+
+priv fn has_primary(ps: str) -> bool {
+    for ch in ps.chars() {
+        if ch.to_u64().to_u32() == 0x02c8 { return true }
+    }
+    false
+}
+
+priv fn has_secondary(ps: str) -> bool {
+    for ch in ps.chars() {
+        if ch.to_u64().to_u32() == 0x02cc { return true }
+    }
+    false
+}
+
+priv fn has_vowel(ps: str) -> bool {
+    for ch in ps.chars() {
+        if is_ipa_vowel(ch.to_u64().to_u32()) { return true }
+    }
+    false
+}
+
+/// Inserts stress mark `mark` (0x02c8 primary or 0x02cc secondary) immediately before the first vowel.
+priv fn insert_stress_before_first_vowel(ps: str, mark: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(ps.len() + 4)
+    let inserted = false
+    for ch in ps.chars() {
+        let cp = ch.to_u64().to_u32()
+        if !inserted && is_ipa_vowel(cp) {
+            let _ = out.push_scalar(mark)
+            inserted = true
+        }
+        let _ = out.push_scalar(cp)
+    }
+    std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => ps.clone() }
+}
+
+priv fn apply_stress(ps: str, mode: i8) -> str {
+    if mode == STRESS_NONE || ps.len() == 0 { return ps.clone() }
+    let pri = has_primary(ps)
+    let sec = has_secondary(ps)
+    if mode == STRESS_STRIP {
+        let out = std.bytes.Bytes.with_capacity(ps.len())
+        for ch in ps.chars() {
+            let cp = ch.to_u64().to_u32()
+            if cp != 0x02c8 && cp != 0x02cc { let _ = out.push_scalar(cp) }
+        }
+        return std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => ps.clone() }
+    }
+    if mode == STRESS_DOWN {
+        if !pri { return ps.clone() }
+        let out = std.bytes.Bytes.with_capacity(ps.len())
+        for ch in ps.chars() {
+            let cp = ch.to_u64().to_u32()
+            if cp == 0x02cc { continue }
+            if cp == 0x02c8 {
+                let _ = out.push_scalar(0x02cc)
+            } else {
+                let _ = out.push_scalar(cp)
+            }
+        }
+        return std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => ps.clone() }
+    }
+    if mode == STRESS_CAP_TITLE {
+        if !pri && !sec && has_vowel(ps) {
+            return insert_stress_before_first_vowel(ps, 0x02cc)
+        }
+        return ps.clone()
+    }
+    if mode == STRESS_CAP_ALL {
+        if !pri && sec {
+            let out = std.bytes.Bytes.with_capacity(ps.len())
+            for ch in ps.chars() {
+                let cp = ch.to_u64().to_u32()
+                if cp == 0x02cc {
+                    let _ = out.push_scalar(0x02c8)
+                } else {
+                    let _ = out.push_scalar(cp)
+                }
+            }
+            return std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => ps.clone() }
+        }
+        if !pri && !sec && has_vowel(ps) {
+            return insert_stress_before_first_vowel(ps, 0x02c8)
+        }
+    }
+    ps.clone()
+}
+
+/// Replaces flap ɾ (U+027E) -> T and glottal stop ʔ (U+0294) -> t, matching misaki v1,
+/// and downgrades earlier primary stresses when a dictionary entry carries more than one `ˈ`
+/// (e.g. CMUdict's `nˈIntˈin` -> `nˌIntˈin`).
+priv fn fold_flap_glottal(ps: str) -> str {
+    let pri_count: u64 = 0
+    for ch in ps.chars() {
+        if ch.to_u64().to_u32() == 0x02c8 { pri_count += 1 }
+    }
+    let seen_pri: u64 = 0
+    let out = std.bytes.Bytes.with_capacity(ps.len())
+    for ch in ps.chars() {
+        let cp = ch.to_u64().to_u32()
+        if cp == 0x027e {
+            out.push_byte('T')
+        } else if cp == 0x0294 {
+            out.push_byte('t')
+        } else if cp == 0x02c8 && pri_count > 1 {
+            seen_pri += 1
+            let _ = out.push_scalar(if seen_pri < pri_count { 0x02cc } else { 0x02c8 })
+        } else {
+            let _ = out.push_scalar(cp)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// First phonetic class in `ps` (vowel / consonant / non-quote punct) for updating `future_vowel`.
+priv fn leading_class(ps: str, fallback: i8) -> i8 {
+    for ch in ps.chars() {
+        let cp = ch.to_u64().to_u32()
+        if is_non_quote_punct(cp) { return FV_NONE }
+        if is_ipa_vowel(cp) { return FV_VOWEL }
+        if is_ipa_consonant(cp) { return FV_CONS }
+    }
+    fallback
+}
+
+// ---------------------------------------------------------------------------
+// Accent folding and transliteration for non-ASCII Latin words
+// ---------------------------------------------------------------------------
+
+priv fn fold_latin_accents(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for ch in s.chars() {
+        let cp = ch.to_u64().to_u32()
+        if cp < 0x80 {
+            out.push_byte(cp.to_u8())
+            continue
+        }
+        // Combining diacritical marks -> skip
+        if (cp >= 0x0300 && cp <= 0x036f) || (cp >= 0x1ab0 && cp <= 0x1aff) || (cp >= 0xfe20 && cp <= 0xfe2f) {
+            continue
+        }
+        match cp {
+            0x00c0 | 0x00c1 | 0x00c2 | 0x00c3 | 0x00c4 | 0x00c5 | 0x0100 | 0x0102 | 0x0104 => out.push_byte('A')
+            0x00e0 | 0x00e1 | 0x00e2 | 0x00e3 | 0x00e4 | 0x00e5 | 0x0101 | 0x0103 | 0x0105 => out.push_byte('a')
+            0x00c6 => out.push_str("AE")
+            0x00e6 => out.push_str("ae")
+            0x00c7 | 0x0106 | 0x0108 | 0x010a | 0x010c => out.push_byte('C')
+            0x00e7 | 0x0107 | 0x0109 | 0x010b | 0x010d => out.push_byte('c')
+            0x00d0 | 0x010e | 0x0110 => out.push_byte('D')
+            0x00f0 | 0x010f | 0x0111 => out.push_byte('d')
+            0x00c8 | 0x00c9 | 0x00ca | 0x00cb | 0x0112 | 0x0114 | 0x0116 | 0x0118 | 0x011a => out.push_byte('E')
+            0x00e8 | 0x00e9 | 0x00ea | 0x00eb | 0x0113 | 0x0115 | 0x0117 | 0x0119 | 0x011b => out.push_byte('e')
+            0x011c | 0x011e | 0x0120 | 0x0122 => out.push_byte('G')
+            0x011d | 0x011f | 0x0121 | 0x0123 => out.push_byte('g')
+            0x00cc | 0x00cd | 0x00ce | 0x00cf | 0x0128 | 0x012a | 0x012c | 0x012e | 0x0130 => out.push_byte('I')
+            0x00ec | 0x00ed | 0x00ee | 0x00ef | 0x0129 | 0x012b | 0x012d | 0x012f | 0x0131 => out.push_byte('i')
+            0x0139 | 0x013b | 0x013d | 0x013f | 0x0141 => out.push_byte('L')
+            0x013a | 0x013c | 0x013e | 0x0140 | 0x0142 => out.push_byte('l')
+            0x00d1 | 0x0143 | 0x0145 | 0x0147 => out.push_byte('N')
+            0x00f1 | 0x0144 | 0x0146 | 0x0148 => out.push_byte('n')
+            0x00d2 | 0x00d3 | 0x00d4 | 0x00d5 | 0x00d6 | 0x00d8 | 0x014c | 0x014e | 0x0150 => out.push_byte('O')
+            0x00f2 | 0x00f3 | 0x00f4 | 0x00f5 | 0x00f6 | 0x00f8 | 0x014d | 0x014f | 0x0151 => out.push_byte('o')
+            0x0152 => out.push_str("OE")
+            0x0153 => out.push_str("oe")
+            0x0154 | 0x0156 | 0x0158 => out.push_byte('R')
+            0x0155 | 0x0157 | 0x0159 => out.push_byte('r')
+            0x015a | 0x015c | 0x015e | 0x0160 | 0x0218 => out.push_byte('S')
+            0x015b | 0x015d | 0x015f | 0x0161 | 0x0219 => out.push_byte('s')
+            0x00df => out.push_str("ss")
+            0x0162 | 0x0164 | 0x0166 | 0x021a => out.push_byte('T')
+            0x0163 | 0x0165 | 0x0167 | 0x021b => out.push_byte('t')
+            0x00de => out.push_str("Th")
+            0x00fe => out.push_str("th")
+            0x00d9 | 0x00da | 0x00db | 0x00dc | 0x0168 | 0x016a | 0x016c | 0x016e | 0x0170 | 0x0172 => out.push_byte('U')
+            0x00f9 | 0x00fa | 0x00fb | 0x00fc | 0x0169 | 0x016b | 0x016d | 0x016f | 0x0171 | 0x0173 => out.push_byte('u')
+            0x0174 => out.push_byte('W')
+            0x0175 => out.push_byte('w')
+            0x00dd | 0x0176 | 0x0178 => out.push_byte('Y')
+            0x00fd | 0x00ff | 0x0177 => out.push_byte('y')
+            0x0179 | 0x017b | 0x017d => out.push_byte('Z')
+            0x017a | 0x017c | 0x017e => out.push_byte('z')
+            _ => {}
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for c in b {
+        out.push_byte(ascii_lower_byte(c))
+    }
+    std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn cap_stress_mode(word: str) -> i8 {
+    let b: [u8] = word
+    let has_upper = false
+    let has_lower = false
+    for c in b {
+        if is_ascii_upper(c) { has_upper = true }
+        if is_ascii_lower(c) { has_lower = true }
+    }
+    if !has_upper { return STRESS_NONE }
+    if !has_lower { return STRESS_CAP_ALL }
+    STRESS_CAP_TITLE
+}
+
+priv fn is_all_ascii_alpha(s: str) -> bool { all_alpha_bytes(s) }
+priv fn has_ascii_vowel(s: str) -> bool { has_vowel_bytes(s) }
+
+priv fn is_all_ascii_digits(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 { return false }
+    for c in b { if !is_ascii_digit(c) { return false } }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Letter names & acronym spelling
+// ---------------------------------------------------------------------------
+
+priv fn letter_phoneme(c: u8) -> str {
+    match ascii_lower_byte(c) {
+        'a' => "ˈA"
+        'b' => "bˈi"
+        'c' => "sˈi"
+        'd' => "dˈi"
+        'e' => "ˈi"
+        'f' => "ˈɛf"
+        'g' => "ʤˈi"
+        'h' => "ˈAʧ"
+        'i' => "ˈI"
+        'j' => "ʤˈA"
+        'k' => "kˈA"
+        'l' => "ˈɛl"
+        'm' => "ˈɛm"
+        'n' => "ˈɛn"
+        'o' => "ˈO"
+        'p' => "pˈi"
+        'q' => "kjˈu"
+        'r' => "ˈɑɹ"
+        's' => "ˈɛs"
+        't' => "tˈi"
+        'u' => "jˈu"
+        'v' => "vˈi"
+        'w' => "dˈʌbᵊljˌu"
+        'x' => "ˈɛks"
+        'y' => "wˈI"
+        'z' => "zˈi"
+        _ => ""
+    }
+}
+
+/// Spells an acronym/initialism like "PM" -> `pˌiˈɛm`, "JFK" -> `ʤˌAˌɛfkˈA`.
+priv fn spell_acronym(word: str) -> str {
+    let b: [u8] = word
+    let letters: Vec<u8> = []
+    for c in b {
+        if is_ascii_alpha(c) { letters.push(c) }
+    }
+    if letters.len() == 0 { return "" }
+    if letters.len() == 1 { return letter_phoneme(letters[0]) }
+    let out = std.bytes.Bytes.with_capacity(letters.len() * 6)
+    for i in 0..letters.len() {
+        let lp = letter_phoneme(letters[i])
+        if i + 1 < letters.len() {
+            out.push_str(apply_stress(lp, STRESS_DOWN))
+        } else {
+            out.push_str(lp)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Morphological suffix phonology (-s, -ed, -ing)
+// ---------------------------------------------------------------------------
+
+priv fn last_two_scalars(ps: str) -> (u32, u32, u64) {
+    let prev: u32 = 0
+    let last: u32 = 0
+    let last_byte: u64 = 0
+    let at: u64 = 0
+    let b: [u8] = ps
+    while at < b.len() {
+        let dec = std.text.decode_char(ps, at)
+        prev = last
+        last = dec.c.to_u64().to_u32()
+        last_byte = at
+        at += dec.len
+    }
+    (prev, last, last_byte)
+}
+
+priv fn add_suffix_s(stem: str) -> str {
+    if stem.len() == 0 { return "" }
+    let (_, last, _) = last_two_scalars(stem)
+    if last == 'p' || last == 't' || last == 'k' || last == 'f' || last == 0x03b8 {
+        return "${stem}s"
+    }
+    if last == 's' || last == 'z' || last == 0x0283 || last == 0x0292 || last == 0x02a7 || last == 0x02a4 {
+        return "${stem}ᵻz"
+    }
+    "${stem}z"
+}
+
+priv fn add_suffix_ed(stem: str) -> str {
+    if stem.len() == 0 { return "" }
+    let (prev, last, last_byte) = last_two_scalars(stem)
+    if last == 'p' || last == 'k' || last == 'f' || last == 0x03b8 || last == 0x0283 || last == 's' || last == 0x02a7 {
+        return "${stem}t"
+    }
+    if last == 'd' {
+        return "${stem}ᵻd"
+    }
+    if last != 't' {
+        return "${stem}d"
+    }
+    if prev != 0 && is_us_tau(prev) {
+        return "${stem[0..last_byte]}Tᵻd"
+    }
+    "${stem}ᵻd"
+}
+
+priv fn add_suffix_ing(stem: str) -> str {
+    if stem.len() == 0 { return "" }
+    let (prev, last, last_byte) = last_two_scalars(stem)
+    if last == 't' && prev != 0 && is_us_tau(prev) {
+        return "${stem[0..last_byte]}Tɪŋ"
+    }
+    "${stem}ɪŋ"
+}
+
+// ---------------------------------------------------------------------------
+// Function words & English prosody rules
+// ---------------------------------------------------------------------------
+
+priv fn lookup_function_word(word: str, lower: str, fv: i8, future_to: bool, ctx: WordCtx, cap: i8) -> Option<str> {
+    // Context-sensitive function words (the, a, an, to, in, am, I, by, used, that).
+    if lower == "the" {
+        return .Some(if fv == FV_VOWEL { "ði" } else { "ðə" })
+    }
+    if lower == "a" {
+        let adj_single = word == "A" && ((ctx.prev.len() == 1 && is_ascii_alpha(ctx.prev.byte(0))) ||
+                         (ctx.next.len() == 1 && is_ascii_alpha(ctx.next.byte(0))))
+        let pair_letter = word == "A" && ctx.next2.len() == 1 && is_ascii_alpha(ctx.next2.byte(0)) &&
+                          match ctx.next { "to" | "through" | "thru" | "and" | "or" | "versus" => true, _ => false }
+        let mid_cap = word == "A" && !ctx.all_caps_sent && ctx.prev.len() > 0 && !ctx.after_open_punct &&
+                      !(ctx.next_cap && match ctx.prev {
+                          "of" | "in" | "on" | "at" | "to" | "for" | "by" | "with" | "as" | "and" | "or" |
+                          "is" | "was" | "are" | "were" | "be" | "make" | "made" | "have" | "take" | "get" |
+                          "rent" | "build" | "buy" | "dial" | "pick" | "find" | "give" | "book" | "win" => true
+                          _ => false
+                      })
+        let letter_next = match ctx.next {
+            "less" | "greater" | "equals" | "plus" | "minus" | "times" | "and" | "or" | "sharp" | "flat" => true
+            _ => false
+        }
+        if fv == FV_NONE || adj_single || pair_letter || mid_cap || letter_next || ctx.prev == "(" {
+            return .Some("ˈA")
+        }
+        return .Some("ɐ")
+    }
+    if lower == "an" {
+        if word == "AN" && cap == STRESS_CAP_ALL && !ctx.all_caps_sent { return .Some(spell_acronym(word)) }
+        return .Some("ɐn")
+    }
+    if lower == "to" {
+        if fv == FV_NONE { return .Some("tu") }
+        if fv == FV_VOWEL { return .Some("tʊ") }
+        return .Some("tə")
+    }
+    if lower == "in" {
+        return .Some(if fv == FV_NONE { "ˈɪn" } else { "ɪn" })
+    }
+    if lower == "am" {
+        if word == "AM" && !ctx.all_caps_sent { return .Some("ˌAˈɛm") }
+        if fv == FV_NONE || word != "am" { return .Some("ˈæm") }
+        return .Some("ɐm")
+    }
+    if word == "PM" {
+        return .Some("pˌiˈɛm")
+    }
+    if word == "I" {
+        return .Some("ˌI")
+    }
+    if lower == "by" {
+        return .Some(if fv == FV_NONE { "bˈI" } else { "bI" })
+    }
+    if lower == "used" {
+        // Passive voice / reduced relative ("is used to catch", "terminology used to define") is jˈuzd;
+        // habitual ("she used to visit", "there used to be") is jˈust.
+        let passive = match ctx.prev {
+            "is" | "are" | "was" | "were" | "be" | "been" | "being" |
+            "get" | "gets" | "got" | "often" | "commonly" | "widely" |
+            "frequently" | "usually" | "mostly" | "rarely" | "seldom" |
+            "also" | "only" | "still" | "not" => true
+            _ => false
+        }
+        let habitual_subj = match ctx.prev {
+            "i" | "you" | "we" | "they" | "he" | "she" | "it" | "who" | "there" |
+            "people" | "everyone" | "everybody" | "someone" | "somebody" |
+            "anyone" | "anybody" | "nobody" | "all" | "both" | "many" | "most" |
+            "never" | "always" | "once" => true
+            _ => false
+        }
+        return .Some(if future_to && !passive && habitual_subj { "jˈust" } else { "jˈuzd" })
+    }
+    if lower == "that" {
+        let conj_prev = match ctx.prev {
+            "said" | "told" | "reported" | "think" | "thought" | "know" | "knew" |
+            "believe" | "believed" | "hope" | "hoped" | "mean" | "meant" | "sure" |
+            "clear" | "true" | "fact" | "idea" | "news" | "note" | "show" | "showed" |
+            "shown" | "prove" | "proved" | "claim" | "claimed" | "project" | "projected" |
+            "suggest" | "suggested" | "agree" | "agreed" | "admit" | "admitted" |
+            "so" | "such" | "now" | "order" | "found" | "saw" | "heard" | "felt" | "seemed" => true
+            _ => false
+        }
+        let dem_next = match ctx.next {
+            "is" | "was" | "will" | "would" | "can" | "could" | "may" | "might" |
+            "should" | "has" | "had" | "does" | "did" | "makes" | "seems" | "looks" | "one" => true
+            _ => false
+        }
+        let dem_prev = match ctx.prev {
+            "" | "of" | "in" | "on" | "at" | "to" | "for" | "from" | "with" | "by" |
+            "about" | "like" | "into" | "after" | "before" | "over" | "under" |
+            "is" | "was" | "are" | "were" | "isn't" | "wasn't" |
+            "hand" | "give" | "take" | "hold" | "keep" | "put" | "want" | "need" |
+            "buy" | "eat" | "read" | "open" | "close" | "cut" | "fix" | "move" | "pass" => true
+            _ => false
+        }
+        let is_dem = fv == FV_NONE || (dem_prev && !conj_prev) || (dem_next && !conj_prev)
+        return .Some(if is_dem { "ðˈæt" } else { apply_stress("ðæt", cap) })
+    }
+
+    // Weak function words that strengthen before clause/sentence punctuation (`fv == FV_NONE`).
+    let weak_end = match lower {
+        "be" => if fv == FV_NONE { "bˈi" } else { "bi" }
+        "been" => if fv == FV_NONE { "bˌɪn" } else { "bɪn" }
+        "can" => if fv == FV_NONE { "kˈæn" } else { "kæn" }
+        "could" => if fv == FV_NONE { "kˈʊd" } else { "kʊd" }
+        "could've" => if fv == FV_NONE { "kˈʊdəv" } else { "kʊdəv" }
+        "couldn't" => if fv == FV_NONE { "kˈʊdᵊnt" } else { "kˌʊdᵊnt" }
+        "get" => if fv == FV_NONE { "ɡˈɛt" } else { "ɡɛt" }
+        "gone" => if fv == FV_NONE { "ɡˈɔn" } else { "ɡɔn" }
+        "got" => if fv == FV_NONE { "ɡˈɑt" } else { "ɡɑt" }
+        "had" => if fv == FV_NONE { "hˌæd" } else { "hæd" }
+        "has" => if fv == FV_NONE { "hˈæz" } else { "hæz" }
+        "have" => if fv == FV_NONE { "hˈæv" } else { "hæv" }
+        "her" => if fv == FV_NONE { "hˌɜɹ" } else { "hɜɹ" }
+        "hers" => if fv == FV_NONE { "hˈɜɹz" } else { "hɜɹz" }
+        "his" => if fv == FV_NONE { "hˌɪz" } else { "hɪz" }
+        "my" => if fv == FV_NONE { "mˈI" } else { "mI" }
+        "there" => if fv == FV_NONE { "ðˈɛɹ" } else { "ðɛɹ" }
+        "there's" => if fv == FV_NONE { "ðˈɛɹz" } else { "ðɛɹz" }
+        "these" => if fv == FV_NONE { "ðˈiz" } else { "ðiz" }
+        "this" => if fv == FV_NONE { "ðˈɪs" } else { "ðɪs" }
+        "those" => if fv == FV_NONE { "ðˈOz" } else { "ðOz" }
+        "through" => if fv == FV_NONE { "θɹˈu" } else { "θɹu" }
+        "will" => if fv == FV_NONE { "wˈɪl" } else { "wɪl" }
+        "won't" => if fv == FV_NONE { "wˈOnt" } else { "wOnt" }
+        "would" => if fv == FV_NONE { "wˈʊd" } else { "wʊd" }
+        _ => ""
+    }
+    if weak_end.len() > 0 {
+        return .Some(apply_stress(weak_end, cap))
+    }
+
+    // Always-weak function words (capitalization adds secondary stress via apply_stress).
+    let weak = match lower {
+        "of" => "ʌv"
+        "and" => "ænd"
+        "is" => "ɪz"
+        "it" => "ɪt"
+        "its" | "it's" => "ɪts"
+        "for" => "fɔɹ"
+        "are" => "ɑɹ"
+        "as" => "æz"
+        "at" => "æt"
+        "with" => "wɪð"
+        "from" => "fɹʌm"
+        "or" => "ɔɹ"
+        "were" => "wɜɹ"
+        "was" => "wʌz"
+        "we" => "wi"
+        "he" => "hi"
+        "she" => "ʃi"
+        "they" => "ðA"
+        "you" => "ju"
+        "their" => "ðɛɹ"
+        "your" => "jʊɹ"
+        "if" => "ɪf"
+        "than" => "ðən"
+        "per" => "pɜɹ"
+        "gets" => "ɡɛts"
+        "i'm" => "Im"
+        "i've" => "Iv"
+        "i'll" => "Il"
+        "i'd" => "Id"
+        "we'll" => "wil"
+        "we've" => "wiv"
+        "we're" => "wɪɹ"
+        "we'd" => "wid"
+        "you'll" => "jul"
+        "you've" => "juv"
+        "you're" => "jʊɹ"
+        "you'd" => "jud"
+        "he'd" => "hid"
+        "he'll" => "hil"
+        "he's" => "hiz"
+        "she'd" => "ʃid"
+        "she'll" => "ʃil"
+        "she's" => "ʃiz"
+        "they'd" => "ðAd"
+        "they'll" => "ðAl"
+        "they're" => "ðɛɹ"
+        "they've" => "ðAv"
+        _ => ""
+    }
+    if weak.len() > 0 {
+        return .Some(apply_stress(weak, cap))
+    }
+
+    // Secondary-stressed function words.
+    let sec = match lower {
+        "but" => "bˌʌt"
+        "not" => "nˌɑt"
+        "on" => "ˌɔn"
+        "up" => "ˌʌp"
+        "down" => "dˌWn"
+        "so" => "sˌO"
+        "some" => "sˌʌm"
+        "what" => "wˌʌt"
+        "when" => "wˌɛn"
+        "where" => "wˌɛɹ"
+        "which" => "wˌɪʧ"
+        "while" => "wˌIl"
+        "who" => "hˌu"
+        "who'd" => "hˌud"
+        "who's" => "hˌuz"
+        "whose" => "hˌuz"
+        "why" => "wˌI"
+        "how" => "hˌW"
+        "him" => "hˌɪm"
+        "them" => "ðˌɛm"
+        "me" => "mˌi"
+        "us" => "ˌʌs"
+        "our" => "ˌWəɹ"
+        "go" => "ɡˌO"
+        "make" => "mˌAk"
+        "made" => "mˌAd"
+        "makes" => "mˌAks"
+        "put" => "pˌʊt"
+        "might" => "mˌIt"
+        "shall" => "ʃˌæl"
+        "should" => "ʃˌʊd"
+        "though" => "ðˌO"
+        "near" => "nˌɪɹ"
+        "sir" => "sˌɜɹ"
+        "aren't" => "ˌɑɹnt"
+        "weren't" => "wˌɜɹnt"
+        _ => ""
+    }
+    if sec.len() > 0 {
+        return .Some(apply_stress(sec, cap))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Common English heteronyms (two-pronunciation words) using local context
+// ---------------------------------------------------------------------------
+
+priv fn is_det_or_poss(w: str) -> bool {
+    match w {
+        "a" | "an" | "the" | "this" | "that" | "these" | "those" |
+        "my" | "your" | "his" | "her" | "its" | "our" | "their" |
+        "no" | "any" | "some" | "every" | "each" | "another" | "one" | "two" | "three" => true
+        _ => false
+    }
+}
+
+priv fn is_verb_lead(w: str) -> bool {
+    match w {
+        "to" | "will" | "would" | "can" | "could" | "should" | "must" | "may" | "might" |
+        "shall" | "do" | "does" | "did" | "don't" | "doesn't" | "didn't" | "won't" | "can't" |
+        "cannot" | "couldn't" | "shouldn't" | "wouldn't" | "let's" | "please" | "never" => true
+        _ => false
+    }
+}
+
+/// Words after which "close" means "near", also in a question ("Did you get close?").
+priv fn is_near_lead(w: str) -> bool {
+    match w {
+        "get" | "got" | "come" | "live" | "stay" | "sit" | "stand" | "stood" | "keep" | "feel" | "be" | "been" | "so" | "too" | "very" | "how" |
+        "that" | "this" | "as" | "pretty" | "really" | "quite" | "a" | "the" | "any" | "no" | "more" | "are" | "is" | "was" | "were" | "and" => true
+        _ => false
+    }
+}
+
+priv fn is_past_aux(w: str) -> bool {
+    match w {
+        "have" | "has" | "had" | "having" | "was" | "were" | "been" | "be" | "is" | "are" | "get" | "got" => true
+        _ => false
+    }
+}
+
+priv fn is_subj_pron(w: str) -> bool {
+    match w {
+        "i" | "you" | "we" | "they" | "he" | "she" | "it" => true
+        _ => false
+    }
+}
+
+priv struct WordCtx {
+    prev: str
+    prev2: str
+    next: str
+    next2: str
+    next_cap: bool
+    after_open_punct: bool
+    past_cue: bool
+    /// "do", "does" or "did" is among the words before in this clause ("What time does the museum close?").
+    asked: bool
+    all_caps_sent: bool
+}
+
+priv fn is_obj_next(w: str) -> bool {
+    match w {
+        "the" | "a" | "an" | "this" | "that" | "these" | "those" | "it" | "them" | "him" |
+        "her" | "us" | "me" | "my" | "your" | "his" | "its" | "our" | "their" | "all" | "every" => true
+        _ => false
+    }
+}
+
+priv fn is_prep_w(w: str) -> bool {
+    match w {
+        "of" | "in" | "on" | "at" | "to" | "for" | "by" | "with" | "from" | "into" | "about" | "as" => true
+        _ => false
+    }
+}
+
+priv fn is_fish_word(w: str) -> bool {
+    match w {
+        "sea" | "striped" | "largemouth" | "smallmouth" | "black" | "white" | "rock" |
+        "caught" | "catch" | "catching" | "grilled" | "fried" | "baked" | "roasted" |
+        "cooked" | "ate" | "eat" | "eating" | "hook" | "hooked" | "reeled" | "landed" |
+        "fresh" | "wild" | "fish" | "fishing" => true
+        _ => false
+    }
+}
+
+priv fn lookup_heteronym(word: str, lower: str, ctx: WordCtx, cap: i8) -> Option<str> {
+    let prev = ctx.prev
+    let prev2 = ctx.prev2
+    let next = ctx.next
+    let has_past_cue = ctx.past_cue
+    let ps = match lower {
+        "read" => {
+            if is_verb_lead(prev) {
+                "ɹˈid"
+            } else if is_past_aux(prev) || has_past_cue {
+                "ɹˈɛd"
+            } else if prev == "he" || prev == "she" || prev == "it" {
+                // 3rd-person singular without "-s" must be past tense.
+                "ɹˈɛd"
+            } else {
+                "ɹˈid"
+            }
+        }
+        "live" => {
+            let live_verb_next = match next {
+                "in" | "on" | "at" | "with" | "by" | "near" | "for" | "out" | "up" |
+                "through" | "alone" | "together" | "forever" | "here" | "there" => true
+                _ => false
+            }
+            if is_verb_lead(prev) || prev == "i" || prev == "you" || prev == "we" || prev == "they" || live_verb_next {
+                "lˈɪv"
+            } else {
+                "lˈIv"
+            }
+        }
+        "lead" => {
+            let metal = match next {
+                "pipe" | "pipes" | "paint" | "poisoning" | "pencil" | "weight" | "weights" |
+                "bullet" | "bullets" | "acid" | "battery" | "batteries" | "metal" | "sheet" |
+                "shield" | "ore" | "mine" | "water" | "levels" | "free" | "chamber" |
+                "oxide" | "sulfate" | "solder" | "shot" | "glass" | "foil" => true
+                "and" => prev == "" || prev == "of" || prev == "with"
+                _ => false
+            }
+            let metal_prev = match prev {
+                "heavy" | "pure" | "solid" | "molten" | "of" => next == "" || next == "." || next == ","
+                _ => false
+            }
+            if metal || metal_prev { "lˈɛd" } else { "lˈid" }
+        }
+        "wind" => {
+            let verb_next = match next {
+                "up" | "down" | "around" | "back" | "through" => true
+                _ => false
+            }
+            if is_verb_lead(prev) || is_subj_pron(prev) || verb_next { "wˈInd" } else { "wˈɪnd" }
+        }
+        "tear" => {
+            let verb_next = match next {
+                "up" | "down" | "apart" | "away" | "off" | "out" | "into" | "through" | "it" | "them" | "the" => true
+                _ => false
+            }
+            if is_verb_lead(prev) || prev == "not" || verb_next { "tˈɛɹ" } else { "tˈɪɹ" }
+        }
+        "tears" => {
+            let noun_prev = prev == "" || is_det_or_poss(prev) || match prev {
+                "in" | "with" | "of" | "into" | "from" | "through" | "without" | "shed" |
+                "sheds" | "shedding" | "dry" | "dried" | "wipe" | "wiped" | "wiping" |
+                "happy" | "sad" | "bitter" | "silent" | "hot" | "warm" | "fresh" | "cold" |
+                "crocodile" | "real" | "fake" | "more" | "many" | "few" | "full" | "near" |
+                "close" | "burst" | "broke" | "brought" | "fighting" | "holding" => true
+                _ => false
+            }
+            let verb_next = match next {
+                "up" | "down" | "apart" | "away" | "off" | "out" | "into" | "through" |
+                "open" | "at" | "it" | "them" | "him" | "her" | "me" | "us" |
+                "the" | "a" | "an" | "his" | "my" | "your" | "their" | "our" |
+                "paper" | "cloth" | "fabric" | "flesh" | "skin" | "muscle" | "ligament" => true
+                _ => false
+            }
+            if !noun_prev && verb_next { "tˈɛɹz" } else { "tˈɪɹz" }
+        }
+        "bow" => {
+            let ribbon_prev = match prev {
+                "violin" | "cello" | "red" | "pink" | "blue" | "silk" | "hair" | "ribbon" | "wooden" => true
+                _ => false
+            }
+            if ribbon_prev {
+                "bˈO"
+            } else {
+                let bend_next = match next {
+                    "down" | "before" | "out" | "to" | "your" | "his" | "her" | "their" => true
+                    _ => false
+                }
+                if is_verb_lead(prev) || bend_next || prev == "take" || prev == "took" || prev == "deep" || prev == "final" || prev == "low" {
+                    "bˈW"
+                } else {
+                    "bˈO"
+                }
+            }
+        }
+        "perfect" => {
+            if is_verb_lead(prev) { "pəɹfˈɛkt" } else { "pˈɜɹfəkt" }
+        }
+        "lives" => {
+            let noun_prev = is_det_or_poss(prev) || match prev {
+                "many" | "few" | "several" | "all" | "both" | "human" | "young" | "innocent" |
+                "own" | "daily" | "separate" | "private" | "new" | "short" | "long" | "good" |
+                "saved" | "lost" | "save" | "lose" | "cost" | "risk" | "of" | "four" | "five" |
+                "six" | "seven" | "eight" | "nine" | "ten" | "hundred" |
+                "thousand" | "million" | "billion" => true
+                _ => false
+            }
+            if noun_prev { "lˈIvz" } else { "lˈɪvz" }
+        }
+        "close" => {
+            let verb_next = is_obj_next(next) || match next { "down" | "up" | "out" | "off" | "shop" => true, _ => false }
+            // "The banks close at five", "stores close early"
+            let then = match next {
+                "at" | "on" | "early" | "late" | "today" | "tonight" | "tomorrow" | "for" | "soon" | "when" | "before" | "after" => true
+                _ => false
+            }
+            let habit = then && prev.len() > 4 && prev.ends_with("s")
+            let end_of = next == "of" && prev == "the"
+            if is_verb_lead(prev) || verb_next || habit || end_of || (ctx.asked && (then || next == "") && !is_near_lead(prev)) { "klˈOz" } else { "klˈOs" }
+        }
+        "use" => {
+            if prev == "re" {
+                "jˈuz"
+            } else if is_det_or_poss(prev) || prev == "of" || prev == "in" || prev == "for" ||
+               prev == "good" || prev == "common" || prev == "daily" || prev == "fair" ||
+               prev == "make" || prev == "made" || prev == "heavy" || prev == "personal" ||
+               prev == "commercial" || prev == "industrial" || prev == "public" || prev == "private" ||
+               prev == "general" || prev == "wide" || prev == "widespread" || prev == "medical" ||
+               prev == "military" || prev == "domestic" || prev == "regular" || prev == "full" ||
+               prev == "great" || prev == "best" || next == "of" || next == "case" || next == "cases" {
+                "jˈus"
+            } else {
+                "jˈuz"
+            }
+        }
+        "uses" => {
+            let noun_prev = is_det_or_poss(prev) || match prev {
+                "many" | "several" | "various" | "multiple" | "different" | "other" |
+                "new" | "few" | "all" | "both" | "common" | "practical" | "industrial" |
+                "commercial" | "medical" | "potential" | "main" | "primary" | "possible" |
+                "everyday" | "best" | "good" | "bad" | "special" | "of" |
+                "four" | "five" | "six" | "ten" => true
+                _ => false
+            }
+            if noun_prev { "jˈusᵻz" } else { "jˈuzᵻz" }
+        }
+        "minute" => {
+            let tiny_next = match next {
+                "detail" | "details" | "amount" | "amounts" | "fraction" | "fractions" |
+                "particle" | "particles" | "trace" | "traces" | "difference" | "differences" |
+                "quantity" | "quantities" | "scale" | "changes" => true
+                _ => false
+            }
+            if tiny_next || prev == "very" || prev == "extremely" { "mInˈut" } else { "mˈɪnət" }
+        }
+        "wound" => {
+            if next == "up" || next == "down" || next == "around" || next == "through" ||
+               (is_subj_pron(prev) && !is_det_or_poss(prev)) {
+                "wˈWnd"
+            } else {
+                "wˈund"
+            }
+        }
+        "produce" => {
+            let veg = prev == "fresh" || prev == "freshest" || prev == "local" || prev == "organic" || prev == "farm" ||
+                      next == "section" || next == "aisle" || next == "market" || next == "stand"
+            if veg { "pɹˈOdus" } else { "pɹədˈus" }
+        }
+        "refuse" => {
+            if is_det_or_poss(prev) || prev == "of" || prev == "household" || prev == "solid" ||
+               next == "collection" || next == "truck" || next == "bin" || next == "dump" {
+                "ɹˈɛfjus"
+            } else {
+                "ɹəfjˈuz"
+            }
+        }
+        "content" => {
+            let adj = prev == "am" || prev == "is" || prev == "are" || prev == "was" || prev == "were" ||
+                      prev == "be" || prev == "been" || prev == "feel" || prev == "felt" ||
+                      prev == "very" || prev == "quite" || prev == "perfectly" || next == "with" || next == "to"
+            if adj { "kəntˈɛnt" } else { "kˈɑntɛnt" }
+        }
+        "house" => {
+            if is_verb_lead(prev) { "hˈWz" } else { "hˈWs" }
+        }
+        "excuse" => {
+            if next == "me" || next == "us" || next == "him" || next == "her" || next == "them" ||
+               is_verb_lead(prev) { "ɪkskjˈuz" } else { "ɪkskjˈus" }
+        }
+        "bass" => {
+            let fish = is_fish_word(prev) || is_fish_word(prev2) ||
+                       next == "fishing" || next == "fish" || next == "fillet" || next == "fillets"
+            if fish { "bˈæs" } else { "bˈAs" }
+        }
+        "dove" => {
+            if next == "into" || next == "in" || next == "under" || next == "down" || next == "off" || next == "deep" ||
+               (is_subj_pron(prev) && !is_det_or_poss(prev)) {
+                "dˈOv"
+            } else {
+                "dˈʌv"
+            }
+        }
+        "polish" => {
+            if word == "Polish" && prev != "" { "pˈOlɪʃ" } else { "pˈɑlɪʃ" }
+        }
+        "resume" => {
+            if is_det_or_poss(prev) || prev == "job" || prev == "updated" || prev == "attached" || prev == "and" || word.contains("é") {
+                "ɹˈɛzəmˌA"
+            } else {
+                "ɹəzˈum"
+            }
+        }
+        _ => ""
+    }
+    if ps.len() > 0 {
+        return .Some(apply_stress(ps, cap))
+    }
+    // Data-driven noun/verb stress pairs (base + inflected -s forms).
+    let pairs: [(str, str, str); 24] = [
+        ("record", "ɹˈɛkəɹd", "ɹəkˈɔɹd"), ("discount", "dˈɪskˌWnt", "dəskˈWnt"),
+        ("separate", "sˈɛpəɹət", "sˈɛpəɹˌAt"), ("present", "pɹˈɛzᵊnt", "pɹizˈɛnt"),
+        ("object", "ˈɑbʤɛkt", "əbʤˈɛkt"), ("permit", "pˈɜɹmɪt", "pəɹmˈɪt"),
+        ("project", "pɹˈɑʤɛkt", "pɹəʤˈɛkt"), ("protest", "pɹˈOtˌɛst", "pɹətˈɛst"),
+        ("suspect", "sˈʌspɛkt", "səspˈɛkt"), ("subject", "sˈʌbʤɛkt", "səbʤˈɛkt"),
+        ("contract", "kˈɑntɹækt", "kəntɹˈækt"), ("conflict", "kˈɑnflɪkt", "kənflˈɪkt"),
+        ("contest", "kˈɑntɛst", "kəntˈɛst"), ("conduct", "kˈɑndəkt", "kəndˈʌkt"),
+        ("convert", "kˈɑnvəɹt", "kənvˈɜɹt"), ("desert", "dˈɛzəɹt", "dəzˈɜɹt"),
+        ("progress", "pɹˈɑɡɹˌɛs", "pɹəɡɹˈɛs"), ("decrease", "dˈikɹis", "dəkɹˈis"),
+        ("increase", "ˈɪnkɹis", "ˌɪnkɹˈis"), ("export", "ˈɛkspɔɹt", "ɪkspˈɔɹt"),
+        ("import", "ˈɪmpɔɹt", "ˌɪmpˈɔɹt"), ("insert", "ˈɪnsɜɹt", "ˌɪnsˈɜɹt"),
+        ("insult", "ˈɪnsʌlt", "ˌɪnsˈʌlt"), ("refund", "ɹˈifˌʌnd", "ɹəfˈʌnd"),
+    ]
+    let extra: [(str, str, str); 4] = [
+        ("reject", "ɹˈiʤɛkt", "ɹəʤˈɛkt"), ("survey", "sˈɜɹvˌA", "səɹvˈA"),
+        ("transfer", "tɹˈænsfəɹ", "tɹænsfˈɜɹ"), ("update", "ˈʌpdˌAt", "əpdˈAt"),
+    ]
+    let is_plur = lower.len() > 4 && lower.ends_with("s")
+    let stem = if is_plur { lower[0..lower.len() - 1] } else { lower }
+    let hit_n = ""
+    let hit_v = ""
+    for (w, ni, vi) in pairs {
+        if lower == w || (is_plur && w != "progress" && stem == w) { hit_n = ni.clone(); hit_v = vi.clone(); break }
+    }
+    if hit_n.len() == 0 {
+        for (w, ni, vi) in extra {
+            if lower == w || (is_plur && stem == w) { hit_n = ni.clone(); hit_v = vi.clone(); break }
+        }
+        if hit_n.len() == 0 && (lower == "transport" || lower == "transports") {
+            hit_n = "tɹˈænspɔɹt"; hit_v = "tɹænspˈɔɹt"
+        }
+    }
+    if hit_n.len() > 0 {
+        let is_v = if is_plur {
+            prev != "" && !is_det_or_poss(prev) && !is_prep_w(prev) &&
+            (prev == "he" || prev == "she" || prev == "it" || prev == "who" || prev == "that" || prev == "which" ||
+             is_obj_next(next) || (lower == "objects" && next == "to"))
+        } else {
+            is_verb_lead(prev) || prev == "i" || prev == "we" || prev == "you" || prev == "they" ||
+            ((prev == "and" || prev == "or") && (is_verb_lead(prev2) || is_obj_next(next))) ||
+            ((prev == "" || prev == "then") && is_obj_next(next)) ||
+            (lower == "object" && next == "to") || (lower == "project" && next == "that")
+        }
+        let base_ps = if is_v { hit_v } else { hit_n }
+        let final_ps = if is_plur { add_suffix_s(base_ps) } else { base_ps }
+        return .Some(apply_stress(final_ps, cap))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Dictionary + suffix + acronym + BART lookup for one word token
+// ---------------------------------------------------------------------------
+
+priv fn lookup_contraction(w: str) -> str {
+    match w {
+        "i'd" => "Id", "you'd" => "jud", "he'd" => "hid", "she'd" => "ʃid",
+        "we'd" => "wid", "they'd" => "ðAd", "who'd" => "hˌud", "it'd" => "ˈɪTəd",
+        "that'd" => "ðˈæTəd", "there'd" => "ðˈɛɹəd", "couldn't" => "kˌʊdᵊnt",
+        "shouldn't" => "ʃˌʊdᵊnt", "wouldn't" => "wˌʊdᵊnt", "mustn't" => "mˈʌsᵊnt",
+        "mightn't" => "mˈItᵊnt", "y'all" => "jˈɔl", "ma'am" => "mˈæm", "ain't" => "ˈAnt",
+        _ => ""
+    }
+}
+
+priv fn resolve_contraction_stem(dict: Dict, stem: str, cap: i8, depth: u64) -> Option<str> {
+    let known = lookup_contraction(stem)
+    if known.len() > 0 { return .Some(apply_stress(known, cap)) }
+    dict_lookup_with_suffixes_d(dict, stem, cap, depth)
+}
+
+priv fn dict_lookup_with_suffixes(dict: Dict, lower: str, cap: i8) -> Option<str> {
+    dict_lookup_with_suffixes_d(dict, lower, cap, 0)
+}
+
+priv fn dict_lookup_with_suffixes_d(dict: Dict, lower: str, cap: i8, depth: u64) -> Option<str> {
+    if lower.len() == 0 { return .None }
+    if dict_get(dict, lower) is .Some(ps) {
+        return .Some(apply_stress(fold_flap_glottal(ps), cap))
+    }
+    let known_c = lookup_contraction(lower)
+    if known_c.len() > 0 { return .Some(apply_stress(known_c, cap)) }
+    let b: [u8] = lower
+    let n = b.len()
+
+    // Recursive clitic / double-contraction decomposition (bounded depth):
+    // handles couldn't've, shouldn't've, wouldn't've, I'd've, you'd've, who'd've, it'd've,
+    // y'all'd, y'all've, y'all're, y'all'll, etc.
+    if depth < 3 && lower.contains("'") {
+        if n > 3 && b[n - 3] == '\'' && b[n - 2] == 'v' && b[n - 1] == 'e' {
+            let stem_w = lower[0..n - 3].clone()
+            if resolve_contraction_stem(dict, stem_w, cap, depth + 1) is .Some(sp) {
+                return .Some("${sp}əv")
+            }
+        }
+        if n > 2 && b[n - 2] == '\'' && b[n - 1] == 'd' {
+            let stem_w = lower[0..n - 2].clone()
+            if resolve_contraction_stem(dict, stem_w, cap, depth + 1) is .Some(sp) {
+                let (_, last, _) = last_two_scalars(sp)
+                return .Some(if last == 't' || last == 'd' { "${sp}əd" } else { "${sp}d" })
+            }
+        }
+        if n > 3 && b[n - 3] == '\'' && b[n - 2] == 'r' && b[n - 1] == 'e' {
+            let stem_w = lower[0..n - 3].clone()
+            if resolve_contraction_stem(dict, stem_w, cap, depth + 1) is .Some(sp) {
+                return .Some("${sp}əɹ")
+            }
+        }
+        if n > 3 && b[n - 3] == '\'' && b[n - 2] == 'l' && b[n - 1] == 'l' {
+            let stem_w = lower[0..n - 3].clone()
+            if resolve_contraction_stem(dict, stem_w, cap, depth + 1) is .Some(sp) {
+                return .Some("${sp}əl")
+            }
+        }
+    }
+
+    // Possessive s' -> look up stem + "'s"
+    if n >= 3 && b[n - 2] == 's' && b[n - 1] == '\'' {
+        let alt = "${lower[0..n - 2]}'s"
+        if dict_get(dict, alt) is .Some(ps) {
+            return .Some(apply_stress(fold_flap_glottal(ps), cap))
+        }
+    }
+    // Trailing apostrophe
+    if n >= 2 && b[n - 1] == '\'' {
+        if dict_get(dict, lower[0..n - 1]) is .Some(ps) {
+            return .Some(apply_stress(fold_flap_glottal(ps), cap))
+        }
+    }
+
+    // -s / -'s / -es / -ies
+    if n >= 3 && b[n - 1] == 's' {
+        if !(b[n - 2] == 's') {
+            if dict_get(dict, lower[0..n - 1]) is .Some(stem) {
+                return .Some(apply_stress(add_suffix_s(fold_flap_glottal(stem)), cap))
+            }
+        }
+        if n >= 3 && b[n - 2] == '\'' {
+            if dict_get(dict, lower[0..n - 2]) is .Some(stem) {
+                return .Some(apply_stress(add_suffix_s(fold_flap_glottal(stem)), cap))
+            }
+        }
+        if n > 4 && b[n - 2] == 'e' && !(b[n - 3] == 'i') {
+            if dict_get(dict, lower[0..n - 2]) is .Some(stem) {
+                return .Some(apply_stress(add_suffix_s(fold_flap_glottal(stem)), cap))
+            }
+        }
+        if n > 4 && b[n - 3] == 'i' && b[n - 2] == 'e' {
+            let ystem = "${lower[0..n - 3]}y"
+            if dict_get(dict, ystem) is .Some(stem) {
+                return .Some(apply_stress(add_suffix_s(fold_flap_glottal(stem)), cap))
+            }
+        }
+    }
+
+    // -d / -ed
+    if n >= 4 && b[n - 1] == 'd' {
+        if b[n - 2] != 'd' {
+            if dict_get(dict, lower[0..n - 1]) is .Some(stem) {
+                return .Some(apply_stress(add_suffix_ed(fold_flap_glottal(stem)), cap))
+            }
+        }
+        if n > 4 && b[n - 2] == 'e' && b[n - 3] != 'e' {
+            if dict_get(dict, lower[0..n - 2]) is .Some(stem) {
+                return .Some(apply_stress(add_suffix_ed(fold_flap_glottal(stem)), cap))
+            }
+            // -ied -> -y
+            if n > 5 && b[n - 3] == 'i' {
+                let ystem = "${lower[0..n - 3]}y"
+                if dict_get(dict, ystem) is .Some(stem) {
+                    return .Some(apply_stress(add_suffix_ed(fold_flap_glottal(stem)), cap))
+                }
+            }
+            // Doubled final consonant (e.g. stopped -> stop)
+            if n > 5 && is_ascii_alpha(b[n - 3]) && b[n - 3] == b[n - 4] {
+                if dict_get(dict, lower[0..n - 3]) is .Some(stem) {
+                    return .Some(apply_stress(add_suffix_ed(fold_flap_glottal(stem)), cap))
+                }
+            }
+        }
+    }
+
+    // -ing
+    if n >= 5 && b[n - 3] == 'i' && b[n - 2] == 'n' && b[n - 1] == 'g' {
+        let ing_cap = if cap == STRESS_NONE { STRESS_CAP_TITLE } else { cap }
+        if n > 5 {
+            if dict_get(dict, lower[0..n - 3]) is .Some(stem) {
+                return .Some(apply_stress(add_suffix_ing(fold_flap_glottal(stem)), ing_cap))
+            }
+        }
+        let estem = "${lower[0..n - 3]}e"
+        if dict_get(dict, estem) is .Some(stem) {
+            return .Some(apply_stress(add_suffix_ing(fold_flap_glottal(stem)), ing_cap))
+        }
+        if n > 5 {
+            let c1 = b[n - 4]
+            let c2 = b[n - 5]
+            let doubled = (c1 == c2 && (c1 == 'b' || c1 == 'c' || c1 == 'd' || c1 == 'g' || c1 == 'k' ||
+                           c1 == 'l' || c1 == 'm' || c1 == 'n' || c1 == 'p' || c1 == 'r' || c1 == 's' ||
+                           c1 == 't' || c1 == 'v' || c1 == 'x' || c1 == 'z')) || (c2 == 'c' && c1 == 'k')
+            if doubled {
+                if dict_get(dict, lower[0..n - 4]) is .Some(stem) {
+                    return .Some(apply_stress(add_suffix_ing(fold_flap_glottal(stem)), ing_cap))
+                }
+            }
+        }
+    }
+
+    // British -ise/-yse -> US -ize/-yze fallback (e.g. criticised, organise, analysing, organisation)
+    if n >= 6 && all_alpha_bytes(b) {
+        for tail in ["ise", "ises", "ised", "ising", "iser", "isers", "isation", "isations", "yse", "yses", "ysed", "ysing"] {
+            if lower.ends_with(tail) {
+                let s_idx = n - tail.len() + 1
+                let us = "${lower[0..s_idx]}z${lower[s_idx + 1..n]}"
+                if dict_lookup_with_suffixes(dict, us, cap) is .Some(ps) { return .Some(ps) }
+                break
+            }
+        }
+    }
+
+    .None
+}
+
+priv fn lookup_single_word(
+    dict: Dict,
+    bart: Option<BartG2P>,
+    word: str,
+    lower: str,
+    fv: i8,
+    future_to: bool,
+    ctx: WordCtx,
+) -> str {
+    if word.len() == 0 { return "" }
+
+    // Bare digits (e.g. from alphanumeric split like "AA1234", "ARM64", "Q3", "221B", "305A").
+    if is_all_ascii_digits(word) {
+        let spoken = if word.len() <= 3 && word.byte(0) != '0' { cardinal_digits(word) } else { spell_digits(word) }
+        let clean = spoken.replace("-", " ")
+        let parts = clean.split(" ")
+        let pout = std.bytes.Bytes.with_capacity(clean.len() * 2)
+        for i in 0..parts.len() {
+            if parts[i].len() == 0 { continue }
+            if pout.len() > 0 { pout.push_byte(' ') }
+            if parts[i] == "and" {
+                pout.push_str("ænd")
+            } else if dict_get(dict, parts[i]) is .Some(ps) {
+                pout.push_str(fold_flap_glottal(ps))
+            }
+        }
+        return std.bytes.Bytes.into_str_lossy(move pout)
+    }
+
+    let cap = cap_stress_mode(word)
+
+    // Explicit titles, word-pronounced acronyms absent from dict, and 3-letter Upper-lower-Upper initialisms (TfL, IoT, DoD, PhD).
+    if word == "Ms" { return "mˈɪz" }
+    let spoken_acro = match lower {
+        "json" => "ʤˈAsᵊn", "cuda" => "kˈudə", "toml" => "tˈɑmᵊl", "covid" => "kˈOvɪd",
+        "hipaa" => "hˈɪpə", "gif" => "ɡˈɪf", "jpeg" => "ʤˈApɛɡ", "mpeg" => "ˈɛmpɛɡ",
+        "flac" => "flˈæk", "yaml" => "jˈæməl", "wasm" => "wˈɑzəm", "simd" => "sˈɪmdi",
+        "codec" => "kˈOdɛk", "potus" => "pˈOTəs", "scotus" => "skˈOTəs", "norad" => "nˈɔɹæd",
+        "cern" => "sˈɜɹn", "brics" => "bɹˈɪks", "asean" => "ˈɑziɑn", "fomo" => "fˈOmO",
+        "yolo" => "jˈOlO", "airbnb" => "ˈɛɹbˌiˌɛnbˈi",
+        "mhm" => "əmhˈʌm", "psst" => "pst", "tsk" => "tˈɪsk",
+        _ => ""
+    }
+    if spoken_acro.len() > 0 { return spoken_acro }
+    if (word == "Mm" || word == "mm") && ctx.prev == "" { return "mm" }
+    if word.len() == 3 && is_ascii_upper(word.byte(0)) && is_ascii_lower(word.byte(1)) && is_ascii_upper(word.byte(2)) {
+        return spell_acronym(word)
+    }
+    if !ctx.all_caps_sent {
+        match word {
+            "ID" | "IT" | "US" | "TV" | "AI" | "UK" | "EU" | "UN" | "IP" | "OS" | "UI" | "UX" | "ER" | "UV" | "IQ" | "QA" | "EV" | "ED" => return spell_acronym(word)
+            _ => {}
+        }
+        // ALL-CAPS 3-letter initialisms in mixed-case prose (DOI, WHO, ACA, EVA, EST, VAT, LAX, ...).
+        if cap == STRESS_CAP_ALL && word.len() == 3 && is_all_ascii_alpha(word) && !is_word_acronym(word) {
+            let who_q = word == "WHO" && ctx.prev == "" && (ctx.next == "else" || ctx.next == "cares" || ctx.next == "knows" || ctx.next == "did" || ctx.next == "")
+            if !who_q { return spell_acronym(word) }
+        }
+    }
+    match word {
+        "URI" | "URL" | "API" | "CPU" | "GPU" | "SEC" | "RFC" | "CVE" | "ABI" | "FFI" | "DOI" |
+        "CLI" | "SDK" | "SSH" | "TLS" | "SSL" | "DNS" | "TCP" | "UDP" | "SQL" | "PDF" |
+        "HTTP" | "HTTPS" | "HTML" | "CSS" | "XML" | "CSV" | "TSV" | "PSI" => return spell_acronym(word)
+        _ => {}
+    }
+
+    // Plural ALL-CAPS acronym like "RBIs", "URLs", "APIs", "CPUs", "GPUs", "PDFs", "URIs".
+    if word.len() >= 3 && word.len() <= 7 && word.byte(word.len() - 1) == 's' {
+        let stem = word[0..word.len() - 1]
+        if is_all_ascii_alpha(stem) && cap_stress_mode(stem) == STRESS_CAP_ALL {
+            return add_suffix_s(spell_acronym(stem))
+        }
+    }
+
+    // Possessive ALL-CAPS acronym like "AFC's", "WHO's", "NFL's", "CEO's", "EPA's".
+    if word.len() >= 4 && word.len() <= 8 && word.ends_with("'s") && lower.len() == word.len() {
+        let stem = word[0..word.len() - 2]
+        let stem_l = lower[0..lower.len() - 2]
+        if is_all_ascii_alpha(stem) && cap_stress_mode(stem) == STRESS_CAP_ALL {
+            let mixed_acro = !ctx.all_caps_sent && stem.len() <= 4 && stem != "IT" && !is_word_acronym(stem)
+            if mixed_acro || !has_ascii_vowel(stem) || dict_get(dict, stem_l) is .None {
+                return add_suffix_s(spell_acronym(stem))
+            }
+        }
+    }
+
+    // 1. Single-letter word.
+    if word.len() == 1 && is_ascii_alpha(word.byte(0)) {
+        if lower == "a" || word == "I" {
+            if lookup_function_word(word, lower, fv, future_to, ctx, cap) is .Some(ps) { return ps }
+        }
+        return letter_phoneme(word.byte(0))
+    }
+
+    // 2. Function words & prosody rules.
+    if lookup_function_word(word, lower, fv, future_to, ctx, cap) is .Some(ps) {
+        return ps
+    }
+
+    // 3. Common English heteronyms.
+    if lookup_heteronym(word, lower, ctx, cap) is .Some(ps) {
+        return ps
+    }
+
+    // 4. Dotted initialism like "U.S." or "J.K."
+    if word.contains(".") && !word.starts_with(".") {
+        let stripped = word.replace(".", "")
+        if stripped.len() >= 2 && is_all_ascii_alpha(stripped) {
+            return spell_acronym(stripped)
+        }
+    }
+
+    // 5. All-caps short acronyms without vowels, or unknown short acronyms.
+    //    For length >= 5 ALL-CAPS with vowels (e.g. "FOWLS", "SWEETBREADS"), try suffix/compound
+    //    rules first so ALL-CAPS headings aren't spelled letter-by-letter, while keeping 2-4 letter
+    //    acronyms like "OWS", "BWS", "CBS" from being mis-stripped as "ow"+s.
+    if cap == STRESS_CAP_ALL && word.len() >= 2 && word.len() <= 6 && is_all_ascii_alpha(word) {
+        if !has_ascii_vowel(word) {
+            return spell_acronym(word)
+        }
+        if dict_get(dict, lower) is .Some(ps) {
+            return fold_flap_glottal(ps)
+        }
+        if word.len() >= 5 {
+            if dict_lookup_with_suffixes(dict, lower, STRESS_NONE) is .Some(ps) {
+                return ps
+            }
+            if dict_lookup_compound(dict, lower, STRESS_NONE) is .Some(ps) {
+                return ps
+            }
+        }
+        return spell_acronym(word)
+    }
+
+    // 6. Dictionary lookup + suffix rules (before folding, also check accented "résumé").
+    if word.contains("é") && to_ascii_lower(fold_latin_accents(word)) == "resume" {
+        return "ɹˈɛzəmˌA"
+    }
+    if dict_lookup_with_suffixes(dict, lower, cap) is .Some(ps) {
+        return ps
+    }
+
+    // 7. Accent / Latin transliteration fallback (e.g. "café" -> "cafe", "Søren" -> "Soren").
+    let folded = fold_latin_accents(word)
+    let folded_clean = strip_edge_junk(folded)
+    if folded_clean.len() > 0 {
+        let fl = to_ascii_lower(folded_clean)
+        if fl != lower {
+            if dict_lookup_with_suffixes(dict, fl, cap) is .Some(ps) {
+                return ps
+            }
+        }
+        // 7b. Short vowel-less unknown tokens (e.g. "bbc", "dgx", "wg", "sgx", "lld") are spelled out.
+        //     Never spell Title-Case proper names (e.g. Welsh "Cwm", "Brno", "Krk") or Welsh "cwm".
+        if is_all_ascii_alpha(fl) && fl.len() >= 2 && fl.len() <= 4 && !has_ascii_vowel(fl) &&
+           cap != STRESS_CAP_TITLE && fl != "cwm" && fl != "cwms" && fl != "crwth" {
+            return spell_acronym(fl)
+        }
+        // 7c. Compound dictionary split (lowercase / ALL-CAPS only; leave Title-Case proper names to BART).
+        if is_all_ascii_alpha(fl) && fl.len() >= 6 && cap != STRESS_CAP_TITLE {
+            if dict_lookup_compound(dict, fl, cap) is .Some(ps) {
+                return ps
+            }
+        }
+        // 8. BART unknown-word model (if provided).
+        if bart is .Some(model) {
+            let pred = bart_predict(model, folded_clean)
+            if pred.len() > 0 { return pred }
+        }
+    }
+
+    ""
+}
+
+/// Splits an unknown alphabetic word into two dictionary words (or productive English prefix + dict word).
+priv fn dict_lookup_compound(dict: Dict, fl: str, cap: i8) -> Option<str> {
+    let n = fl.len()
+    if n < 6 || n > 32 { return .None }
+    // Avoid splitting derivational words better handled by BART (-less, -ness, -ator, -itor, -ment, -able, -ible).
+    if fl.ends_with("less") || fl.ends_with("ness") || fl.ends_with("ator") || fl.ends_with("itor") ||
+       fl.ends_with("ment") || fl.ends_with("able") || fl.ends_with("ible") || fl.ends_with("tion") ||
+       fl.ends_with("sion") || fl.ends_with("mapped") {
+        return .None
+    }
+    // 1. Two-word compound split: require left >= 4 and right >= 4
+    //    (allow right == 3 only for lowercase tech/common compound tails like "changelog",
+    //    never ALL-CAPS headings like "TERRAPIN" -> terra+pin).
+    let best_score: u64 = 0
+    let best_lp = ""
+    let best_rp = ""
+    for k in 4..n - 2 {
+        let rlen = n - k
+        if rlen < 3 { continue }
+        let left = fl[0..k]
+        let right = fl[k..n]
+        if rlen == 3 && (cap == STRESS_CAP_ALL || !is_compound_tail3(right)) { continue }
+        if dict_get(dict, left) is .Some(lp) {
+            let exact_r = dict_get(dict, right) is .Some(_)
+            if rlen == 3 && !exact_r { continue }
+            let rp_opt = dict_lookup_with_suffixes(dict, right, STRESS_NONE)
+            if rp_opt is .Some(rp) {
+                let score = std.num.min(k, rlen) * 10 + (if exact_r { 5 } else { 0 })
+                if score > best_score {
+                    best_score = score
+                    best_lp = fold_flap_glottal(lp)
+                    best_rp = rp
+                }
+            }
+        }
+    }
+    if best_score > 0 {
+        let comb = "${best_lp}${apply_stress(best_rp, STRESS_DOWN)}"
+        return .Some(apply_stress(comb, cap))
+    }
+
+    // 2. Productive English prefixes + dictionary stem of len >= 4.
+    let prefixes: [(str, str); 22] = [
+        ("counter", "kˌWntəɹ"),
+        ("pseudo", "sˌudO"),
+        ("crypto", "kɹˌɪptO"),
+        ("super", "sˌupəɹ"),
+        ("hyper", "hˌIpəɹ"),
+        ("inter", "ˌɪntəɹ"),
+        ("intra", "ˌɪntɹə"),
+        ("trans", "tɹˌænz"),
+        ("multi", "mˌʌlti"),
+        ("micro", "mˌIkɹO"),
+        ("macro", "mˌækɹO"),
+        ("cyber", "sˌIbəɹ"),
+        ("under", "ˌʌndəɹ"),
+        ("over", "ˌOvəɹ"),
+        ("anti", "ˌænti"),
+        ("auto", "ˌɔTO"),
+        ("non", "nˌɑn"),
+        ("pre", "pɹˌi"),
+        ("sub", "sˌʌb"),
+        ("mis", "mˌɪs"),
+        ("un", "ˌʌn"),
+        ("py", "pˈI"),
+    ]
+    for (pfx, pfx_ipa) in prefixes {
+        if fl.starts_with(pfx) && n >= pfx.len() + 4 {
+            let rem = fl[pfx.len()..n]
+            if dict_lookup_with_suffixes(dict, rem, STRESS_NONE) is .Some(rp) {
+                let comb = if pfx == "py" {
+                    "${pfx_ipa}${apply_stress(rp, STRESS_DOWN)}"
+                } else {
+                    "${pfx_ipa}${rp}"
+                }
+                return .Some(apply_stress(comb, cap))
+            }
+        }
+    }
+    .None
+}
+
+priv fn strip_edge_junk(s: str) -> str {
+    let b: [u8] = s
+    let lo: u64 = 0
+    let hi = b.len()
+    while lo < hi && (b[lo] == '\'' || b[lo] == '-' || b[lo] == '.') { lo += 1 }
+    while hi > lo && (b[hi - 1] == '\'' || b[hi - 1] == '-' || b[hi - 1] == '.') { hi -= 1 }
+    s[lo..hi].clone()
+}
+
+// ---------------------------------------------------------------------------
+// Tokenization & subtokenization of normalized text
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn is_lead_punct(c: u8) -> bool {
+    c == '"' || c == '(' || c == '[' || c == '{'
+}
+
+@inline
+priv fn is_trail_punct(c: u8) -> bool {
+    c == '.' || c == ',' || c == '!' || c == '?' || c == ';' || c == ':' || c == ')' || c == ']' || c == '}' || c == '"'
+}
+
+@inline
+priv fn is_kept_punct(c: u8) -> bool {
+    c == ';' || c == ':' || c == ',' || c == '.' || c == '!' || c == '?' || c == '(' || c == ')' || c == '"'
+}
+
+/// Splits a whitespace-delimited raw word into punctuation and word/subword tokens.
+priv fn tokenize_normalized(text: str) -> Vec<Tok> {
+    let tokens: Vec<Tok> = []
+    let quote_open = true
+    let b: [u8] = text
+    let n = b.len()
+    let i: u64 = 0
+
+    while i < n {
+        while i < n && is_space_byte(b[i]) { i += 1 }
+        if i >= n { break }
+        let wstart = i
+        while i < n && !is_space_byte(b[i]) { i += 1 }
+        let wend = i
+        let has_ws = i < n
+        let raw = text[wstart..wend]
+
+        // Standalone "-" or "--" becomes em-dash "—".
+        if raw == "-" || raw == "--" {
+            tokens.push(Tok {
+                text: "—"
+                lower: ""
+                is_punct: true
+                space_after: has_ws
+                joined_prev: false
+                phonemes: "—"
+                resolved: true
+            })
+            continue
+        }
+
+        // Split leading punctuation.
+        let lo = wstart
+        let hi = wend
+        while lo < hi && is_lead_punct(b[lo]) {
+            let pchar = b[lo]
+            let pstr = if pchar == '"' {
+                let q = if quote_open { "“" } else { "”" }
+                quote_open = !quote_open
+                q
+            } else {
+                text[lo..lo + 1].clone()
+            }
+            tokens.push(Tok {
+                text: pstr.clone()
+                lower: ""
+                is_punct: true
+                space_after: false
+                joined_prev: false
+                phonemes: pstr
+                resolved: true
+            })
+            lo += 1
+        }
+        // Strip leading single quotes if not a contraction like 'em/'tis.
+        while lo < hi && b[lo] == '\'' {
+            lo += 1
+        }
+
+        // Collect trailing punctuation (in reverse, then append at end), also stripping
+        // stray closing single quotes around punctuation (e.g. `naïve?'`).
+        let trail: Vec<str> = []
+        while hi > lo {
+            let ch = b[hi - 1]
+            if ch == '\'' {
+                // Keep possessive `s'` when attached directly to a word (no punct stripped yet).
+                if trail.len() == 0 && hi >= lo + 2 && ascii_lower_byte(b[hi - 2]) == 's' {
+                    break
+                }
+                hi -= 1
+                continue
+            }
+            if !is_trail_punct(ch) {
+                break
+            }
+            // Keep period if it's part of an internal dotted initialism like "U.S."
+            if ch == '.' && hi >= lo + 3 && is_ascii_alpha(b[hi - 2]) && b[hi - 3] == '.' {
+                break
+            }
+            hi -= 1
+            if ch == '"' {
+                trail.push("\"")
+            } else if is_kept_punct(ch) {
+                trail.push(text[hi..hi + 1].clone())
+            }
+        }
+
+        // Handle internal "(" like "O(n" in "O(n log n)" -> "O" + "(" + "n".
+        let body_start_idx = tokens.len()
+        if lo < hi {
+            let p_open: u64 = hi
+            for k in lo..hi {
+                if b[k] == '(' { p_open = k; break }
+            }
+            if p_open > lo && p_open < hi {
+                emit_body_tokens(text[lo..p_open].clone(), mut tokens)
+                tokens.push(Tok {
+                    text: "("
+                    lower: ""
+                    is_punct: true
+                    space_after: false
+                    joined_prev: false
+                    phonemes: "("
+                    resolved: true
+                })
+                if p_open + 1 < hi {
+                    emit_body_tokens(text[p_open + 1..hi].clone(), mut tokens)
+                }
+            } else {
+                emit_body_tokens(text[lo..hi].clone(), mut tokens)
+            }
+        }
+        let body_end_idx = tokens.len()
+
+        // Emit trailing punctuation (reversed back to original order).
+        let ti = trail.len()
+        while ti > 0 {
+            ti -= 1
+            let p = trail[ti]
+            let pstr = if p == "\"" {
+                let q = if quote_open { "“" } else { "”" }
+                quote_open = !quote_open
+                q
+            } else {
+                p.clone()
+            }
+            tokens.push(Tok {
+                text: pstr.clone()
+                lower: ""
+                is_punct: true
+                space_after: false
+                joined_prev: false
+                phonemes: pstr
+                resolved: true
+            })
+        }
+
+        // If trailing punctuation starts with "." immediately after a single uppercase initial
+        // (e.g. "F. Scott", "George C. Marshall", "U. S., U. K.,"), drop that abbreviation period
+        // when it is not ending the sentence (i.e. followed by more text or comma).
+        if body_end_idx == body_start_idx + 1 && tokens.len() > body_end_idx &&
+           tokens[body_start_idx].text.len() == 1 && is_ascii_upper(tokens[body_start_idx].text.byte(0)) &&
+           tokens[body_end_idx].text == "." {
+            let next_i = i
+            while next_i < n && is_space_byte(b[next_i]) { next_i += 1 }
+            let more_follows = next_i < n
+            let has_comma_after = tokens.len() > body_end_idx + 1 && tokens[body_end_idx + 1].text == ","
+            let prev_was_init = body_start_idx > 0 && !tokens[body_start_idx - 1].is_punct &&
+                                tokens[body_start_idx - 1].text.len() == 1 &&
+                                is_ascii_upper(tokens[body_start_idx - 1].text.byte(0))
+            if has_comma_after {
+                // Remove "." at body_end_idx, keeping ","
+                let kept_comma = tokens[body_end_idx + 1].text.clone()
+                tokens[body_end_idx].text = kept_comma.clone()
+                tokens[body_end_idx].phonemes = move kept_comma
+                let _ = tokens.pop() catch { NotFound {} => Tok { text: "", lower: "", is_punct: true, space_after: false, joined_prev: false, phonemes: "", resolved: true } }
+            } else if more_follows && tokens.len() == body_end_idx + 1 && (prev_was_init || is_ascii_upper(b[next_i])) {
+                let _ = tokens.pop() catch { NotFound {} => Tok { text: "", lower: "", is_punct: true, space_after: false, joined_prev: false, phonemes: "", resolved: true } }
+            }
+        }
+
+        if tokens.len() > 0 && has_ws {
+            tokens[tokens.len() - 1].space_after = true
+        }
+    }
+    tokens
+}
+
+/// Splits a word body on hyphens (`-`) and letter/digit transitions (e.g. `AA1234`, `3b`, `Q3`).
+priv fn emit_body_tokens(body: str, mut tokens: Vec<Tok>) {
+    let b: [u8] = body
+    let n = b.len()
+
+    // Check if body contains internal hyphen(s).
+    let has_hyphen = for c in b { if c == '-' { break true } } else { false }
+
+    if has_hyphen {
+        let pstart: u64 = 0
+        let first_part = true
+        let prev_all_caps = false
+        let i: u64 = 0
+        while i <= n {
+            if i == n || b[i] == '-' {
+                if i > pstart {
+                    let piece = body[pstart..i].clone()
+                    let split_space = !first_part && prev_all_caps && piece.len() >= 3 && is_ascii_lower(piece.byte(0))
+                    if split_space && tokens.len() > 0 {
+                        tokens[tokens.len() - 1].space_after = true
+                    }
+                    emit_alnum_parts(piece, !first_part && !split_space, mut tokens)
+                    prev_all_caps = piece.len() >= 2 && cap_stress_mode(piece) == STRESS_CAP_ALL
+                    first_part = false
+                }
+                pstart = i + 1
+            }
+            i += 1
+        }
+        return
+    }
+    emit_alnum_parts(body, false, mut tokens)
+}
+
+priv fn emit_alnum_parts(piece: str, joined_first: bool, mut tokens: Vec<Tok>) {
+    let b: [u8] = piece
+    let n = b.len()
+    if n == 0 { return }
+
+    // Check if piece mixes ASCII digits and letters (like "3b", "Q3", "AA1234").
+    let has_dig = false
+    let has_alpha = false
+    for c in b {
+        if is_ascii_digit(c) { has_dig = true }
+        if is_ascii_alpha(c) { has_alpha = true }
+    }
+    if has_dig && has_alpha {
+        let i: u64 = 0
+        let first = true
+        while i < n {
+            let d = is_ascii_digit(b[i])
+            let j = i + 1
+            while j < n && is_ascii_digit(b[j]) == d { j += 1 }
+            let sub = piece[i..j].clone()
+            let sub_low = to_ascii_lower(sub)
+            tokens.push(Tok {
+                text: move sub
+                lower: move sub_low
+                is_punct: false
+                space_after: j < n
+                joined_prev: first && joined_first
+                phonemes: ""
+                resolved: false
+            })
+            first = false
+            i = j
+        }
+        return
+    }
+
+    // Check for CamelCase boundary (lowercase followed by uppercase, e.g. "KittenTTS", "iPhone"),
+    // keeping 3-letter Upper-lower-Upper initialisms ("TfL", "IoT", "DoD", "PhD") intact.
+    let is_ulu3 = n == 3 && is_ascii_upper(b[0]) && is_ascii_lower(b[1]) && is_ascii_upper(b[2])
+    let has_camel = !is_ulu3 && for idx in 1..n {
+        if is_ascii_lower(b[idx - 1]) && is_ascii_upper(b[idx]) { break true }
+    } else { false }
+    if has_camel {
+        let i: u64 = 0
+        let first = true
+        while i < n {
+            let j = i + 1
+            while j < n && !(is_ascii_lower(b[j - 1]) && is_ascii_upper(b[j])) { j += 1 }
+            let sub = piece[i..j].clone()
+            let sub_low = to_ascii_lower(sub)
+            tokens.push(Tok {
+                text: move sub
+                lower: move sub_low
+                is_punct: false
+                space_after: false
+                joined_prev: if first { joined_first } else { true }
+                phonemes: ""
+                resolved: false
+            })
+            first = false
+            i = j
+        }
+        return
+    }
+
+    let low = to_ascii_lower(piece)
+    tokens.push(Tok {
+        text: piece.clone()
+        lower: move low
+        is_punct: false
+        space_after: false
+        joined_prev: joined_first
+        phonemes: ""
+        resolved: false
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Compound stress adjustment (hyphenated words like "twenty-six", "forty-five")
+// ---------------------------------------------------------------------------
+
+priv fn resolve_compound_stress(mut tokens: Vec<Tok>, start: u64, end: u64) {
+    let count = end - start
+    if count < 2 { return }
+    let non_empty: Vec<u64> = []
+    let pri_count: u64 = 0
+    for i in start..end {
+        if tokens[i].phonemes.len() > 0 {
+            non_empty.push(i)
+            if has_primary(tokens[i].phonemes) { pri_count += 1 }
+        }
+    }
+    if non_empty.len() == 2 && tokens[non_empty[0]].text.len() == 1 {
+        let idx = non_empty[1]
+        tokens[idx].phonemes = apply_stress(tokens[idx].phonemes, STRESS_DOWN)
+        return
+    }
+    if non_empty.len() < 2 || pri_count <= (non_empty.len() + 1) / 2 {
+        return
+    }
+    // Sort indices by `(has_primary, stress_weight, index)` and downgrade the first `len/2`.
+    let order = non_empty
+    order.sort_by { a, b =>
+        let pa: u64 = if has_primary(tokens[a].phonemes) { 1 } else { 0 }
+        let pb: u64 = if has_primary(tokens[b].phonemes) { 1 } else { 0 }
+        if pa != pb { return pa.cmp(pb) }
+        let wa = stress_weight(tokens[a].phonemes)
+        let wb = stress_weight(tokens[b].phonemes)
+        if wa != wb { return wa.cmp(wb) }
+        a.cmp(b)
+    }
+    let to_down = order.len() / 2
+    for k in 0..to_down {
+        let idx = order[k]
+        tokens[idx].phonemes = apply_stress(tokens[idx].phonemes, STRESS_DOWN)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-level English G2P for one normalized sentence/text
+// ---------------------------------------------------------------------------
+
+priv fn is_word_acronym(w: str) -> bool {
+    match w {
+        "AIDS" | "NASA" | "NATO" | "OPEC" | "FEMA" | "OSHA" | "STEM" | "SWAT" |
+        "SARS" | "MERS" | "ZIKA" | "IKEA" | "BIOS" | "CERN" | "WAZE" | "BART" |
+        "DART" | "LISP" | "BASH" | "PERL" | "RUST" | "AJAX" | "CORS" | "FLAC" | "MPEG" |
+        "FOMO" | "YOLO" | "GOAT" | "ROFL" | "LMAO" | "ICE" | "FED" | "RAM" | "ROM" |
+        "PIN" | "SIM" | "ZIP" | "GIF" | "JPEG" | "JSON" | "CUDA" | "TOML" | "YAML" |
+        "WASM" | "SIMD" | "WIFI" | "SON" | "MAY" | "PEG" | "GIL" | "GIT" | "PIP" |
+        "LAN" | "WAN" | "MAC" | "CAD" | "CAM" | "GAS" | "JET" | "BUS" | "BAG" | "BOX" |
+        "DOG" | "FOX" | "MOM" | "DAD" | "BOT" | "POD" | "HUB" | "FAT" | "FIT" | "LOW" |
+        "MID" | "RAW" | "TIN" | "OIL" | "MAX" | "MIN" | "AVG" | "APP" | "WEB" | "NET" |
+        "LOG" | "ACE" | "ACT" | "ADD" | "AGE" | "AGO" | "AID" | "AIM" | "AIR" | "AND" |
+        "ARE" | "ART" | "ASK" | "BAR" | "BIG" | "BIT" | "BOY" | "BUT" | "BUY" | "CAN" |
+        "CAR" | "CAT" | "COP" | "CUT" | "DAY" | "DID" | "DRY" | "EAR" | "EAT" | "EGG" |
+        "END" | "ERA" | "EYE" | "FAN" | "FAR" | "FEE" | "FEW" | "FLY" | "FOR" | "FUN" |
+        "GET" | "GOD" | "GOT" | "GUN" | "GUY" | "HAD" | "HAS" | "HAT" | "HER" | "HIM" |
+        "HIS" | "HIT" | "HOT" | "HOW" | "ITS" | "JOB" | "JOY" | "KEY" | "KID" | "LAB" |
+        "LAW" | "LAY" | "LED" | "LEG" | "LET" | "LIE" | "LOT" | "MAD" | "MAN" | "MAP" |
+        "MEN" | "MET" | "MIX" | "NEW" | "NOR" | "NOT" | "NOW" | "ODD" | "OFF" | "OLD" |
+        "ONE" | "OUR" | "OUT" | "OWN" | "PAY" | "PEN" | "PER" | "PET" | "PIE" | "POT" |
+        "PRO" | "PUT" | "RAN" | "RED" | "ROW" | "RUN" | "SAD" | "SAT" | "SAW" | "SAY" |
+        "SEA" | "SEE" | "SET" | "SHE" | "SIT" | "SIX" | "SKY" | "SUM" | "SUN" | "TAR" |
+        "TAX" | "TEA" | "TEN" | "THE" | "TIE" | "TIP" | "TON" | "TOO" | "TOP" | "TOY" |
+        "TRY" | "TWO" | "USE" | "VAN" | "WAR" | "WAS" | "WAY" | "WET" | "WHY" | "WIN" |
+        "WON" | "YES" | "YET" | "YOU" | "ZOO" |
+        "HEY" | "WOW" | "HUH" | "TOM" | "BEN" | "SAM" | "DAN" | "BOB" | "JOE" | "JIM" | "TIM" |
+        "AMY" | "ANN" | "SUE" | "LEE" | "RAY" | "ROY" | "GUS" | "IAN" | "KEN" | "LEO" | "LIZ" |
+        "MEG" | "PAT" | "RON" | "TED" | "VAL" | "ZOE" | "BED" | "BEE" | "BET" | "BID" | "BIN" |
+        "BOW" | "BUG" | "CAB" | "CAP" | "COW" | "CRY" | "CUB" | "CUP" | "DAM" | "DEN" | "DIE" |
+        "DIG" | "DIM" | "DIP" | "DOT" | "DUE" | "EGO" | "ELF" | "FIG" | "FIX" | "FOG" | "FUR" |
+        "GAP" | "GEL" | "GEM" | "GUM" | "GYM" | "HAM" | "HEN" | "HID" | "HIP" | "HOP" | "HUG" |
+        "HUT" | "ICY" | "ILL" | "INK" | "INN" | "IVY" | "JAM" | "JAR" | "JAW" | "KIT" | "LAP" |
+        "LID" | "LIP" | "LIT" | "MOB" | "MUD" | "MUG" | "NAP" | "NUT" | "OAK" | "OAR" | "OAT" |
+        "OWE" | "OWL" | "PAD" | "PAN" | "PAW" | "PEA" | "PIG" | "PIT" | "POP" | "PUB" | "RAG" |
+        "RAT" | "RIB" | "RID" | "RIP" | "ROB" | "ROD" | "ROT" | "RUB" | "RUG" | "RUM" | "RYE" |
+        "SAP" | "SHY" | "SIN" | "SIP" | "SKI" | "SLY" | "SOB" | "SOY" | "SPA" | "SPY" | "SUB" |
+        "TAB" | "TAG" | "TAN" | "TAP" | "TOE" | "TUB" | "TUG" | "VET" | "VOW" | "WAX" | "WED" |
+        "WIG" | "WIT" | "ZAP" |
+        "ALL" | "ANY" | "BAD" | "BEST" | "BOTH" | "GOOD" | "HIGH" | "LAST" |
+        "LONG" | "MORE" | "MOST" | "MUCH" | "MUST" | "NAME" | "NEED" | "NEXT" |
+        "NONE" | "ONLY" | "OPEN" | "OVER" | "PART" | "PLAN" | "PLAY" | "REAL" |
+        "SAME" | "SAVE" | "SHOW" | "SOME" | "STOP" | "SURE" | "TAKE" | "TEAM" |
+        "THAT" | "THEM" | "THEN" | "THEY" | "THIS" | "TIME" | "TRUE" | "VERY" |
+        "WANT" | "WELL" | "WHAT" | "WHEN" | "WILL" | "WITH" | "WORK" | "YEAR" | "ZERO" => true
+        _ => false
+    }
+}
+
+priv fn is_compound_tail3(w: str) -> bool {
+    match w {
+        "log" | "map" | "set" | "get" | "add" | "sub" | "bit" | "box" | "bar" |
+        "tab" | "tag" | "key" | "cap" | "end" | "top" | "out" | "off" | "all" |
+        "day" | "way" | "man" | "men" | "boy" | "run" | "cut" | "fix" | "net" |
+        "web" | "app" | "doc" | "dev" | "ops" | "lib" | "dir" | "bin" | "src" |
+        "mod" | "ref" | "val" | "var" | "arg" | "err" | "msg" | "req" | "res" |
+        "idx" | "len" | "max" | "min" | "sum" | "avg" | "cnt" | "num" | "str" |
+        "int" | "buf" | "mem" => true
+        _ => false
+    }
+}
+
+priv fn is_all_caps_sentence(tokens: [Tok]) -> bool {
+    let alpha_words: u64 = 0
+    for tk in tokens {
+        if tk.is_punct { continue }
+        let b: [u8] = tk.text
+        let has_alpha = false
+        for c in b {
+            if is_ascii_lower(c) { return false }
+            if is_ascii_upper(c) { has_alpha = true }
+        }
+        if has_alpha { alpha_words += 1 }
+    }
+    alpha_words >= 2
+}
+
+/// Whether the clause that `before` ends with has "do", "does" or "did" in its last words.
+priv fn is_asked(before: [Tok]) -> bool {
+    let i = before.len()
+    while i > 0 && before.len() - i < 8 {
+        i -= 1
+        if before[i].is_punct { return false }
+        if before[i].lower == "do" || before[i].lower == "does" || before[i].lower == "did" { return true }
+    }
+    false
+}
+
+priv fn has_sentence_past_cue(tokens: [Tok]) -> bool {
+    for tk in tokens {
+        match tk.lower {
+            "yesterday" | "ago" | "already" | "earlier" | "previously" | "last" | "once" => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Converts normalized English text into a misaki/KittenTTS-2 phoneme string, filtered to `vocab`.
+priv fn phonemize_normalized(vocab: Vocab, dict: Dict, bart: Option<BartG2P>, text: str) -> str {
+    let tokens = tokenize_normalized(text)
+    if tokens.len() == 0 { return "" }
+    let past_cue = has_sentence_past_cue(tokens)
+    let all_caps_sent = is_all_caps_sentence(tokens)
+
+    // Pre-pass: check if any joined compound (e.g. "e-mail", "t-shirt") is directly in dict.
+    let g: u64 = 0
+    while g < tokens.len() {
+        if !tokens[g].is_punct && g + 1 < tokens.len() && tokens[g + 1].joined_prev {
+            let end = g + 1
+            while end < tokens.len() && tokens[end].joined_prev { end += 1 }
+            // Reconstruct both hyphenated ("e-mail") and concatenated ("mcdonald") lowercase forms.
+            let joined = std.bytes.Bytes.with_capacity(32)
+            let concat = std.bytes.Bytes.with_capacity(32)
+            for k in g..end {
+                if k > g { joined.push_byte('-') }
+                joined.push_str(tokens[k].lower)
+                concat.push_str(tokens[k].lower)
+            }
+            let jstr = std.bytes.Bytes.into_str_lossy(move joined)
+            let cstr = std.bytes.Bytes.into_str_lossy(move concat)
+            // Skip CMUdict's typo entry "life-threatening" ("lˈIpθɹˌɛtnɪŋ") so it composes from "life"+"threatening".
+            let whole_hit: Option<str> = if jstr != "life-threatening" && dict_get(dict, jstr) is .Some(ps) {
+                .Some(ps)
+            } else {
+                dict_get(dict, cstr)
+            }
+            if whole_hit is .Some(ps) {
+                let cap = cap_stress_mode(tokens[g].text)
+                tokens[g].phonemes = apply_stress(fold_flap_glottal(ps), cap)
+                tokens[g].resolved = true
+                for k in g + 1..end {
+                    tokens[k].phonemes = ""
+                    tokens[k].resolved = true
+                }
+            }
+            g = end
+        } else {
+            g += 1
+        }
+    }
+
+    // Right-to-left phonetic resolution.
+    let fv = FV_NONE
+    let future_to = false
+    let i = tokens.len()
+    while i > 0 {
+        i -= 1
+        if !tokens[i].resolved {
+            // Find previous two and next non-punct word lower strings for heteronym / letter context.
+            let prev_w = ""
+            let prev2_w = ""
+            if i > 0 && tokens[i - 1].is_punct && tokens[i - 1].text == "(" {
+                prev_w = "("
+            } else {
+                let p = i
+                while p > 0 {
+                    p -= 1
+                    if !tokens[p].is_punct {
+                        if prev_w.len() == 0 {
+                            prev_w = tokens[p].lower.clone()
+                        } else {
+                            prev2_w = tokens[p].lower.clone()
+                            break
+                        }
+                    } else if tokens[p].text == "." || tokens[p].text == "!" || tokens[p].text == "?" || tokens[p].text == ";" {
+                        break
+                    }
+                }
+            }
+            let after_open_punct = i > 0 && tokens[i - 1].is_punct &&
+                (tokens[i - 1].text == "“" || tokens[i - 1].text == ":" || tokens[i - 1].text == "—" || tokens[i - 1].text == "(")
+            let next_w = ""
+            let next2_w = ""
+            let next_cap = false
+            for q in i + 1..tokens.len() {
+                if !tokens[q].is_punct {
+                    if next_w.len() == 0 {
+                        next_w = tokens[q].lower.clone()
+                        next_cap = tokens[q].text.len() > 0 && is_ascii_upper(tokens[q].text.byte(0))
+                    } else {
+                        next2_w = tokens[q].lower.clone()
+                        break
+                    }
+                } else if tokens[q].text == "." || tokens[q].text == "!" || tokens[q].text == "?" || tokens[q].text == ";" {
+                    break
+                }
+            }
+            let asked = tokens[i].lower == "close" && is_asked(tokens[0..i])
+            let ps = lookup_single_word(
+                dict,
+                bart,
+                tokens[i].text,
+                tokens[i].lower,
+                fv,
+                future_to,
+                WordCtx { prev: move prev_w, prev2: move prev2_w, next: move next_w, next2: move next2_w, next_cap, after_open_punct, past_cue, asked, all_caps_sent },
+            )
+            tokens[i].phonemes = move ps
+            tokens[i].resolved = true
+        }
+        if tokens[i].phonemes.len() > 0 {
+            fv = leading_class(tokens[i].phonemes, fv)
+        }
+        if !tokens[i].is_punct {
+            future_to = tokens[i].lower == "to"
+        } else {
+            future_to = false
+        }
+    }
+
+    // Compound stress adjustment on hyphenated groups.
+    let c: u64 = 0
+    while c < tokens.len() {
+        if c + 1 < tokens.len() && tokens[c + 1].joined_prev {
+            let end = c + 1
+            while end < tokens.len() && tokens[end].joined_prev { end += 1 }
+            // Only adjust if multiple parts produced phonemes (not a whole-dict hit).
+            resolve_compound_stress(mut tokens, c, end)
+            c = end
+        } else {
+            c += 1
+        }
+    }
+
+    // Assemble phoneme string, filtering to vocab symbols and normalizing spaces.
+    let out = std.bytes.Bytes.with_capacity(text.len() * 2)
+    let pending_space = false
+    for tk in tokens {
+        if tk.phonemes.len() == 0 {
+            if tk.space_after && out.len() > 0 {
+                pending_space = true
+            }
+            continue
+        }
+        if pending_space && out.len() > 0 {
+            out.push_byte(' ')
+            pending_space = false
+        }
+        for ch in tk.phonemes.chars() {
+            let cp = ch.to_u64().to_u32()
+            if vocab_has_en(vocab, cp) || cp == '(' || cp == ')' {
+                let _ = out.push_scalar(cp)
+            }
+        }
+        if tk.space_after {
+            pending_space = true
+        }
+    }
+
+    let raw = std.bytes.Bytes.into_str_lossy(move out)
+    raw.trim()
+}

@@ -1,0 +1,110 @@
+namespace bie.zipasr
+
+/// blood build bie.zipasr.main --release -o zip
+/// zip CONFIG MODEL THREADS[xLANES] RUNS FEATURES... (little-endian F32, one part
+/// per file). LANES duplicates the part to measure aggregate throughput.
+/// Prefix THREADS with f for F32, i for positioned reads. Writes FEATURES.rows. RUNS=step waits for one byte per run.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        run(std.os.args()) catch {
+            Error { message } => {
+                std.sys.Stdio.eprintln(message)
+                return 1
+            }
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln(kind.message())
+                return 1
+            }
+        }
+        0
+    }
+}
+
+priv fn floats(data: [u8]) -> Vec<f32> fails { Error } {
+    if data.len()%4 != 0 { fail Error { message: "partial float" } }
+    let x = Vec.with_capacity<f32>(data.len()/4)
+    for j in 0..data.len()/4 { x.push(std.f32.from_bits(std.bytes.load_u32_le(data, j*4))) }
+    x
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    if args.len() < 5 { fail Error { message: "usage: zip CONFIG MODEL THREADS RUNS FEATURES..." } }
+    let reference = args[2].starts_with("f")
+    let indexed = args[2].starts_with("i")
+    let arg = if reference || indexed { args[2][1..args[2].len()].clone() } else { args[2].clone() }
+    let sizes = arg.split("x")
+    let threads = if sizes.is_empty() { 0u64 } else { std.num.parse_u64(sizes[0]) ?? 0 }
+    let count = if sizes.len() == 2 { std.num.parse_u64(sizes[1]) ?? 0 } else { 1u64 }
+    let step = args[3] == "step"
+    let runs = if step { std.u64.MAX } else { std.num.parse_u64(args[3]) ?? 0 }
+    if sizes.len() > 2 || count == 0 || count > 16 || threads < 1 || threads > std.tasks.Tasks.width() || runs < 1 { fail Error { message: "bad threads or runs" } }
+    provide { Workers(threads) } {
+        let config = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[0]))?
+        defer std.ReadMap.close(move config) ?? ()
+        let before = std.perf.now_ns()
+        if indexed {
+            let e = from_file(config.view_of(), args[1])?
+            std.sys.Stdio.eprintln("load_ns=${std.perf.now_ns()-before}")
+            measure(e, [], count, step, runs, args)?
+            return
+        }
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[1]))?
+        defer std.ReadMap.close(move map) ?? ()
+        let e = if reference {
+            Encoder.load_float(config.view_of(), map.view_of())?
+        } else {
+            Encoder.load(config.view_of(), map.view_of())?
+        }
+        map.advise(.DontNeed) ?? ()
+        std.sys.Stdio.eprintln("load_ns=${std.perf.now_ns()-before}")
+        measure(e, map.view_of(), count, step, runs, args)?
+    }
+}
+
+priv fn from_file(config: [u8], path: str) -> Encoder needs { std.sys.Fs, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let f = file_index(fd)?
+    Encoder.load_indexed(config, f, fd)?
+}
+
+priv fn file_index(fd: std.os.Fd) -> bie.safe.File needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let map = std.sys.Fs.mmap_ro_fd(fd)?
+    defer std.ReadMap.close(move map) ?? ()
+    index(map.view_of())?
+}
+
+priv fn measure(e: Encoder, weights: [u8], count: u64, step: bool, runs: u64, args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    let lanes: Vec<Lane> = []
+    for _j in 0..count { lanes.push(Lane.new()) }
+    let input = std.bytes.Bytes.new()
+    for k in 4..args.len() {
+        let f = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[k]))?
+        defer std.ReadMap.close(move f) ?? ()
+        if f.view_of().len() > 640000 { fail Error { message: "too many frames" } }
+        let features = floats(f.view_of())?
+        for lane in mut lanes { lane.features = features.clone() }
+        for i in 0..runs {
+            if step {
+                input.clear()
+                if std.sys.Stdio.read_in(mut input)? == 0 { break }
+            }
+            let alloc = std.perf.heap_allocs()
+            let before = std.perf.now_ns()
+            e.encode_many(weights, mut lanes.view_of_mut())?
+            let n = lanes[0].rows.len()/512
+            let ns = std.perf.now_ns()-before
+            let used = std.perf.heap_allocs()-alloc
+            std.sys.Stdio.write_out("$i $ns $n $used\n")?
+        }
+        let out = lanes[0].rows.view_of()
+        for lane in lanes {
+            for i in 0..out.len() {
+                if out[i].to_bits() != lane.rows[i].to_bits() { fail Error { message: "lane mismatch" } }
+            }
+        }
+        let bytes = std.bytes.Bytes.with_capacity(out.len()*4)
+        for v in out { bytes.push_u32_le(v.to_bits()) }
+        std.sys.Fs.write("${args[k]}.rows", std.bytes.Bytes.into_vec(move bytes))?
+    }
+}

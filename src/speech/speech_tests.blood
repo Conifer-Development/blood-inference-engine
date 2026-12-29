@@ -327,3 +327,81 @@ test "split mode releases ahead-of-turn seats on cancel" {
         assert ev[0] is .Done { id: 10, finish: .Cancelled, .. }
     }
 }
+
+test "unseen voices and shared text prefixes reuse slot rows unless isolated" {
+    provide { std.tasks.PoolTasks } {
+        let data = bie.model.tiny_speaker(32, "", ("", 0))
+        let r0 = Request { id: 1, opening: [1, 2, 3], pieces: [[4, 5, 6, 7]], voice: 0, params: bie.sample.Params { temperature: 0.5, seed: 11 }, max_frames: 4 }
+        let r1 = Request { id: 2, opening: [1, 2, 3], pieces: [[8, 9]], voice: 1, params: bie.sample.Params { temperature: 0.5, seed: 12 }, max_frames: 4 }
+        let r2 = Request { id: 3, opening: [1, 2, 3], pieces: [[4, 5, 10]], voice: 0, params: bie.sample.Params { temperature: 0.5, seed: 13 }, max_frames: 4 }
+        let r3 = Request { id: 4, opening: [1, 2, 3], pieces: [[4, 5, 6, 7]], voice: 0, params: bie.sample.Params { temperature: 0.5, seed: 14 }, max_frames: 4 }
+        let r4 = Request { id: 5, opening: [1, 2, 3], pieces: [[8]], voice: 0, language: .Some("english"), params: bie.sample.Params { temperature: 0.5, seed: 15 }, max_frames: 4 }
+        let r5 = Request { id: 6, opening: [1, 2, 3], pieces: [[9]], voice: 1, language: .Some("english"), params: bie.sample.Params { temperature: 0.5, seed: 16 }, max_frames: 4 }
+        let e = Engine.new(bie.model.Speaker.load(bie.gguf.parse(data)?)?, data, 3, 64, 64)
+        let iso = Engine.new(bie.model.Speaker.load(bie.gguf.parse(data)?)?, data, 3, 64, 64)
+        iso.isolate = true
+        for req in [r0, r1, r2, r3, r4, r5] {
+            let events: Vec<Event> = []
+            let iso_events: Vec<Event> = []
+            e.submit(req.clone())?
+            iso.submit(req.clone())?
+            let ran_steps: u64 = 0
+            let iso_steps: u64 = 0
+            let got: Vec<f32> = []
+            let want: Vec<f32> = []
+            while e.has_work() {
+                e.step_net(data, mut events)
+                if ran_steps == 0 { ran_steps = e.batch.len() }
+                let bursts: Vec<Burst> = []
+                let done: Vec<PendingDone> = []
+                e.take_bursts(false, mut bursts, mut done)
+                for b in bursts { for c in b.codes { got.push(c.to_f32()) } }
+            }
+            while iso.has_work() {
+                iso.step_net(data, mut iso_events)
+                if iso_steps == 0 { iso_steps = iso.batch.len() }
+                let bursts: Vec<Burst> = []
+                let done: Vec<PendingDone> = []
+                iso.take_bursts(false, mut bursts, mut done)
+                for b in bursts { for c in b.codes { want.push(c.to_f32()) } }
+            }
+            assert got == want
+            if req.id == 2 { assert ran_steps + 3 == iso_steps }
+            if req.id == 3 { assert ran_steps + 10 == iso_steps }
+            if req.id == 4 { assert ran_steps == 1 && iso_steps > 10 }
+            if req.id == 6 { assert ran_steps + 7 == iso_steps }
+        }
+    }
+}
+
+test "isolate also skips the projected opening cache" {
+    provide { std.tasks.PoolTasks } {
+        let data = bie.model.tiny_speaker(32, "", ("", 0))
+        let e = Engine.new(bie.model.Speaker.load(bie.gguf.parse(data)?)?, data, 1, 64, 1)
+        e.isolate = true
+        e.warm(data, [1, 2, 3])
+        let events: Vec<Event> = []
+        for id in [1u64, 3] {
+            e.submit(ask(id, [[4, 5]], 0, 1))?
+            while e.has_work() { e.step(data, mut events) { _, _, _, mut _ => () } }
+            assert e.net.known.is_empty() && e.net.slots[0].valid == 0
+        }
+    }
+}
+
+test "warming between rounds cannot overwrite an active slot" {
+    provide { std.tasks.PoolTasks } {
+        let data = bie.model.tiny_speaker(32, "", ("", 0))
+        let r = ask(1, [[4, 5, 6]], 1, 6)
+        let want = speak(data, [r.clone()], 1, 64)?
+        let e = Engine.new(bie.model.Speaker.load(bie.gguf.parse(data)?)?, data, 1, 64, 3)
+        e.submit(move r)?
+        let got: Vec<u16> = []
+        while e.has_work() {
+            let events: Vec<Event> = []
+            e.step(data, mut events) { _, _, codes, mut _ => for c in codes { got.push(c) } }
+            e.warm(data, [7, 8, 9])
+        }
+        assert got == want[0].codes
+    }
+}

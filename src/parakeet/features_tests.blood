@@ -1,0 +1,35 @@
+namespace bie.parakeet
+
+test "Hann 512 power agrees with the direct DFT" {
+    let b = bank()
+    let x: [f32; 400] = [0.0; 400]
+    for i in 0..400u64 { x[i] = ((i*97+43)%257).to_f32()/257.0 }
+    let p: [f32; 256] = [0.0; 256]
+    spectrum(b, x, mut p)
+    for k in [1u64, 2, 7, 78, 128, 231, 255] {
+        let (r, s) = (0.0f64, 0.0f64)
+        for i in 0..400u64 {
+            let a = std.f64.TAU*(k*i).to_f64()/512.0
+            let y = (x[i]*b.window[i]).to_f64()
+            r += a.cos()*y
+            s += a.sin()*y
+        }
+        let y = r*r+s*s
+        assert (p[k].to_f64()-y).abs() < 0.00003*(1.0+y)
+    }
+}
+
+test "feature count excludes the last centered frame and scratch is cleared" {
+    let b = bank()
+    let p: Vec<f32> = []
+    let y: Vec<f32> = []
+    let x = Vec.filled<f32>(16319, 0.0)
+    x[0] = 1.0
+    analyze(b, x, mut p, mut y)?
+    assert y.len() == 101*128 && y[0] > 1.0
+    analyze(b, [0.0], mut p, mut y)?
+    assert y.len() == 100*128
+    for v in y { assert v == 0.0 }
+    assert (try analyze(b, [std.f32.NAN], mut p, mut y)).is_err()
+    assert y.is_empty()
+}

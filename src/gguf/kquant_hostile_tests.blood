@@ -1,0 +1,117 @@
+/// Hostile tests for K-quant GGUF parsing (`Q4_K`, `Q5_K`, `Q6_K`, `Q5_0`):
+/// odd widths, non-whole-block sizes, empty tensors, truncations, header byte flips, and seeded fuzzing.
+namespace bie.gguf
+
+/// Builds a tiny valid GGUF v3 file containing Q4_K, Q5_K, Q6_K, and Q5_0 tensors.
+priv fn tiny_kquant_gguf() -> Vec<u8> {
+    let b = start(3, 4, 2)
+    put_key(mut b, "general.architecture", T_STR)
+    put_str(mut b, "qwen2")
+    put_key(mut b, "general.alignment", T_U32)
+    b.out.push_u32_le(32)
+
+    // Offsets aligned to 32:
+    // t0: Q4_K [256, 2] -> 2 * 144 = 288 B (0..288, already %32)
+    // t1: Q5_K [256, 2] -> 2 * 176 = 352 B (288..640, already %32)
+    // t2: Q6_K [256, 1] -> 210 B (640..850, next aligned = 864)
+    // t3: Q5_0 [32, 3]  -> 3 * 22 = 66 B (864..930)
+    put_tensor(mut b, "t.q4k", [256, 2], 12, 0)
+    put_tensor(mut b, "t.q5k", [256, 2], 13, 288)
+    put_tensor(mut b, "t.q6k", [256, 1], 14, 640)
+    put_tensor(mut b, "t.q50", [32, 3], 6, 864)
+    put_data(mut b, 32, 930)
+    std.bytes.Bytes.into_vec(move b.out)
+}
+
+test "hostile gguf K-quant: odd widths, non-whole blocks, empty tensors, and short data refused" {
+    // Q4_K (12), Q5_K (13), Q6_K (14) require dims[0] to be a positive multiple of 256.
+    for kind in [12u32, 13, 14] {
+        for bad_w in [0u64, 1, 2, 15, 16, 31, 32, 64, 128, 255, 257, 384, 511] {
+            let b = start(3, 1, 0)
+            put_tensor(mut b, "w", [bad_w, 2], kind, 0)
+            put_data(mut b, 32, 4096)
+            assert (try parse(b.out.view_of())).is_err()
+        }
+        // Empty outer dimension or 0-rank tensor.
+        let bad_dim_sets: Vec<Vec<u64>> = [[256, 0], [256, 2, 0], [0]]
+        for bad_dims in bad_dim_sets {
+            let b = start(3, 1, 0)
+            put_tensor(mut b, "w", bad_dims, kind, 0)
+            put_data(mut b, 32, 4096)
+            assert (try parse(b.out.view_of())).is_err()
+        }
+        // Dimension product overflow for K-quants.
+        let ov = start(3, 1, 0)
+        put_tensor(mut ov, "w", [256, std.u64.MAX / 100], kind, 0)
+        put_data(mut ov, 32, 4096)
+        assert (try parse(ov.out.view_of())).is_err()
+
+        // Data section one byte shorter than one full superblock is refused.
+        let block_b: u64 = if kind == 12 { 144 } else if kind == 13 { 176 } else { 210 }
+        let short = start(3, 1, 0)
+        put_tensor(mut short, "w", [256, 1], kind, 0)
+        put_data(mut short, 32, block_b - 1)
+        assert (try parse(short.out.view_of())).is_err()
+
+        // Exact superblock length succeeds.
+        let exact = start(3, 1, 0)
+        put_tensor(mut exact, "w", [256, 1], kind, 0)
+        put_data(mut exact, 32, block_b)
+        let f = parse(exact.out.view_of())?
+        assert ranges_hold(f, exact.out.len())
+    }
+
+    // Q5_0 (6) requires dims[0] to be a positive multiple of 32.
+    for bad_w in [0u64, 1, 16, 31, 33, 63] {
+        let b = start(3, 1, 0)
+        put_tensor(mut b, "w", [bad_w, 2], 6, 0)
+        put_data(mut b, 32, 1024)
+        assert (try parse(b.out.view_of())).is_err()
+    }
+    let q50_short = start(3, 1, 0)
+    put_tensor(mut q50_short, "w", [32, 1], 6, 0)
+    put_data(mut q50_short, 32, 21)
+    assert (try parse(q50_short.out.view_of())).is_err()
+}
+
+test "hostile gguf K-quant: every truncation, every header byte flip, and seeded fuzzing" {
+    let valid = tiny_kquant_gguf()
+    let f = parse(valid)?
+    assert ranges_hold(f, valid.len())
+    let t0 = std.perf.now_ns()
+
+    // 1. Every truncation fails cleanly.
+    for i in 0..valid.len() {
+        assert (try parse(valid.view_of()[0..i])).is_err()
+    }
+
+    // 2. Flip every byte in header + metadata + tensor table.
+    let data_at = valid.len() - 930
+    let probes: [u8; 6] = [0x00, 0x01, 0x0c, 0x0d, 0x0e, 0xff]
+    for pos in 0..data_at {
+        for v in probes {
+            if valid[pos] == v { continue }
+            let m = valid.clone()
+            m[pos] = v
+            if (try parse(m)).ok() is .Some(parsed) {
+                assert ranges_hold(parsed, m.len())
+            }
+        }
+    }
+
+    // 3. Seeded mutations across the whole K-quant file.
+    let rng = std.rand.seeded(0x4b99_0f01)
+    for _ in 0..1000u64 {
+        let m = valid.clone()
+        for _ in 0..1 + rng.below(3) {
+            let at = rng.below(m.len())
+            m[at] = rng.next().to_u8()
+        }
+        if rng.below(4) == 0 { m.truncate(rng.below(m.len() + 1)) }
+        if (try parse(m)).ok() is .Some(parsed) {
+            assert ranges_hold(parsed, m.len())
+        }
+    }
+
+    assert (std.perf.now_ns() - t0) / 1_000_000 < 8000
+}

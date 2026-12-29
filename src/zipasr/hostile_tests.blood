@@ -1,0 +1,258 @@
+/// Systematic hostile and fuzz tests for SpeedASR encoder loader (`bie.zipasr`).
+/// Default run stays well under 10 seconds; set `BIE_FUZZ=1` for longer fuzzing.
+namespace bie.zipasr
+
+priv fn fuzz_long() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("BIE_FUZZ") ?? "") != ""
+}
+
+priv fn valid_speed_config() -> str {
+    """
+    {
+      "schema_version": 1,
+      "model_type": "offline_zipformer_transducer",
+      "model_args": {
+        "num_encoder_layers": "2,2,3,4,3,2",
+        "downsampling_factor": "1,2,4,8,4,2",
+        "feedforward_dim": "512,768,1024,1536,1024,768",
+        "num_heads": "4,4,4,8,4,4",
+        "encoder_dim": "192,256,384,512,384,256",
+        "query_head_dim": "32",
+        "value_head_dim": "12",
+        "pos_head_dim": "4",
+        "pos_dim": 48,
+        "encoder_unmasked_dim": "192,192,256,256,256,192",
+        "cnn_module_kernel": "31,31,15,15,15,31",
+        "decoder_dim": 512,
+        "joiner_dim": 512,
+        "context_size": 3,
+        "causal": false,
+        "chunk_size": "-1",
+        "left_context_frames": "-1",
+        "use_transducer": true,
+        "use_ctc": false,
+        "use_attention_decoder": false,
+        "use_cr_ctc": false,
+        "feature_dim": 80,
+        "blank_id": 0,
+        "unk_id": 7,
+        "vocab_size": 500
+      },
+      "inference": {
+        "sample_rate": 16000,
+        "num_mel_bins": 80,
+        "snip_edges": false,
+        "dither": 0,
+        "high_freq": -400,
+        "feature_type": "kaldifeat.Fbank",
+        "precision": "fp32"
+      }
+    }
+    """
+}
+
+priv fn pack_st(header: [u8], payload: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8 + header.len() + payload.len())
+    b.push_u64_le(header.len())
+    b.push_bytes(header)
+    b.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Builds a tiny valid safetensors file with `count` empty F32 tensors.
+priv fn make_empty_st(count: u64) -> Vec<u8> {
+    let h = std.bytes.Bytes.with_capacity(count * 56 + 4)
+    h.push_byte('{')
+    for i in 0..count {
+        if i > 0 { h.push_byte(',') }
+        h.push_str("\"t$i\":{\"dtype\":\"F32\",\"shape\":[0],\"data_offsets\":[0,0]}")
+    }
+    h.push_byte('}')
+    pack_st(h.view_of(), [])
+}
+
+test "hostile zipasr config: truncations, byte mutations, duplicates, wrong values, deep nesting" {
+    provide { std.tasks.PoolTasks, std.sys.SystemEnv } {
+        let t0 = std.perf.now_ns()
+        let cfg_str = valid_speed_config()
+        let cfg = std.bytes.of_str(cfg_str)
+        assert architecture(cfg)?
+
+        // 1. Every truncation fails cleanly.
+        for i in 0..cfg.len() {
+            let mem0 = std.perf.heap_bytes()
+            let ok = architecture(cfg[0..i]) ?? false
+            assert !ok
+            assert std.perf.heap_bytes() - mem0 <= 65536 + cfg.len() * 16
+        }
+
+        // 2. Every byte of config mutated to edge values.
+        let probes: [u8; 8] = [0x00, 0x22, 0x2c, 0x30, 0x5c, 0x7b, 0x7d, 0xff]
+        for pos in 0..cfg.len() {
+            for val in probes {
+                if cfg[pos] == val { continue }
+                let m = cfg.clone()
+                m[pos] = val
+                let mem0 = std.perf.heap_bytes()
+                let _ = architecture(m) ?? false
+                assert std.perf.heap_bytes() - mem0 <= 65536 + m.len() * 16
+            }
+        }
+
+        // 3. Targeted hostile configs: duplicates, bad values, bad types, trailing, deep nesting, oversized.
+        let bad_swaps: [(str, str); 20] = [
+            ("\"schema_version\": 1", "\"schema_version\": 2"),
+            ("\"schema_version\": 1", "\"schema_version\": 1, \"schema_version\": 1"),
+            ("\"model_type\": \"offline_zipformer_transducer\"", "\"model_type\": \"other\""),
+            ("\"sample_rate\": 16000", "\"sample_rate\": 8000"),
+            ("\"sample_rate\": 16000", "\"sample_rate\": 16000, \"sample_rate\": 16000"),
+            ("\"num_mel_bins\": 80", "\"num_mel_bins\": 40"),
+            ("\"snip_edges\": false", "\"snip_edges\": true"),
+            ("\"dither\": 0", "\"dither\": 1"),
+            ("\"high_freq\": -400", "\"high_freq\": 0"),
+            ("\"feature_type\": \"kaldifeat.Fbank\"", "\"feature_type\": \"mfcc\""),
+            ("\"precision\": \"fp32\"", "\"precision\": \"fp16\""),
+            ("\"causal\": false", "\"causal\": true"),
+            ("\"use_transducer\": true", "\"use_transducer\": false"),
+            ("\"use_ctc\": false", "\"use_ctc\": true"),
+            ("\"use_attention_decoder\": false", "\"use_attention_decoder\": true"),
+            ("\"use_cr_ctc\": false", "\"use_cr_ctc\": true"),
+            ("\"vocab_size\": 500", "\"vocab_size\": 501"),
+            ("\"pos_dim\": 48", "\"pos_dim\": 48, \"pos_dim\": 48"),
+            ("\"encoder_dim\": \"192,256,384,512,384,256\"", "\"encoder_dim\": \"192,192,192,192,192,192\""),
+            ("\"decoder_dim\": 512", "\"decoder_dim\": \"512\""),
+        ]
+        let empty_w = make_empty_st(1)
+        for (old, rep) in bad_swaps {
+            let mod_s = cfg_str.replace(old, rep)
+            assert (try Encoder.load(std.bytes.of_str(mod_s), empty_w)).is_err()
+        }
+
+        // Trailing data
+        assert (try Encoder.load(std.bytes.of_str("$cfg_str extra"), empty_w)).is_err()
+
+        // Invalid UTF-8
+        let bad_utf8 = cfg.clone()
+        bad_utf8.push(0xff)
+        assert (try Encoder.load(bad_utf8, empty_w)).is_err()
+
+        // Deep nesting inside extra field
+        let deep = std.bytes.Bytes.new()
+        deep.push_str("{\"x\":")
+        for _ in 0..2000u64 { deep.push_byte('[') }
+        deep.push_byte('0')
+        for _ in 0..2000u64 { deep.push_byte(']') }
+        deep.push_byte(',')
+        let trim_cfg = cfg_str.trim()
+        deep.push_str(trim_cfg[1..trim_cfg.len()])
+        assert (try Encoder.load(deep.view_of(), empty_w)).is_err()
+
+        // Oversized config (> 64 KiB) refused immediately
+        let huge = Vec.filled<u8>(65537, ' ')
+        let mem_h = std.perf.heap_bytes()
+        assert (try Encoder.load(huge, empty_w)).is_err()
+        assert std.perf.heap_bytes() - mem_h <= 65536
+
+        assert (std.perf.now_ns() - t0) / 1_000_000 < 8000
+    }
+}
+
+test "hostile zipasr safetensors index, tensor, and norm validation" {
+    provide { std.tasks.PoolTasks, std.sys.SystemEnv } {
+        let t0 = std.perf.now_ns()
+        let st739 = make_empty_st(739)
+        let f739 = index(st739)?
+        assert f739.tensors().len() == 739
+
+        // Wrong tensor counts (0, 1, 738, 740)
+        for n in [0u64, 1, 738, 740] {
+            assert (try Encoder.load(std.bytes.of_str(valid_speed_config()), make_empty_st(n))) is .Err(Error { message: "expected 739 SpeedASR tensors" })
+        }
+
+        // Header length prefix at 0, 1, max, > 1 MiB cap, just over edge
+        let edge_lens: [u64; 7] = [0, 1, st739.len() - 8 + 1, 1_048_576, 1_048_577, std.u64.MAX - 8, std.u64.MAX]
+        for n in edge_lens {
+            let m = st739.clone()
+            let b = std.bytes.Bytes.new()
+            b.push_u64_le(n)
+            for k in 0..8u64 { m[k] = b.view_of()[k] }
+            let mem0 = std.perf.heap_bytes()
+            assert (try index(m)).is_err()
+            assert std.perf.heap_bytes() - mem0 <= 65536 + m.len() * 16
+        }
+
+        // Every truncation of prefix + first 256 bytes and tail 64 bytes
+        for i in 0..264u64 {
+            assert (try index(st739[0..i])).is_err()
+        }
+        for i in st739.len() - 64..st739.len() {
+            assert (try index(st739[0..i])).is_err()
+        }
+
+        // Mutate every byte of the 8-byte prefix and first 200 header bytes
+        let probes: [u8; 6] = [0x00, 0x01, 0x22, 0x7b, 0x7d, 0xff]
+        for pos in 0..208u64 {
+            for val in probes {
+                if st739[pos] == val { continue }
+                let m = st739.clone()
+                m[pos] = val
+                let _ = try index(m)
+            }
+        }
+
+        // Tensor & norm validation: NaN, +Inf, -Inf, huge log_scale (exp overflows to Inf), wrong dtype/rank/shape
+        for bits in [0x7fc00000u32, 0x7f800000u32, 0xff800000u32] {
+            let pay = std.bytes.Bytes.new()
+            pay.push_u32_le(bits)
+            let st = pack_st(std.bytes.of_str(r#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#), pay.view_of())
+            let sf = bie.safe.parse(st)?
+            provide { Mapped(st) } {
+                let data = Loader { int8: true }
+                assert (try tensor(sf, mut data, "w", [1])).is_err()
+            }
+        }
+
+        // log_scale = 100.0 -> exp(100.0) = Inf -> norm must fail cleanly!
+        let npay = std.bytes.Bytes.new()
+        npay.push_u32_le((100.0f32).to_bits())
+        for _ in 0..8u64 { npay.push_u32_le(0) }
+        let nst = pack_st(
+            std.bytes.of_str(r#"{"n.log_scale":{"dtype":"F32","shape":[],"data_offsets":[0,4]},"n.bias":{"dtype":"F32","shape":[8],"data_offsets":[4,36]}}"#),
+            npay.view_of(),
+        )
+        let nsf = bie.safe.parse(nst)?
+        provide { Mapped(nst) } {
+            let data = Loader { int8: true }
+            assert (try norm(nsf, mut data, "n", 8)).is_err()
+        }
+
+        // Wrong dtype (F16)
+        let f16st = pack_st(std.bytes.of_str(r#"{"w":{"dtype":"F16","shape":[2],"data_offsets":[0,4]}}"#), [0u8, 0, 0, 0])
+        let f16sf = bie.safe.parse(f16st)?
+        provide { Mapped(f16st) } {
+            let data = Loader { int8: true }
+            assert (try tensor(f16sf, mut data, "w", [2])).is_err()
+        }
+
+        // Missing tensor when Encoder.load receives valid config + 739 empty tensors
+        let cfg = std.bytes.of_str(valid_speed_config())
+        assert (try Encoder.load(cfg, st739)).is_err()
+
+        // Randomized mutations on st739
+        let rounds: u64 = if fuzz_long() { 2000 } else { 200 }
+        let rng = std.rand.seeded(0x219a_5200)
+        for _ in 0..rounds {
+            let b = st739.clone()
+            for _ in 0..1 + rng.below(4) {
+                let at = rng.below(b.len())
+                b[at] = rng.next().to_u8()
+            }
+            if rng.below(4) == 0 { b.truncate(rng.below(b.len() + 1)) }
+            let mem0 = std.perf.heap_bytes()
+            let _ = try index(b)
+            assert std.perf.heap_bytes() - mem0 <= 262144 + b.len() * 16
+        }
+
+        assert (std.perf.now_ns() - t0) / 1_000_000 < 8000
+    }
+}

@@ -101,7 +101,7 @@ test "help goes to standard output, and a bad command line to standard error" {
         let help = run_with(["--help"], "", false)?
         assert help.code == 0 && help.out == "$HELP\n" && help.err == ""
         let bad = run_with(["generate"], "", false)?
-        assert bad.code == 2 && bad.out == "" && bad.err.starts_with("bie: generate needs a model file\n")
+        assert bad.code == 2 && bad.out == "" && bad.err.starts_with("bie: generate needs a model\n")
     }
 }
 
@@ -293,6 +293,27 @@ test "quantize prints one summary line to stderr and refuses overwriting input" 
         let ok = run_with(["quantize", "/m/other.gguf", "/m/copy.gguf"], "", false)?
         assert ok.code == 0 && ok.out == "" && ok.err.contains("0 tensors quantized (0 total)")
         assert std.sys.Fs.exists("/m/copy.gguf")?
+        let bad_to = run_with(["quantize", "/m/other.gguf", "/m/bad.gguf", "--to", "Q8_0"], "", false)?
+        assert bad_to.code == 2 && bad_to.err.contains("Q4_0") && bad_to.err.contains("Q5_K") && bad_to.err.contains("Q4_K")
+        // One 64x2 F32 matrix falls back to Q8_0 under --to Q5_K.
+        let g = std.bytes.Bytes.new()
+        g.push_str("GGUF")
+        g.push_u32_le(3)
+        g.push_u64_le(1)
+        g.push_u64_le(0)
+        let name = "blk.0.attn_q.weight"
+        g.push_u64_le(name.len())
+        g.push_str(name)
+        g.push_u32_le(2)
+        g.push_u64_le(64)
+        g.push_u64_le(2)
+        g.push_u32_le(0)
+        g.push_u64_le(0)
+        while g.len() % 32 != 0 { g.push_byte(0) }
+        for _ in 0..128u64 { g.push_u32_le(0) }
+        std.sys.Fs.write("/m/small.gguf", std.bytes.Bytes.into_vec(move g))?
+        let fb = run_with(["quantize", "/m/small.gguf", "/m/q5k.gguf", "--to", "q5_k"], "", false)?
+        assert fb.code == 0 && fb.err.contains("1 tensor quantized, 1 fell back to Q8_0 (1 total)")
     }
 }
 

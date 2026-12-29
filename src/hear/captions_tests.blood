@@ -1,0 +1,38 @@
+namespace bie.hear
+
+test "subtitle timestamps, numbering, pauses, punctuation and silence" {
+    let ws = [
+        Word { text: "Hi!", start: 58_998, end: 59_300 }
+        Word { text: "One", start: 59_400, end: 60_002 }
+        Word { text: "Æble", start: 60_502, end: 60_512 }
+    ]
+    let srt = Format.Srt.render("", "", 61.0, ws).to_str()?
+    assert srt == "1\n00:00:58,998 --> 00:00:59,300\nHi!\n\n2\n00:00:59,400 --> 00:01:00,002\nOne\n\n3\n00:01:00,502 --> 00:01:00,512\nÆble\n\n"
+    assert Format.Vtt.render("", "", 61.0, ws).to_str()?.starts_with("WEBVTT\n\n00:00:58.998 --> 00:00:59.300\nHi!")
+    assert Format.Vtt.render("", "", 1.0, []).to_str()? == "WEBVTT\n\n"
+    assert Format.Srt.render("", "", 1.0, []).is_empty()
+    let shop = [Word { text: "AT&T", start: 0, end: 500 }, Word { text: "-->", start: 600, end: 700 }]
+    assert Format.Srt.render("", "", 1.0, shop).to_str()?.contains("\nAT&T ->\n")
+    assert Format.Vtt.render("", "", 1.0, shop).to_str()?.contains("\nAT&amp;T --&gt;\n")
+    assert stamp(3_661_005, false) == "01:01:01,005"
+}
+
+test "wrap by letters and time, keeping long words whole" {
+    let ws = [Word { text: "ένας", start: i * 250, end: i * 250 + 250 } for i in 0..50u64]
+    assert cue_end(ws) == 16
+    assert caption(ws[0..14]).split("\n") == [std.text.join(["ένας" for _ in 0..7], " ") for _ in 0..2]
+    let slow = [Word { text: "a", start: i * 1000, end: i * 1000 + 1000 } for i in 0..9u64]
+    assert cue_end(slow) == 7
+    let long = std.text.join(["a" for _ in 0..43], "")
+    ws[0].text = long.clone()
+    assert cue_end(ws) == 1 && caption(ws[0..1]) == long
+}
+
+test "verbose JSON selects each array independently, including when empty" {
+    let ws = [Word { text: "Hi!", start: 15, end: 200, tokens: [1, 3], logprob: -0.5 }]
+    let both = Format.Verbose { words: true, segments: true }.render("Hi!", "English", 0.2, ws).to_str()?
+    assert both.contains(r#""tokens":[1,3]"#) && both.contains(r#""avg_logprob":-0.25"#)
+    assert both.contains(r#""words":[{"word":"Hi!","start":0.015,"end":0.200}]"#)
+    let empty = Format.Verbose { words: true, segments: false }.render("", "", 1.0, []).to_str()?
+    assert empty.contains(r#""words":[]"#) && !empty.contains("segments")
+}

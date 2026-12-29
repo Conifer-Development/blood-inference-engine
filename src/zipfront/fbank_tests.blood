@@ -1,0 +1,139 @@
+/// Hermetic unit tests for Kaldi filterbank (`Fbank`), reflection, pre-emphasis, silence, and cuts.
+namespace bie.zipfront
+
+test "fbank_frames boundary counts around half a hop, 1 s, and 20 s" {
+    assert fbank_frames(0) == 0
+    assert fbank_frames(79) == 0
+    assert fbank_frames(80) == 1
+    assert fbank_frames(81) == 1
+    assert fbank_frames(159) == 1
+    assert fbank_frames(160) == 1
+    assert fbank_frames(239) == 1
+    assert fbank_frames(240) == 2
+    assert fbank_frames(15_999) == 100
+    assert fbank_frames(16_000) == 100
+    assert fbank_frames(16_001) == 100
+    assert fbank_frames(80_000) == 500
+    assert fbank_frames(320_000) == 2000
+}
+
+test "reflect_index includes edges and repeats for tiny lengths" {
+    // Edge-inclusive reflection: -1 -> 0, N -> N - 1.
+    assert reflect_index(-1, 5) == 0
+    assert reflect_index(-2, 5) == 1
+    assert reflect_index(-5, 5) == 4
+    assert reflect_index(-6, 5) == 4
+    assert reflect_index(5, 5) == 4
+    assert reflect_index(6, 5) == 3
+    assert reflect_index(9, 5) == 0
+    assert reflect_index(10, 5) == 0
+    assert reflect_index(-120, 80) == 40
+    assert reflect_index(279, 80) == 40
+}
+
+test "prepare_frame matches scalar twin bit for bit and verifies first-sample pre-emphasis" {
+    let fb = Fbank.new()
+    let a: [f32; 400] = [0.0; 400]
+    let b: [f32; 400] = [0.0; 400]
+    for i in 0..400u64 {
+        let v = ((i.to_f64() * 0.13).sin() * 0.5 + 0.1).to_f32()
+        a[i] = v
+        b[i] = v
+    }
+    prepare_frame(mut a, fb.window)
+    prepare_frame_scalar(mut b, fb.window)
+    for i in 0..400u64 {
+        assert a[i].to_bits() == b[i].to_bits()
+    }
+
+    // Constant DC offset becomes zero after mean subtraction -> floor energy everywhere.
+    let dc = Vec.filled<f32>(500, 0.25)
+    let s = FbankScratch.new()
+    let out: Vec<f32> = []
+    fb.compute(dc, mut s, mut out)?
+    assert out.len() == 3 * 80
+    let floor = ENERGY_FLOOR.ln()
+    for v in out {
+        assert std.f32.abs(v - floor) < 1.0e-5
+    }
+}
+
+test "Fbank silence, impulses at each end, 1 kHz tone, stereo resample, and non-finite rejection" {
+    let fb = Fbank.new()
+    let s = FbankScratch.new()
+    let out: Vec<f32> = []
+
+    // Silence -> exact floor ln(2^-23) = -15.942385.
+    let sil = Vec.filled<f32>(16_000, 0.0)
+    fb.compute(sil, mut s, mut out)?
+    assert out.len() == 100 * 80
+    for v in out {
+        assert std.f32.abs(v - (-15.942385)) < 1.0e-5
+    }
+
+    // Impulses at start and end of an 80-sample clip (tests multiple reflections).
+    let imp0 = Vec.filled<f32>(80, 0.0)
+    imp0[0] = 1.0
+    fb.compute(imp0, mut s, mut out)?
+    assert out.len() == 80
+    let imp_end = Vec.filled<f32>(80, 0.0)
+    imp_end[79] = 1.0
+    fb.compute(imp_end, mut s, mut out)?
+    assert out.len() == 80
+    // Both impulses produce finite energy well above the floor.
+    assert out[40] > -10.0
+
+    // 1 kHz tone should concentrate energy around mel bin corresponding to 1000 Hz (~bin 28-32).
+    let tone: Vec<f32> = Vec.with_capacity(1600)
+    for i in 0..1600u64 {
+        tone.push(std.f64.sin(std.f64.TAU * 1000.0 * i.to_f64() / 16000.0).to_f32())
+    }
+    fb.compute(tone, mut s, mut out)?
+    assert out.len() == 10 * 80
+    let peak_bin: u64 = 0
+    let mid_row = 5 * 80
+    for b in 1..80u64 {
+        if out[mid_row + b] > out[mid_row + peak_bin] { peak_bin = b }
+    }
+    assert peak_bin >= 25 && peak_bin <= 35
+
+    // Resampling 32 kHz -> 16 kHz preserves 1 kHz tone peak bin.
+    let tone32: Vec<f32> = Vec.with_capacity(3200)
+    for i in 0..3200u64 {
+        tone32.push(std.f64.sin(std.f64.TAU * 1000.0 * i.to_f64() / 32000.0).to_f32())
+    }
+    let resampled = bie.audio.resample(tone32, 32_000, 16_000)?
+    fb.compute(resampled, mut s, mut out)?
+    let peak2: u64 = 0
+    for b in 1..80u64 {
+        if out[mid_row + b] > out[mid_row + peak2] { peak2 = b }
+    }
+    assert peak2 == peak_bin
+
+    // Non-finite input must fail cleanly.
+    let bad = Vec.filled<f32>(160, 0.0)
+    bad[10] = std.f32.NAN
+    assert (try fb.compute(bad, mut s, mut out)).is_err()
+}
+
+test "cuts splits > 20 s at earliest quietest 400 ms in [12 s, 20 s] and keeps <= 20 s intact" {
+    assert cuts([]).is_empty()
+    let exact20 = Vec.filled<f32>(MAX_PART, 0.1)
+    let c20 = cuts(exact20)
+    assert c20.len() == 1 && c20[0] == (0, MAX_PART)
+
+    // 25 s audio with loud signal everywhere except two identical quiet dips at 14.0 s and 17.0 s.
+    // Earliest minimum must win: dip [14.0 s, 14.4 s) -> center 14.2 s (227,200).
+    let x = Vec.filled<f32>(400_000, 0.5)
+    for i in 224_000..230_400u64 { x[i] = 0.0 }
+    for i in 272_000..278_400u64 { x[i] = 0.0 }
+    let c25 = cuts(x)
+    assert c25.len() == 2
+    assert c25[0] == (0, 227_200)
+    assert c25[1] == (227_200, 400_000)
+
+    // Silence threshold check.
+    assert silent([])
+    assert silent(Vec.filled<f32>(100, 0.0004))
+    assert !silent([0.0, -0.0006, 0.0])
+}

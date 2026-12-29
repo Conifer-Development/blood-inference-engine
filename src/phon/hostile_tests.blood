@@ -1,0 +1,493 @@
+/// Systematic hostile and fuzz tests for `bie.phon`:
+/// `vocab.json`, `dict.blood` (JSON pronunciation dictionary), `bart.blood` (unknown-word network),
+/// and adversarial 4,096-character text normalization + phonemization stress tests.
+/// Default run stays well under 10 seconds; set `BIE_FUZZ=1` for longer fuzzing.
+namespace bie.phon
+
+priv fn fuzz_long() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("BIE_FUZZ") ?? "") != ""
+}
+
+priv fn pack_st(header: [u8], payload: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8 + header.len() + payload.len())
+    b.push_u64_le(header.len())
+    b.push_bytes(header)
+    b.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "hostile vocab.json: truncations, byte mutations, edge values, deep nesting, fuzzing" {
+    provide { std.sys.SystemEnv } {
+        let t0 = std.perf.now_ns()
+        let valid = std.bytes.of_str("{\" \":16,\"a\":43,\"ˈ\":156,\"ᵻ\":177}")
+        let v0 = parse_vocab(valid)?
+        assert vocab_lookup(v0, 'a') == 43 && vocab_lookup(v0, 0x02c8) == 156
+
+        // 1. Every truncation fails cleanly.
+        for i in 0..valid.len() {
+            let mem0 = std.perf.heap_bytes()
+            assert (try parse_vocab(valid[0..i])).is_err()
+            assert std.perf.heap_bytes() - mem0 <= 65536 + valid.len() * 16
+        }
+
+        // 2. Every byte mutated to edge values.
+        let probes: [u8; 9] = [0x00, 0x01, 0x22, 0x3a, 0x5c, 0x7b, 0x7d, 0x80, 0xff]
+        for pos in 0..valid.len() {
+            for val in probes {
+                if valid[pos] == val { continue }
+                let m = valid.clone()
+                m[pos] = val
+                let mem0 = std.perf.heap_bytes()
+                let _ = try parse_vocab(m)
+                assert std.perf.heap_bytes() - mem0 <= 65536 + m.len() * 16
+            }
+        }
+
+        // 3. Targeted malformed and edge vocab inputs.
+        let bad: [str; 16] = [
+            "",
+            "{}",
+            "[]",
+            "\"a\"",
+            "{\"\":1}",
+            "{\"ab\":1}",
+            "{\"a\":-1}",
+            "{\"a\":1.5}",
+            "{\"a\":\"1\"}",
+            "{\"a\":null}",
+            "{\"a\":4294967295}",
+            "{\"a\":18446744073709551615}",
+            "{\"a\":1} trailing",
+            "{\"a\":1,}",
+            "{\"a\":[1]}",
+            "{\"a\":{\"b\":1}}",
+        ]
+        for s in bad {
+            assert (try parse_vocab(std.bytes.of_str(s))).is_err()
+        }
+
+        // Invalid UTF-8 key
+        let bad_utf8: Vec<u8> = ['{', '"', 0xff, '"', ':', '1', '}']
+        assert (try parse_vocab(bad_utf8)).is_err()
+
+        // Deep nesting
+        let deep = std.bytes.Bytes.new()
+        deep.push_str("{\"a\":")
+        for _ in 0..2000u64 { deep.push_byte('[') }
+        deep.push_byte('1')
+        for _ in 0..2000u64 { deep.push_byte(']') }
+        deep.push_byte('}')
+        assert (try parse_vocab(deep.view_of())).is_err()
+
+        // Oversized (> 4 MiB) refused immediately without allocating
+        let huge = Vec.filled<u8>(MAX_VOCAB_BYTES + 1, ' ')
+        let mem_h = std.perf.heap_bytes()
+        assert (try parse_vocab(huge)).is_err()
+        assert std.perf.heap_bytes() - mem_h <= 65536
+
+        // Duplicate keys (ASCII and non-ASCII) handled safely, last wins for ASCII
+        let dup = parse_vocab(std.bytes.of_str("{\"a\":1,\"a\":2,\"ˈ\":10,\"ˈ\":20}"))?
+        assert vocab_lookup(dup, 'a') == 2 && vocab_lookup(dup, 0x02c8) != NO_ID
+
+        // Many valid symbols (1,000 entries): bounded memory & time
+        let many = std.bytes.Bytes.new()
+        many.push_byte('{')
+        for i in 0..1000u64 {
+            if i > 0 { many.push_byte(',') }
+            many.push_byte('"')
+            let _ = many.push_scalar((0x0100 + i).to_u32())
+            many.push_str("\":$i")
+        }
+        many.push_byte('}')
+        let mem_m = std.perf.heap_bytes()
+        let vm = parse_vocab(many.view_of())?
+        assert std.perf.heap_bytes() - mem_m <= 65536 + many.len() * 12
+        assert vocab_lookup(vm, 0x0100) == 0 && vocab_lookup(vm, 0x0100 + 999) == 999
+
+        // Randomized mutation fuzzing
+        let rounds: u64 = if fuzz_long() { 10000 } else { 1000 }
+        let rng = std.rand.seeded(0x70ca_b001)
+        for _ in 0..rounds {
+            let b = valid.clone()
+            for _ in 0..1 + rng.below(4) {
+                let at = rng.below(b.len())
+                b[at] = if rng.below(2) == 0 { rng.next().to_u8() } else { probes[rng.below(9)] }
+            }
+            if rng.below(4) == 0 { b.truncate(rng.below(b.len() + 1)) }
+            let mem0 = std.perf.heap_bytes()
+            let _ = try parse_vocab(b)
+            assert std.perf.heap_bytes() - mem0 <= 65536 + b.len() * 16
+        }
+
+        assert (std.perf.now_ns() - t0) / 1_000_000 < 8000
+    }
+}
+
+test "hostile dict.blood: truncations, byte mutations, escapes, limits, large dict, fuzzing" {
+    provide { std.sys.SystemEnv } {
+        let t0 = std.perf.now_ns()
+        let valid = std.bytes.of_str("{\"apple\":\"ˈæpəl\",\"cat\":\"kˈæt\",\"hello\":\"həlˈO\"}")
+        let d0 = parse_dict(valid)?
+        assert dict_count(d0) == 3 && dict_get(d0, "cat") == .Some("kˈæt")
+
+        // 1. Every truncation fails cleanly.
+        for i in 0..valid.len() {
+            let mem0 = std.perf.heap_bytes()
+            assert (try parse_dict(valid[0..i])).is_err()
+            assert std.perf.heap_bytes() - mem0 <= 65536 + valid.len() * 16
+        }
+
+        // 2. Every byte mutated to edge values.
+        let probes: [u8; 10] = [0x00, 0x01, 0x0a, 0x22, 0x2c, 0x3a, 0x5c, 0x7b, 0x7d, 0xff]
+        for pos in 0..valid.len() {
+            for val in probes {
+                if valid[pos] == val { continue }
+                let m = valid.clone()
+                m[pos] = val
+                let mem0 = std.perf.heap_bytes()
+                match try parse_dict(m) {
+                    .Ok(d) => {
+                        assert dict_count(d) <= m.len()
+                        let _ = dict_get(d, "cat")
+                    }
+                    .Err(_) => {}
+                }
+                assert std.perf.heap_bytes() - mem0 <= 65536 + m.len() * 16
+            }
+        }
+
+        // 3. Targeted malformed dictionary payloads.
+        let bad: [str; 22] = [
+            "",
+            "{",
+            "}",
+            "[]",
+            "\"a\"",
+            "{\"a\":\"b\",}",
+            "{\"a\":\"b\"} extra",
+            "{\"a\"}",
+            "{\"a\":}",
+            "{\"a\":123}",
+            "{\"a\":null}",
+            "{\"a\":true}",
+            "{\"a\":[]}",
+            "{\"a\":{\"b\":\"c\"}}",
+            "{\"a\":\"\\x\"}",
+            "{\"a\":\"\\u12\"}",
+            "{\"a\":\"\\u123g\"}",
+            "{\"a\":\"\\uD800\"}",
+            "{\"a\":\"\\uD800\\u0041\"}",
+            "{\"a\":\"\\uDC00\"}",
+            "{\"a\":\"line1\nline2\"}",
+            "{\"a\":\"unterminated",
+        ]
+        for s in bad {
+            assert (try parse_dict(std.bytes.of_str(s))).is_err()
+        }
+
+        // Invalid UTF-8 in key and value
+        assert (try parse_dict(['{', '"', 0xff, '"', ':', '"', 'a', '"', '}'])).is_err()
+        assert (try parse_dict(['{', '"', 'a', '"', ':', '"', 0xc0, 0xaf, '"', '}'])).is_err()
+        assert (try parse_dict(['{', '"', 'a', '"', ':', '"', 0x00, '"', '}'])).is_err()
+
+        // Deep nesting rejected immediately
+        let deep = std.bytes.Bytes.new()
+        for _ in 0..2000u64 { deep.push_str("{\"a\":") }
+        deep.push_str("\"x\"")
+        for _ in 0..2000u64 { deep.push_byte('}') }
+        assert (try parse_dict(deep.view_of())).is_err()
+
+        // Key / value length boundaries (MAX_ENTRY_LEN = 65535)
+        let k65536 = "a".repeat(65536)
+        assert (try parse_dict(std.bytes.of_str("{\"$k65536\":\"x\"}"))).is_err()
+        assert (try parse_dict(std.bytes.of_str("{\"x\":\"$k65536\"}"))).is_err()
+        let k65535 = "a".repeat(65535)
+        let d_edge = parse_dict(std.bytes.of_str("{\"$k65535\":\"x\"}"))?
+        assert dict_count(d_edge) == 1 && dict_get(d_edge, k65535) == .Some("x")
+
+        // Empty dict, empty key, empty value, surrogate pair, unsorted duplicates (last wins)
+        assert dict_count(parse_dict(std.bytes.of_str("  {  }  "))?) == 0
+        let d_misc = parse_dict(std.bytes.of_str("{\"\":\"skip\",\"z\":\"1\",\"a\":\"old\",\"b\":\"\",\"a\":\"new\",\"s\":\"\\uD83D\\uDE00\"}"))?
+        assert dict_count(d_misc) == 4
+        assert dict_get(d_misc, "a") == .Some("new")
+        assert dict_get(d_misc, "b") == .Some("")
+        assert dict_get(d_misc, "s") == .Some("😀")
+
+        // Large synthetic dictionary (~1.2 MB default, ~3 MB in BIE_FUZZ mode): bounded memory and time
+        let entries_n: u64 = if fuzz_long() { 110_000 } else { 40_000 }
+        let big = std.bytes.Bytes.with_capacity(entries_n * 30)
+        big.push_byte('{')
+        for i in 0..entries_n {
+            if i > 0 { big.push_byte(',') }
+            // Intentionally unsorted to exercise sort + dedup + bucket build
+            let idx = (i * 2654435761) % entries_n
+            big.push_str("\"w$idx\":\"pˈ$idx\"")
+        }
+        big.push_byte('}')
+        let mem_big = std.perf.heap_bytes()
+        let t_big = std.perf.now_ns()
+        let dbig = parse_dict(big.view_of())?
+        let alloc_big = std.perf.heap_bytes() - mem_big
+        let big_ms = (std.perf.now_ns() - t_big) / 1_000_000
+        assert dict_count(dbig) > 0 && dict_count(dbig) <= entries_n
+        assert alloc_big <= big.len() * 6 + 65536
+        assert big_ms < 5000
+
+        // Randomized mutations
+        let rounds: u64 = if fuzz_long() { 10000 } else { 1500 }
+        let rng = std.rand.seeded(0xd1c7_f00d)
+        for _ in 0..rounds {
+            let b = valid.clone()
+            for _ in 0..1 + rng.below(4) {
+                let at = rng.below(b.len())
+                b[at] = if rng.below(2) == 0 { rng.next().to_u8() } else { probes[rng.below(10)] }
+            }
+            if rng.below(4) == 0 { b.truncate(rng.below(b.len() + 1)) }
+            let mem0 = std.perf.heap_bytes()
+            let _ = try parse_dict(b)
+            assert std.perf.heap_bytes() - mem0 <= 65536 + b.len() * 16
+        }
+
+        assert (std.perf.now_ns() - t0) / 1_000_000 < 9000
+    }
+}
+
+test "hostile bart.blood: config and safetensors truncations, mutations, non-finite, fuzzing" {
+    provide { std.sys.SystemEnv } {
+        let t0 = std.perf.now_ns()
+        let (cfg, weights) = tiny_bart()
+        let m0 = load_bart(cfg, weights)?
+        assert bart_predict(m0, "abcdef") == "T"
+
+        // 1. Every config truncation fails cleanly.
+        for i in 0..cfg.len() {
+            let mem0 = std.perf.heap_bytes()
+            assert (try load_bart(cfg[0..i], weights)).is_err()
+            assert std.perf.heap_bytes() - mem0 <= 65536 + cfg.len() * 16
+        }
+
+        // 2. Every byte of config.json mutated to edge values.
+        let probes: [u8; 8] = [0x00, 0x22, 0x30, 0x39, 0x5c, 0x7b, 0x7d, 0xff]
+        for pos in 0..cfg.len() {
+            for val in probes {
+                if cfg[pos] == val { continue }
+                let m = cfg.clone()
+                m[pos] = val
+                let mem0 = std.perf.heap_bytes()
+                match try load_bart(m, weights) {
+                    .Ok(bm) => { let _ = bart_predict(bm, "abc") }
+                    .Err(_) => {}
+                }
+                assert std.perf.heap_bytes() - mem0 <= 262144 + weights.len() * 16
+            }
+        }
+
+        // 3. Trailing garbage, duplicate keys, malformed sibling, deep nesting, oversized config.
+        let cfg_str = std.text.from_utf8_slice(cfg)?
+        let trailing = std.bytes.of_str("$cfg_str GARBAGE")
+        assert (try load_bart(trailing, weights)).is_err()
+
+        let dup_cfg = cfg_str.replace("\"d_model\":4", "\"d_model\":4,\"d_model\":999")
+        assert (try load_bart(std.bytes.of_str(dup_cfg), weights)).is_err()
+
+        let bad_sib = cfg_str.replace("\"scale_embedding\":false", "\"scale_embedding\":false,\"bad\":[1,2,]")
+        assert (try load_bart(std.bytes.of_str(bad_sib), weights)).is_err()
+
+        let deep_cfg = std.bytes.Bytes.new()
+        deep_cfg.push_str("{\"deep\":")
+        for _ in 0..2000u64 { deep_cfg.push_byte('[') }
+        deep_cfg.push_byte('0')
+        for _ in 0..2000u64 { deep_cfg.push_byte(']') }
+        deep_cfg.push_byte(',')
+        deep_cfg.push_bytes(cfg[1..cfg.len()])
+        assert (try load_bart(deep_cfg.view_of(), weights)).is_err()
+
+        assert (try load_bart(Vec.filled<u8>(1024 * 1024 + 1, ' '), weights)).is_err()
+
+        // 4. Hyperparameter edges: 0, max, non-divisible heads, out-of-range ids, long char tables.
+        let bad_swaps: [(str, str); 18] = [
+            ("\"d_model\":4", "\"d_model\":0"),
+            ("\"d_model\":4", "\"d_model\":2049"),
+            ("\"d_model\":4", "\"d_model\":18446744073709551615"),
+            ("\"encoder_layers\":1", "\"encoder_layers\":0"),
+            ("\"encoder_layers\":1", "\"encoder_layers\":17"),
+            ("\"decoder_layers\":1", "\"decoder_layers\":0"),
+            ("\"decoder_layers\":1", "\"decoder_layers\":17"),
+            ("\"encoder_attention_heads\":1", "\"encoder_attention_heads\":0"),
+            ("\"encoder_attention_heads\":1", "\"encoder_attention_heads\":3"),
+            ("\"decoder_attention_heads\":1", "\"decoder_attention_heads\":3"),
+            ("\"encoder_ffn_dim\":8", "\"encoder_ffn_dim\":0"),
+            ("\"encoder_ffn_dim\":8", "\"encoder_ffn_dim\":8193"),
+            ("\"max_position_embeddings\":16", "\"max_position_embeddings\":3"),
+            ("\"max_position_embeddings\":16", "\"max_position_embeddings\":513"),
+            ("\"vocab_size\":10", "\"vocab_size\":3"),
+            ("\"vocab_size\":10", "\"vocab_size\":4097"),
+            ("\"bos_token_id\":1", "\"bos_token_id\":10"),
+            ("\"grapheme_chars\":\"____abcdef\"", "\"grapheme_chars\":\"____abcdefgh\""),
+        ]
+        for (old, rep) in bad_swaps {
+            let mod_cfg = cfg_str.replace(old, rep)
+            assert (try load_bart(std.bytes.of_str(mod_cfg), weights)).is_err()
+        }
+
+        // 5. Weights: every header truncation, header byte mutations, non-finite weights.
+        let hdr_len = std.bytes.load_u64_le(weights, 0)
+        let hdr_end = 8 + hdr_len
+        for i in 0..hdr_end + 16 {
+            if i < weights.len() {
+                assert (try load_bart(cfg, weights[0..i])).is_err()
+            }
+        }
+        // Tail truncations
+        for i in weights.len() - 32..weights.len() {
+            assert (try load_bart(cfg, weights[0..i])).is_err()
+        }
+        // Mutate every byte of the 8-byte prefix and sample header bytes
+        for pos in 0..8u64 {
+            for val in probes {
+                if weights[pos] == val { continue }
+                let m = weights.clone()
+                m[pos] = val
+                assert (try load_bart(cfg, m)).is_err()
+            }
+        }
+        // Mutate every byte of the safetensors JSON header (2 edge values each)
+        for pos in 8..hdr_end {
+            for val in [0x00u8, 0xffu8, '"', '}'] {
+                if weights[pos] == val { continue }
+                let m = weights.clone()
+                m[pos] = val
+                let _ = try load_bart(cfg, m)
+            }
+        }
+
+        // Non-finite weights (NaN, +Inf, -Inf) in payload must be refused!
+        for bits in [0x7fc00000u32, 0x7f800000u32, 0xff800000u32] {
+            let bad_w = weights.clone()
+            let off = hdr_end
+            bad_w[off + 0] = (bits & 0xff).to_u8()
+            bad_w[off + 1] = ((bits >> 8) & 0xff).to_u8()
+            bad_w[off + 2] = ((bits >> 16) & 0xff).to_u8()
+            bad_w[off + 3] = ((bits >> 24) & 0xff).to_u8()
+            assert (try load_bart(cfg, bad_w)).is_err()
+        }
+
+        // Extreme finite weights (1e30) never trap during bart_predict
+        let extreme_w = weights.clone()
+        let big_bits = (1.0e30f32).to_bits()
+        let off = hdr_end
+        while off + 4 <= extreme_w.len() {
+            extreme_w[off + 0] = (big_bits & 0xff).to_u8()
+            extreme_w[off + 1] = ((big_bits >> 8) & 0xff).to_u8()
+            extreme_w[off + 2] = ((big_bits >> 16) & 0xff).to_u8()
+            extreme_w[off + 3] = ((big_bits >> 24) & 0xff).to_u8()
+            off += 4
+        }
+        if (try load_bart(cfg, extreme_w)).ok() is .Some(bm) {
+            let _ = bart_predict(bm, "abcdefabcdefabcdef")
+        }
+
+        // Randomized mutations on weights
+        let rounds: u64 = if fuzz_long() { 5000 } else { 500 }
+        let rng = std.rand.seeded(0xba27_7e57)
+        for _ in 0..rounds {
+            let b = weights.clone()
+            for _ in 0..1 + rng.below(4) {
+                let at = rng.below(b.len())
+                b[at] = rng.next().to_u8()
+            }
+            if rng.below(4) == 0 { b.truncate(rng.below(b.len() + 1)) }
+            let mem0 = std.perf.heap_bytes()
+            match try load_bart(cfg, b) {
+                .Ok(bm) => { let _ = bart_predict(bm, "abc") }
+                .Err(_) => {}
+            }
+            assert std.perf.heap_bytes() - mem0 <= 262144 + b.len() * 16
+        }
+
+        assert (std.perf.now_ns() - t0) / 1_000_000 < 9000
+    }
+}
+
+/// Builds a string of `target_chars` Unicode characters by repeating `unit`.
+priv fn repeat_to_chars(unit: str, target_chars: u64) -> str {
+    let ulen = char_count(unit)
+    if ulen == 0 { return "" }
+    let reps = target_chars / ulen
+    let out = std.bytes.Bytes.with_capacity(unit.len() * reps + unit.len())
+    for _ in 0..reps { out.push_str(unit) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Extended synthetic dictionary covering words produced by number/unit/symbol expansion
+/// so expansion-ratio bounds measure real phoneme output rather than 1-char BART stubs.
+priv fn expansion_dict() -> str {
+    "{\"and\":\"ænd\",\"apple\":\"ˈæpəl\",\"at\":\"æt\",\"book\":\"bˈʊk\",\"cat\":\"kˈæt\",\"celsius\":\"sˈɛlsiəs\",\"cents\":\"sˈɛnts\",\"colon\":\"kˈOlən\",\"dash\":\"dˈæʃ\",\"degrees\":\"dᵻɡɹˈiz\",\"dog\":\"dˈɔɡ\",\"dollar\":\"dˈɑləɹ\",\"dollars\":\"dˈɑləɹz\",\"dot\":\"dˈɑt\",\"eight\":\"ˈAt\",\"eighths\":\"ˈAtθs\",\"eighty\":\"ˈATi\",\"fifty\":\"fˈɪfti\",\"five\":\"fˈIv\",\"forty\":\"fˈɔɹTi\",\"four\":\"fˈɔɹ\",\"hash\":\"hˈæʃ\",\"hello\":\"həlˈO\",\"hours\":\"ˈWəɹz\",\"hundred\":\"hˈʌndɹəd\",\"kilojoules\":\"kˈɪləʤˌulz\",\"mercury\":\"mˈɜɹkjəɹi\",\"millimeters\":\"mˈɪləmˌiTəɹz\",\"minus\":\"mˈInəs\",\"minutes\":\"mˈɪnəts\",\"mole\":\"mˈOl\",\"nine\":\"nˈIn\",\"ninety\":\"nˈIndi\",\"of\":\"ʌv\",\"one\":\"wˈʌn\",\"over\":\"ˈOvəɹ\",\"per\":\"pˈɜɹ\",\"percent\":\"pəɹsˈɛnt\",\"plus\":\"plˈʌs\",\"point\":\"pˈYnt\",\"pounds\":\"pˈWndz\",\"quarters\":\"kwˈɔɹTəɹz\",\"run\":\"ɹˈʌn\",\"seconds\":\"sˈɛkəndz\",\"seven\":\"sˈɛvən\",\"six\":\"sˈɪks\",\"sixty\":\"sˈɪksti\",\"slash\":\"slˈæʃ\",\"star\":\"stˈɑɹ\",\"ten\":\"tˈɛn\",\"thirty\":\"θˈɜɹTi\",\"thousand\":\"θˈWzənd\",\"three\":\"θɹˈi\",\"to\":\"tˈu\",\"twelve\":\"twˈɛlv\",\"twenty\":\"twˈɛnti\",\"two\":\"tˈu\",\"water\":\"wˈɔɾəɹ\",\"world\":\"wˈɜɹld\",\"zero\":\"zˈɪɹO\"}"
+}
+
+test "hostile text rules: 4096-char expansion, ids-per-char and time bounds" {
+    let (cfg, weights) = tiny_bart()
+    let p = Phonemizer.load(tiny_vocab(), expansion_dict(), .Some((cfg, weights)))?
+
+    // Adversarial 4,096-character texts that expand heavily or stress edge cases:
+    // digits, symbols, units, vulgar fractions, combining marks, no spaces, mixed scripts, controls.
+    let combining_one = std.bytes.Bytes.with_capacity(4096 * 2)
+    combining_one.push_byte('a')
+    for _ in 0..4095u64 { let _ = combining_one.push_scalar(0x0301) }
+
+    let controls = std.bytes.Bytes.with_capacity(4096)
+    for i in 0..4096u64 {
+        let b = (i % 32).to_u8()
+        controls.push_byte(b)
+    }
+
+    let cases: Vec<(str, str)> = [
+        ("4096 nines", "9".repeat(4096)),
+        ("spaced digits", repeat_to_chars("7 ", 4096)),
+        ("currency decimals", repeat_to_chars("$9.99 ", 4096)),
+        ("vulgar fractions", repeat_to_chars("⅞", 4096)),
+        ("spaced fractions", repeat_to_chars("7/8 ", 4096)),
+        ("celsius symbol", repeat_to_chars("℃", 4096)),
+        ("mmHg units", repeat_to_chars("mmHg ", 4096)),
+        ("kJ/mol units", repeat_to_chars("kJ/mol ", 4096)),
+        ("times hh:mm:ss", repeat_to_chars("12:34:56 ", 4096)),
+        ("ipv4 addresses", repeat_to_chars("192.168.1.254 ", 4096)),
+        ("chemical formulas", repeat_to_chars("Ca(OH)2 ", 4096)),
+        ("urls and emails", repeat_to_chars("https://a.b/c.txt a@b.co ", 4096)),
+        ("symbol soup", repeat_to_chars("%$£€@#*&+=/\\|~^<>[]{}()", 4096)),
+        ("combining marks on one letter", std.bytes.Bytes.into_str_lossy(move combining_one)),
+        ("only combining marks", repeat_to_chars("\u{0301}", 4096)),
+        ("4096 letters no spaces (BART)", repeat_to_chars("abcdef", 4096)),
+        ("4096 double hyphens", repeat_to_chars("a--b", 4096)),
+        ("4096 abbreviations no spaces", repeat_to_chars("Dr.Mr.St.U.S.v1.2.3.", 4096)),
+        ("4096 CamelCase no spaces", repeat_to_chars("HelloWorld", 4096)),
+        ("mixed scripts and emoji", repeat_to_chars("aБ中مअאα한😀👨‍👩‍👧‍👦\u{200b}\u{202e}", 4096)),
+        ("control bytes", std.bytes.Bytes.into_str_lossy(move controls)),
+        ("punctuation flood", repeat_to_chars("?!...---***///((()))", 4096)),
+        ("many unknown words (BART)", repeat_to_chars("abde ", 4096)),
+    ]
+
+    let t_all = std.perf.now_ns()
+    for (label, text) in cases {
+        let in_chars = char_count(text)
+        assert in_chars > 0 && in_chars <= 4096
+        let t0 = std.perf.now_ns()
+        let mem0 = std.perf.heap_bytes()
+        let chunks = p.read(text)
+        let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
+        let alloc = std.perf.heap_bytes() - mem0
+
+        let total_ids: u64 = 0
+        for ch in chunks {
+            assert ch.len() >= 4 && ch.len() <= MAX_PHON + 3
+            assert ch[0] == 0 && ch[ch.len() - 2] == 10 && ch[ch.len() - 1] == 0
+            total_ids += ch.len()
+        }
+        // Assert tight bounds: ids per input character <= 25, time per request < 2500 ms (headroom for parallel test runs), memory < 32 MiB.
+        assert total_ids <= in_chars * 25
+        assert elapsed_ms < 2500
+        assert alloc < 32 * 1024 * 1024
+        let _ = label
+    }
+    assert (std.perf.now_ns() - t_all) / 1_000_000 < 9500
+}

@@ -12,10 +12,12 @@ import unittest
 
 import bench
 import hear
+import live
 import load
 import machine
 import prompts
 import report
+import turns
 from engines import Engine
 
 MODEL_ARGS = ["m.gguf", "--engine", "bie=bie:/x/bie --batch 256", "--engine", "llama.cpp=llama:/x/bin -b 512"]
@@ -83,6 +85,33 @@ class FakeServer:
         # The end is [DONE], not the end of the stream, so wait for the client to close first.
         s.recv(1)
         s.close()
+
+
+class TurnsTest(unittest.TestCase):
+    # Two turns, the first with a short gap, and a click that is none.
+    SPEECH = [[1.0, 1.8], [2.0, 3.0], [5.0, 6.0], [8.0, 8.04]]
+
+    def test_ends_in_time(self):
+        c, ends = turns.score(self.SPEECH, 10, [[0.8, 3.5], [4.8, 6.6]])
+        self.assertEqual([c[k] for k in ["turns", "cut", "missed", "empty", "pauses", "no end"]], [2, 0, 0, 0, 2, 0])
+        self.assertEqual(ends, [(3.0, 0), (6.0, 1)])
+
+    def test_each_kind_of_mistake(self):
+        self.assertEqual(turns.score(self.SPEECH, 10, [[0.8, 1.9], [1.9, 3.5], [4.8, 6.6]])[0]["cut"], 1)
+        self.assertEqual(turns.score(self.SPEECH, 10, [[0.8, 3.5]])[0]["missed"], 1)
+        self.assertEqual(turns.score(self.SPEECH, 10, [[0.8, 6.6]])[0]["no end"], 1)
+        self.assertEqual(turns.score(self.SPEECH, 10, [[0.8, None]])[0]["no end"], 2)
+        self.assertEqual(turns.score(self.SPEECH, 10, [[0.8, 3.5], [4.8, 6.6], [7, 9]])[0]["empty"], 1)
+
+    def test_a_fixed_level(self):
+        loud, quiet = b"\x00\x10" * 12000, b"\x04\x00" * 24000  # half a second at -18 dB, one at -78
+        self.assertEqual(turns.by_level(quiet + loud + quiet, -46, 500, 300), [[0.66, 2.0]])
+        self.assertEqual(turns.by_level(quiet + loud, -46, 500, 300), [[0.66, None]])
+
+    def test_word_errors(self):
+        self.assertEqual(turns.errors("a b c d".split(), "a x c".split()), 2)
+        self.assertEqual(turns.errors([], ["a"]), 1)
+        self.assertEqual(turns.plain("It's nine-thirty, OK?"), ["it's", "nine", "thirty", "ok"])
 
 
 class ReplyTest(unittest.TestCase):
@@ -295,6 +324,27 @@ class HearTest(unittest.TestCase):
         self.assertEqual(hear.errors(said, said), 0)
         self.assertEqual(hear.errors("the bat sat on mat now".split(), said), 3)
         self.assertEqual(hear.errors([], said), 6)
+
+
+class Live(unittest.TestCase):
+    def test_a_word_is_shown_and_settled_when_it_first_has_its_final_form(self):
+        t = live.Turn({"words": ["so", "eight", "euros"], "ends": [100, 500, 900]}, start=10.0)
+        t.text, t.done = "So eight euros.", 11.5
+        t.shown = [(10.3, ["so"]), (10.7, ["so", "ate"]), (10.9, ["so", "eight"]), (11.2, ["so", "eight", "euros"])]
+        t.settled = [(10.9, ["so"]), (11.4, ["so", "eight"])]
+        shown, settled = live.delays(t)
+        self.assertEqual([round(x) for x in shown], [200, 400, 300])
+        # The last word only comes with the whole text.
+        self.assertEqual([round(x) for x in settled], [800, 900, 600])
+
+    def test_words_that_only_one_pass_heard_do_not_count(self):
+        t = live.Turn({"words": ["a", "b", "c"], "ends": [0, 100, 200]}, start=0.0)
+        t.text, t.done = "a c", 1.0
+        self.assertEqual([len(x) for x in live.delays(t)], [2, 2])
+
+    def test_frames_have_their_length(self):
+        for n, head in [(125, 6), (126, 8), (70_000, 14)]:
+            self.assertEqual(len(live.frame("x" * n)), n + head)
 
 
 if __name__ == "__main__":

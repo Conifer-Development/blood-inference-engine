@@ -1,0 +1,412 @@
+/// Systematic hostile tests for the PyTorch checkpoint reader (`src/safe/torch.blood`):
+/// ZIP header/offset/overlap/compression/ZIP64 lies, pickle stack/memo/amplification bombs,
+/// shape/stride/storage/dtype/duplicate-name checks, full truncation, header byte flips, and seeded fuzzing.
+namespace bie.safe
+
+/// Builds a tiny valid PyTorch checkpoint with multiple dtypes (F32, F16, I64), a scalar,
+/// an offset slice, `byteorder`, and memoized callables.
+priv fn tiny_torch() -> Vec<u8> {
+    let p = std.bytes.Bytes.new()
+    p.push_bytes([0x80, 2, '}', 'q', 0])
+    p.push_bytes(pickled("model"))
+    p.push_str("ccollections\nOrderedDict\nq\x01)R(")
+    // Tensor 1: F32 [2, 3] from data/0 (6 floats = 24 bytes), using memoized _rebuild_tensor_v2 (slot 2).
+    p.push_bytes(pickled("w.weight"))
+    p.push_str("ctorch._utils\n_rebuild_tensor_v2\nq\x02((")
+    p.push_bytes(pickled("storage"))
+    p.push_str("ctorch\nFloatStorage\n")
+    p.push_bytes(pickled("0"))
+    p.push_bytes(pickled("cpu"))
+    p.push_bytes(['K', 6, 't', 'Q', 'K', 0, 'K', 2, 'K', 3, 0x86, 'K', 3, 'K', 1, 0x86, 0x89, 'h', 1, ')', 'R', 't', 'R'])
+    // Tensor 2: F16 [2] at offset 1 of data/1 (3 halfs = 6 bytes).
+    p.push_bytes(pickled("b.bias"))
+    p.push_str("h\x02((")
+    p.push_bytes(pickled("storage"))
+    p.push_str("ctorch\nHalfStorage\n")
+    p.push_bytes(pickled("1"))
+    p.push_bytes(pickled("cpu"))
+    p.push_bytes(['K', 3, 't', 'Q', 'K', 1, 'K', 2, 0x85, 'K', 1, 0x85, 0x89, 'h', 1, ')', 'R', 't', 'R'])
+    // Tensor 3: scalar I64 [] from data/2 (1 i64 = 8 bytes).
+    p.push_bytes(pickled("step"))
+    p.push_str("h\x02((")
+    p.push_bytes(pickled("storage"))
+    p.push_str("ctorch\nLongStorage\n")
+    p.push_bytes(pickled("2"))
+    p.push_bytes(pickled("cpu"))
+    p.push_bytes(['K', 1, 't', 'Q', 'K', 0, ')', ')', 0x89, 'h', 1, ')', 'R', 't', 'R'])
+    p.push_str("u}")
+    p.push_bytes(pickled("_metadata"))
+    p.push_str("}sbs.")
+
+    let d1 = std.bytes.Bytes.new()
+    for _ in 0..6u64 { d1.push_byte(0) }
+    let d2 = std.bytes.Bytes.new()
+    d2.push_u64_le(42)
+    let bo = std.bytes.Bytes.new()
+    bo.push_str("little")
+
+    let z = zipped([
+        ("m/data.pkl", move p),
+        ("m/data/0", numbers(6)),
+        ("m/data/1", move d1),
+        ("m/data/2", move d2),
+        ("m/byteorder", move bo),
+    ])
+    std.bytes.Bytes.into_vec(move z)
+}
+
+/// Checks every structural invariant of an accepted PyTorch checkpoint index.
+priv fn check_torch_invariants(f: File, data: [u8]) -> bool {
+    let ts = f.tensors()
+    if ts.is_empty() { return false }
+    let ranges: Vec<(u64, u64)> = Vec.with_capacity(ts.len())
+    for i in 0..ts.len() {
+        let t = ts[i]
+        if t.name.is_empty() { return false }
+        if i > 0 && ts[i - 1].name >= t.name { return false }
+        if t.offset > data.len() || t.len > data.len() - t.offset { return false }
+        let elem: u64 = match t.dtype {
+            "F16" | "BF16" => 2
+            "F32" | "I32" => 4
+            "F64" | "I64" => 8
+            _ => return false
+        }
+        let count: u64 = 1
+        for d in t.shape {
+            if d != 0 && count > std.u64.MAX / d { return false }
+            count *= d
+        }
+        if count > std.u64.MAX / elem || count * elem != t.len { return false }
+        let .Some(found) = f.find(t.name) else { return false }
+        if found.offset != t.offset || found.len != t.len || found.dtype != t.dtype || found.shape != t.shape { return false }
+        ranges.push((t.offset, t.len))
+    }
+    ranges.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    for i in 1..ranges.len() {
+        if ranges[i].0 < ranges[i - 1].0 + ranges[i - 1].1 { return false }
+    }
+    true
+}
+
+/// Pushes a pickle BININT (`J`, signed 32-bit LE).
+priv fn push_binint(mut b: std.bytes.Bytes, v: i32) {
+    b.push_byte('J')
+    b.push_u32_le(v.cast_unsigned())
+}
+
+/// Builds a single-tensor pickle with arbitrary i32 storage count, offset, shape, and strides.
+priv fn raw_tensor_pickle(kind: str, key: str, count: i32, offset: i32, shape: [i32], strides: [i32]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0x80, 2, '}'])
+    b.push_bytes(pickled("x"))
+    b.push_str("ctorch._utils\n_rebuild_tensor_v2\n((")
+    b.push_bytes(pickled("storage"))
+    b.push_str("ctorch\n$kind\n")
+    b.push_bytes(pickled(key))
+    b.push_bytes(pickled("cpu"))
+    push_binint(mut b, count)
+    b.push_bytes(['t', 'Q'])
+    push_binint(mut b, offset)
+    b.push_byte('(')
+    for d in shape { push_binint(mut b, d) }
+    b.push_str("t(")
+    for s in strides { push_binint(mut b, s) }
+    b.push_bytes(['t', 0x89])
+    b.push_str("ccollections\nOrderedDict\n)RtRs.")
+    b
+}
+
+test "hostile torch: every truncation and every header/directory/pickle byte mutated" {
+    let valid = tiny_torch()
+    let parsed = parse_torch(valid)?
+    assert check_torch_invariants(parsed, valid)
+
+    let t0 = std.perf.now_ns()
+
+    // 1. Every truncation fails cleanly and keeps heap bounded.
+    for i in 0..valid.len() {
+        let mem0 = std.perf.heap_bytes()
+        assert (try parse_torch(valid.view_of()[0..i])).is_err()
+        let alloc = std.perf.heap_bytes() - mem0
+        assert alloc <= 65536 + valid.len() * 24
+    }
+
+    // 2. Flip every byte of the file (headers, pickle, central directory, EOCD) across edge values.
+    let probes: [u8; 8] = [0x00, 0x01, 0x08, 0x2e, 0x50, 0x7f, 0x80, 0xff]
+    for pos in 0..valid.len() {
+        for v in probes {
+            if valid[pos] == v { continue }
+            let m = valid.clone()
+            m[pos] = v
+            let mem0 = std.perf.heap_bytes()
+            match try parse_torch(m) {
+                .Ok(f) => { assert check_torch_invariants(f, m) }
+                .Err(_) => {}
+            }
+            let alloc = std.perf.heap_bytes() - mem0
+            assert alloc <= 65536 + m.len() * 24
+        }
+    }
+
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
+    assert elapsed_ms < 8000
+}
+
+test "hostile torch: zip local header disagrees with central directory" {
+    let valid = tiny_torch()
+
+    // Local header says deflated (method=8) while central directory says stored (0).
+    let local_deflate = valid.clone()
+    local_deflate[8] = 8
+    assert (try parse_torch(local_deflate)).is_err()
+
+    // Local header says encrypted (flags=1) while central directory says unencrypted (0).
+    let local_crypt = valid.clone()
+    local_crypt[6] = 1
+    assert (try parse_torch(local_crypt)).is_err()
+
+    // Local header filename differs from central directory filename.
+    let local_name = valid.clone()
+    local_name[30] = 'Z'
+    assert (try parse_torch(local_name)).is_err()
+}
+
+test "hostile torch: zip64 sentinels are refused, and the zip64 record that PyTorch always writes is not" {
+    let valid = tiny_torch()
+    let end = valid.len() - 22
+    let cd_at = std.bytes.load_u32_le(valid, end + 16).to_u64()
+
+    // ZIP64 EOCD sentinels: count=0xffff, size=0xffffffff, offset=0xffffffff.
+    let z64_count = valid.clone()
+    z64_count[end + 8] = 0xff; z64_count[end + 9] = 0xff
+    z64_count[end + 10] = 0xff; z64_count[end + 11] = 0xff
+    assert refusal(z64_count).contains("4 GiB")
+
+    let z64_size = valid.clone()
+    for k in 0..4u64 { z64_size[end + 12 + k] = 0xff }
+    assert refusal(z64_size).contains("4 GiB")
+
+    let z64_off = valid.clone()
+    for k in 0..4u64 { z64_off[end + 16 + k] = 0xff }
+    assert refusal(z64_off).contains("4 GiB")
+
+    // PyTorch writes a ZIP64 EOCD locator (0x07064b50, 20 bytes) between central directory and EOCD into every checkpoint.
+    let z64_loc = std.bytes.Bytes.new()
+    z64_loc.push_bytes(valid.view_of()[0..end])
+    z64_loc.push_u32_le(0x07064b50)
+    for _ in 0..16u64 { z64_loc.push_byte(0) }
+    z64_loc.push_bytes(valid.view_of()[end..valid.len()])
+    assert (try parse_torch(z64_loc.view_of())).is_ok()
+
+    // ZIP64 per-entry sentinels in central directory (packed/len/header == 0xffffffff).
+    for field_off in [20u64, 24, 42] {
+        let z64_ent = valid.clone()
+        for k in 0..4u64 { z64_ent[cd_at + field_off + k] = 0xff }
+        if field_off == 20 {
+            for k in 0..4u64 { z64_ent[cd_at + 24 + k] = 0xff }
+        } else if field_off == 24 {
+            for k in 0..4u64 { z64_ent[cd_at + 20 + k] = 0xff }
+        }
+        assert refusal(z64_ent).contains("4 GiB")
+    }
+}
+
+test "hostile torch: zip central directory lies, overlaps, and leading-slash folder" {
+    let valid = tiny_torch()
+    let end = valid.len() - 22
+    let cd_at = std.bytes.load_u32_le(valid, end + 16).to_u64()
+
+    // Central directory deflated entry and packed != len.
+    let cd_deflate = valid.clone()
+    cd_deflate[cd_at + 10] = 8
+    assert (try parse_torch(cd_deflate)).is_err()
+    let cd_packed = valid.clone()
+    cd_packed[cd_at + 20] = cd_packed[cd_at + 20] ^ 1
+    assert (try parse_torch(cd_packed)).is_err()
+
+    // Multi-volume EOCD fields and trailing comment.
+    for off in [4u64, 6, 8] {
+        let mv = valid.clone()
+        mv[end + off] = mv[end + off] ^ 1
+        assert (try parse_torch(mv)).is_err()
+    }
+    let trailing = valid.clone()
+    trailing[end + 20] = 1
+    trailing.push(0)
+    assert (try parse_torch(trailing)).is_err()
+
+    // Overlapping zip entries.
+    let p2 = state([("x", tensor_program("FloatStorage", "0", 6, 0, [6], [1]))])
+    let ov = zipped([("m/data.pkl", p2), ("m/data/0", numbers(6))])
+    let ov_end = ov.len() - 22
+    let ov_cd = std.bytes.load_u32_le(ov.view_of(), ov_end + 16).to_u64()
+    let e1_cd_len = 46 + std.bytes.load_u16_le(ov.view_of(), ov_cd + 28).to_u64()
+        + std.bytes.load_u16_le(ov.view_of(), ov_cd + 30).to_u64()
+        + std.bytes.load_u16_le(ov.view_of(), ov_cd + 32).to_u64()
+    ov.put_u32_le(ov_cd + e1_cd_len + 42, 0)
+    assert refusal(ov.view_of()).contains("overlapping")
+
+    // Empty leading folder name ("/data.pkl").
+    let p = state([("x", tensor_program("FloatStorage", "0", 6, 0, [6], [1]))])
+    assert (try parse_torch(zipped([("/data.pkl", p), ("/data/0", numbers(6))]).view_of())).is_err()
+}
+
+test "hostile torch: memoized string-key OOM bomb is bounded" {
+    // One 10 KB string recalled 2,000 times as dict key with distinct tensors.
+    // Without a bound, tensors_of copies the 10 KB string 2,000 times (~33 MB from a ~26 KB file).
+    let kbomb = std.bytes.Bytes.new()
+    kbomb.push_bytes([0x80, 2, '}', 'q', 0])
+    kbomb.push_byte('X')
+    kbomb.push_u32_le(10000)
+    for _ in 0..10000u64 { kbomb.push_byte('a') }
+    kbomb.push_bytes(['q', 1])
+    kbomb.push_str("ctorch._utils\n_rebuild_tensor_v2\nq\x02((")
+    kbomb.push_bytes(pickled("storage"))
+    kbomb.push_str("ctorch\nFloatStorage\n")
+    kbomb.push_bytes(pickled("0"))
+    kbomb.push_bytes(pickled("cpu"))
+    kbomb.push_bytes(['K', 6, 't', 'Q', 'K', 0, 'K', 0, 0x85, 'K', 1, 0x85, 0x89])
+    kbomb.push_str("ccollections\nOrderedDict\n)Rtq\x03Rs")
+    for _ in 0..2000u64 {
+        kbomb.push_bytes(['h', 1, 'h', 2, 'h', 3, 'R', 's'])
+    }
+    kbomb.push_byte('.')
+    let z_kbomb = with_program(move kbomb)
+    let mem0 = std.perf.heap_bytes()
+    assert (try parse_torch(z_kbomb.view_of())).is_err()
+    let alloc0 = std.perf.heap_bytes() - mem0
+    assert alloc0 <= 262144 + z_kbomb.len() * 32
+}
+
+test "hostile torch: memoized rank-64 tensor-rebuild amplification bomb is bounded" {
+    // One rank-64 args tuple recalled 4,000 times: each 5-byte `h 2 h 3 R` allocates 512 bytes of shape.
+    let sbomb = std.bytes.Bytes.new()
+    sbomb.push_bytes([0x80, 2, '}', 'q', 0])
+    sbomb.push_bytes(pickled("k"))
+    sbomb.push_bytes(['q', 1])
+    sbomb.push_str("ctorch._utils\n_rebuild_tensor_v2\nq\x02((")
+    sbomb.push_bytes(pickled("storage"))
+    sbomb.push_str("ctorch\nFloatStorage\n")
+    sbomb.push_bytes(pickled("0"))
+    sbomb.push_bytes(pickled("cpu"))
+    sbomb.push_bytes(['K', 6, 't', 'Q', 'K', 0, '('])
+    for _ in 0..64u64 { sbomb.push_bytes(['K', 1]) }
+    sbomb.push_str("t(")
+    for _ in 0..64u64 { sbomb.push_bytes(['K', 1]) }
+    sbomb.push_bytes(['t', 0x89])
+    sbomb.push_str("ccollections\nOrderedDict\n)Rtq\x03Rs")
+    for _ in 0..4000u64 {
+        sbomb.push_bytes(['h', 1, 'h', 2, 'h', 3, 'R', 's'])
+    }
+    sbomb.push_byte('.')
+    let z_sbomb = with_program(move sbomb)
+    let mem1 = std.perf.heap_bytes()
+    assert (try parse_torch(z_sbomb.view_of())).is_err()
+    let alloc1 = std.perf.heap_bytes() - mem1
+    assert alloc1 <= 262144 + z_sbomb.len() * 32
+}
+
+test "hostile torch: SETITEM cannot reach across a MARK" {
+    let s_mark = std.bytes.Bytes.new()
+    s_mark.push_bytes([0x80, 2, '}', '('])
+    s_mark.push_bytes(pickled("x"))
+    s_mark.push_bytes(tensor_program("FloatStorage", "0", 6, 0, [6], [1]))
+    s_mark.push_bytes(['s', 'u', '.'])
+    assert (try parse_torch(with_program(move s_mark).view_of())).is_err()
+}
+
+test "hostile torch: unsupported opcodes, shared tensors, shape overflows, bad strides and dtypes" {
+    for proto in [0u8, 1, 3, 4, 5] {
+        let p = std.bytes.Bytes.new()
+        p.push_bytes([0x80, proto, '}', '.'])
+        assert (try parse_torch(with_program(move p).view_of())).is_err()
+    }
+    let bad_ops: Vec<u8> = [']', 'a', 'e', 'l', 'I', 'L', 0x8a, 'G', 0x94, 'p', 'g']
+    for op in bad_ops {
+        let p = std.bytes.Bytes.new()
+        p.push_bytes([0x80, 2, op, '.'])
+        assert (try parse_torch(with_program(move p).view_of())).is_err()
+    }
+
+    // Same memoized tensor placed under two different keys is refused.
+    let shared_t = std.bytes.Bytes.new()
+    shared_t.push_bytes([0x80, 2, '}'])
+    shared_t.push_bytes(pickled("a"))
+    shared_t.push_bytes(tensor_program("FloatStorage", "0", 6, 0, [6], [1]))
+    shared_t.push_bytes(['q', 0, 's'])
+    shared_t.push_bytes(pickled("b"))
+    shared_t.push_bytes(['h', 0, 's', '.'])
+    assert (try parse_torch(with_program(move shared_t).view_of())).is_err()
+
+    let max_i32: i32 = 2147483647
+    let min_i32: i32 = -2147483648
+
+    // Overflowing products, negative dims, negative strides, negative offset, negative count, huge count.
+    assert (try parse_torch(with_program(raw_tensor_pickle("FloatStorage", "0", 6, 0, [max_i32, max_i32], [max_i32, 1])).view_of())).is_err()
+    assert (try parse_torch(with_program(raw_tensor_pickle("FloatStorage", "0", 6, 0, [65536, 65536, 65536], [1, 1, 1])).view_of())).is_err()
+    assert (try parse_torch(with_program(raw_tensor_pickle("FloatStorage", "0", 6, 0, [-1, 6], [6, 1])).view_of())).is_err()
+    assert (try parse_torch(with_program(raw_tensor_pickle("FloatStorage", "0", 6, 0, [min_i32], [1])).view_of())).is_err()
+    assert (try parse_torch(with_program(raw_tensor_pickle("FloatStorage", "0", 6, 0, [2, 3], [3, -1])).view_of())).is_err()
+    assert (try parse_torch(with_program(raw_tensor_pickle("FloatStorage", "0", 6, -1, [2, 3], [3, 1])).view_of())).is_err()
+    assert (try parse_torch(with_program(raw_tensor_pickle("FloatStorage", "0", -6, 0, [2, 3], [3, 1])).view_of())).is_err()
+    assert (try parse_torch(with_program(raw_tensor_pickle("FloatStorage", "0", max_i32, 0, [6], [1])).view_of())).is_err()
+    assert (try parse_torch(with_program(raw_tensor_pickle("FloatStorage", "0", 6, max_i32, [1], [1])).view_of())).is_err()
+
+    // Non-contiguous strides: padded, transposed, broadcast-0.
+    assert (try parse_torch(with_program(raw_tensor_pickle("FloatStorage", "0", 6, 0, [2, 3], [4, 1])).view_of())).is_err()
+    assert (try parse_torch(with_program(raw_tensor_pickle("FloatStorage", "0", 6, 0, [2, 3], [1, 2])).view_of())).is_err()
+    assert (try parse_torch(with_program(raw_tensor_pickle("FloatStorage", "0", 6, 0, [2, 3], [0, 1])).view_of())).is_err()
+
+    // Rank 65 (> 64 cap).
+    let d65: Vec<i32> = Vec.filled(65, 1)
+    assert (try parse_torch(with_program(raw_tensor_pickle("FloatStorage", "0", 6, 0, d65, d65)).view_of())).is_err()
+
+    // Unsupported dtypes refused cleanly.
+    for bad_kind in ["ByteStorage", "CharStorage", "ShortStorage", "BoolStorage", "QInt8Storage", "ComplexFloatStorage"] {
+        assert (try parse_torch(with_program(raw_tensor_pickle(bad_kind, "0", 6, 0, [6], [1])).view_of())).is_err()
+    }
+
+    // Invalid UTF-8 tensor name refused cleanly.
+    let bad_utf8 = std.bytes.Bytes.new()
+    bad_utf8.push_bytes([0x80, 2, '}', 'X', 2, 0, 0, 0, 0xff, 0xfe])
+    bad_utf8.push_bytes(tensor_program("FloatStorage", "0", 6, 0, [6], [1]))
+    bad_utf8.push_str("s.")
+    assert (try parse_torch(with_program(move bad_utf8).view_of())).is_err()
+}
+
+test "hostile torch: seeded mutation fuzzing with memory and invariant checks" {
+    let base = tiny_torch()
+    let rng = std.rand.seeded(0x705c_4f02)
+    let edges: [u8; 8] = [0x00, 0x01, 0x08, 0x2e, 0x50, 0x7f, 0x80, 0xff]
+    let t0 = std.perf.now_ns()
+    let accepted: u64 = 0
+    for _ in 0..2000u64 {
+        let b = base.clone()
+        for _ in 0..1 + rng.below(4) {
+            let at = rng.below(b.len())
+            match rng.below(4) {
+                0 => { b[at] = rng.next().to_u8() }
+                1 => { b[at] = edges[rng.below(8)] }
+                2 => { b[at] = b[at] ^ (1u8 << rng.below(8).to_u8()) }
+                _ => {
+                    let v = if rng.below(2) == 0 { std.u64.MAX - rng.below(32) } else { 1u64 << rng.below(64) }
+                    for k in 0..4u64 {
+                        if at + k < b.len() { b[at + k] = (v >> (8 * k)).to_u8() }
+                    }
+                }
+            }
+        }
+        if rng.below(4) == 0 { b.truncate(rng.below(b.len() + 1)) }
+        let mem0 = std.perf.heap_bytes()
+        match try parse_torch(b) {
+            .Ok(f) => {
+                accepted += 1
+                assert check_torch_invariants(f, b)
+            }
+            .Err(_) => {}
+        }
+        assert std.perf.heap_bytes() - mem0 <= 65536 + b.len() * 24
+    }
+    assert accepted > 0
+    assert (std.perf.now_ns() - t0) / 1_000_000 < 8000
+}

@@ -1,0 +1,364 @@
+/// Q5_K, Q4_K, and Q8_0 block quantization using portable `std.simd`.
+namespace bie.quant
+
+priv const K_BLOCK: u64 = 256
+priv const Q8_0_BYTES: u64 = 34
+priv const Q4_K_BYTES: u64 = 144
+priv const Q5_K_BYTES: u64 = 176
+priv const F16_MAX: f32 = 65504.0
+
+/// Replaces NaN and +/-Inf lanes with 0.0 so non-finite weights never poison sums or trap casts.
+@inline(always)
+priv fn finite_vec8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = std.simd.f32x8.splat(0.0)
+    std.simd.f32x8.select((v - v) == zero, v, zero)
+}
+
+/// Clamps `v` into `0..=top` and truncates toward zero, returning exact integer values as `f32x8`.
+@inline(always)
+priv fn round_codes_vec8(v: simd<f32, 8>, top: simd<f32, 8>) -> simd<f32, 8> {
+    let zero = std.simd.f32x8.splat(0.0)
+    let lo = std.simd.f32x8.select(v >= zero, v, zero)
+    std.simd.f32x8.select(lo >= top, top, lo).to_u32().to_f32()
+}
+
+/// Rounds non-negative `v` to the nearest integer in `0..=top`. Non-finite values become 0.
+@inline(always)
+priv fn clamp_round_u8(v: f32, top: u8) -> u8 {
+    let t = top.to_f32()
+    let r = v + 0.5
+    if !(r >= 0.0) { 0 } else if r >= t { top } else { r.trunc().to_u8() }
+}
+
+/// Quantizes `src` (a multiple of 32 floats) to Q8_0 bytes, used as fallback when rows aren't a
+/// multiple of 256 weights.
+priv fn quantize_q8_0_blocks(src: [f32], mut dst: [u8])
+    requires src.len() % BLOCK == 0 && dst.len() == src.len() / BLOCK * Q8_0_BYTES
+{
+    let blocks = src.len() / BLOCK
+    for b in 0..blocks {
+        let at = b * BLOCK
+        let amax: f32 = 0.0
+        for j in 0..BLOCK {
+            let v = src[at + j]
+            if v.is_finite() {
+                let av = v.abs()
+                if av > amax { amax = av }
+            }
+        }
+        let d = std.f32.min(amax / 127.0, F16_MAX)
+        let scale = d.to_f16()
+        let sf = scale.to_f32()
+        let id: f32 = if sf > 0.0 && sf.is_finite() { 1.0 / sf } else { 0.0 }
+        let bits = scale.to_bits()
+        let out = b * Q8_0_BYTES
+        dst[out] = bits.to_u8()
+        dst[out + 1] = (bits >> 8).to_u8()
+        for j in 0..BLOCK {
+            let v = src[at + j]
+            let q: i8 = if !v.is_finite() { 0 } else {
+                let scaled = v * id
+                if scaled <= -127.0 { -127 }
+                else if scaled >= 127.0 { 127 }
+                else if scaled >= 0.0 { (scaled + 0.5).trunc().to_i32().to_i8() }
+                else { (scaled - 0.5).trunc().to_i32().to_i8() }
+            }
+            dst[out + 2 + j] = q.to_u8()
+        }
+    }
+}
+
+/// Evaluates one `(iscale, offset0)` candidate on 32 weights by quantizing to `0..=nmax`, solving
+/// the constrained 2x2 weighted least-squares system (`scale >= 0, offset <= 0`), and returning
+/// `(err, scale, min)`.
+@inline(always)
+priv fn eval_k_candidate(
+    x0: simd<f32, 8>, x1: simd<f32, 8>, x2: simd<f32, 8>, x3: simd<f32, 8>,
+    w0: simd<f32, 8>, w1: simd<f32, 8>, w2: simd<f32, 8>, w3: simd<f32, 8>,
+    wx0: simd<f32, 8>, wx1: simd<f32, 8>, wx2: simd<f32, 8>, wx3: simd<f32, 8>,
+    sum_w: f32, sum_x: f32, top: simd<f32, 8>, iscale: f32, offset0: f32,
+) -> (f32, f32, f32) {
+    let visc = std.simd.f32x8.splat(iscale)
+    let voff0 = std.simd.f32x8.splat(offset0)
+    let half = std.simd.f32x8.splat(0.5)
+    let q0 = round_codes_vec8((x0 - voff0) * visc + half, top)
+    let q1 = round_codes_vec8((x1 - voff0) * visc + half, top)
+    let q2 = round_codes_vec8((x2 - voff0) * visc + half, top)
+    let q3 = round_codes_vec8((x3 - voff0) * visc + half, top)
+
+    let sum_q = ((w0 * q0 + w1 * q1) + (w2 * q2 + w3 * q3)).reduce_add()
+    let sum_qq = ((w0 * q0 * q0 + w1 * q1 * q1) + (w2 * q2 * q2 + w3 * q3 * q3)).reduce_add()
+    let sum_qx = ((wx0 * q0 + wx1 * q1) + (wx2 * q2 + wx3 * q3)).reduce_add()
+
+    let det = sum_w * sum_qq - sum_q * sum_q
+    let d: f32 = 0.0
+    let off: f32 = 0.0
+    if det > 0.0 {
+        d = (sum_w * sum_qx - sum_q * sum_x) / det
+        off = (sum_x - d * sum_q) / sum_w
+        if off > 0.0 {
+            off = 0.0
+            d = if sum_qq > 0.0 && sum_qx > 0.0 { sum_qx / sum_qq } else { 0.0 }
+        }
+        if d < 0.0 {
+            d = 0.0
+            off = if sum_w > 0.0 { std.f32.min(0.0, sum_x / sum_w) } else { 0.0 }
+        }
+    } else if sum_w > 0.0 {
+        off = std.f32.min(0.0, sum_x / sum_w)
+    }
+
+    let vd = std.simd.f32x8.splat(d)
+    let voff = std.simd.f32x8.splat(off)
+    let e0 = q0 * vd + voff - x0
+    let e1 = q1 * vd + voff - x1
+    let e2 = q2 * vd + voff - x2
+    let e3 = q3 * vd + voff - x3
+    let err = ((w0 * e0 * e0 + w1 * e1 * e1) + (w2 * e2 * e2 + w3 * e3 * e3)).reduce_add()
+    (err, d, -off)
+}
+
+/// Finds `(scale, min)` minimizing weighted squared error on one 32-weight sub-block via a grid
+/// search over step sizes followed by alternating weighted least-squares refinement.
+priv fn fit_k_subblock(
+    x0: simd<f32, 8>, x1: simd<f32, 8>, x2: simd<f32, 8>, x3: simd<f32, 8>,
+    w0: simd<f32, 8>, w1: simd<f32, 8>, w2: simd<f32, 8>, w3: simd<f32, 8>,
+    nmax: u32,
+) -> (f32, f32) {
+    let xmin = std.f32.min(
+        std.f32.min(x0.reduce_min(), x1.reduce_min()),
+        std.f32.min(x2.reduce_min(), x3.reduce_min()),
+    )
+    let xmax = std.f32.max(
+        std.f32.max(x0.reduce_max(), x1.reduce_max()),
+        std.f32.max(x2.reduce_max(), x3.reduce_max()),
+    )
+    if xmin > 0.0 { xmin = 0.0 }
+    if xmax <= xmin { return (0.0, -xmin) }
+
+    let wx0 = w0 * x0
+    let wx1 = w1 * x1
+    let wx2 = w2 * x2
+    let wx3 = w3 * x3
+    let sum_w = ((w0 + w1) + (w2 + w3)).reduce_add()
+    let sum_x = ((wx0 + wx1) + (wx2 + wx3)).reduce_add()
+    if !(sum_w > 0.0) { return ((xmax - xmin) / nmax.to_f32(), -xmin) }
+
+    let top = std.simd.f32x8.splat(nmax.to_f32())
+    let span = xmax - xmin
+    let best_err = std.f32.INFINITY
+    let best_d = span / nmax.to_f32()
+    let best_m = -xmin
+
+    // Sweep candidate step sizes from slightly wider to tighter than `(xmax - xmin) / nmax`.
+    let base_r: f32 = -0.9
+    let step_r: f32 = 0.2
+    let steps: u64 = 19
+    for s in 0..steps {
+        let iscale = (nmax.to_f32() + base_r + step_r * s.to_f32()) / span
+        let (err, d, m) = eval_k_candidate(
+            x0, x1, x2, x3, w0, w1, w2, w3, wx0, wx1, wx2, wx3, sum_w, sum_x, top, iscale, xmin,
+        )
+        if err < best_err {
+            best_err = err
+            best_d = d
+            best_m = m
+        }
+    }
+
+    // Alternating refinement: re-quantize codes with the WLS `(scale, min)` and re-solve WLS.
+    for _iter in 0..3 {
+        if !(best_d > 0.0) { break }
+        let (err, d, m) = eval_k_candidate(
+            x0, x1, x2, x3, w0, w1, w2, w3, wx0, wx1, wx2, wx3, sum_w, sum_x, top, 1.0 / best_d, -best_m,
+        )
+        if err < best_err {
+            best_err = err
+            best_d = d
+            best_m = m
+        } else {
+            break
+        }
+    }
+    (best_d, best_m)
+}
+
+/// Evaluates the exact quantized weighted squared error of a 32-weight sub-block at decoded `(eff_d, eff_m)`.
+@inline(always)
+priv fn subblock_quant_err(
+    x0: simd<f32, 8>, x1: simd<f32, 8>, x2: simd<f32, 8>, x3: simd<f32, 8>,
+    w0: simd<f32, 8>, w1: simd<f32, 8>, w2: simd<f32, 8>, w3: simd<f32, 8>,
+    top: simd<f32, 8>, eff_d: f32, eff_m: f32,
+) -> f32 {
+    let vd = std.simd.f32x8.splat(eff_d)
+    let vm = std.simd.f32x8.splat(eff_m)
+    let half = std.simd.f32x8.splat(0.5)
+    let zero = std.simd.f32x8.splat(0.0)
+    let (q0, q1, q2, q3) = if eff_d > 0.0 && eff_d.is_finite() {
+        let inv = std.simd.f32x8.splat(1.0 / eff_d)
+        (
+            round_codes_vec8((x0 + vm) * inv + half, top),
+            round_codes_vec8((x1 + vm) * inv + half, top),
+            round_codes_vec8((x2 + vm) * inv + half, top),
+            round_codes_vec8((x3 + vm) * inv + half, top),
+        )
+    } else {
+        (zero, zero, zero, zero)
+    }
+    let e0 = q0 * vd - vm - x0
+    let e1 = q1 * vd - vm - x1
+    let e2 = q2 * vd - vm - x2
+    let e3 = q3 * vd - vm - x3
+    ((w0 * e0 * e0 + w1 * e1 * e1) + (w2 * e2 * e2 + w3 * e3 * e3)).reduce_add()
+}
+
+/// Quantizes 256 floats into one Q5_K (`nmax == 31`, 176 bytes) or Q4_K (`nmax == 15`, 144 bytes)
+/// super-block. Non-finite inputs are treated as 0.0 and never trap.
+priv fn quantize_k_superblock(src: [f32], nmax: u32, mut out: [u8])
+    requires src.len() == K_BLOCK && ((nmax == 31 && out.len() == Q5_K_BYTES) || (nmax == 15 && out.len() == Q4_K_BYTES))
+{
+    let xs: [f32; 256] = [0.0; 256]
+    let amax: f32 = 0.0
+    for k in 0..32 {
+        let v = finite_vec8(std.simd.f32x8.load_slice(src, k * 8))
+        std.simd.f32x8.store_slice(v, mut xs, k * 8)
+        let m = v.abs().reduce_max()
+        if m > amax { amax = m }
+    }
+    if !(amax > 0.0) {
+        for b in mut out { b = 0 }
+        return
+    }
+
+    // Normalize magnitude when building importance weights so squaring can neither overflow nor underflow.
+    let inv_a: f32 = if amax > 1e-30 { 1.0 / amax } else { 0.0 }
+    let v_inva = std.simd.f32x8.splat(inv_a)
+    let sum_u2: f32 = 0.0
+    for k in 0..32 {
+        let u = std.simd.f32x8.load_slice(xs, k * 8) * v_inva
+        sum_u2 += (u * u).reduce_add()
+    }
+    let rms_u = (sum_u2 / 256.0).sqrt()
+    let v_rms = std.simd.f32x8.splat(if inv_a > 0.0 { rms_u } else { 1.0 })
+
+    let scales: [f32; 8] = [0.0; 8]
+    let mins: [f32; 8] = [0.0; 8]
+    let max_scale: f32 = 0.0
+    let max_min: f32 = 0.0
+
+    for g in 0..8 {
+        let at = g * 32
+        let x0 = std.simd.f32x8.load_slice(xs, at)
+        let x1 = std.simd.f32x8.load_slice(xs, at + 8)
+        let x2 = std.simd.f32x8.load_slice(xs, at + 16)
+        let x3 = std.simd.f32x8.load_slice(xs, at + 24)
+        let w0 = v_rms + (x0 * v_inva).abs()
+        let w1 = v_rms + (x1 * v_inva).abs()
+        let w2 = v_rms + (x2 * v_inva).abs()
+        let w3 = v_rms + (x3 * v_inva).abs()
+        let (sc, mn) = fit_k_subblock(x0, x1, x2, x3, w0, w1, w2, w3, nmax)
+        scales[g] = sc
+        mins[g] = mn
+        if sc > max_scale { max_scale = sc }
+        if mn > max_min { max_min = mn }
+    }
+
+    let d_h = std.f32.min(max_scale / 63.0, F16_MAX).to_f16()
+    let dmin_h = std.f32.min(max_min / 63.0, F16_MAX).to_f16()
+    let d_f = d_h.to_f32()
+    let dmin_f = dmin_h.to_f32()
+    let inv_d: f32 = if d_f > 0.0 && d_f.is_finite() { 1.0 / d_f } else { 0.0 }
+    let inv_m: f32 = if dmin_f > 0.0 && dmin_f.is_finite() { 1.0 / dmin_f } else { 0.0 }
+
+    let d_bits = d_h.to_bits()
+    let m_bits = dmin_h.to_bits()
+    out[0] = d_bits.to_u8()
+    out[1] = (d_bits >> 8).to_u8()
+    out[2] = m_bits.to_u8()
+    out[3] = (m_bits >> 8).to_u8()
+
+    let sc6: [u8; 8] = [0; 8]
+    let mn6: [u8; 8] = [0; 8]
+    let top = std.simd.f32x8.splat(nmax.to_f32())
+    for g in 0..8 {
+        let s0 = clamp_round_u8(scales[g] * inv_d, 63)
+        let m0 = clamp_round_u8(mins[g] * inv_m, 63)
+        let at = g * 32
+        let x0 = std.simd.f32x8.load_slice(xs, at)
+        let x1 = std.simd.f32x8.load_slice(xs, at + 8)
+        let x2 = std.simd.f32x8.load_slice(xs, at + 16)
+        let x3 = std.simd.f32x8.load_slice(xs, at + 24)
+        let w0 = v_rms + (x0 * v_inva).abs()
+        let w1 = v_rms + (x1 * v_inva).abs()
+        let w2 = v_rms + (x2 * v_inva).abs()
+        let w3 = v_rms + (x3 * v_inva).abs()
+        let best_s = s0
+        let best_m = m0
+        let best_e = std.f32.INFINITY
+        let s_lo: u8 = if s0 > 0 { s0 - 1 } else { 0 }
+        let s_hi: u8 = if s0 < 63 { s0 + 1 } else { 63 }
+        let m_lo: u8 = if m0 > 0 { m0 - 1 } else { 0 }
+        let m_hi: u8 = if m0 < 63 { m0 + 1 } else { 63 }
+        for sc in s_lo..=s_hi {
+            let eff_d = d_f * sc.to_f32()
+            for mn in m_lo..=m_hi {
+                let err = subblock_quant_err(x0, x1, x2, x3, w0, w1, w2, w3, top, eff_d, dmin_f * mn.to_f32())
+                if err < best_e {
+                    best_e = err
+                    best_s = sc
+                    best_m = mn
+                }
+            }
+        }
+        sc6[g] = best_s
+        mn6[g] = best_m
+    }
+    for g in 0..4 {
+        out[4 + g] = (sc6[g] & 63) | ((sc6[g + 4] >> 4) << 6)
+        out[8 + g] = (mn6[g] & 63) | ((mn6[g + 4] >> 4) << 6)
+        out[12 + g] = (sc6[g + 4] & 15) | ((mn6[g + 4] & 15) << 4)
+    }
+
+    // Re-quantize every weight against the actual decoded f16 + 6-bit sub-block scale and min.
+    let q: [u8; 256] = [0; 256]
+    let nmax_u8 = nmax.to_u8()
+    for g in 0..8 {
+        let eff_d = d_f * sc6[g].to_f32()
+        let eff_m = dmin_f * mn6[g].to_f32()
+        if eff_d > 0.0 && eff_d.is_finite() && eff_m.is_finite() {
+            let inv = 1.0 / eff_d
+            let at = g * 32
+            for j in 0..32 {
+                q[at + j] = clamp_round_u8((xs[at + j] + eff_m) * inv, nmax_u8)
+            }
+        }
+    }
+
+    let qs_at: u64 = if nmax == 31 { 48 } else { 16 }
+    if nmax == 31 {
+        for j in 0..32 {
+            let h: u8 = 0
+            for g in 0..8 {
+                if (q[g * 32 + j] & 16) != 0 { h |= 1u8 << g.to_u8() }
+            }
+            out[16 + j] = h
+        }
+    }
+    for p in 0..4 {
+        let g0 = p * 64
+        let g1 = g0 + 32
+        let at = qs_at + p * 32
+        for j in 0..32 {
+            out[at + j] = (q[g0 + j] & 15) | ((q[g1 + j] & 15) << 4)
+        }
+    }
+}
+
+/// Quantizes `src` (a multiple of 256 floats) to Q5_K (`nmax == 31`) or Q4_K (`nmax == 15`).
+priv fn quantize_k_blocks(src: [f32], nmax: u32, mut dst: [u8]) {
+    let step: u64 = if nmax == 31 { Q5_K_BYTES } else { Q4_K_BYTES }
+    assert src.len() % K_BLOCK == 0 && dst.len() == src.len() / K_BLOCK * step
+    for b in 0..src.len() / K_BLOCK {
+        quantize_k_superblock(src[b * K_BLOCK..(b + 1) * K_BLOCK], nmax, mut dst[b * step..(b + 1) * step])
+    }
+}

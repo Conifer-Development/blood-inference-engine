@@ -1,0 +1,263 @@
+namespace bie.parakeet
+
+pub struct Workspace {
+    priv packed: Vec<u8> = []
+    priv x: Vec<f32> = [], priv a: Vec<f32> = [], priv b: Vec<f32> = [], priv pos: PosTable = PosTable {}
+}
+
+pub fn Workspace.new() -> Workspace { Workspace {} }
+
+@overflow(wrap)
+priv fn layer_norm(m: Norm, x: [f32], mut out: [f32]) {
+    for t in 0..out.len()/1024 {
+        let i = t*1024
+        let a = broadcast(0.0)
+        for j in 0..128u64 { a += load8(x, i+8*j) }
+        let mean = broadcast(a.reduce_add()/1024.0)
+        let b = broadcast(0.0)
+        for j in 0..128u64 {
+            let d = load8(x, i+8*j)-mean
+            b = madd(d, d, b)
+        }
+        let inv = broadcast(1.0/(b.reduce_add()/1024.0+0.00001).sqrt())
+        for j in 0..128u64 {
+            let d = (load8(x, i+8*j)-mean)*inv
+            store8(mut out, i+8*j, madd(d, load8(m.gain, 8*j), load8(m.bias, 8*j)))
+        }
+    }
+}
+
+priv fn pre(m: Norm, n: u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    let width = std.tasks.Tasks.width()
+    let tile = (n+width-1)/width*1024
+    let src = w.x.view_of()
+    std.tasks.par_for_chunks_mut(mut w.a.slice_mut(0, n*1024), tile) { j, mut part =>
+        layer_norm(m, src[j*tile..n*1024], mut part)
+    }
+}
+
+/// At short lengths an entire feed-forward slice fits in a worker's
+/// cache, and needs no intermediate handoff to another thread.
+@inline(never)
+priv fn feed_tile(m: Pair, mut x: [f32]) {
+    let a: [f32; 8192] = [0.0; 8192]
+    let b: [f32; 32768] = [0.0; 32768]
+    layer_norm(m.norm, x, mut a[0..x.len()])
+    run_int(m.up, a, mut b[0..x.len()*4], false)
+    for j in 0..x.len()/2 {
+        let v = load8(b, 8*j)
+        store8(mut b, 8*j, v*sigmoid(v))
+    }
+    run_int(m.down, b, mut x, true)
+}
+
+priv fn feed_forward(m: Pair, n: u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    pre(m.norm, n, mut w)
+    project(m.up, w.a, n, mut w.b, false, true)
+    project(m.down, w.b, n, mut w.x, true, false)
+}
+
+@overflow(wrap)
+priv fn glu(x: [f32], mut y: [f32]) {
+    for i in 0..y.len()/1024 {
+        for j in 0..128u64 {
+            let at = i*2048+8*j
+            store8(mut y, i*1024+8*j, load8(x, at)*sigmoid(load8(x, at+1024)))
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn temporal(f: Filter, x: [f32], stride: u64, mut y: [f32]) {
+    filter_channels(f, x, stride, 0, 1024, mut y)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn filter_channels(f: Filter, x: [f32], stride: u64, offset: u64, width: u64, mut y: [f32]) {
+    for t in 0..y.len()/width {
+        for j in 0..width/8 {
+            let a = load8(f.bias, offset+j*8)
+            for k in 0..9u64 {
+                a = madd(load8(f.taps, k*1024+offset+j*8), load8(x, (t+k)*stride+j*8), a)
+            }
+            store8(mut y, t*width+j*8, a*sigmoid(a))
+        }
+    }
+}
+
+priv fn normalized_project(norm: Norm, m: Matrix, n: u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    if std.tasks.Tasks.width() > 1 {
+        let src = w.x.view_of()
+        std.tasks.par_for_chunks_mut(mut w.b.slice_mut(0, n*m.d), 8*m.d) { i, mut y =>
+            let normed: [f32; 8192] = [0.0; 8192]
+            layer_norm(norm, src[i*8192..n*1024], mut normed[0..y.len()/m.d*1024])
+            run_int(m, normed, mut y, false)
+        }
+    } else {
+        pre(norm, n, mut w)
+        project(m, w.a, n, mut w.b, false, false)
+    }
+}
+
+priv fn convolution(m: Pair, depth: Filter, n: u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    normalized_project(m.norm, m.up, n, mut w)
+    let width = std.tasks.Tasks.width()
+    let tile = (n+width-1)/width*1024
+    for k in 0..4096u64 {
+        w.a[k] = 0.0
+        w.a[4096+n*1024+k] = 0.0
+    }
+    let gates = w.b.view_of()
+    std.tasks.par_for_chunks_mut(mut w.a.slice_mut(4096, 4096+n*1024), tile) { j, mut part =>
+        glu(gates[j*tile*2..n*2048], mut part)
+    }
+    let gated = w.a.view_of()
+    std.tasks.par_for_chunks_mut(mut w.b.slice_mut(0, n*1024), tile) { j, mut part =>
+        temporal(depth, gated[j*tile..(n+8)*1024], 1024, mut part)
+    }
+    project(m.down, w.b, n, mut w.x, true, false)
+}
+
+priv fn check_features(features: [f32]) -> u64 fails { Error } {
+    let frames = features.len() / 128
+    if frames < 100 || frames > 2560 || features.len() != frames * 128 {
+        fail Error { message: "expected 100 to 2560 rows of FastConformer features" }
+    }
+    for v in features { if !(v.abs() <= 64.0) { fail Error { message: "invalid normalized features" } } }
+    frames
+}
+
+/// The same as `fused_block`, one step after the other over the whole recording.
+priv fn step_block(e: Encoder, i: u64, pos: [f32], p_lo: u64, n: u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    let layer = e.blocks[i]
+    attend(layer.attention, pos, p_lo, n, mut w)
+    convolution(layer.conv, layer.depth, n, mut w)
+    feed_forward(layer.ff2, n, mut w)
+    pre(layer.norm, n, mut w)
+    std.mem.swap(mut w.x, mut w.a)
+    if i + 1 < e.blocks.len() { feed_forward(e.blocks[i + 1].ff1, n, mut w) }
+}
+
+priv fn run_blocks(
+    e: Encoder,
+    pos: [f32],
+    p_lo: u64,
+    features: [f32],
+    frames: u64,
+    mut w: Workspace,
+    mut rows: Vec<f32>,
+) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    let n = (frames + 7) / 8
+    // Both alternating residual buffers must fit the four-row halo on either side.
+    grow(mut w.x, (n + 8) * 1024)
+    subsample(e.stem, features, frames, mut w)
+    let stride = pos.len() / 24
+    feed_forward(e.blocks[0].ff1, n, mut w)
+    for i in 0..e.blocks.len() {
+        // Same bits both ways. A single worker is up to 10% faster step by step, and
+        // in a crowd a recording can lose or gain workers at any time.
+        if std.tasks.Tasks.width() > 1 {
+            fused_block(e, i, pos[i * stride..(i + 1) * stride], p_lo, n, mut w)
+        } else {
+            step_block(e, i, pos[i * stride..(i + 1) * stride], p_lo, n, mut w)
+        }
+    }
+    for _i in 0..n * 640 { rows.push(0.0) }
+    project(e.projection, w.x, n, mut rows, false, false)
+    for v in rows { if !v.is_finite() { fail Error { message: "non-finite FastConformer projection" } } }
+    n
+}
+
+priv fn encode_shared(
+    e: Encoder,
+    cache: view std.sync.Mutex<Vec<std.sync.Shared<PosTable>>>,
+    features: [f32],
+    mut w: Workspace,
+    mut rows: Vec<f32>,
+) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    rows.clear()
+    let frames = check_features(features)?
+    let n = (frames + 7) / 8
+    let held = ensure_shared_table(e, cache, n)
+    defer held.release()
+    let res = held.with { t =>
+        try run_blocks(e, t.data, t.p_lo, features, frames, mut w, mut rows)
+    }
+    res?
+}
+
+/// F × 128 features to ceil(F/8) × 640 encoder projections.
+pub fn Encoder.encode(e: Encoder, features: [f32], mut w: Workspace, mut rows: Vec<f32>) -> u64
+    needs { std.tasks.Tasks } fails { Error }
+{
+    rows.clear()
+    let frames = check_features(features)?
+    let n = (frames + 7) / 8
+    ensure_owned_table(e, n, mut w.pos)
+    let table = std.mem.replace(mut w.pos, PosTable {})
+    let res = try run_blocks(e, table.data, table.p_lo, features, frames, mut w, mut rows)
+    w.pos = move table
+    res?
+}
+/// One independent part. Fill features before encode_many. The stored
+/// workspace and rows can be reused for the next wave.
+pub struct Lane {
+    pub features: Vec<f32> = []
+    pub rows: Vec<f32> = []
+    priv workspace: Workspace = Workspace.new()
+    priv scratch: Scratch = Scratch.new()
+    priv failed: bool = false
+}
+
+pub fn Lane.new() -> Lane { Lane {} }
+
+priv layer Workers(limit: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { std.num.min(limit, std.tasks.Tasks.width()) }
+    ..
+}
+
+priv fn encode_lane(e: Encoder, pos: [f32], p_lo: u64, mut lane: Lane, width: u64) needs { std.tasks.Tasks } {
+    provide { Workers(width) } {
+        lane.rows.clear()
+        lane.failed = (try {
+            let frames = check_features(lane.features)?
+            let _ = run_blocks(e, pos, p_lo, lane.features, frames, mut lane.workspace, mut lane.rows)?
+        }).is_err()
+    }
+}
+
+priv fn encode_one(e: Encoder, mut lane: Lane) needs { std.tasks.Tasks } fails { Error } {
+    if (try e.encode(lane.features, mut lane.workspace, mut lane.rows)).is_err() {
+        lane.failed = true
+        fail Error { message: "invalid part or non-finite FastConformer output" }
+    }
+}
+
+/// Divide the available Tasks width between parts, sharing packed weights.
+/// Results stay in input order. On error discard the whole wave.
+pub fn Encoder.encode_many(e: Encoder, mut lanes: [Lane]) needs { std.tasks.Tasks } fails { Error } {
+    if lanes.is_empty() { return }
+    if lanes.len() == 1 {
+        encode_one(e, mut lanes[0])?
+        return
+    }
+    let max_n: u64 = 1
+    for lane in lanes {
+        let frames = lane.features.len() / 128
+        if frames >= 100 && frames <= 2560 && lane.features.len() == frames * 128 {
+            max_n = std.num.max(max_n, (frames + 7) / 8)
+        }
+    }
+    let table = std.mem.replace(mut lanes[0].workspace.pos, PosTable {})
+    ensure_owned_table(e, max_n, mut table)
+    let width = std.num.max(1u64, std.tasks.Tasks.width()/lanes.len())
+    let p_lo = table.p_lo
+    std.tasks.par_for_chunks_mut(mut lanes, 1) { _, mut part =>
+        encode_lane(e, table.data, p_lo, mut part[0], width)
+    }
+    lanes[0].workspace.pos = move table
+    for lane in lanes {
+        if lane.failed { fail Error { message: "invalid part or non-finite FastConformer output" } }
+    }
+}

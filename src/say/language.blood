@@ -1,0 +1,27 @@
+namespace bie.say
+
+/// The two files specific to a language in a Kitten folder. The caller opens
+/// both alongside the shared vocabulary before giving their bytes to Speaker.
+pub struct Pack {
+    pub language: bie.phon.Language
+    pub weights: str
+    pub voices: str
+}
+
+/// Resolve the language of a request without accepting paths from the request
+/// or config. Missing packs are errors, never a fallback to English.
+pub fn pack(config: [u8], language: str) -> Pack fails { Error } {
+    let l = bie.phon.language(language) catch { bie.phon.Error { message } => fail Error { message: move message } }
+    if config.len() > 1048576 { fail Error { message: "Kitten config too large" } }
+    let code = l.code()
+    let (weights, voices) = try {
+        let slot = std.json.Cursor.new(config).field("languages")?.field(code)?
+        (slot.field("weights_file")?.as_str()?, slot.field("voices")?.as_str()?)
+    } catch { std.json.Bad { .. } => fail Error { message: "missing or invalid Kitten files for $code in config.json" } }
+    for name in [weights.clone(), voices.clone()] {
+        if name == "" || name.starts_with(".") || name.contains("/") || name.contains("\\") || name.contains("\0") {
+            fail Error { message: "invalid Kitten file name for $code" }
+        }
+    }
+    Pack { language: l, weights, voices }
+}

@@ -1,0 +1,195 @@
+/// Brazilian Portuguese. Barbosa & Albano, JIPA 34 (2004), pp. 227–232,
+/// and Modern Brazilian Portuguese Grammar, Pronunciation and spelling.
+/// A, I, W in the output are Kitten's single-symbol diphthongs.
+namespace bie.phon
+
+priv fn pt_vowel(c: u8) -> bool { vowel(c) || c == 'A' || c == 'O' }
+
+/// A written accent separates adjacent vowels (país vs pais). Unaccented
+/// high vowels can instead form the second part of a falling diphthong.
+priv fn pt_pair(s: Spelling, i: u64) -> str {
+    let w = s.letters
+    let c = w.byte(i)
+    let n = letter(w, i + 1)
+    if i + 1 == s.accent { return "" }
+    if c == 'A' && n == 'o' { return "ɐ̃ʊ̃" }
+    if c == 'A' && n == 'e' { return "ɐ̃j" }
+    if c == 'O' && n == 'e' { return "õj" }
+    if n != 'i' && n != 'u' { return "" }
+    let tail = letter(w, i + 2)
+    if c == 'e' && n == 'i' && (tail == 'o' || tail == 'a') { return "A" }
+    if n == 'i' && tail == 'r' && i + 3 == w.len() { return "" }
+    if pt_vowel(tail) || (tail == 'n' || tail == 'm') && !pt_vowel(letter(w, i + 3)) { return "" }
+    if i == s.accent && s.open && c == 'e' { return if n == 'i' { "ɛɪ" } else { "ɛʊ" } }
+    if i == s.accent && s.open && c == 'o' && n == 'i' { return "ɔɪ" }
+    if c == 'i' && n == 'u' { return "iw" }
+    if c == 'o' && n == 'u' { return "ow" }
+    es_pair(c, n)
+}
+
+priv fn pt_nuclei(s: Spelling) -> Vec<u64> {
+    let w = s.letters
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < w.len() {
+        let c = w.byte(i)
+        let p = before(w, i)
+        if pt_vowel(c) && !(c == 'u' && (p == 'q' || p == 'g') && pt_vowel(letter(w, i + 1)) && i != s.accent) {
+            out.push(i)
+            if pt_pair(s, i) != "" { i += 1 }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn pt_stress(s: Spelling, nuclei: [u64]) -> u64 {
+    let w = s.letters
+    if s.accent < w.len() || nuclei.is_empty() { return s.accent }
+    let last = nuclei[nuclei.len() - 1]
+    let tail = w[last..]
+    if nuclei.len() > 1 && in_cs(tail, ["a", "as", "e", "es", "o", "os", "am", "em", "ens"]) {
+        return nuclei[nuclei.len() - 2]
+    }
+    last
+}
+
+/// Open stressed vowels without a written accent are partly lexical.
+priv fn pt_open(w: str, i: u64) -> bool {
+    let ending = w[i..]
+    if in_cs(w, ["vermelho", "vermelhos", "vermelha", "vermelhas", "professora", "professoras", "essa", "este", "estes"]) { return false }
+    in_cs(ending, ["ela", "elas", "ol", "erna", "erno", "osa", "osas", "oca", "ocas", "orte", "ortes",
+                   "ora", "oras", "esta", "estas", "este", "estes", "esso", "essa", "elho", "elhos", "elha", "elhas"]) ||
+        in_cs(w, ["pode", "podem", "quero", "quer", "mulher",
+                  "guerra", "pele", "peles", "pedra", "pedras", "terra", "martelo", "polo", "adoro", "jovem", "jovens",
+                  "deve", "devem", "querem", "neve", "comeCa", "consegue", "suor", "escola", "bola", "melhor", "maior", "menor", "porta",
+                  "olhos", "nova", "novas", "nove", "sete", "dez", "zero"])
+}
+
+priv fn pt_sound(s: Spelling, i: u64, stress: u64, next: u8) -> str {
+    let w = s.letters
+    let c = w.byte(i)
+    let n = letter(w, i + 1)
+    let end = n == 0 || n == 's' && i + 2 == w.len()
+    if c == 'A' { return "ɐ̃" }
+    if c == 'O' { return "õ" }
+    if i == stress {
+        if c == 'a' && (i == s.accent && !s.open || n == 'm' || n == 'n') { return "ɐ̃" }
+        if (c == 'e' || c == 'o') && (if i == s.accent { s.open } else { pt_open(w, i) }) {
+            return if c == 'e' { "ɛ" } else { "ɔ" }
+        }
+    } else if end {
+        if c == 'a' { return "æ" }
+        if c == 'e' || c == 'i' { return if n == 0 && vowel(next) { "j" } else { "y" } }
+        if c == 'o' { return if n == 0 && vowel(next) { "w" } else { "ʊ" } }
+    } else if c == 'a' && i > stress { return "æ" }
+    else if pt_vowel(n) && i > stress {
+        if c == 'u' { return "w" }
+        if c == 'i' { return "j" }
+    }
+    if c == 'U' { return "w" }
+    w[i..i + 1].clone()
+}
+
+priv fn pt_voiced(c: u8) -> bool {
+    pt_vowel(c) || c == 'b' || c == 'd' || c == 'g' || c == 'j' || c == 'l' || c == 'm' || c == 'n' || c == 'r' || c == 'v' || c == 'z'
+}
+
+priv fn portuguese(s: Spelling, next: u8) -> str {
+    let w = s.letters
+    let special = match w {
+        "site" => "sˈIʧy", "sites" => "sˈIʧys", "porque" => "poɾkˈe"
+        "de" if s.accent != 1 => if vowel(next) { "ʤj" } else { "ʤy" }
+        "e" => if s.accent == 0 { "ɛ" } else { "i" }
+        "a" | "da" | "na" | "pra" if s.accent >= w.len() => w.clone()
+        "para" if s.accent >= w.len() => "pˌaɾæ", "ele" => "ˌely", "ela" => "ˌɛlæ"
+        "nos" | "dos" if s.accent != 1 => {
+            let suffix = if pt_voiced(next) { "ʊz" } else { "ʊs" }
+            "${w[..1]}$suffix"
+        }
+        "o" if s.accent != 0 => if vowel(next) { "u" } else { "ʊ" }, "do" if s.accent != 1 => "dʊ", "no" if s.accent != 1 => "nʊ", "ao" => "W"
+        "que" if s.accent != 2 => "ky", "se" if s.accent != 1 => "sy", "me" => "my", "te" => "ʧy"
+        "muito" => "mwˈiŋtʊ", "muita" => "mwˈiŋtæ"
+        "muitos" => if pt_voiced(next) { "mwˈiŋtʊz" } else { "mwˈiŋtʊs" }
+        "muitas" => if pt_voiced(next) { "mwˈiŋtæz" } else { "mwˈiŋtæs" }
+        "os" => if pt_voiced(next) { "ʊz" } else { "ʊs" }
+        "as" => if pt_voiced(next) { "az" } else { "as" }
+        "um" => "ũŋ", "uma" => "ˌumæ", "com" => "koŋ", "por" => "poɾ", "em" => "Aŋ"
+        "eu" => "eʊ", "ou" => "ow", "nAo" => "nˌɐ̃ʊ̃", "sAo" => "sɐ̃ʊ̃"
+        _ => ""
+    }
+    if special != "" { return special }
+    let nuclei = pt_nuclei(s)
+    let stress = pt_stress(s, nuclei)
+    let secondary = in_cs(w, ["esta", "estAo", "estou", "voce", "sera", "tera"])
+    let out = ""
+    let i: u64 = 0
+    while i < w.len() {
+        let c = w.byte(i)
+        let n = letter(w, i + 1)
+        let p = before(w, i)
+        let t = letter(w, i + 2)
+        if es_silent_u(w, i) && i != s.accent { i += 1
+            continue }
+        if i == stress { out.push(if secondary { "ˌ" } else { "ˈ" }) }
+        else if nuclei.len() >= 3 && i == nuclei[0] && stress > i && !(pt_vowel(n) && i + 1 == stress) { out.push("ˌ") }
+        if pt_vowel(c) {
+            let pair = pt_pair(s, i)
+            if c == 'u' && (p == 'q' || p == 'g') && pt_vowel(n) && i != stress { out.push("w")
+                i += 1
+                continue }
+            if pair != "" { out.push(pair)
+                i += 2
+                continue }
+            if (n == 'm' || n == 'n') && !pt_vowel(t) && t != 'h' {
+                let nasal = match c {
+                    'a' if n == 'm' && t == 0 => "ɐ̃ʊ̃"
+                    'a' => "ɐ̃ŋ", 'e' => "Aŋ", 'i' => "iŋ", 'o' => "oŋ", _ => "ũŋ"
+                }
+                out.push(nasal)
+                i += 2
+                continue
+            }
+            if n == 'l' && !pt_vowel(t) && t != 'h' && c == 'a' { out.push("W")
+                i += 2
+                continue }
+            out.push(pt_sound(s, i, stress, next))
+            i += 1
+            continue
+        }
+        let high = n == 'i' || n == 'e' && (t == 0 || t == 's' && i + 3 == w.len()) && i + 1 != stress
+        let sound = match c {
+            'c' | 'n' | 'l' if n == 'h' => { i += 1
+                if c == 'c' { "ʃ" } else if c == 'n' { "ɲ" } else { "lj" } }
+            'r' | 's' if n == c => { i += 1
+                if c == 'r' { "x" } else { "s" } }
+            'c' if front(n) => "s"
+            'c' | 'q' => "k"
+            'C' => "s"
+            'N' => "ɲ"
+            'g' if front(n) => "ʒ"
+            'g' => "ɡ"
+            'j' => "ʒ"
+            'h' => ""
+            't' if high => "ʧ"
+            'd' if high => "ʤ"
+            'l' if !pt_vowel(n) => "ʊ"
+            'r' if i == 0 || p == 'n' || p == 'l' || p == 's' => "x"
+            // A short transition keeps coda r audible before stops.
+            'r' if pt_vowel(p) && n != 0 && !pt_vowel(n) => "ɾə"
+            'r' => if !pt_vowel(p) || n == 0 && !vowel(next) { "r" } else { "ɾ" }
+            's' if n == 'h' => "ʃ"
+            's' if (n == 'c' && front(t)) || n == 'C' => ""
+            's' | 'z' if n == 0 => if pt_voiced(next) { "z" } else { "s" }
+            's' if pt_voiced(n) && (pt_vowel(p) || !pt_vowel(n)) => "z"
+            'x' if i == 1 && p == 'e' => if pt_vowel(n) { "z" } else { "s" }
+            'x' if i > 0 && p != 'i' && p != 'u' && p != 'n' && !w.starts_with("mex") => "ks"
+            'x' => "ʃ"
+            'y' => "i"
+            _ => w[i..i + 1].clone()
+        }
+        out.push(sound)
+        i += 1
+    }
+    out
+}

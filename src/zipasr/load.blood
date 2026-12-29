@@ -1,0 +1,547 @@
+/// SpeedASR-v1-65M, offline Zipformer2. Only dimensions from this module
+/// determine allocation sizes, even for tensors unused at inference.
+namespace bie.zipasr
+
+@derive(Show, Eq)
+pub struct Error { pub message: str }
+
+pub struct Encoder {
+    priv embed: Embed
+    priv stacks: Vec<Stack>
+    priv pool: Vec<f32>
+    priv output: Matrix
+    priv bytes: u64
+}
+
+priv struct Embed { conv: Vec<Matrix>, depth: Depth, point: Pair, out: Matrix, norm: Norm }
+priv struct Stack { d: u64, pool: Vec<f32>, mix: Vec<f32>, layers: Vec<Block> }
+priv struct Block {
+    qkp: Matrix, positions: Vec<f32>, heads: u64
+    ff: Vec<Pair>, nonlinear: Pair, attention: Vec<Pair>, conv: Vec<Pair>, depth: Vec<Depth>
+    mid: Vec<f32>, end: Vec<f32>, norm: Norm
+}
+priv struct Pair { up: Matrix, down: Matrix }
+priv struct Norm { bias: Vec<f32>, scale: f32 }
+priv struct Depth { taps: Vec<f32>, bias: Vec<f32> }
+
+priv struct Stem {
+    embed: Embed
+    pools: Vec<Vec<f32>>
+    mixes: Vec<Vec<f32>>
+    out_pool: Vec<f32>
+    output: Matrix
+}
+
+priv fn architecture(config: [u8]) -> bool fails { std.json.Bad } {
+    let root = std.json.Cursor.new(config)
+    let seen = Set.new<str>()
+    while root.next_field()? is .Some(field) {
+        if !seen.insert(field.key_str()?) { return false }
+    }
+    let c = std.json.Cursor.new(config)
+    if !root.at_end() || c.field("schema_version")?.as_u64()? != 1 ||
+        c.field("model_type")?.as_str()? != "offline_zipformer_transducer" { return false }
+    let a = c.field("model_args")?
+    let keys = Set.new<str>()
+    while a.next_field()? is .Some(field) {
+        if !keys.insert(field.key_str()?) { return false }
+    }
+    let options = c.field("inference")?
+    let seen_options = Set.new<str>()
+    while options.next_field()? is .Some(field) {
+        if !seen_options.insert(field.key_str()?) { return false }
+    }
+    let audio = c.field("inference")?
+    if audio.field("sample_rate")?.as_u64()? != 16000 ||
+        audio.field("num_mel_bins")?.as_u64()? != 80 || audio.field("snip_edges")?.as_bool()? ||
+        audio.field("dither")?.as_u64()? != 0 || audio.field("high_freq")?.as_i64()? != -400 ||
+        audio.field("feature_type")?.as_str()? != "kaldifeat.Fbank" ||
+        audio.field("precision")?.as_str()? != "fp32" { return false }
+    let m = c.field("model_args")?
+    m.field("num_encoder_layers")?.as_str()? == "2,2,3,4,3,2" &&
+    m.field("downsampling_factor")?.as_str()? == "1,2,4,8,4,2" &&
+    m.field("feedforward_dim")?.as_str()? == "512,768,1024,1536,1024,768" &&
+    m.field("num_heads")?.as_str()? == "4,4,4,8,4,4" &&
+    m.field("encoder_dim")?.as_str()? == "192,256,384,512,384,256" &&
+    m.field("query_head_dim")?.as_str()? == "32" &&
+    m.field("value_head_dim")?.as_str()? == "12" &&
+    m.field("pos_head_dim")?.as_str()? == "4" &&
+    m.field("pos_dim")?.as_u64()? == 48 &&
+    m.field("encoder_unmasked_dim")?.as_str()? == "192,192,256,256,256,192" &&
+    m.field("cnn_module_kernel")?.as_str()? == "31,31,15,15,15,31" &&
+    m.field("decoder_dim")?.as_u64()? == 512 && m.field("joiner_dim")?.as_u64()? == 512 &&
+    m.field("context_size")?.as_u64()? == 3 && !m.field("causal")?.as_bool()? &&
+    m.field("chunk_size")?.as_str()? == "-1" && m.field("left_context_frames")?.as_str()? == "-1" &&
+    m.field("use_transducer")?.as_bool()? && !m.field("use_ctc")?.as_bool()? &&
+    !m.field("use_attention_decoder")?.as_bool()? && !m.field("use_cr_ctc")?.as_bool()? &&
+    m.field("feature_dim")?.as_u64()? == 80 && m.field("blank_id")?.as_u64()? == 0 &&
+    m.field("unk_id")?.as_u64()? == 7 && m.field("vocab_size")?.as_u64()? == 500
+}
+
+/// Both loaders lend one tensor at a time to the same validation and packing code.
+priv service Source {
+    fn read(at: u64, size: u64, mut dst: std.bytes.Bytes) fails { Error }
+}
+
+priv layer Mapped(data: [u8]): Source {
+    fn read(at: u64, size: u64, mut dst: std.bytes.Bytes) fails { Error } {
+        read_slice(data, at, size, mut dst)?
+    }
+}
+
+priv layer Positioned(fd: view std.os.Fd): Source needs { std.sys.Fs } {
+    fn read(at: u64, size: u64, mut dst: std.bytes.Bytes) fails { Error } {
+        read_fd(fd, at, size, mut dst)?
+    }
+}
+
+priv fn read_slice(data: [u8], at: u64, size: u64, mut dst: std.bytes.Bytes) fails { Error } {
+    if at > data.len() || size > data.len() - at { fail Error { message: "invalid tensor range" } }
+    dst.push_bytes(data[at..at + size])
+}
+
+priv fn read_fd(fd: std.os.Fd, at: u64, size: u64, mut dst: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let n = std.sys.Fs.read_at(fd, at, size, mut dst) catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "reading tensor at $at: ${kind.message()}" }
+    }
+    if n != size { fail Error { message: "short tensor read at $at" } }
+}
+
+priv struct Loader {
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    int8: bool
+    unit: bie.kernel.Unit = .Dot
+}
+
+priv fn checked_tensor(f: bie.safe.File, name: str, shape: [u64]) -> bie.safe.Tensor fails { Error } {
+    let .Some(t) = f.find(name) else { fail Error { message: "missing $name" } }
+    if t.dtype != "F32" || t.shape.len() != shape.len() { fail Error { message: "bad type or rank for $name" } }
+    for i in 0..shape.len() {
+        if t.shape[i] != shape[i] { fail Error { message: "bad shape for $name" } }
+    }
+    t
+}
+
+priv fn check_finite(f: bie.safe.File, mut data: Loader, name: str, shape: [u64], read: (u64, u64, mut std.bytes.Bytes) -> Result<(), Error>) fails { Error } {
+    let t = checked_tensor(f, name, shape)?
+    let off: u64 = 0
+    while off < t.len {
+        let chunk = std.num.min(65536u64, t.len - off)
+        data.buf.clear()
+        read(t.offset + off, chunk, mut data.buf)?
+        if bie.safe.check_f32(data.buf).is_some() { fail Error { message: "non-finite weight in $name" } }
+        off += chunk
+    }
+}
+
+priv fn read_values(mut data: Loader, name: str, at: u64, len: u64, read: (u64, u64, mut std.bytes.Bytes) -> Result<(), Error>) -> Vec<f32> fails { Error } {
+    data.buf.clear()
+    read(at, len, mut data.buf)?
+    bie.safe.floats(data.buf) catch { _ => fail Error { message: "non-finite weight in $name" } }
+}
+
+priv fn read_tensor(f: bie.safe.File, mut data: Loader, name: str, shape: [u64], read: (u64, u64, mut std.bytes.Bytes) -> Result<(), Error>) -> Vec<f32> fails { Error } {
+    let t = checked_tensor(f, name, shape)?
+    read_values(mut data, name, t.offset, t.len, read)?
+}
+
+priv fn tensor(f: bie.safe.File, mut data: Loader, name: str, shape: [u64]) -> Vec<f32> needs { Source } fails { Error } {
+    read_tensor(f, mut data, name, shape) { at, sz, mut dst => try Source.read(at, sz, mut dst) }?
+}
+
+/// Quantize and interleave a 16-row panel of `taps == 1` weights directly from little-endian F32 bytes.
+priv fn pack_panel16(mut m: Matrix, panel_row: u64, raw: [u8], name: str) fails { Error } {
+    if m.c <= 512 {
+        let q: [u8; 8192] = [0; 8192]
+        pack_panel16_into(mut m, panel_row, raw, name, mut q)?
+    } else if m.c <= 1536 {
+        let q: [u8; 24576] = [0; 24576]
+        pack_panel16_into(mut m, panel_row, raw, name, mut q)?
+    } else {
+        let q: [u8; 38912] = [0; 38912]
+        pack_panel16_into(mut m, panel_row, raw, name, mut q)?
+    }
+}
+
+@overflow(wrap)
+priv fn pack_panel16_into(mut m: Matrix, panel_row: u64, raw: [u8], name: str, mut q_rows: [u8]) fails { Error } {
+    let c = m.c
+    let max_f = std.simd.f32x8.splat(std.f32.MAX)
+    let rnd = std.simd.f32x8.splat(ROUND)
+    for r in 0..16u64 {
+        let row = panel_row + r
+        let row_off = r * c * 4
+        let peak0 = std.simd.f32x8.splat(0.0)
+        let peak1 = std.simd.f32x8.splat(0.0)
+        for j in 0..c / 16 {
+            let off = row_off + j * 64
+            let a0 = std.simd.f32x8.load(raw, off).abs()
+            let a1 = std.simd.f32x8.load(raw, off + 32).abs()
+            if !((a0 <= max_f).all() && (a1 <= max_f).all()) {
+                fail Error { message: "non-finite weight in $name" }
+            }
+            peak0 = std.simd.f32x8.select(peak0 > a0, peak0, a0)
+            peak1 = std.simd.f32x8.select(peak1 > a1, peak1, a1)
+        }
+        let top = std.simd.f32x8.select(peak0 > peak1, peak0, peak1).reduce_max()
+        m.scale[row] = top / 127.0
+        let mul = std.simd.f32x8.splat(if top > 1e-35 { 127.0 / top } else { 0.0 })
+        let sum0 = std.simd.i32x8.splat(0)
+        let sum1 = std.simd.i32x8.splat(0)
+        let q_base = r * c
+        for j in 0..c / 16 {
+            let off = row_off + j * 64
+            let s0 = std.simd.f32x8.load(raw, off) * mul + rnd
+            let s1 = std.simd.f32x8.load(raw, off + 32) * mul + rnd
+            sum0 += (s0 - rnd).to_i32()
+            sum1 += (s1 - rnd).to_i32()
+            let a = s0.to_array()
+            let b = s1.to_array()
+            let bytes = std.simd.u8x16.from_array([
+                a[0].to_bits().to_u8(), a[1].to_bits().to_u8(), a[2].to_bits().to_u8(), a[3].to_bits().to_u8(),
+                a[4].to_bits().to_u8(), a[5].to_bits().to_u8(), a[6].to_bits().to_u8(), a[7].to_bits().to_u8(),
+                b[0].to_bits().to_u8(), b[1].to_bits().to_u8(), b[2].to_bits().to_u8(), b[3].to_bits().to_u8(),
+                b[4].to_bits().to_u8(), b[5].to_bits().to_u8(), b[6].to_bits().to_u8(), b[7].to_bits().to_u8(),
+            ])
+            std.simd.u8x16.store(bytes, mut q_rows, q_base + j * 16)
+        }
+        if !(m.unit is .Sdot) {
+            m.offset[row] = -128 * (sum0 + sum1).reduce_add()
+        }
+    }
+    let base = panel_row * c
+    if m.unit is .Madd {
+        for g in 0..c / 2 {
+            let col = g * 2
+            let v = std.simd.u16x16.from_array([
+                std.bytes.load_u16_le(q_rows, 0 * c + col), std.bytes.load_u16_le(q_rows, 1 * c + col),
+                std.bytes.load_u16_le(q_rows, 2 * c + col), std.bytes.load_u16_le(q_rows, 3 * c + col),
+                std.bytes.load_u16_le(q_rows, 4 * c + col), std.bytes.load_u16_le(q_rows, 5 * c + col),
+                std.bytes.load_u16_le(q_rows, 6 * c + col), std.bytes.load_u16_le(q_rows, 7 * c + col),
+                std.bytes.load_u16_le(q_rows, 8 * c + col), std.bytes.load_u16_le(q_rows, 9 * c + col),
+                std.bytes.load_u16_le(q_rows, 10 * c + col), std.bytes.load_u16_le(q_rows, 11 * c + col),
+                std.bytes.load_u16_le(q_rows, 12 * c + col), std.bytes.load_u16_le(q_rows, 13 * c + col),
+                std.bytes.load_u16_le(q_rows, 14 * c + col), std.bytes.load_u16_le(q_rows, 15 * c + col),
+            ])
+            std.simd.u16x16.store(v, mut m.bytes, base + g * 32)
+        }
+    } else {
+        for g in 0..c / 4 {
+            let col = g * 4
+            let lo = std.simd.u32x8.from_array([
+                std.bytes.load_u32_le(q_rows, 0 * c + col), std.bytes.load_u32_le(q_rows, 1 * c + col),
+                std.bytes.load_u32_le(q_rows, 2 * c + col), std.bytes.load_u32_le(q_rows, 3 * c + col),
+                std.bytes.load_u32_le(q_rows, 4 * c + col), std.bytes.load_u32_le(q_rows, 5 * c + col),
+                std.bytes.load_u32_le(q_rows, 6 * c + col), std.bytes.load_u32_le(q_rows, 7 * c + col),
+            ])
+            let hi = std.simd.u32x8.from_array([
+                std.bytes.load_u32_le(q_rows, 8 * c + col), std.bytes.load_u32_le(q_rows, 9 * c + col),
+                std.bytes.load_u32_le(q_rows, 10 * c + col), std.bytes.load_u32_le(q_rows, 11 * c + col),
+                std.bytes.load_u32_le(q_rows, 12 * c + col), std.bytes.load_u32_le(q_rows, 13 * c + col),
+                std.bytes.load_u32_le(q_rows, 14 * c + col), std.bytes.load_u32_le(q_rows, 15 * c + col),
+            ])
+            std.simd.u32x8.store(lo, mut m.bytes, base + g * 64)
+            std.simd.u32x8.store(hi, mut m.bytes, base + g * 64 + 32)
+        }
+    }
+}
+
+priv fn read_norm(f: bie.safe.File, mut data: Loader, name: str, d: u64, read: (u64, u64, mut std.bytes.Bytes) -> Result<(), Error>) -> Norm fails { Error } {
+    let scale = read_tensor(f, mut data, "$name.log_scale", [], read)?[0].exp()
+    if !scale.is_finite() { fail Error { message: "invalid scale in $name" } }
+    Norm { bias: read_tensor(f, mut data, "$name.bias", [d], read)?, scale }
+}
+
+priv fn norm(f: bie.safe.File, mut data: Loader, name: str, d: u64) -> Norm needs { Source } fails { Error } {
+    read_norm(f, mut data, name, d) { at, sz, mut dst => try Source.read(at, sz, mut dst) }?
+}
+
+priv fn depth(f: bie.safe.File, mut data: Loader, name: str, shape: [u64], read: (u64, u64, mut std.bytes.Bytes) -> Result<(), Error>) -> Depth fails { Error } {
+    let w = read_tensor(f, mut data, "$name.weight", shape, read)?
+    let d = shape[0]
+    let taps = Vec.with_capacity<f32>(w.len())
+    for t in 0..w.len() / d {
+        for i in 0..d { taps.push(w[i * (w.len() / d) + t]) }
+    }
+    Depth { taps: move taps, bias: read_tensor(f, mut data, "$name.bias", [d], read)? }
+}
+
+priv fn matrix(f: bie.safe.File, mut data: Loader, name: str, shape: [u64], read: (u64, u64, mut std.bytes.Bytes) -> Result<(), Error>) -> Matrix fails { Error } {
+    read_matrix(f, mut data, name, shape, true, read)?
+}
+
+priv fn read_matrix(f: bie.safe.File, mut data: Loader, name: str, shape: [u64], compress: bool, read: (u64, u64, mut std.bytes.Bytes) -> Result<(), Error>) -> Matrix fails { Error } {
+    let bias = read_tensor(f, mut data, "$name.bias", [shape[0]], read)?
+    let taps = if shape.len() == 4 { shape[2] * shape[3] } else { 1u64 }
+    if data.int8 && compress {
+        let t = checked_tensor(f, "$name.weight", shape)?
+        let c = shape[1] * taps
+        let m = int_matrix(c, move bias, data.unit)
+        if taps == 1 && c % 16 == 0 && c <= 2432 && m.d % 16 == 0 {
+            let panel_bytes = 16 * c * 4
+            let batch: u64 = 32
+            for b in 0..(m.d + batch - 1) / batch {
+                let start = b * batch
+                let count = std.num.min(batch, m.d - start)
+                data.buf.clear()
+                read(t.offset + start * c * 4, count * c * 4, mut data.buf)?
+                let raw = data.buf.view_of()
+                for p in 0..count / 16 {
+                    pack_panel16(mut m, start + p * 16, raw[p * panel_bytes..(p + 1) * panel_bytes], name)?
+                }
+            }
+        } else {
+            for p in 0..(m.d + 63) / 64 {
+                let start = p * 64
+                let count = std.num.min(64u64, m.d - start)
+                let w = read_values(mut data, name, t.offset + start * c * 4, count * c * 4, read)?
+                pack_rows(mut m, start, w, taps)
+            }
+        }
+        m
+    } else {
+        pack(read_tensor(f, mut data, "$name.weight", shape, read)?, move bias, taps)
+    }
+}
+
+priv fn pair(f: bie.safe.File, mut data: Loader, name: str, d: u64, hidden: u64, splits: u64, read: (u64, u64, mut std.bytes.Bytes) -> Result<(), Error>) -> Pair fails { Error } {
+    Pair {
+        up: matrix(f, mut data, "$name.in_proj", [hidden * splits, d], read)?,
+        down: matrix(f, mut data, "$name.out_proj", [d, hidden], read)?,
+    }
+}
+
+priv fn learned_pool(f: bie.safe.File, mut data: Loader, name: str, n: u64, read: (u64, u64, mut std.bytes.Bytes) -> Result<(), Error>) -> Vec<f32> fails { Error } {
+    let p = read_tensor(f, mut data, "$name.bias", [n], read)?
+    bie.kernel.softmax(mut p)
+    p
+}
+
+priv fn offsets() -> Vec<f32> {
+    let basis = Vec.with_capacity<f32>(1991 * 48)
+    let c = std.f64.sqrt(48.0)
+    for i in 0..1991u64 {
+        let r = i.to_f64() - 995.0
+        let z = c * (1.0 + r.abs() / c).ln()
+        let angle = (6.283185307179586 * z / 48.0).atan()
+        for k in 1..=24u64 {
+            let a = angle * k.to_f64()
+            basis.push(a.cos().to_f32())
+            basis.push(if k == 24 { 1.0 } else if r < 0.0 { -a.sin().to_f32() } else { a.sin().to_f32() })
+        }
+    }
+    basis
+}
+
+priv fn positions(basis: [f32], w: [f32], heads: u64) -> Vec<f32> {
+    // Only offsets reachable at this stack's time resolution plus
+    // padding for the last eight-key vector load.
+    let count = basis.len() / 48
+    let stride = count + 9
+    let pos = Vec.filled<f32>(stride * heads * 4, 0.0)
+    for h in 0..heads {
+        let base = h * stride * 4
+        for i in 0..count {
+            let b_row = basis[i * 48..i * 48 + 48]
+            for p in 4 * h..4 * h + 4 {
+                pos[base + (p % 4) * stride + i] = bie.kernel.dot(b_row, w[p * 48..p * 48 + 48])
+            }
+        }
+    }
+    pos
+}
+
+priv fn block(f: bie.safe.File, mut data: Loader, prefix: str, d: u64, b: u64, h: u64, k: u64, basis: [f32], read: (u64, u64, mut std.bytes.Bytes) -> Result<(), Error>) -> Block fails { Error } {
+    let ff: Vec<Pair> = []
+    let attn: Vec<Pair> = []
+    let conv: Vec<Pair> = []
+    let filters: Vec<Depth> = []
+    for i in 1..=3u64 { ff.push(pair(f, mut data, "$prefix.feed_forward$i", d, (i + 2) * b / 4, 1, read)?) }
+    for i in 1..=2u64 {
+        attn.push(pair(f, mut data, "$prefix.self_attn$i", d, 12 * h, 1, read)?)
+        conv.push(pair(f, mut data, "$prefix.conv_module$i", d, d, 2, read)?)
+        filters.push(depth(f, mut data, "$prefix.conv_module$i.depthwise_conv", [d, 1, k], read)?)
+    }
+    check_finite(f, mut data, "$prefix.bypass_scale", [d], read)?
+    let pos = read_tensor(f, mut data, "$prefix.self_attn_weights.linear_pos.weight", [4 * h, 48], read)?
+    Block {
+        heads: h, positions: positions(basis, pos, h),
+        qkp: matrix(f, mut data, "$prefix.self_attn_weights.in_proj", [68 * h, d], read)?,
+        ff: move ff, nonlinear: pair(f, mut data, "$prefix.nonlin_attention", d, 3 * d / 4, 3, read)?,
+        attention: move attn, conv: move conv, depth: move filters,
+        mid: read_tensor(f, mut data, "$prefix.bypass_mid.bypass_scale", [d], read)?,
+        end: read_tensor(f, mut data, "$prefix.bypass.bypass_scale", [d], read)?,
+        norm: read_norm(f, mut data, "$prefix.norm", d, read)?,
+    }
+}
+
+priv fn embedding(f: bie.safe.File, mut data: Loader, read: (u64, u64, mut std.bytes.Bytes) -> Result<(), Error>) -> Embed fails { Error } {
+    let conv: Vec<Matrix> = []
+    conv.push(read_matrix(f, mut data, "encoder_embed.conv.0", [8, 1, 3, 3], false, read)?)
+    conv.push(read_matrix(f, mut data, "encoder_embed.conv.4", [32, 8, 3, 3], false, read)?)
+    conv.push(matrix(f, mut data, "encoder_embed.conv.7", [128, 32, 3, 3], read)?)
+    let p = "encoder_embed.convnext"
+    Embed {
+        conv: move conv, depth: depth(f, mut data, "$p.depthwise_conv", [128, 1, 7, 7], read)?,
+        point: Pair {
+            up: matrix(f, mut data, "$p.pointwise_conv1", [384, 128, 1, 1], read)?,
+            down: matrix(f, mut data, "$p.pointwise_conv2", [128, 384, 1, 1], read)?,
+        },
+        out: matrix(f, mut data, "encoder_embed.out", [192, 2432], read)?,
+        norm: read_norm(f, mut data, "encoder_embed.out_norm", 192, read)?,
+    }
+}
+
+/// Validate the complete conversion and own its packed weights. The caller
+/// may advise DontNeed on the shared map after loading the decoder too.
+pub fn Encoder.load(config: [u8], weights: [u8]) -> Encoder needs { std.tasks.Tasks } fails { Error } {
+    load_encoder(config, weights, true)?
+}
+
+/// Full-precision reference for validating a conversion.
+pub fn Encoder.load_float(config: [u8], weights: [u8]) -> Encoder needs { std.tasks.Tasks } fails { Error } {
+    load_encoder(config, weights, false)?
+}
+
+/// Load from an owned index and an open descriptor for the same immutable
+/// file. The caller may close the map before loading and the descriptor
+/// immediately afterwards. Pass [] to encode and encode_many on this path.
+pub fn Encoder.load_indexed(config: [u8], f: bie.safe.File, fd: std.os.Fd) -> Encoder needs { std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    check_config(config)?
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "checking model file: ${kind.message()}" }
+    }
+    if !(st.kind is .File) { fail Error { message: "expected a regular model file" } }
+    let archive = check_ranges(f, st.len)?
+    let (unit, basis, stem) = prepare(f, true, archive) { at, sz, mut dst => try read_fd(fd, at, sz, mut dst) }?
+    let ids: Vec<u64> = [i for i in 0..16u64]
+    let loaded = std.tasks.par_map_dynamic(ids, 1) { ord =>
+        try load_block(f, basis, true, unit, ord) { at, sz, mut dst => try read_fd(fd, at, sz, mut dst) }
+    }
+    assemble(0, move stem, move loaded)?
+}
+
+priv fn load_encoder(config: [u8], weights: [u8], int8: bool) -> Encoder needs { std.tasks.Tasks } fails { Error } {
+    check_config(config)?
+    let f = index(weights)?
+    let (unit, basis, stem) = prepare(f, int8, bie.safe.is_torch(weights)) { at, sz, mut dst => try read_slice(weights, at, sz, mut dst) }?
+    let ids: Vec<u64> = [i for i in 0..16u64]
+    let loaded = std.tasks.par_map_dynamic(ids, 1) { ord =>
+        try load_block(f, basis, int8, unit, ord) { at, sz, mut dst => try read_slice(weights, at, sz, mut dst) }
+    }
+    assemble(weights.len(), move stem, move loaded)?
+}
+
+/// The index owns its metadata but has no file identity. Check all extents
+/// against the descriptor. Packed archives can have gaps and a trailer.
+priv fn check_ranges(f: bie.safe.File, size: u64) -> bool fails { Error } {
+    let first = size
+    let last: u64 = 0
+    let total: u64 = 0
+    for t in f.tensors() {
+        if t.offset > size || t.len > size - t.offset || t.len > size - total {
+            fail Error { message: "tensor outside model file: ${t.name}" }
+        }
+        first = std.num.min(first, t.offset)
+        last = std.num.max(last, t.offset + t.len)
+        total += t.len
+    }
+    let contiguous = last >= first && last - first == total
+    if contiguous && (last != size || first > 1048584) {
+        fail Error { message: "mismatched SpeedASR file size or header" }
+    }
+    !contiguous
+}
+
+priv fn check_config(config: [u8]) fails { Error } {
+    if config.len() > 65536 || (try std.bytes.validate_utf8(config)).is_err() || !(architecture(config) ?? false) {
+        fail Error { message: "expected SpeedASR-v1-65M config" }
+    }
+}
+
+priv fn prepare(f: bie.safe.File, int8: bool, archive: bool, read: (u64, u64, mut std.bytes.Bytes) -> Result<(), Error>) -> (bie.kernel.Unit, Vec<f32>, Stem) fails { Error } {
+    // The original checkpoint also includes the two training heads.
+    let used: u64 = 0
+    for t in f.tensors() {
+        if !archive || !t.name.starts_with("simple_am_proj.") && !t.name.starts_with("simple_lm_proj.") { used += 1 }
+    }
+    if used != 739 { fail Error { message: "expected 739 SpeedASR tensors" } }
+    // Probe once per encoder. The unit also determines the packed weight layout.
+    let unit = if int8 { bie.kernel.Scratch.new().unit() } else { bie.kernel.Unit.Dot }
+    let data = Loader { int8, unit, buf: std.bytes.Bytes.with_capacity(327680) }
+    check_finite(f, mut data, "decoder.embedding.weight", [500, 512], read)?
+    check_finite(f, mut data, "decoder.conv.weight", [512, 4, 3], read)?
+    check_finite(f, mut data, "joiner.decoder_proj.weight", [512, 512], read)?
+    check_finite(f, mut data, "joiner.decoder_proj.bias", [512], read)?
+    check_finite(f, mut data, "joiner.output_linear.weight", [500, 512], read)?
+    check_finite(f, mut data, "joiner.output_linear.bias", [500], read)?
+    let dims: [u64; 6] = [192, 256, 384, 512, 384, 256]
+    let factors: [u64; 6] = [1, 2, 4, 8, 4, 2]
+    let embed = embedding(f, mut data, read)?
+    let pools: Vec<Vec<f32>> = []
+    let mixes: Vec<Vec<f32>> = []
+    for j in 0..6u64 {
+        let p = "encoder.encoders.$j"
+        pools.push(if j == 0 { [1.0] } else { learned_pool(f, mut data, "$p.downsample", factors[j], read)? })
+        mixes.push(if j == 0 { [] } else { read_tensor(f, mut data, "$p.out_combiner.bypass_scale", [dims[j]], read)? })
+    }
+    let stem = Stem {
+        embed: move embed, pools: move pools, mixes: move mixes,
+        out_pool: learned_pool(f, mut data, "encoder.downsample_output", 2, read)?,
+        output: read_matrix(f, mut data, "joiner.encoder_proj", [512, 512], false, read)?,
+    }
+    (unit, offsets(), move stem)
+}
+
+priv fn load_block(f: bie.safe.File, basis: [f32], int8: bool, unit: bie.kernel.Unit, ord: u64, read: (u64, u64, mut std.bytes.Bytes) -> Result<(), Error>) -> Block fails { Error } {
+    let counts: [u64; 6] = [2, 2, 3, 4, 3, 2]
+    let dims: [u64; 6] = [192, 256, 384, 512, 384, 256]
+    let hidden: [u64; 6] = [512, 768, 1024, 1536, 1024, 768]
+    let factors: [u64; 6] = [1, 2, 4, 8, 4, 2]
+    let j: u64 = 0
+    let i = ord
+    while i >= counts[j] {
+        i -= counts[j]
+        j += 1
+    }
+    let d = dims[j]
+    let h: u64 = if j == 3 { 8 } else { 4 }
+    let k: u64 = if d <= 256 { 31 } else { 15 }
+    let p = "encoder.encoders.$j"
+    let path = if j == 0 { "$p.layers" } else { "$p.encoder.layers" }
+    let max_rows = (996 + factors[j] - 1) / factors[j]
+    let cap = if int8 { 262144u64 } else { 4194304u64 }
+    let data = Loader { int8, unit, buf: std.bytes.Bytes.with_capacity(cap) }
+    block(f, mut data, "$path.$i", d, hidden[j], h, k, basis[(996 - max_rows) * 48..(995 + max_rows) * 48], read)?
+}
+
+priv fn assemble(bytes: u64, move stem: Stem, move loaded: Vec<Result<Block, Error>>) -> Encoder fails { Error } {
+    let all: Vec<Block> = Vec.with_capacity(16)
+    for r in move loaded { all.push(r?) }
+    all.reverse()
+    let dims: [u64; 6] = [192, 256, 384, 512, 384, 256]
+    let counts: [u64; 6] = [2, 2, 3, 4, 3, 2]
+    let stacks: Vec<Stack> = Vec.with_capacity(6)
+    let Stem { embed, pools, mixes, out_pool, output } = move stem
+    for j in 0..6u64 {
+        let layers: Vec<Block> = Vec.with_capacity(counts[j])
+        for _ in 0..counts[j] {
+            let .Ok(blk) = try all.pop() else { fail Error { message: "missing encoder block" } }
+            layers.push(move blk)
+        }
+        stacks.push(Stack {
+            d: dims[j], layers: move layers,
+            pool: std.mem.take(mut pools[j]),
+            mix: std.mem.take(mut mixes[j]),
+        })
+    }
+    Encoder { embed: move embed, stacks: move stacks, bytes, pool: move out_pool, output: move output }
+}
+
+/// Bound metadata before the general safetensors parser walks the header.
+priv fn index(weights: [u8]) -> bie.safe.File fails { Error } {
+    if weights.len() < 8 || (!bie.safe.is_torch(weights) && std.bytes.load_u64_le(weights, 0) > 1048576) {
+        fail Error { message: "invalid SpeedASR header length" }
+    }
+    bie.safe.open(weights) catch { bie.safe.Error { message } => fail Error { message: move message } }
+}

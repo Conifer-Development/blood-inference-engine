@@ -10,6 +10,7 @@ priv const METRICS: u32 = 6
 priv const MODEL_PATH: u32 = 7
 priv const LISTEN: u32 = 8
 priv const SPEAK: u32 = 9
+priv const REALTIME: u32 = 10
 
 /// How long a client may take to send a request, or to start the next one. All connections together are
 /// limited, so slow ones must not hold theirs for long.
@@ -71,7 +72,8 @@ priv fn preflight() -> http.Response {
 
 /// Compares hashes, so the time it takes says nothing about the key or its length.
 priv fn has_key(req: http.Request, key: [u8; 32]) -> bool {
-    std.crypto.ct_eq_fixed(std.hash.blake3(req.bearer() ?? return false), key)
+    if req.bearer() is .Some(k) { return std.crypto.ct_eq_fixed(std.hash.blake3(k), key) }
+    req.route_id == REALTIME && key_offered(req) is .Some(k) && std.crypto.ct_eq_fixed(std.hash.blake3(k), key)
 }
 
 /// The host in a `Host` header or an origin, without the port.
@@ -111,6 +113,7 @@ priv fn route_name(route: u32) -> str {
         TEXT => "/v1/completions"
         LISTEN => "/v1/audio/transcriptions"
         SPEAK => "/v1/audio/speech"
+        REALTIME => "/v1/realtime"
         METRICS => "/metrics"
         _ => "other"
     }
@@ -125,9 +128,9 @@ priv fn unmatched(req: http.Request) -> http.Response {
     ApiError { status: 404, message: "Unknown URL: $path", code: "unknown_url" }.response()
 }
 
-/// Routes. Completions go to [[EngineLane]], and everything else is answered on the spot. `key` is the
+/// Routes. Completions go to [[EngineLane]], live streams to `lobby`, and everything else is answered on the spot. `key` is the
 /// hash of the API key.
-priv layer Site(o: view Options, desk: view std.sync.Mutex<Desk>, link: view Link, created: i64, key: Option<[u8; 32]>): http.Exchange {
+priv layer Site(o: view Options, desk: view std.sync.Mutex<Desk>, link: view Link, lobby: view Lobby, created: i64, key: Option<[u8; 32]>): http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", HEALTH)?
         b.add(.Get, "/metrics", METRICS)?
@@ -139,6 +142,7 @@ priv layer Site(o: view Options, desk: view std.sync.Mutex<Desk>, link: view Lin
         b.add_with_plan(.Post, "/v1/completions", TEXT, .Worker {})?
         b.add_with_plan(.Post, "/v1/audio/transcriptions", LISTEN, .Worker {})?
         b.add_with_plan(.Post, "/v1/audio/speech", SPEAK, .Worker {})?
+        b.add(.Get, "/v1/realtime", REALTIME, http.RoutePolicy { route_kind: .Upgrade })?
     }
 
     fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
@@ -152,6 +156,12 @@ priv layer Site(o: view Options, desk: view std.sync.Mutex<Desk>, link: view Lin
     }
 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.route_id == REALTIME {
+            return match try lobby.admit(req, o) {
+                .Ok(head) => .Upgrade { head }
+                .Err(e) => .Reply(e.response())
+            }
+        }
         .Reply(match req.route_id {
             HEALTH => json_response(200, std.bytes.Bytes.from_vec(b"{\"status\":\"ok\"}"))
             MODELS => models_response(o, created)
@@ -159,7 +169,8 @@ priv layer Site(o: view Options, desk: view std.sync.Mutex<Desk>, link: view Lin
             METRICS => {
                 let text = std.sync.Mutex.with(desk) { mut d =>
                     d.catch_up(link)
-                    d.stats.render(d.held.len(), o.slots)
+                    d.stats.heard += lobby.heard()
+                    d.stats.render(d.held.len(), o.slots, lobby.count())
                 }
                 http.Response { status: 200, content_type: "text/plain; version=0.0.4", headers: "", body: .Bytes(std.bytes.Bytes.into_vec(move text)) }
             }
@@ -180,6 +191,10 @@ priv layer Site(o: view Options, desk: view std.sync.Mutex<Desk>, link: view Lin
         }
         out.push_bytes(piece)
         step
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        lobby.enter(move detached)
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
@@ -255,7 +270,9 @@ priv fn run_engine(link: Link, wake: () -> (), engine: (mut Turn) -> ()) {
         let fresh = [j.id for j in turn.jobs]
         engine(mut turn)
         let replies = std.mem.take(mut turn.replies)
-        fresh.retain { id => !replies.any({ r => r is .Refused { id: x, .. } && x == id }) }
+        fresh.retain { id => !turn.later.contains(id) && !replies.any({ r => r is .Refused { id: x, .. } && x == id }) }
+        fresh.append_move(std.mem.take(mut turn.opened))
+        turn.later.clear()
         turn.cancels.clear()
         turn.jobs.clear()
         if gone.is_empty() && fresh.is_empty() && replies.is_empty() { continue }
@@ -288,10 +305,11 @@ priv fn check_options(o: Options) fails { std.sys.IoError } {
 }
 
 /// The reactor's task. However it ends, the engine loop ends with it.
-priv fn run_reactor(o: Options, link: Link) needs {
+priv fn run_reactor(o: Options, link: Link, lobby: Lobby) needs {
     std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random
 } fails { std.sys.IoError } {
     defer link.hang_up()
+    defer lobby.close()
     // The caller's watcher can't cross into this task. Both read the same signals.
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
@@ -301,7 +319,7 @@ priv fn run_reactor(o: Options, link: Link) needs {
     let created = std.time.wall_ns() / 1_000_000_000
     let key: Option<[u8; 32]> = if o.api_key is .Some(k) { .Some(std.hash.blake3(k)) } else { .None }
     provide {
-        JsonRefusals(o.cors.clone(), o.largest()), Site(o, desk, link, created, key), EngineLane(o, desk, link)
+        JsonRefusals(o.cors.clone(), o.largest()), Site(o, desk, link, lobby, created, key), EngineLane(o, desk, link)
         http.Ticker.None, http.SseHub.None, http.PipeLane.None
     } {
         try { server.run_on_signals(signals)? } catch {
@@ -319,14 +337,23 @@ priv fn drop_desk(move desk: std.sync.Mutex<Desk>) {
 /// Serves until `SIGINT` or `SIGTERM`, then stops accepting, lets open requests finish for up to
 /// `Options.drain_ms`, and returns.
 ///
-/// `engine` runs on the calling thread, once per scheduling round. The reactor and `read` each run on
-/// a task of their own.
+/// `engine` runs on the calling thread, once per scheduling round. The reactor runs on a task of its own, and so
+/// does `read`, on one for recordings and one for everything else.
 ///
 /// If the program uses `Tasks` before this, it must first open `std.sys.Signals.open([.Int, .Term])`
 /// and hold it. Linux blocks signals per thread, so a thread that is already running would otherwise
 /// still die of a `Ctrl-C`, and the process with it.
+///
+/// It can't transcribe while someone talks. [[serve_live]] can.
 pub fn serve(o: Options, read: (Input) -> Result<Work, Refusal>, engine: (mut Turn) -> ()) needs {
     std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio
+} fails { std.sys.IoError } {
+    provide { LiveEars.None } { serve_live(o, read, engine)? }
+}
+
+/// Like [[serve]], and passes speech that comes in while someone talks to [[LiveEars]].
+pub fn serve_live(o: Options, read: (Input) -> Result<Work, Refusal>, engine: (mut Turn) -> ()) needs {
+    std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio, LiveEars
 } fails { std.sys.IoError } {
     check_options(o)?
     // Before the fork, so that threads started from here on have the signals blocked.
@@ -341,20 +368,35 @@ pub fn serve(o: Options, read: (Input) -> Result<Work, Refusal>, engine: (mut Tu
     })?
     defer handle.release()
     std.sys.Stdio.eprintln("Listening on http://${o.host}:${handle.port()}")
-    run(o, move server, handle, read, engine)?
+    run_all(o, move server, handle, read, engine)?
 }
 
 /// Runs a bound server until a signal arrives.
 priv fn run(o: Options, move server: http.BoundServer, handle: http.ServerHandle, read: (Input) -> Result<Work, Refusal>, engine: (mut Turn) -> ()) needs {
     std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random
 } fails { std.sys.IoError } {
+    provide { LiveEars.None } { run_all(o, move server, handle, read, engine)? }
+}
+
+/// The same with [[LiveEars]].
+priv fn run_all(o: Options, move server: http.BoundServer, handle: http.ServerHandle, read: (Input) -> Result<Work, Refusal>, engine: (mut Turn) -> ()) needs {
+    std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, LiveEars
+} fails { std.sys.IoError } {
     let link = Link.new(move server)
     defer link.release()
+    let lobby = Lobby.new(LiveEars.room())
+    defer lobby.release()
     scope {
-        let reactor = fork { run_reactor(o, link)? }
-        let reader = fork { run_reader(link, { => handle.wake() }, read) }
+        let reactor = fork { run_reactor(o, link, lobby)? }
+        let live = fork { if lobby.room > 0 { run_live(o, lobby)? } }
+        let reader = fork { run_reader(link, false, { => handle.wake() }, read) }
+        // Unpacking a recording can take seconds.
+        let listener = fork { if o.listener_id != "" { run_reader(link, true, { => handle.wake() }, read) } }
         run_engine(link, { => handle.wake() }, engine)
         std.tasks.Task.join_ok(move reader)
-        std.tasks.Task.join(move reactor)?
+        std.tasks.Task.join_ok(move listener)
+        let served = std.tasks.Task.join(move reactor)
+        std.tasks.Task.join(move live)?
+        served?
     }
 }

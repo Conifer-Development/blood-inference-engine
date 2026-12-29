@@ -1,0 +1,152 @@
+namespace bie.say
+
+priv fn made_up() -> Speaker needs { std.tasks.Tasks } fails { Error } {
+    Speaker.load(Files {
+        config: MADE_UP_CONFIG, vocab: made_up_vocab(), dictionary: made_up_dictionary(), unknown: .None, weights: made_up_weights(), voices: made_up_voices()
+    })?
+}
+
+priv fn say_all(s: Speaker, text: str, speed: f32) -> Vec<f32> needs { std.tasks.Tasks } fails { Error } {
+    let w = bie.kitten.Workspace.new()
+    let out: Vec<f32> = []
+    for p in pieces(text) { s.say(mut w, p, 1, speed, mut out)? }
+    out
+}
+
+test "a made-up model speaks: the same for any width, faster with speed, and quiet for text without sound" {
+    provide { std.tasks.PoolTasks } {
+        let s = made_up()?
+        assert s.voices() == ["ada", "bob"]
+        let text = "Hello world. The dog and the cat run!"
+        let one = say_all(s, text, 1.0)?
+        assert one.len() > RATE.to_u64() / 4 && one.any { x => std.f32.abs(x) > 0.01 }
+        let same = provide { Share(std.sync.Shared.new_atomic(1)) } { say_all(s, text, 1.0)? }
+        assert one == same
+        assert say_all(s, text, 2.0)?.len() < one.len() * 3 / 4
+        for none in ["", " \n ", "...", "!!! ???", "🙂🙂", "你好"] {
+            assert say_all(s, none, 1.0)?.is_empty()
+            assert !s.can_say(none)
+        }
+        assert s.can_say("🙂 hello")
+    }
+}
+
+test "what doesn't fit in one go is said in halves" {
+    provide { std.tasks.PoolTasks } {
+        let s = made_up()?
+        let ids: Vec<u32> = [0]
+        for i in 0..514 { ids.push(if i % 6 == 5 { SPACE } else { 43 + (i % 9).to_u32() }) }
+        ids.push(10)
+        ids.push(0)
+        let w = bie.kitten.Workspace.new()
+        let out: Vec<f32> = []
+        s.utter(mut w, ids, .End, 0, 4.0, mut out)?
+        let .Some((a, b)) = halves(ids) else { assert false
+            return }
+        let two: Vec<f32> = []
+        s.utter(mut w, a, .None, 0, 4.0, mut two)?
+        assert two.len() > 0 && out[..two.len()] == two[..] && !b.is_empty() && out.len() > two.len() * 3 / 2
+    }
+}
+
+test "real speech from the pool is the same as alone, for any number of texts and threads" {
+    provide { std.tasks.PoolTasks } {
+        let s = made_up()?
+        let text = "Hello world. The dog run."
+        let one = say_all(s, text, 1.5)?
+        // Several texts at once, on several hands, with a width that changes meanwhile.
+        let p = Pool.new(4, true)
+        scope {
+            let work = fork { p.run(s) }
+            for i in 0..5 {
+                p.open(i, 1, 1.5)
+                p.add(i, pieces(text), true)
+            }
+            let got: Vec<Vec<u8>> = [[] for _ in 0..5]
+            let over: u64 = 0
+            let turn: u64 = 0
+            while over < 5 {
+                p.allow(1 + turn % 4)
+                turn += 1
+                for e in move p.events(1_000_000) {
+                    match e {
+                        .Sound { id, bytes } => got[id].append_move(move bytes)
+                        .Done { .. } => { over += 1 }
+                        .Failed { message, .. } => { assert message == "" }
+                    }
+                }
+            }
+            p.close()
+            std.tasks.Task.join(move work)
+            for x in got { assert x == to_bytes(one) }
+        }
+        p.release()
+    }
+}
+
+test "bad files are refused" {
+    provide { std.tasks.PoolTasks } {
+        let voices = made_up_voices()
+        for i in 0..4 {
+            let f = Files {
+                config: MADE_UP_CONFIG
+                vocab: if i == 0 { "[" } else { made_up_vocab() }
+                dictionary: if i == 1 { "{" } else { made_up_dictionary() }
+                unknown: .None
+                weights: []
+                voices: if i == 2 { voices[..100] } else { voices }
+            }
+            assert (try Speaker.load(f)).is_err()
+        }
+    }
+}
+
+test "phonemes are halved at a space, with the frame around both halves" {
+    let ids: Vec<u32> = [0]
+    for i in 0..60u32 { ids.push(if i % 7 == 6 { SPACE } else { 43 + i }) }
+    ids.push(10)
+    ids.push(0)
+    let .Some((a, b)) = halves(ids) else { assert false
+        return }
+    assert a[0] == 0 && b[0] == 0 && a[a.len() - 2..] == [10u32, 0] && b[b.len() - 2..] == [10u32, 0]
+    assert a.len() + b.len() == ids.len() + 2
+    assert !a[1..a.len() - 2].is_empty() && b[1] != SPACE
+    assert halves(ids[..20]) is .None
+}
+
+test "silence is cut off, and the pause fits the mark" {
+    let x: Vec<f32> = Vec.filled(24000, 0.0)
+    for i in 9600..12000 { x[i] = 0.5 }
+    let sizes: Vec<u64> = []
+    for then in [Stop.None, .Clause, .Sentence, .Paragraph] {
+        let out: Vec<f32> = [0.25]
+        trim(x, then, 1.0, mut out)
+        assert out[0] == 0.25 && out[1] == 0.0
+        sizes.push(out.len() - 1 - 2400)
+    }
+    // Milliseconds, with 25 of them before the sound.
+    assert [s / 24 for s in sizes] == [65u64, 140, 280, 500]
+    let out: Vec<f32> = []
+    trim(x, .End, 1.0, mut out)
+    assert out.len() == 24000 - 9000
+    let none: Vec<f32> = []
+    let faint: Vec<f32> = Vec.filled(5000, 0.001)
+    trim(faint, .Sentence, 1.0, mut none)
+    assert none.is_empty()
+}
+
+test "a voice that was made louder or quieter is cut at the same places" {
+    let x: Vec<f32> = [if i < 4800 { 0.003 } else if i < 9600 { 0.2 } else { 0.0035 } for i in 0..14400]
+    let plain: Vec<f32> = []
+    trim(x, .Clause, 1.0, mut plain)
+    for gain in [0.5f32, 2.0] {
+        let scaled: Vec<f32> = [v * gain for v in x]
+        let out: Vec<f32> = []
+        trim(scaled, .Clause, 1.0, mut out, FAINT * gain * gain)
+        assert out == [v * gain for v in plain]
+    }
+    // At twice the level, the hiss before and after would count as sound.
+    let longer: Vec<f32> = []
+    trim([v * 2.0 for v in x], .Clause, 1.0, mut longer)
+    assert longer.len() > plain.len()
+}

@@ -1,0 +1,69 @@
+/// Silence check and 12–20 s quiet-window audio cutting for SpeedASR.
+namespace bie.zipfront
+
+/// Expected mono sample rate in Hz.
+pub const RATE: u32 = 16_000
+
+/// Maximum length of one SpeedASR part: 20 seconds.
+pub const MAX_PART: u64 = 320_000
+
+/// Minimum cut position within a part when splitting audio longer than 20 seconds: 12 seconds.
+pub const MIN_CUT: u64 = 192_000
+
+/// Quiet pause search window: 400 ms.
+pub const QUIET_WINDOW: u64 = 6_400
+
+/// Minimum non-silent part length before right zero-padding: 1 second.
+pub const MIN_PART: u64 = 16_000
+
+/// Returns the end sample offset `to` for the next part starting at `from`.
+///
+/// If at most 20 seconds remain (`x.len() - from <= MAX_PART`), returns `x.len()` in O(1).
+/// Otherwise cuts at the center of the earliest quietest 400 ms window in `[from + 12 s, from + 20 s)`.
+pub fn next_cut(x: [f32], from: u64) -> u64 {
+    if from >= x.len() { return x.len() }
+    if x.len() - from <= MAX_PART { return x.len() }
+    quietest(x, from + MIN_CUT, from + MAX_PART)
+}
+
+/// Splits `x` into non-overlapping `[from, to)` parts of at most 20 seconds.
+///
+/// While more than 20 seconds remain, cuts at the center of the quietest 400 ms window
+/// (earliest minimum sum of absolute amplitudes) between 12 and 20 seconds, searching
+/// sample by sample. Keeps the final `<= 20 s` intact. Returns empty for empty `x`.
+priv fn cuts(x: [f32]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if x.is_empty() { return out }
+    let from: u64 = 0
+    while from < x.len() {
+        let to = next_cut(x, from)
+        out.push((from, to))
+        from = to
+    }
+    out
+}
+
+/// True when no sample exceeds 16 steps of 16-bit PCM (`0.0005`), matching `bie.listen`.
+pub fn silent(x: [f32]) -> bool {
+    for s in x {
+        if !(std.f32.abs(s) <= 0.0005) { return false }
+    }
+    true
+}
+
+priv fn quietest(x: [f32], from: u64, to: u64) -> u64 {
+    let sum: f64 = 0.0
+    for i in from..from + QUIET_WINDOW {
+        sum += std.f32.abs(x[i]).to_f64()
+    }
+    let least = sum
+    let best = from
+    for i in from + QUIET_WINDOW..to {
+        sum += std.f32.abs(x[i]).to_f64() - std.f32.abs(x[i - QUIET_WINDOW]).to_f64()
+        if sum < least {
+            least = sum
+            best = i + 1 - QUIET_WINDOW
+        }
+    }
+    best + QUIET_WINDOW / 2
+}

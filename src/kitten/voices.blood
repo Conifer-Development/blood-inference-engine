@@ -1,0 +1,119 @@
+/// Kitten 2 voice packs are stored ZIPs of C-order little-endian float32 NPY arrays.
+namespace bie.kitten
+
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+pub struct Voices {
+    priv keys: Vec<str>
+    priv packs: Vec<Vec<f32>>
+    /// The checksum of each, and what its sound is multiplied by.
+    priv sums: Vec<u32> = []
+    priv gains: Vec<f32> = []
+}
+
+/// Voice index is the position of its key in this list.
+pub fn Voices.names(v: Voices) -> [str] { v.keys }
+
+pub fn Voices.find(v: Voices, name: str) -> Option<u64> {
+    for i in 0..v.keys.len() {
+        if v.keys[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn u16_at(b: [u8], i: u64) -> u64 { std.bytes.load_u16_le(b, i).to_u64() }
+priv fn u32_at(b: [u8], i: u64) -> u64 { std.bytes.load_u32_le(b, i).to_u64() }
+
+/// Only the stored, single-disk format written by numpy.savez. Walk both directories
+/// in lockstep so an entry can neither alias another nor amplify a small file.
+pub fn Voices.load(npz: [u8]) -> Voices fails { Error } {
+    if npz.len() < 22 { fail Error { message: "missing voice directory" } }
+    let end = npz.len() - 22
+    let count = u16_at(npz, end + 10)
+    let dir = u32_at(npz, end + 16)
+    if u32_at(npz, end) != 0x06054b50 || u32_at(npz, end + 4) != 0 ||
+        count == 0 || count > 256 || count != u16_at(npz, end + 8) ||
+        dir + u32_at(npz, end + 12) != end || u16_at(npz, end + 20) != 0 {
+        fail Error { message: "invalid voice directory" }
+    }
+    let v = Voices { keys: [], packs: [] }
+    let p: u64 = 0
+    let q = dir
+    for _i in 0..count {
+        if q + 46 > end || p + 30 > dir || u32_at(npz, q) != 0x02014b50 ||
+            u32_at(npz, p) != 0x04034b50 || u32_at(npz, q + 42) != p ||
+            u32_at(npz, p + 6) != 0 || u32_at(npz, q + 8) != 0 || u16_at(npz, q + 34) != 0 {
+            fail Error { message: "expected stored NPY voice" }
+        }
+        let n = u16_at(npz, q + 28)
+        let size = u32_at(npz, q + 20)
+        let crc = std.bytes.load_u32_le(npz, q + 16)
+        let data = p + 30 + n + u16_at(npz, p + 28)
+        let next = q + 46 + n + u16_at(npz, q + 30) + u16_at(npz, q + 32)
+        if n <= 4 || n > 256 || n != u16_at(npz, p + 26) || next > end || data + size > dir ||
+            size != u32_at(npz, q + 24) || size != u32_at(npz, p + 18) || size != u32_at(npz, p + 22) ||
+            crc != std.bytes.load_u32_le(npz, p + 14) || crc != std.hash.crc32(npz[data..data+size]) {
+            fail Error { message: "invalid voice size or checksum" }
+        }
+        let name = utf8(npz[p+30..p+30+n])?
+        if name != utf8(npz[q+46..q+46+n])? || !name.ends_with(".npy") {
+            fail Error { message: "invalid voice name" }
+        }
+        let key = name[0..n-4]
+        if v.keys.contains(key) { fail Error { message: "duplicate voice $key" } }
+        v.keys.push(key.clone())
+        v.packs.push(array(npz[data..data+size])?)
+        v.sums.push(crc)
+        v.gains.push(1.0)
+        p = data + size
+        q = next
+    }
+    if p != dir || q != end { fail Error { message: "unclaimed voice data" } }
+    v
+}
+
+/// The names of the voices in `npz`, by its directory alone, so that a file that isn't used costs no time. [[Voices.load]] checks the rest.
+pub fn voice_names(npz: [u8]) -> Vec<str> fails { Error } {
+    if npz.len() < 22 { fail Error { message: "missing voice directory" } }
+    let end = npz.len() - 22
+    let count = u16_at(npz, end + 10)
+    let q = u32_at(npz, end + 16)
+    if u32_at(npz, end) != 0x06054b50 || count == 0 || count > 256 || q > end { fail Error { message: "invalid voice directory" } }
+    let names: Vec<str> = []
+    for _i in 0..count {
+        if q + 46 > end || u32_at(npz, q) != 0x02014b50 { fail Error { message: "expected stored NPY voice" } }
+        let n = u16_at(npz, q + 28)
+        let next = q + 46 + n + u16_at(npz, q + 30) + u16_at(npz, q + 32)
+        if n <= 4 || n > 256 || next > end { fail Error { message: "invalid voice name" } }
+        let name = utf8(npz[q + 46..q + 46 + n])?
+        if !name.ends_with(".npy") || names.contains(name[..n - 4]) { fail Error { message: "invalid voice name" } }
+        names.push(name[..n - 4].clone())
+        q = next
+    }
+    names
+}
+
+priv fn utf8(b: [u8]) -> str fails { Error } {
+    std.text.from_utf8_slice(b) catch { std.Malformed { .. } => fail Error { message: "invalid voice text" } }
+}
+
+priv fn array(b: [u8]) -> Vec<f32> fails { Error } {
+    if b.len() < 10 || u32_at(b, 0) != 0x4d554e93 || u32_at(b, 4) != 0x00015950 {
+        fail Error { message: "expected NPY 1.0" }
+    }
+    let at = 10 + u16_at(b, 8)
+    if at >= b.len() || (b.len() - at) % 1024 != 0 || b[at - 1] != 10 {
+        fail Error { message: "bad voice array length" }
+    }
+    let rows = (b.len() - at) / 1024
+    let header = utf8(b[10..at])?.trim()
+    if rows > 512 || header != "{'descr': '<f4', 'fortran_order': False, 'shape': ($rows, 256), }" {
+        fail Error { message: "expected C-order float32 voice with 256 columns" }
+    }
+    floats(b[at..b.len()])?
+}
+
+priv fn floats(b: [u8]) -> Vec<f32> fails { Error } {
+    bie.safe.floats(b) catch { _ => fail Error { message: "nonfinite model data" } }
+}

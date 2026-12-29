@@ -1,0 +1,160 @@
+namespace bie.parakeet
+
+// Each worker gathers eight rows from the heads and follows them through
+// the attention residual, normalization and gate. Pair each gated row
+// with its residual so the next phase can read both from the same buffer.
+@inline(never)
+@overflow(wrap)
+priv fn gate_tile(layer: Block, heads: [f32], n: u64, start: u64, x: [f32], mut out: [f32]) {
+    let input: [f32; 8192] = [0.0; 8192]
+    let residual: [f32; 8192] = [0.0; 8192]
+    let count = out.len()/2048
+    let size = count*1024
+    gather_heads(heads, n, start, mut input[..size])
+    let _ = std.slice.copy_from(mut residual[..size], x[..size])
+    run_int(layer.attention.out, input, mut residual[..size], true)
+    layer_norm(layer.conv.norm, residual, mut input[..size])
+    run_int(layer.conv.up, input, mut out, false)
+    for t in 0..count {
+        for j in 0..128u64 {
+            let at = t*2048+j*8
+            store8(mut out, at, load8(out, at)*sigmoid(load8(out, at+1024)))
+            store8(mut out, at+1024, load8(residual, t*1024+j*8))
+        }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn finish_block(e: Encoder, i: u64, gates: [f32], mut x: [f32]) {
+    let layer = e.blocks[i]
+    let tmp: [f32; 8192] = [0.0; 8192]
+    temporal(layer.depth, gates, 2048, mut tmp[..x.len()])
+    for t in 0..x.len()/1024 {
+        let at = (t+4)*2048+1024
+        let _ = std.slice.copy_from(mut x[t*1024..(t+1)*1024], gates[at..at+1024])
+    }
+    run_int(layer.conv.down, tmp, mut x, true)
+    feed_tile(layer.ff2, mut x)
+    layer_norm(layer.norm, x, mut tmp[..x.len()])
+    let _ = std.slice.copy_from(mut x, tmp[..x.len()])
+    if i+1 < e.blocks.len() { feed_tile(e.blocks[i+1].ff1, mut x) }
+}
+
+// Everything between the first feed-forward of block `i` and that of the next one. Tiles of eight
+// rows stay in a worker's cache from one step to the next. Only the heads and the temporal filter
+// need rows from other tiles.
+priv fn fused_block(e: Encoder, i: u64, pos: [f32], p_lo: u64, n: u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    let layer = e.blocks[i]
+    // A byte-weight block streams 23 MiB. Give each worker different
+    // output channels so it can reuse each weight panel for the whole
+    // recording. That is no slower with two workers, or when others leave
+    // on the way. The smaller lookup tables are faster split by time.
+    if layer.ff2.up.dynamic && layer.ff2.up.unit is .Dot {
+        let bytes = (n+7)/8*pitch(4096)
+        if w.packed.len() < bytes { w.packed = Vec.filled<u8>(bytes, 0) }
+        striped_heads(layer.attention, pos, p_lo, n, mut w)
+        striped_convolution(layer, n, mut w)
+        striped_feed(layer.ff2, n, layer.norm, true, mut w)
+        if i+1 < e.blocks.len() { striped_feed(e.blocks[i+1].ff1, n, layer.norm, false, mut w) }
+        return
+    }
+    grow(mut w.b, (n+8)*2048)
+    attention_heads(layer.attention, pos, p_lo, n, mut w)
+    let heads = w.a.view_of()
+    let src = w.x.view_of()
+    for k in 0..8192u64 {
+        w.b[k] = 0.0
+        w.b[8192+n*2048+k] = 0.0
+    }
+    std.tasks.par_for_chunks_mut(mut w.b.slice_mut(8192, 8192+n*2048), 16384) { b, mut out =>
+        gate_tile(layer, heads, n, b*8, src[b*8192..], mut out)
+    }
+    let gates = w.b.view_of()
+    std.tasks.par_for_chunks_mut(mut w.x.slice_mut(0, n*1024), 8192) { b, mut x =>
+        finish_block(e, i, gates[b*16384..], mut x)
+    }
+}
+
+priv fn striped_feed(m: Pair, n: u64, norm: Norm, last: bool, mut w: Workspace) needs { std.tasks.Tasks } {
+    norm_pack(m.norm, m.up, n, mut w)
+    let input = w.packed.view_of()
+    grow(mut w.b, n*4096)
+    std.tasks.par_for_chunks_mut(mut w.b.slice_mut(0, n*4096), n*128) { i, mut dst =>
+        stripe(m.up, input, n, i*128, mut dst)
+        for j in 0..dst.len()/8 {
+            let v = load8(dst, 8*j)
+            store8(mut dst, 8*j, v*sigmoid(v))
+        }
+    }
+    gather_pack(m.down, w.b, n, mut w.packed)
+    residual(m.down, n, norm, last, mut w)
+}
+
+priv fn residual(m: Matrix, n: u64, norm: Norm, last: bool, mut w: Workspace) needs { std.tasks.Tasks } {
+    let packed = w.packed.view_of()
+    std.tasks.par_for_chunks_mut(mut w.a.slice_mut(0, n*1024), n*64) { i, mut dst =>
+        stripe(m, packed, n, i*64, mut dst)
+    }
+    let out = w.a.view_of()
+    std.tasks.par_for_chunks_mut(mut w.x.slice_mut(0, n*1024), 8192) { i, mut dst =>
+        for t in 0..dst.len()/1024 {
+            for k in 0..16u64 {
+                let at = (k*n+i*8+t)*64
+                for j in 0..8u64 {
+                    let to = t*1024+k*64+j*8
+                    store8(mut dst, to, load8(dst, to)+load8(out, at+8*j))
+                }
+            }
+        }
+        if last {
+            let tmp: [f32; 8192] = [0.0; 8192]
+            layer_norm(norm, dst, mut tmp[..dst.len()])
+            let _ = std.slice.copy_from(mut dst, tmp[..dst.len()])
+        }
+    }
+}
+
+priv fn norm_pack(norm: Norm, m: Matrix, n: u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    let rows = (n+7)/8
+    let src = w.x.view_of()
+    std.tasks.par_for_chunks_mut(mut w.packed.slice_mut(0, rows*pitch(1024)), pitch(1024)) { i, mut dst =>
+        let x: [f32; 8192] = [0.0; 8192]
+        let len = std.num.min(n-8*i, 8u64)*1024
+        layer_norm(norm, src[i*8192..], mut x[..len])
+        pack_eight(m, x[..len], mut dst)
+    }
+}
+
+// All workers produce 128 consecutive channels per time row. Gather the
+// full row before choosing its scale, including after the 4096-wide SiLU.
+priv fn gather_pack(m: Matrix, src: [f32], n: u64, mut q: Vec<u8>) needs { std.tasks.Tasks } {
+    let step = pitch(m.c)
+    std.tasks.par_for_chunks_mut(mut q.slice_mut(0, (n+7)/8*step), step) { i, mut dst =>
+        let x: [f32; 32768] = [0.0; 32768]
+        let len = std.num.min(n-8*i, 8u64)*m.c
+        gather_columns(src, n, i*8, m.c, mut x[..len])
+        pack_eight(m, x[..len], mut dst)
+    }
+}
+
+priv fn striped_convolution(layer: Block, n: u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    gather_pack(layer.attention.out, w.a, n, mut w.packed)
+    residual(layer.attention.out, n, layer.norm, false, mut w)
+    norm_pack(layer.conv.norm, layer.conv.up, n, mut w)
+    let input = w.packed.view_of()
+    std.tasks.par_for_chunks_mut(mut w.a.slice_mut(0, n*1024), n*128) { h, mut dst =>
+        // Four padded rows on either side of the time filter.
+        let tmp: [f32; 41984] = [0.0; 41984]
+        let offset = h*128
+        stripe(layer.conv.up, input, n, offset, mut tmp[512..512+n*128])
+        stripe(layer.conv.up, input, n, 1024+offset, mut dst)
+        for j in 0..n*16 {
+            let g = load8(tmp, 512+8*j)*sigmoid(load8(dst, 8*j))
+            store8(mut tmp, 512+8*j, g)
+        }
+        filter_channels(layer.depth, tmp, 128, offset, 128, mut dst)
+    }
+    gather_pack(layer.conv.down, w.a, n, mut w.packed)
+    residual(layer.conv.down, n, layer.norm, false, mut w)
+}

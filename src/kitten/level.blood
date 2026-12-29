@@ -1,0 +1,71 @@
+/// The released voices differ by up to 13 dB in loudness, and some go over full scale. These are gains that were measured beforehand,
+/// one for each voice: a voice is only made louder or quieter as a whole, so nothing waits, and nothing changes with the sentence.
+/// MEASUREMENTS.md says how they were found.
+namespace bie.kitten
+
+/// By the checksum of a voice's data, so that a voice we haven't measured, also a new one with an old name, stays as it is.
+priv const GAINS: [(u32, f32); 53] = [
+    (0x7e139089, 0.5754) // pico en eleanor, -4.8 dB
+    (0x4483a156, 0.7674) // pico en edith, -2.3 dB
+    (0x49e48040, 0.8318) // pico en otis, -1.6 dB
+    (0x9aded726, 0.6761) // pico en frank, -3.4 dB
+    (0x2fbebcea, 0.6918) // pico es sofia, -3.2 dB
+    (0x0f3fd1a0, 1.2882) // pico es elena, +2.2 dB
+    (0xcc7b1c38, 0.4786) // pico es pablo, -6.4 dB
+    (0x8afeab3b, 0.5012) // pico es mateo, -6.0 dB
+    (0x1233a8ff, 1.8408) // pico fr amelie, +5.3 dB
+    (0x4d67e6fa, 1.3964) // pico fr lea, +2.9 dB
+    (0x15d70586, 1.3964) // pico fr theo, +2.9 dB
+    (0x0583c737, 0.5957) // pico fr baptiste, -4.5 dB
+    (0x3b8ab14e, 1.3335) // pico it francesca, +2.5 dB
+    (0x80f88f8e, 0.4416) // pico it alessandro, -7.1 dB
+    (0x5496d9e3, 0.7161) // pico it giorgio, -2.9 dB
+    (0x838b3021, 1.1350) // pico it davide, +1.1 dB
+    (0xb5e2fa25, 0.5188) // pico de anna, -5.7 dB
+    (0xb42465ea, 0.8414) // pico de mia, -1.5 dB
+    (0x0d305d35, 1.3183) // pico de lukas, +2.4 dB
+    (0xd68c7993, 0.6310) // pico de paul, -4.0 dB
+    (0xc3bd6a50, 1.1092) // pico pt juliana, +0.9 dB
+    (0xda96d186, 1.2023) // pico pt larissa, +1.6 dB
+    (0x7f561696, 1.7783) // pico pt gustavo, +5.0 dB
+    (0x7c10a661, 0.4624) // pico pt caio, -6.7 dB
+    (0x659e643d, 0.5623) // nano en eleanor, -5.0 dB
+    (0xada9cb30, 0.6839) // nano en martha, -3.3 dB
+    (0x15d3a54a, 0.4519) // nano en serena, -6.9 dB
+    (0xebe97414, 1.2882) // nano en iris, +2.2 dB
+    (0xab5e1d93, 0.6026) // nano en grace, -4.4 dB
+    (0x5b7210b4, 0.7413) // nano en edith, -2.6 dB
+    (0xf166f8d9, 0.8414) // nano en otis, -1.5 dB
+    (0x81334e96, 0.6761) // nano en vincent, -3.4 dB
+    (0x224d7699, 1.4125) // nano en max, +3.0 dB
+    (0x3f695b8a, 0.8913) // nano en danny, -1.0 dB
+    (0x0aee9186, 0.7244) // nano es sofia, -2.8 dB
+    (0x65b709f3, 1.3183) // nano es elena, +2.4 dB
+    (0xe307a94c, 0.4677) // nano es pablo, -6.6 dB
+    (0xf6f1fc6c, 0.5070) // nano es mateo, -5.9 dB
+    (0x9170e797, 1.4289) // nano fr juliette, +3.1 dB
+    (0x0c199edd, 0.7328) // nano fr gabriel, -2.7 dB
+    (0x8691a026, 1.3335) // nano fr nicolas, +2.5 dB
+    (0xb31521fe, 1.3032) // nano it francesca, +2.3 dB
+    (0x1930723b, 0.4217) // nano it alessandro, -7.5 dB
+    (0x3ee7c57e, 0.6761) // nano it giorgio, -3.4 dB
+    (0xe05dab29, 1.0471) // nano it davide, +0.4 dB
+    (0x8b9e61fd, 0.4786) // nano de anna, -6.4 dB
+    (0x3ee2fa03, 1.0000) // nano de mia, +0.0 dB
+    (0xda781b46, 1.3335) // nano de lukas, +2.5 dB
+    (0x7e9cd0ea, 0.6026) // nano de paul, -4.4 dB
+    (0xc9dd81b7, 1.3335) // nano pt juliana, +2.5 dB
+    (0x6dedadc1, 1.5668) // nano pt larissa, +3.9 dB
+    (0x868b67d6, 1.6788) // nano pt gustavo, +4.5 dB
+    (0x1bdb8f77, 0.4365) // nano pt caio, -7.2 dB
+]
+
+/// Makes all voices we know about equally loud.
+pub fn Voices.even_out(mut v: Voices) {
+    for i in 0..v.sums.len() {
+        for (sum, gain) in GAINS { if sum == v.sums[i] { v.gains[i] = gain } }
+    }
+}
+
+/// What the samples of a voice are multiplied by. 1 unless [[Voices.even_out]] knew the voice.
+pub fn Voices.gain(v: Voices, voice: u64) -> f32 { v.gains[voice] }

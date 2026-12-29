@@ -1,0 +1,304 @@
+/// French spelling, glides and liaison. See Advanced French Grammar
+/// ch. 3 and OQLF, Changements phoniques dans les liaisons.
+namespace bie.phon
+
+/// One byte per letter. Retain é, è, ô, ï, ç and œ as E, F, O, I, C and W.
+priv fn fr_ascii(raw: str) -> str {
+    let b: Vec<u8> = []
+    for ch in raw.chars() {
+        let c = ch.to_u64()
+        if c < 128 { b.push(c.to_u8())
+            continue }
+        let v: u8 = match c {
+            0xe9 => 'E', 0xe8 | 0xea | 0xeb => 'F', 0xe0 | 0xe1 | 0xe2 | 0xe3 | 0xe4 | 0xe5 => 'a', 0xe7 => 'C'
+            0xf4 => 'O', 0xf2 | 0xf3 | 0xf5 | 0xf6 => 'o', 0xec | 0xed | 0xee => 'i', 0xef => 'I', 0xf9 | 0xfa | 0xfb | 0xfc => 'u', 0x153 | 0xf8 => 'W'
+            0xe6 => 'E', 0xf0 => 'd', 0xfd | 0xff => 'y', 0xfe => 't', 0xdf => 's'
+            _ => 0
+        }
+        if v != 0 { b.push(v) }
+        else if c == 0xf1 {
+            b.push('g')
+            b.push('n')
+        } else if !b.is_empty() {
+            let i = b.len() - 1
+            if b[i] == 'e' { b[i] = if c == 0x301 { 'E' } else { 'F' } }
+            else if b[i] == 'i' && c == 0x308 { b[i] = 'I' }
+            else if b[i] == 'c' && c == 0x327 { b[i] = 'C' }
+            else if b[i] == 'o' && c == 0x302 { b[i] = 'O' }
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn fr_front(c: u8) -> bool { front(c) || c == 'y' || c == 'E' || c == 'F' || c == 'I' }
+priv fn fr_vowel(c: u8) -> bool { fr_front(c) || c == 'a' || c == 'u' || c == 'o' || c == 'O' || c == 'W' }
+
+priv fn fr_initial(w: str) -> bool {
+    if w.is_empty() { return false }
+    if fr_vowel(w.byte(0)) { return !in_cs(w, ["onze", "oui"]) }
+    if w.byte(0) != 'h' { return false }
+    for onset in ["haut", "huit", "hont", "hasard", "hEros", "hors", "hall", "haricot", "haine", "hache"] {
+        if w.starts_with(onset) { return false }
+    }
+    true
+}
+
+/// Infer silent third-person -ent versus a nasal vowel in nouns and adverbs.
+priv fn fr_verb(w: str) -> bool {
+    if !w.ends_with("ent") || w.len() < 5 { return false }
+    if w.ends_with("aient") || w.ends_with("issent") || w.ends_with("iennent") { return true }
+    if w.ends_with("ment") { return in_cs(w, ["aiment", "dorment", "ferment", "forment", "nomment", "expriment"]) }
+    if w.ends_with("ient") && !w.ends_with("oient") || w.ends_with("dent") && !w.ends_with("ndent") { return false }
+    !in_cs(w, ["souvent", "argent", "prEsent", "absent", "content", "accent", "orient", "talent", "violent",
+               "urgent", "serpent", "parent", "diffErent", "intelligent", "agent", "client"])
+}
+
+/// Keep silent e while scanning to distinguish fin and fine, vert and verte.
+priv fn fr_end(w: str) -> u64 {
+    let n = w.len()
+    if n < 2 { return n }
+    if fr_verb(w) { return n - 2 }
+    if (w.ends_with("s") || w.ends_with("x")) && !in_cs(w, ["sens", "mars", "bus", "os", "lys", "hElas", "ours", "jadis"]) { n -= 1 }
+    if n < 2 { return n }
+    let stem = w[..n]
+    if in_cs(stem, ["ouest", "net", "brut", "but", "exact", "direct", "correct", "contact", "sud", "test"]) { return n }
+    if stem.ends_with("ert") || stem.ends_with("ct") && !in_cs(stem, ["respect", "aspect"]) || stem.ends_with("et") { return n }
+    if stem.ends_with("ect") || stem.ends_with("gt") { return n - 2 }
+    let c = stem.byte(n - 1)
+    if c == 't' || c == 'd' || c == 'p' || c == 'g' || c == 'z' && !stem.ends_with("ez") { return n - 1 }
+    if in_cs(stem, ["blanc", "tabac", "banc", "franc", "estomac", "tronc", "outil", "gentil", "fusil", "sourcil", "clef", "plomb"]) { return n - 1 }
+    n
+}
+
+priv fn fr_nasal(w: str, i: u64) -> bool {
+    let c = letter(w, i)
+    let n = letter(w, i + 1)
+    (c == 'n' || c == 'm') && !fr_vowel(n) && n != 'n' && n != 'm' && n != 'h' &&
+        (c == 'n' || n == 'p' || n == 'b' || n == 0)
+}
+
+// Initial ill- and several productive stems keep /l/. Other -ill-
+// normally has a glide (fille, famille, pupille).
+priv fn fr_lateral(w: str, i: u64) -> bool {
+    i == 0 || in_cs(w[..i], ["m", "v", "tranqu", "dist", "osc", "inst", "pEnic", "bac"]) ||
+        w.starts_with("pupillair")
+}
+
+priv fn fr_sounds(w: str) -> str {
+    let i: u64 = 0
+    let out = ""
+    while i < w.len() {
+        let c = w.byte(i)
+        let p = before(w, i)
+        let n = letter(w, i + 1)
+        let t = letter(w, i + 2)
+        let rest = w[i..]
+        if i == 0 && (rest.starts_with("ennui") || rest.starts_with("emmen") || rest.starts_with("emmF")) {
+            out.push("ɑ̃")
+            i += 2
+            continue
+        }
+        if rest.starts_with("eau") { out.push("o")
+            i += 3
+            continue }
+        if rest.starts_with("oin") && fr_nasal(w, i + 2) { out.push("wɛ̃")
+            i += 3
+            continue }
+        if (c == 'a' || c == 'e') && (n == 'i' || n == 'y') && fr_nasal(w, i + 2) {
+            out.push("ɛ̃")
+            i += 3
+            continue
+        }
+        if fr_vowel(c) && fr_nasal(w, i + 1) && c != 'E' && c != 'F' {
+            out.push(match c {
+                'a' => "ɑ̃", 'e' => if p == 'i' && !rest.starts_with("enc") && !rest.starts_with("ent") || p == 'y' || p == 'E' { "ɛ̃" } else { "ɑ̃" }
+                'o' => "ɔ̃", 'u' => "œ̃", _ => "ɛ̃"
+            })
+            i += 2
+            continue
+        }
+        if rest.starts_with("oeu") { out.push(if i + 3 == w.len() { "ø" } else { "œ" })
+            i += 3
+            continue }
+        if c == 'i' && n == 'l' && (t == 'l' && !fr_lateral(w, i) || t == 0 && fr_vowel(p)) {
+            if !fr_vowel(p) { out.push("i") }
+            out.push("j")
+            i += if t == 'l' { 3 } else { 2 }
+            continue
+        }
+        if rest == "er" && !in_cs(w, ["mer", "fer", "cher", "hier", "hiver", "enfer", "amer", "ver", "super"]) || rest == "ez" {
+            out.push("e")
+            break
+        }
+        if rest == "et" && w != "net" { out.push("ɛ")
+            break }
+        // A written e in a closed syllable is generally open. A single
+        // consonant followed by a vowel starts the next syllable.
+        let closed = n != 0 && (!fr_vowel(t) && t != 'h' && !(t == 'r' && (n == 't' || n == 'p' || n == 'b')))
+        let a = match c {
+            'a' if n == 'u' => { i += 1
+                "o" }
+            'a' | 'e' if n == 'i' && !(t == 'l' && (i + 3 == w.len() || letter(w, i + 3) == 'l')) => { i += 1
+                "ɛ" }
+            'a' | 'e' if n == 'y' => "ɛ"
+            'a' => "a"
+            'e' | 'W' if n == 'u' => { i += 1
+                if t == 0 || t == 'x' || t == 'z' || t == 's' || t == 'v' || fr_vowel(letter(w, i + 3)) { "ø" } else { "œ" } }
+            'W' => "œ"
+            'e' if n == 0 => ""
+            'e' if n == 'a' && t == 'n' => ""
+            'e' if n == 'i' && t == 'l' => "ɛ"
+            'e' if i == 0 && n == 'f' && t == 'f' && w != "effe" => "e"
+            'e' if n == 't' && t == 'h' => "ɛ"
+            'e' if p == 'r' && i == 1 && (t == 'l' || t == 'r' || n == 's' && t == 's') => "ə"
+            'e' if closed || n == 'x' => "ɛ"
+            'e' if fr_vowel(p) || n == 'r' && i >= 3 => ""
+            'e' if i < 3 || i > 1 && !fr_vowel(w.byte(i - 2)) && p != 'h' && w.byte(i - 2) != 'n' => "ə"
+            'e' => ""
+            'E' => "e", 'F' => "ɛ"
+            'o' if n == 'u' => { i += 1
+                if fr_vowel(t) && t != 'e' && !rest.starts_with("ouill") { "w" } else { "u" } }
+            'o' if n == 'i' && !(t == 'l' && letter(w, i + 3) == 'l') || n == 'y' => { if n == 'i' { i += 1 }
+                "wa" }
+            'o' => if n == 0 || !closed && !(t == 'e' && i + 3 == w.len()) { "o" } else { "ɔ" }
+            'O' => "o"
+            'i' | 'y' if fr_vowel(n) && !(n == 'e' && t == 0) => "j"
+            'i' | 'y' | 'I' => "i"
+            'u' => "y"
+            'c' if n == 'h' => { i += 1
+                if t == 'r' || t == 'l' || t == 'W' { "k" } else { "ʃ" } }
+            'c' if fr_front(n) => "s"
+            'c' if n == 'q' || n == 'k' => ""
+            'C' => "s"
+            'c' | 'k' => "k"
+            'q' => { if n == 'u' { i += 1 }
+                "k" }
+            'g' if n == 'n' => { i += 1
+                "nj" }
+            'g' if n == 'u' && fr_front(t) => { i += 1
+                "ɡ" }
+            'g' if fr_front(n) => { if n == 'e' && (t == 'a' || t == 'o') { i += 1 }
+                "ʒ" }
+            'g' => "ɡ"
+            'h' => ""
+            'j' => "ʒ"
+            'p' if p == 'm' && n == 't' => ""
+            'p' if n == 'h' => { i += 1
+                "f" }
+            'r' => "ʁ"
+            's' if fr_vowel(p) && fr_vowel(n) => "z"
+            's' if n == 'c' && fr_front(t) => ""
+            't' if p == 'r' && n == 0 && w.ends_with("ert") => ""
+            't' if n == 'i' && w != "Etions" && p != 'r' && (t == 'o' || rest.starts_with("tienc") || rest.starts_with("tient") && p == 'a') && p != 's' => "s"
+            't' if n == 'h' => { i += 1
+                "t" }
+            'x' => if p == 'e' && fr_vowel(n) { "ɡz" } else { "ks" }
+            'w' => "w"
+            _ => w[i..i + 1].clone()
+        }
+        out.push(a)
+        if c == n && !fr_vowel(c) && !(c == 'c' && fr_front(t)) { i += 1 }
+        i += 1
+    }
+    out
+}
+
+/// Kitten marks the last full vowel of a stress group. Clitics have
+/// no accent, and many particles carry only secondary stress.
+priv fn fr_stress(s: str, accent: str) -> str {
+    let pos: u64 = 0
+    let last = s.len()
+    for c in s.chars() {
+        let v = c.to_u64()
+        if v == 'a' || v == 'e' || v == 'i' || v == 'o' || v == 'u' || v == 'y' ||
+           v == 0x153 || v == 0xf8 || v == 0x251 || v == 0x25b || v == 0x254 { last = pos }
+        pos += if v < 128 { 1 } else { 2 }
+    }
+    if last == s.len() { return s.clone() }
+    "${s[..last]}$accent${s[last..]}"
+}
+
+priv fn fr_word(w: str, next: str) -> str {
+    let link = fr_initial(next)
+    let weak = match w {
+        "quels" | "quelles" => "kɛl", "leur" | "leurs" => "lœʁ", "tant" => "tɑ̃"
+        "comme" => "kɔm", "tout" => "tu", "quel" | "quelle" => "kɛl", "toute" => "tut", "toutes" => "tut", "entre" => "ɑ̃tʁ"
+        "le" => "lə", "de" => "də", "je" => "ʒə", "me" => "mə", "te" => "tə", "se" => "sə"
+        "ce" => "sə", "ne" => "nə", "que" => "kə", "la" => "la", "du" => "dy", "au" => "o"
+        "et" => "e", "ou" => "u", "a" => "a", "ai" => "e", "il" => "il", "elle" => "ɛl"
+        "tu" => "ty", "qui" => "ki", "une" => "yn", "sa" => "sa", "ma" => "ma", "ta" => "ta"
+        "les" => "le", "des" => "de", "ces" => "se", "mes" => "me", "tes" => "te", "ses" => "se"
+        "aux" => "o", "vous" => "vu", "nous" => "nu", "ils" => "il", "elles" => "ɛl"
+        "un" => "œ̃", "est" | "es" => "ɛ", "as" => "a", "ont" | "on" => "ɔ̃", "sont" | "son" => "sɔ̃"
+        "mon" => "mɔ̃", "ton" => "tɔ̃", "en" => "ɑ̃", "dans" => "dɑ̃"
+        "pas" => "pa", "par" => "paʁ", "sans" => "sɑ̃", "pour" => "puʁ", "mais" => "mɛ"
+        "sur" => "syʁ", "chez" => "ʃe", "y" => "i", "cet" | "cette" => "sɛt", "ceux" => "sø"
+        _ => ""
+    }
+    let liaison = ""
+    if link && w.len() > 1 && w != "et" {
+        let final = w.byte(w.len() - 1)
+        if (final == 's' || final == 'x' || final == 'z') && (weak != "" || w.ends_with("ez") ||
+            in_cs(w, ["deux", "trois", "six", "dix", "trFs", "plus", "moins", "grands", "petits", "bons", "beaux", "autres",
+                      "quelques", "premiers", "derniers", "nos", "vos", "leurs", "certains", "vingts", "cents", "depuis", "suis"])) { liaison = "z" }
+        else if w.ends_with("ait") || fr_verb(w) || in_cs(w, ["est", "ont", "sont", "tout", "quand", "grand", "petit", "vingt", "cent", "doit", "peut", "faut"]) { liaison = "t" }
+        else if in_cs(w, ["un", "on", "en", "mon", "ton", "son", "bien", "aucun"]) { liaison = "n" }
+    }
+    if weak != "" {
+        if (next == "" || is_kept_punct(next.byte(0))) && !in_cs(w, ["elle", "il", "est", "elles", "ils", "que", "ai", "es"]) {
+            return fr_stress(weak, "ˈ")
+        }
+        return "$weak$liaison"
+    }
+    // Six, dix and huit lose their final consonant before most nouns.
+    let before_noun = !next.is_empty() && !link && !is_kept_punct(next.byte(0))
+    let sound = match w {
+        "six" | "dix" => {
+            let first = if w == "six" { "si" } else { "di" }
+            if w == "dix" && in_cs(next, ["huit", "neuf", "huitiFme", "neuviFme"]) { "diz" }
+            else if before_noun || link { first } else { "${first}s" }
+        }
+        "huit" => if before_noun { "yi" } else { "yit" }
+        "sept" => "sɛt", "neuf" => if next == "heure" || next == "heures" || next == "ans" { "nœv" } else { "nœf" }
+        "vingt" if next == "deux" || next == "trois" || next == "quatre" || next == "cinq" || next == "six" || next == "sept" || next == "huit" || next == "neuf" => "vɛ̃t"
+        "uniFme" => "ynjɛm", "deuxiFme" => "døzjɛm", "sixiFme" => "sizjɛm", "dixiFme" => "dizjɛm"
+        "eu" | "eus" | "eut" => "y", "eux" => "ø", "eau" => "o", "oeufs" | "Wufs" => "ø"
+        "femme" | "femmes" => "fam", "monsieur" => "məsjø", "messieurs" => "mesjø"
+        "fils" => "fis", "ville" => "vil", "pays" => "pei", "temps" => "tɑ̃"
+        "tous" => if next == "les" || next == "ces" { "tu" } else { "tus" }
+        "second" => "səɡɔ̃", "seconde" | "secondes" => "səɡɔ̃d", "aout" => "ut"
+        "oui" => "wi", "yeux" => "jø", "hier" => "jɛʁ", "fier" => "fjɛʁ", "hiver" => "ivɛʁ"
+        "bien" => "bjɛ̃", "trFs" => "tʁɛ", "dEs" => "de", "plus" => "ply"
+        "donc" => "dɔ̃k", "long" => "lɔ̃", "faim" => "fɛ̃", "nom" => "nɔ̃"
+        "jusque" => "ʒysk", "quatre" => "katʁ", "fait" => "fɛ", "faisait" => "fəzɛ"
+        "hashtag" => "aʃtaɡ", "pool" => "pul", "club" => "klœb", "weekend" => "wikɛnd"
+        "clef" | "clefs" => "kle", "eh" => "ɛ", "e" => "ə", "ix" => "iks"
+        "ben" => "bɛn", "jeune" | "jeunes" => "ʒœn", "oeil" | "Wil" => "œj"
+        "pied" | "pieds" => "pje", "bec" => "bɛk", "ad" => "ad"
+        "notre" => "notʁ", "votre" => "votʁ"
+        "quelque" | "quelques" => "kɛlkə", "presque" => "pʁɛskə"
+        "maintenant" => "mɛ̃tnɑ̃", "faisons" => "fəzɔ̃", "faisant" => "fəzɑ̃"
+        "celsius" => "sɛlsjys", "mars" => "maʁs", "juin" => "ʒyɛ̃", "mai" => "mɛ"
+        _ => {
+            if w.ends_with("ai") && w != "vrai" && w.len() > 3 {
+                "${fr_sounds(w[..w.len() - 2])}e"
+            } else { fr_sounds(w[..fr_end(w)]) }
+        }
+    }
+    let accent = if in_cs(w, ["avec", "suis", "aussi", "lui", "alors", "toujours", "depuis", "encore", "autre", "ainsi", "aprFs", "maintenant"]) { "ˌ" } else { "ˈ" }
+    "${fr_stress(sound, accent)}$liaison"
+}
+
+priv fn french(raw: str, next: str) -> str {
+    let w = fr_ascii(raw)
+    let following = fr_ascii(next)
+    if in_cs(w, ["john", "james", "mary", "william", "smith", "george", "google", "microsoft", "wifi", "web", "apple", "online"]) { return loan(w) }
+    if (try w.find("'")) is .Ok(p) {
+        let prefix = match w[..p] {
+            "qu" => "k", "c" => "s", "j" => "ʒ", "s" => "s", "jusqu" => "ʒysk", "lorsqu" => "lɔʁsk", "puisqu" => "pyisk"
+            _ => fr_sounds(w[..p])
+        }
+        return "$prefix${fr_word(w[p + 1..], following)}"
+    }
+    fr_word(w, following)
+}

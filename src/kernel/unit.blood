@@ -16,7 +16,7 @@ pub enum Unit {
     Dot
     /// `i16 * i16` summed in pairs (`vpmaddwd`). Fastest on AVX2.
     Madd
-    /// Q4_0 packed tiles only: eight unsigned-by-signed byte pair sums per i16 lane.
+    /// 4- to 6-bit packed and stored tiles on AVX2: unsigned-by-signed byte pair sums per i16 lane.
     Pairs
     /// Signed byte products summed in fours (AArch64 dotprod).
     Sdot

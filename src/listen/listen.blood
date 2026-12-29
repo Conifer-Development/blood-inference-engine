@@ -54,6 +54,8 @@ priv struct Part {
 
 priv struct Recording {
     ask: Request
+    /// A previous part of this recording can suggest words for the next one.
+    recent: Vec<u32> = []
     parts: Vec<Part>
     /// The part whose text goes out next, and how much of it did.
     turn: u64 = 0
@@ -65,10 +67,10 @@ priv struct Recording {
 }
 
 /// The rows of one part, called `vocab + base` and up.
-priv struct Rows { key: u64, base: u64, rows: Vec<f32> }
+struct Rows { key: u64, base: u64, rows: Vec<f32>, start: u64, forced: bool, recent: Vec<u32> }
 
 /// The network with its caches and buffers.
-priv struct Net {
+struct Net {
     model: bie.model.Model
     cache: bie.model.Cache
     work: bie.model.Workspace
@@ -77,6 +79,11 @@ priv struct Net {
     /// The batch, with the rows it needs next to each other.
     steps: Vec<bie.model.Step> = []
     rows: Vec<f32> = []
+    max_batch: u64
+    logit_limit: u64
+    header: Vec<u32>
+    drafts: Vec<Draft>
+    extra: Vec<Guess> = []
 }
 
 /// The words around a recording.
@@ -118,11 +125,14 @@ pub fn Engine.new(move model: bie.model.Model, move tok: bie.tok.Tokenizer, move
     if words.opening.len() + words.middle.len() + words.closing.len() > 16 { fail Mismatch { message: "the language model isn't Qwen3-ASR: it lacks the marks around a recording" } }
     let sched = bie.sched.Engine.new(slots, CTX, max_batch, model.config.vocab)
     sched.rows = true
+    // Never speculate beyond 64 rows or 40 MB of logits across all slots.
+    let logit_limit = std.num.min(64, 10_000_000 / model.config.vocab)
+    let header = tok.encode("language English$TAG", true)
     let cache = bie.model.Cache.new(model.config, slots, CTX)
     Engine {
         tok
         sched
-        net: Net { model, cache, work: bie.model.Workspace.new() }
+        net: Net { model, cache, work: bie.model.Workspace.new(), max_batch, logit_limit, header, drafts: [Draft {} for _ in 0..slots] }
         encoder
         work: bie.audio.Workspace.new()
         words
@@ -164,15 +174,33 @@ pub fn Engine.has_work(e: Engine) -> bool { !e.recordings.is_empty() || e.sched.
 pub fn Engine.step(mut e: Engine, data: [u8], sound: [u8], mut events: Vec<Event>) needs { std.tasks.Tasks } {
     e.start_part(sound)
     let heard: Vec<bie.sched.Event> = []
+    e.net.extra.clear()
     round(mut e.sched, e.tok, mut e.net, data, mut heard)
+    e.collect(heard)
+    // Check one token at a time so even a mid-draft cancellation takes effect.
+    let missed = NO_KEY
+    for i in 0..e.net.extra.len() {
+        let g = e.net.extra[i]
+        if g.key == missed { continue }
+        heard.clear()
+        if e.sched.accept_draft(e.tok, g.key, g.step, g.row, mut heard) {
+            e.net.drafts[g.step.slot.to_u64()].history.push(g.step.token)
+            e.collect(heard)
+        } else {
+            missed = g.key
+        }
+    }
+    for r in mut e.recordings { r.speak(mut events) }
+    e.recordings.retain { r => r.turn < r.parts.len() }
+}
+
+priv fn Engine.collect(mut e: Engine, heard: [bie.sched.Event]) {
     for h in heard {
         match h {
             .Text { id, text } => e.hear(id, text)
             .Done { id, prompt_tokens, completion_tokens, .. } => e.end_part(id, prompt_tokens, completion_tokens)
         }
     }
-    for r in mut e.recordings { r.speak(mut events) }
-    e.recordings.retain { r => r.turn < r.parts.len() }
 }
 
 /// The recording and the part that run as `key`.
@@ -200,10 +228,14 @@ priv fn Engine.start_part(mut e: Engine, sound: [u8]) needs { std.tasks.Tasks } 
     let .Some((r, p)) = best else { return }
     if all >= e.slots { return }
     let Part { from, to, .. } = e.recordings[r].parts[p]
-    let samples = e.recordings[r].ask.samples.slice(from, to)
-    if samples.len() < LEAST { samples.append_copy(Vec.filled(LEAST - samples.len(), 0.0)) }
     let rows: Vec<f32> = []
-    e.encoder.encode(sound, samples, mut e.work, mut rows)
+    if to - from < LEAST {
+        let padded = Vec.filled<f32>(LEAST, 0.0)
+        let _ = std.slice.copy_from(mut padded.slice_mut(0, to - from), e.recordings[r].ask.samples[from..to])
+        e.encoder.encode(sound, padded, mut e.work, mut rows)
+    } else {
+        e.encoder.encode(sound, e.recordings[r].ask.samples[from..to], mut e.work, mut rows)
+    }
     let n = rows.len() / e.net.model.config.dim
     if e.next_row + n > LAST_ROW { e.next_row = 0 }
     let base = e.next_row
@@ -223,9 +255,10 @@ priv fn Engine.start_part(mut e: Engine, sound: [u8]) needs { std.tasks.Tasks } 
     }
     e.recordings[r].parts[p].open = forced
     e.recordings[r].parts[p].key = .Some(key)
-    e.net.known.push(Rows { key, base, rows })
+    let recent = std.mem.take(mut e.recordings[r].recent)
+    e.net.known.push(Rows { key, base, rows, start: prompt.len(), forced, recent })
     // Nobody says more than 10 tokens in a second. A model that goes on has lost its way.
-    let max_tokens = 64 + samples.len() * 10 / RATE.to_u64()
+    let max_tokens = 64 + std.num.max(LEAST, to - from) * 10 / RATE.to_u64()
     let request = bie.sched.Request { id: key, prompt, max_tokens, params: bie.sample.Params { temperature: 0.0 }, stops: [] }
     // The prompt always fits: that is what `CTX`, `PART` and `MAX_CONTEXT` are for.
     if (try e.sched.submit(move request)) is .Err(_) { e.end_part(key, 0, 0) }
@@ -235,28 +268,45 @@ priv fn Engine.start_part(mut e: Engine, sound: [u8]) needs { std.tasks.Tasks } 
 priv fn round(mut s: bie.sched.Engine, tok: bie.tok.Tokenizer, mut net: Net, data: [u8], mut events: Vec<bie.sched.Event>) needs { std.tasks.Tasks } {
     s.step(tok, mut events) { copies, batch, mut logits =>
         for c in copies { net.cache.copy_range(c.src, c.dst, c.start, c.end) }
-        net.gather(batch)
-        net.model.forward_mixed(data, mut net.cache, mut net.work, net.steps, net.rows, mut logits)
+        let source = gather(batch, net.model.config.vocab, net.model.config.dim, net.known, mut net.drafts, mut net.steps, mut net.rows)
+        net.predict()
+        let rows = if source is .Some(k) { net.known[k].rows.view_of() } else { net.rows.view_of() }
+        net.model.forward_mixed(data, mut net.cache, mut net.work, net.steps, rows, mut logits)
     }
 }
 
-/// Copies the batch, with the rows its tokens stand for.
-priv fn Net.gather(mut n: Net, batch: [bie.model.Step]) {
-    let vocab = n.model.config.vocab
-    let d = n.model.config.dim
-    n.steps.clear()
-    n.rows.clear()
+/// Usually only one part has sound in the batch, even while others decode.
+/// Its row numbers can be rebased directly into that part's buffer.
+priv fn gather(batch: [bie.model.Step], vocab: u64, d: u64, known: [Rows], mut drafts: [Draft],
+               mut steps: Vec<bie.model.Step>, mut rows: Vec<f32>) -> Option<u64> {
+    steps.clear()
+    rows.clear()
+    let source: Option<u64> = .None
+    let mixed = false
     for s in batch {
         let one = s
         if s.token.to_u64() >= vocab {
             let row = s.token.to_u64() - vocab
-            one.token = (vocab + n.rows.len() / d).to_u32()
-            let k = n.known.find_index({ x => row >= x.base && row < x.base + x.rows.len() / d }) ?? 0
-            let at = (row - n.known[k].base) * d
-            for x in n.known[k].rows[at..at + d] { n.rows.push(x) }
+            let k = known.find_index({ x => row >= x.base && row < x.base + x.rows.len() / d }) ?? 0
+            if row == known[k].base { drafts[s.slot.to_u64()].begin(known[k]) }
+            if source is .Some(previous) && previous != k { mixed = true }
+            source = .Some(k)
+            one.token -= known[k].base.to_u32()
         }
-        n.steps.push(one)
+        steps.push(one)
     }
+    if !mixed { return source }
+    // A split prompt left room for another part. Copy only the requested rows.
+    for i in 0..batch.len() {
+        let token = batch[i].token.to_u64()
+        if token < vocab { continue }
+        let row = token - vocab
+        let k = known.find_index({ x => row >= x.base && row < x.base + x.rows.len() / d }) ?? 0
+        let at = (row - known[k].base) * d
+        steps[i].token = (vocab + rows.len() / d).to_u32()
+        for x in known[k].rows[at..at + d] { rows.push(x) }
+    }
+    .None
 }
 
 /// Adds to the text of the part `key`.
@@ -278,6 +328,10 @@ priv fn Engine.hear(mut e: Engine, key: u64, text: str) {
 priv fn Engine.end_part(mut e: Engine, key: u64, prompt_tokens: u64, completion_tokens: u64) {
     e.net.known.retain { x => x.key != key }
     let .Some((r, p)) = e.find(key) else { return }
+    if e.recordings[r].parts.any({ part => part.key is .None }) && e.net.drafts.find_index({ d => d.key == key }) is .Some(slot) {
+        let history = e.net.drafts[slot].history
+        e.recordings[r].recent = history.slice(history.len() - std.num.min(history.len(), 512), history.len())
+    }
     e.recordings[r].prompt_tokens += prompt_tokens
     e.recordings[r].completion_tokens += completion_tokens
     let text = unstuck(e.recordings[r].parts[p].text).trim()

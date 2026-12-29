@@ -1,0 +1,1063 @@
+/// Shared ASCII/scanning helpers, number-to-words formatters, and consolidated lookup
+/// tables for `bie.phon` text normalization.
+namespace bie.phon
+
+// ---------------------------------------------------------------------------
+// Character, slice, and table-lookup primitives
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn is_ascii_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@inline
+priv fn is_ascii_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+@inline
+priv fn is_ascii_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+
+@inline
+priv fn is_ascii_lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+
+@inline
+priv fn is_ascii_alnum(c: u8) -> bool { is_ascii_alpha(c) || is_ascii_digit(c) }
+
+/// Word byte for ASCII tokens (deliberately excludes non-ASCII symbols like €, £, ¥, √, ±, —, “).
+@inline
+priv fn is_word_byte(c: u8) -> bool { is_ascii_alnum(c) || c == '_' }
+
+@inline
+priv fn is_space_byte(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+@inline
+priv fn ascii_lower_byte(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+priv fn ascii_eq_ci(a: [u8], b: str) -> bool {
+    let bb: [u8] = b
+    if a.len() != bb.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(bb[i]) { return false }
+    }
+    true
+}
+
+priv fn ascii_eq_cs(a: [u8], b: str) -> bool {
+    let bb: [u8] = b
+    if a.len() != bb.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != bb[i] { return false }
+    }
+    true
+}
+
+priv fn in_ci(w: [u8], list: [str]) -> bool {
+    for item in list {
+        if ascii_eq_ci(w, item) { return true }
+    }
+    false
+}
+
+priv fn in_cs(w: [u8], list: [str]) -> bool {
+    for item in list {
+        if ascii_eq_cs(w, item) { return true }
+    }
+    false
+}
+
+priv fn lookup_ci(w: [u8], table: [(str, str)]) -> str {
+    for (k, v) in table {
+        if ascii_eq_ci(w, k) { return v.clone() }
+    }
+    ""
+}
+
+priv fn lookup_cs(w: [u8], table: [(str, str)]) -> str {
+    for (k, v) in table {
+        if ascii_eq_cs(w, k) { return v.clone() }
+    }
+    ""
+}
+
+priv fn is_word_start(b: [u8], i: u64) -> bool { i == 0 || !is_word_byte(b[i - 1]) }
+priv fn is_word_end(b: [u8], i: u64) -> bool { i >= b.len() || !is_word_byte(b[i]) }
+
+priv fn has_vowel_bytes(w: [u8]) -> bool {
+    for c in w {
+        let l = ascii_lower_byte(c)
+        if l == 'a' || l == 'e' || l == 'i' || l == 'o' || l == 'u' || l == 'y' { return true }
+    }
+    false
+}
+
+priv fn all_alpha_bytes(w: [u8]) -> bool {
+    if w.len() == 0 { return false }
+    for c in w { if !is_ascii_alpha(c) { return false } }
+    true
+}
+
+priv fn push_spaced_upper(mut out: std.bytes.Bytes, w: [u8]) {
+    for k in 0..w.len() {
+        if k > 0 { out.push_byte(' ') }
+        let c = w[k]
+        out.push_byte(if is_ascii_lower(c) { c - 32 } else { c })
+    }
+}
+
+priv fn parse_small_u64(s: [u8]) -> Option<u64> {
+    if s.len() == 0 { return .None }
+    let v: u64 = 0
+    for c in s {
+        if !is_ascii_digit(c) { return .None }
+        let d = (c - '0').to_u64()
+        if v > (std.u64.MAX - d) / 10 { return .None }
+        v = v * 10 + d
+    }
+    .Some(v)
+}
+
+priv fn parse_no_comma(s: [u8]) -> u64 {
+    let v: u64 = 0
+    for c in s {
+        if c == ',' { continue }
+        if !is_ascii_digit(c) { return 0 }
+        let d = (c - '0').to_u64()
+        if v > (std.u64.MAX - d) / 10 { return 2 }
+        v = v * 10 + d
+    }
+    v
+}
+
+priv fn scan_num(b: [u8], at: u64) -> u64 {
+    let n = b.len()
+    if at >= n || !is_ascii_digit(b[at]) { return at }
+    let i = at + 1
+    while i < n && (is_ascii_digit(b[i]) || b[i] == ',') { i += 1 }
+    while i > at + 1 && b[i - 1] == ',' { i -= 1 }
+    if i + 1 < n && b[i] == '.' && is_ascii_digit(b[i + 1]) {
+        i += 2
+        while i < n && is_ascii_digit(b[i]) { i += 1 }
+    }
+    i
+}
+
+priv fn scan_digits(b: [u8], at: u64, max_d: u64) -> u64 {
+    let i = at
+    let lim = std.num.min(b.len(), at + max_d)
+    while i < lim && is_ascii_digit(b[i]) { i += 1 }
+    i
+}
+
+/// Returns the previous ASCII alphabetic word ending before `at` (skipping whitespace/punctuation).
+priv fn prev_alpha_word(b: [u8], at: u64) -> [u8] {
+    let j = at
+    while j > 0 && (is_space_byte(b[j - 1]) || b[j - 1] == ',' || b[j - 1] == ':' || b[j - 1] == '(' || b[j - 1] == '"') {
+        j -= 1
+    }
+    let end = j
+    while j > 0 && is_ascii_alpha(b[j - 1]) { j -= 1 }
+    b[j..end]
+}
+
+/// Returns the ASCII alphabetic word immediately before the word returned by `prev_alpha_word`.
+priv fn prev2_alpha_word(b: [u8], at: u64) -> [u8] {
+    let j = at
+    while j > 0 && (is_space_byte(b[j - 1]) || b[j - 1] == ',' || b[j - 1] == ':' || b[j - 1] == '(' || b[j - 1] == '"') {
+        j -= 1
+    }
+    while j > 0 && is_ascii_alpha(b[j - 1]) { j -= 1 }
+    prev_alpha_word(b, j)
+}
+
+/// Returns the next ASCII alphabetic word starting after `at` (skipping whitespace).
+priv fn next_alpha_word(b: [u8], at: u64) -> [u8] {
+    let n = b.len()
+    let j = at
+    while j < n && is_space_byte(b[j]) { j += 1 }
+    let start = j
+    while j < n && is_ascii_alpha(b[j]) { j += 1 }
+    b[start..j]
+}
+
+priv fn is_addr_continuation(w: [u8]) -> bool {
+    in_cs(w, ["NW", "NE", "SW", "SE", "N", "S", "E", "W"]) ||
+    in_ci(w, ["apt", "suite", "unit", "floor", "building", "room"])
+}
+
+/// Whether `b[end..]` is followed only by sentence-ending position or closing quote/paren.
+priv fn is_sentence_end_after(b: [u8], end: u64) -> bool {
+    let n = b.len()
+    let j = end
+    while j < n && (b[j] == '"' || b[j] == '\'' || b[j] == ')') { j += 1 }
+    let sp = j
+    while sp < n && is_space_byte(b[sp]) { sp += 1 }
+    if sp == n { return true }
+    if sp > j && is_ascii_upper(b[sp]) {
+        return !is_addr_continuation(next_alpha_word(b, sp))
+    }
+    false
+}
+
+@inline
+priv fn is_degree_at(b: [u8], at: u64) -> bool {
+    at + 1 < b.len() && b[at] == 0xc2 && (b[at + 1] == 0xb0 || b[at + 1] == 0xba)
+}
+
+@inline
+priv fn is_minus_utf8(b: [u8], at: u64) -> bool {
+    at + 2 < b.len() && b[at] == 0xe2 && b[at + 1] == 0x88 && b[at + 2] == 0x92
+}
+
+priv fn omega_len_at(b: [u8], at: u64) -> u64 {
+    if at + 1 < b.len() && b[at] == 0xce && b[at + 1] == 0xa9 { return 2 }
+    if at + 2 < b.len() && b[at] == 0xe2 && b[at + 1] == 0x84 && b[at + 2] == 0xa6 { return 3 }
+    0
+}
+
+priv fn micro_len_at(b: [u8], at: u64) -> u64 {
+    if at + 1 < b.len() && ((b[at] == 0xc2 && b[at + 1] == 0xb5) || (b[at] == 0xce && b[at + 1] == 0xbc)) { return 2 }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Number-to-words (cardinal, ordinal, year, decade, decimal) — overflow-safe
+// ---------------------------------------------------------------------------
+
+priv fn small_word(n: u64) -> str {
+    let t: [str; 20] = [
+        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+        "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+        "seventeen", "eighteen", "nineteen",
+    ]
+    if n < 20 { t[n].clone() } else { "" }
+}
+
+priv fn small_ord(n: u64) -> str {
+    let t: [str; 20] = [
+        "zeroth", "first", "second", "third", "fourth", "fifth", "sixth", "seventh",
+        "eighth", "ninth", "tenth", "eleventh", "twelfth", "thirteenth", "fourteenth",
+        "fifteenth", "sixteenth", "seventeenth", "eighteenth", "nineteenth",
+    ]
+    if n < 20 { t[n].clone() } else { "" }
+}
+
+priv fn tens_word(t: u64) -> str {
+    let w: [str; 8] = ["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]
+    if t >= 2 && t <= 9 { w[t - 2].clone() } else { "" }
+}
+
+priv fn tens_ord(t: u64) -> str {
+    let w: [str; 8] = ["twentieth", "thirtieth", "fortieth", "fiftieth", "sixtieth", "seventieth", "eightieth", "ninetieth"]
+    if t >= 2 && t <= 9 { w[t - 2].clone() } else { "" }
+}
+
+priv fn decade_plural(t: u64) -> str {
+    let w: [str; 10] = ["hundreds", "tens", "twenties", "thirties", "forties", "fifties", "sixties", "seventies", "eighties", "nineties"]
+    if t < 10 { w[t].clone() } else { "" }
+}
+
+priv fn scale_word(idx: u64) -> str {
+    let w: [str; 6] = ["thousand", "million", "billion", "trillion", "quadrillion", "quintillion"]
+    if idx >= 1 && idx <= 6 { w[idx - 1].clone() } else { "" }
+}
+
+priv fn push_under_1000(mut out: std.bytes.Bytes, n: u64, ordinal: bool) {
+    let h = n / 100
+    let r = n % 100
+    if h > 0 {
+        out.push_str(small_word(h))
+        if r == 0 {
+            out.push_str(if ordinal { " hundredth" } else { " hundred" })
+            return
+        }
+        out.push_str(" hundred and ")
+    }
+    if r < 20 {
+        out.push_str(if ordinal { small_ord(r) } else { small_word(r) })
+    } else {
+        let t = r / 10
+        let u = r % 10
+        if u == 0 {
+            out.push_str(if ordinal { tens_ord(t) } else { tens_word(t) })
+        } else {
+            out.push_str(tens_word(t))
+            out.push_byte('-')
+            out.push_str(if ordinal { small_ord(u) } else { small_word(u) })
+        }
+    }
+}
+
+priv fn num_to_words(n: u64, ordinal: bool) -> str {
+    if n == 0 { return if ordinal { "zeroth" } else { "zero" } }
+    let groups: [u64; 7] = [0; 7]
+    let ng: u64 = 0
+    let v = n
+    while v > 0 && ng < 7 {
+        groups[ng] = v % 1000
+        v /= 1000
+        ng += 1
+    }
+    let lowest: u64 = 0
+    while lowest < ng && groups[lowest] == 0 { lowest += 1 }
+
+    let out = std.bytes.Bytes.with_capacity(64)
+    let first = true
+    let i = ng
+    while i > 0 {
+        i -= 1
+        let g = groups[i]
+        if g == 0 { continue }
+        if !first {
+            out.push_str(if i == 0 && g < 100 { " and " } else { ", " })
+        }
+        first = false
+        let is_last = i == lowest
+        if i == 0 {
+            push_under_1000(mut out, g, ordinal && is_last)
+        } else {
+            push_under_1000(mut out, g, false)
+            out.push_byte(' ')
+            out.push_str(scale_word(i))
+            if ordinal && is_last { out.push_str("th") }
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn cardinal_u64(n: u64) -> str { num_to_words(n, false) }
+priv fn ordinal_u64(n: u64) -> str { num_to_words(n, true) }
+
+priv fn spell_digits(s: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * 6)
+    let first = true
+    for c in s {
+        if is_ascii_digit(c) {
+            if !first { out.push_byte(' ') }
+            first = false
+            out.push_str(small_word((c - '0').to_u64()))
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn cardinal_digits(s: [u8]) -> str {
+    let val: u64 = 0
+    let digits: u64 = 0
+    let overflow = for c in s {
+        if !is_ascii_digit(c) { continue }
+        digits += 1
+        let d = (c - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10 { break true }
+        val = val * 10 + d
+    } else { false }
+    if digits == 0 { return "" }
+    if !overflow { return cardinal_u64(val) }
+    spell_digits(s)
+}
+
+priv fn ordinal_digits(s: [u8]) -> str {
+    let val: u64 = 0
+    let digits: u64 = 0
+    for c in s {
+        if !is_ascii_digit(c) { continue }
+        digits += 1
+        let d = (c - '0').to_u64()
+        if val > (std.u64.MAX - d) / 10 { return cardinal_digits(s) }
+        val = val * 10 + d
+    }
+    if digits == 0 { return "" }
+    ordinal_u64(val)
+}
+
+priv fn year_to_words(y: u64) -> str {
+    if y >= 1100 && y <= 2099 {
+        if y == 2000 { return "two thousand" }
+        if y >= 2001 && y <= 2009 { return "two thousand and ${small_word(y - 2000)}" }
+        let hi = y / 100
+        let lo = y % 100
+        if lo == 0 { return "${cardinal_u64(hi)} hundred" }
+        if lo < 10 { return "${cardinal_u64(hi)} oh-${small_word(lo)}" }
+        return "${cardinal_u64(hi)} ${cardinal_u64(lo)}"
+    }
+    cardinal_u64(y)
+}
+
+priv fn decade_to_words(y: u64) -> str {
+    if y == 2000 { return "two thousands" }
+    let hi = y / 100
+    let tens = (y % 100) / 10
+    if tens == 0 { return "${cardinal_u64(hi)} hundreds" }
+    "${cardinal_u64(hi)} ${decade_plural(tens)}"
+}
+
+priv fn decimal_str(s: [u8]) -> str {
+    let dot: u64 = s.len()
+    let has_digit = false
+    for i in 0..s.len() {
+        if is_ascii_digit(s[i]) { has_digit = true }
+        if s[i] == '.' && dot == s.len() { dot = i }
+    }
+    if !has_digit { return std.text.from_utf8_lossy(s) }
+    if dot == s.len() { return cardinal_digits(s) }
+    let out = std.bytes.Bytes.with_capacity(s.len() * 6 + 16)
+    let left = cardinal_digits(s[0..dot])
+    out.push_str(if left.len() > 0 { left } else { "zero" })
+    out.push_str(" point")
+    for i in dot + 1..s.len() {
+        if is_ascii_digit(s[i]) {
+            out.push_byte(' ')
+            out.push_str(small_word((s[i] - '0').to_u64()))
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Calendar tables (months, weekdays, timezones)
+// ---------------------------------------------------------------------------
+
+priv fn month_name(m: u64) -> str {
+    let names: [str; 12] = [
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December",
+    ]
+    if m >= 1 && m <= 12 { names[m - 1].clone() } else { "" }
+}
+
+priv fn max_days_in_month(mo: u64) -> u64 {
+    match mo {
+        2 => 29
+        4 | 6 | 9 | 11 => 30
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
+        _ => 0
+    }
+}
+
+priv fn is_month_word_ci(w: [u8]) -> bool {
+    in_ci(w, [
+        "january", "february", "march", "april", "may", "june",
+        "july", "august", "september", "october", "november", "december",
+        "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+    ])
+}
+
+priv fn lookup_month_abbr(w: [u8], case_sensitive: bool) -> str {
+    let tbl: [(str, str); 12] = [
+        ("Jan", "January"), ("Feb", "February"), ("Mar", "March"), ("Apr", "April"),
+        ("Jun", "June"), ("Jul", "July"), ("Aug", "August"), ("Sep", "September"),
+        ("Sept", "September"), ("Oct", "October"), ("Nov", "November"), ("Dec", "December"),
+    ]
+    if case_sensitive { lookup_cs(w, tbl) } else { lookup_ci(w, tbl) }
+}
+
+priv fn match_month_any(b: [u8], at: u64) -> (u64, str) {
+    let full: [str; 12] = [
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December",
+    ]
+    for name in full {
+        let len = name.len()
+        if at + len <= b.len() && ascii_eq_ci(b[at..at + len], name) && is_word_end(b, at + len) {
+            return (at + len, name.clone())
+        }
+    }
+    let wend = at
+    while wend < b.len() && is_ascii_alpha(b[wend]) { wend += 1 }
+    if wend > at {
+        let m = lookup_month_abbr(b[at..wend], false)
+        if m.len() > 0 {
+            let end = if wend < b.len() && b[wend] == '.' { wend + 1 } else { wend }
+            if end == b.len() || is_space_byte(b[end]) || b[end] == ',' {
+                return (end, m)
+            }
+        }
+    }
+    (at, "")
+}
+
+priv fn lookup_weekday_abbr(w: [u8]) -> str {
+    lookup_cs(w, [
+        ("Mon", "Monday"), ("Tue", "Tuesday"), ("Tues", "Tuesday"),
+        ("Wed", "Wednesday"), ("Weds", "Wednesday"),
+        ("Thu", "Thursday"), ("Thur", "Thursday"), ("Thurs", "Thursday"),
+        ("Fri", "Friday"), ("Sat", "Saturday"), ("Sun", "Sunday"),
+    ])
+}
+
+priv fn lookup_day_month_abbr(w: [u8]) -> str {
+    let d = lookup_weekday_abbr(w)
+    if d.len() > 0 { return d }
+    lookup_month_abbr(w, true)
+}
+
+priv fn is_timezone_word(w: [u8]) -> bool {
+    in_ci(w, ["eastern", "pacific", "central", "mountain", "utc", "gmt", "est", "pst", "cst", "mst", "edt", "pdt"])
+}
+
+// ---------------------------------------------------------------------------
+// Web, filename, and keyboard tables
+// ---------------------------------------------------------------------------
+
+priv fn is_known_tld(s: [u8]) -> bool {
+    in_ci(s, [
+        "com", "org", "net", "edu", "gov", "dev", "io", "ai", "co", "uk", "us", "de",
+        "fr", "jp", "ca", "au", "app", "info", "me", "tv", "gg", "se", "ch", "nl",
+        "it", "es", "eu", "nz", "xyz",
+    ])
+}
+
+priv fn is_strong_tld(s: [u8]) -> bool {
+    in_ci(s, ["com", "org", "net", "edu", "gov", "dev", "io", "ai", "uk", "app"])
+}
+
+priv fn spoken_file_ext(ext: [u8]) -> str {
+    lookup_ci(ext, [
+        ("md", "M D"), ("sh", "S H"), ("py", "P Y"), ("rs", "R S"), ("js", "J S"), ("ts", "T S"),
+        ("pdf", "P D F"), ("gz", "G Z"), ("xz", "X Z"), ("bz2", "B Z two"),
+        ("jpg", "J peg"), ("jpeg", "J peg"), ("png", "P N G"), ("svg", "S V G"), ("gif", "gif"),
+        ("npz", "N P Z"), ("npy", "N P Y"), ("csv", "C S V"), ("tsv", "T S V"), ("txt", "T X T"),
+        ("html", "H T M L"), ("htm", "H T M L"), ("css", "C S S"), ("xml", "X M L"),
+        ("pptx", "P P T X"), ("docx", "doc X"), ("xlsx", "X L S X"),
+        ("mp3", "M P three"), ("mp4", "M P four"), ("wav", "wave"),
+        ("json", "Jason"), ("toml", "toml"), ("yaml", "yaml"), ("yml", "yaml"),
+        ("tar", "tar"), ("zip", "zip"), ("log", "log"), ("blood", "blood"),
+        ("safetensors", "safetensors"), ("onnx", "onnx"), ("gguf", "G G U F"),
+        ("bashrc", "bash R C"), ("zshrc", "Z S H R C"), ("gitignore", "git ignore"), ("env", "env"),
+    ])
+}
+
+priv fn spoken_domain_part(part: [u8]) -> str {
+    lookup_ci(part, [
+        ("io", "I O"), ("ai", "A I"), ("uk", "U K"), ("us", "U S"), ("eu", "E U"),
+        ("www", "W W W"), ("llms", "LLMs"), ("api", "A P I"), ("tts", "T T S"),
+        ("ipa", "I P A"), ("en", "E N"), ("org", "org"), ("gov", "gov"), ("edu", "E D U"),
+        ("co", "co"), ("com", "com"), ("net", "net"), ("dev", "dev"),
+        ("readme", "read me"), ("src", "source"), ("etc", "E T C"),
+        ("se", "S E"), ("de", "D E"), ("fr", "F R"), ("jp", "J P"),
+        ("ca", "C A"), ("au", "A U"), ("ch", "C H"), ("nl", "N L"),
+        ("http", "H T T P"), ("ietf", "I E T F"),
+    ])
+}
+
+priv fn spoken_key_name(w: [u8]) -> str {
+    lookup_ci(w, [
+        ("ctrl", "control"), ("alt", "alt"), ("cmd", "command"), ("shift", "shift"),
+        ("esc", "escape"), ("del", "delete"), ("fn", "function"), ("tab", "tab"),
+        ("enter", "enter"), ("return", "return"), ("space", "space"), ("backspace", "backspace"),
+        ("home", "home"), ("end", "end"), ("pgup", "page up"), ("pgdn", "page down"),
+        ("ins", "insert"), ("opt", "option"), ("win", "windows"), ("meta", "meta"),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Currency & unit tables
+// ---------------------------------------------------------------------------
+
+priv struct CurrencyInfo {
+    singular: str
+    plural: str
+    sub_sing: str
+    sub_plur: str
+    bytes: u64
+}
+
+priv fn cur_info(bytes: u64, main: (str, str), sub: (str, str)) -> CurrencyInfo {
+    CurrencyInfo { singular: main.0.clone(), plural: main.1.clone(), sub_sing: sub.0.clone(), sub_plur: sub.1.clone(), bytes }
+}
+
+priv fn match_currency_prefix(b: [u8], at: u64) -> CurrencyInfo {
+    let n = b.len()
+    let none = cur_info(0, ("", ""), ("", ""))
+    if at >= n { return none }
+    if b[at] == '$' { return cur_info(1, ("dollar", "dollars"), ("cent", "cents")) }
+    if at + 2 < n && is_word_start(b, at) {
+        let dpos = if b[at + 2] == ' ' { at + 3 } else { at + 2 }
+        if dpos < n && b[dpos] == '$' {
+            let blen = dpos - at + 1
+            let pfx = lookup_cs(b[at..at + 2], [
+                ("US", "US dollar"), ("CA", "Canadian dollar"), ("AU", "Australian dollar"),
+                ("NZ", "New Zealand dollar"), ("HK", "Hong Kong dollar"),
+            ])
+            if pfx.len() > 0 { return cur_info(blen, (pfx, "${pfx}s"), ("cent", "cents")) }
+        }
+    }
+    if at + 1 < n && b[at] == 'A' && b[at + 1] == '$' && is_word_start(b, at) {
+        return cur_info(2, ("Australian dollar", "Australian dollars"), ("cent", "cents"))
+    }
+    if at + 2 < n && b[at] == 0xe2 && b[at + 1] == 0x82 && b[at + 2] == 0xac {
+        return cur_info(3, ("euro", "euros"), ("cent", "cents"))
+    }
+    if at + 1 < n && b[at] == 0xc2 && b[at + 1] == 0xa3 {
+        return cur_info(2, ("pound", "pounds"), ("penny", "pence"))
+    }
+    if at + 1 < n && b[at] == 0xc2 && b[at + 1] == 0xa5 {
+        return cur_info(2, ("yen", "yen"), ("", ""))
+    }
+    if at + 2 < n && b[at] == 0xe2 && b[at + 1] == 0x82 && b[at + 2] == 0xb9 {
+        return cur_info(3, ("rupee", "rupees"), ("paisa", "paise"))
+    }
+    none
+}
+
+priv fn match_currency_code(b: [u8], at: u64) -> CurrencyInfo {
+    let none = cur_info(0, ("", ""), ("", ""))
+    if at + 3 > b.len() || !is_word_end(b, at + 3) { return none }
+    let w = b[at..at + 3]
+    if ascii_eq_cs(w, "USD") { return cur_info(3, ("US dollar", "US dollars"), ("cent", "cents")) }
+    if ascii_eq_cs(w, "EUR") { return cur_info(3, ("euro", "euros"), ("cent", "cents")) }
+    if ascii_eq_cs(w, "GBP") { return cur_info(3, ("pound", "pounds"), ("penny", "pence")) }
+    if ascii_eq_cs(w, "JPY") { return cur_info(3, ("yen", "yen"), ("", "")) }
+    if ascii_eq_cs(w, "CAD") { return cur_info(3, ("Canadian dollar", "Canadian dollars"), ("cent", "cents")) }
+    if ascii_eq_cs(w, "AUD") { return cur_info(3, ("Australian dollar", "Australian dollars"), ("cent", "cents")) }
+    if ascii_eq_cs(w, "CHF") { return cur_info(3, ("Swiss franc", "Swiss francs"), ("centime", "centimes")) }
+    none
+}
+
+/// Scans two-word "sq ft" / "sq. ft." / "sq m" / "sq. m." starting at `at`.
+/// Returns `(end, singular, plural)` or `(at, "", "")`.
+priv fn scan_sq_unit(b: [u8], at: u64) -> (u64, str, str) {
+    let n = b.len()
+    if at + 4 > n || !ascii_eq_ci(b[at..at + 2], "sq") { return (at, "", "") }
+    let q = at + 2
+    if q < n && b[q] == '.' { q += 1 }
+    if q < n && is_space_byte(b[q]) { q += 1 }
+    if q + 2 <= n && ascii_eq_ci(b[q..q + 2], "ft") {
+        let e = if q + 2 < n && b[q + 2] == '.' { q + 3 } else { q + 2 }
+        if is_word_end(b, e) { return (e, "square foot", "square feet") }
+    }
+    if q < n && ascii_lower_byte(b[q]) == 'm' {
+        let e = if q + 1 < n && b[q + 1] == '.' { q + 2 } else { q + 1 }
+        if is_word_end(b, e) { return (e, "square meter", "square meters") }
+    }
+    (at, "", "")
+}
+
+priv fn lookup_per_unit(w: [u8]) -> str {
+    lookup_ci(w, [
+        ("mo", "month"), ("month", "month"), ("yr", "year"), ("year", "year"),
+        ("wk", "week"), ("week", "week"), ("hr", "hour"), ("h", "hour"), ("hour", "hour"),
+        ("day", "day"), ("d", "day"), ("min", "minute"), ("minute", "minute"),
+        ("sec", "second"), ("s", "second"), ("second", "second"),
+        ("kg", "kilogram"), ("lb", "pound"), ("lbs", "pound"), ("oz", "ounce"), ("g", "gram"),
+        ("km", "kilometer"), ("mi", "mile"), ("mile", "mile"), ("m", "meter"), ("ft", "foot"),
+        ("l", "liter"), ("liter", "liter"), ("gal", "gallon"),
+        ("sqft", "square foot"), ("sqm", "square meter"), ("kwh", "kilowatt hour"),
+        ("gb", "gigabyte"), ("mb", "megabyte"), ("tb", "terabyte"),
+        ("person", "person"), ("user", "user"), ("seat", "seat"), ("unit", "unit"),
+        ("item", "item"), ("share", "share"), ("token", "token"), ("page", "page"), ("acre", "acre"),
+    ])
+}
+
+priv fn lookup_unit(u: [u8], attached: bool) -> str {
+    if u.len() == 1 {
+        if attached && u[0] == 'w' { return "watts" }
+        if attached && u[0] == 'v' { return "volts" }
+        return lookup_cs(u, [
+            ("s", "seconds"), ("m", "meters"), ("g", "grams"), ("h", "hours"),
+            ("l", "liters"), ("L", "liters"), ("W", "watts"), ("V", "volts"),
+        ])
+    }
+    if u.len() == 2 {
+        if ascii_eq_cs(u, "us") { return if attached { "microseconds" } else { "" } }
+        if ascii_eq_ci(u, "in") { return if attached { "inches" } else { "" } }
+        let cs = lookup_cs(u, [
+            ("mA", "milliamps"), ("mV", "millivolts"), ("kV", "kilovolts"),
+            ("mW", "milliwatts"), ("MW", "megawatts"), ("GW", "gigawatts"),
+            ("Wh", "watt hours"), ("dB", "decibels"), ("ms", "milliseconds"),
+            ("ns", "nanoseconds"), ("nm", "nanometers"), ("mm", "millimeters"),
+            ("cm", "centimeters"), ("km", "kilometers"), ("mg", "milligrams"),
+            ("kJ", "kilojoules"), ("MJ", "megajoules"), ("GJ", "gigajoules"),
+            ("Pa", "pascals"), ("AU", "astronomical units"), ("ly", "light years"), ("pc", "parsecs"),
+        ])
+        if cs.len() > 0 { return cs }
+        return lookup_ci(u, [
+            ("kg", "kilograms"), ("ha", "hectares"), ("mi", "miles"), ("lb", "pounds"),
+            ("oz", "ounces"), ("ml", "milliliters"), ("ft", "feet"), ("yd", "yards"),
+            ("hr", "hours"), ("kb", "kilobytes"), ("mb", "megabytes"), ("gb", "gigabytes"),
+            ("tb", "terabytes"), ("pb", "petabytes"), ("hz", "hertz"), ("kw", "kilowatts"),
+        ])
+    }
+    if u.len() == 3 {
+        let cs = lookup_cs(u, [
+            ("kWh", "kilowatt hours"), ("MWh", "megawatt hours"), ("mAh", "milliamp hours"),
+            ("MPa", "megapascals"), ("GPa", "gigapascals"), ("kpc", "kiloparsecs"),
+            ("Mpc", "megaparsecs"), ("dBA", "decibels A"),
+        ])
+        if cs.len() > 0 { return cs }
+        return lookup_ci(u, [
+            ("mah", "milliamp hours"), ("kwh", "kilowatt hours"),
+            ("bpm", "beats per minute"), ("rpm", "R P M"), ("lbs", "pounds"), ("yds", "yards"),
+            ("hrs", "hours"), ("min", "minutes"), ("sec", "seconds"),
+            ("khz", "kilohertz"), ("mhz", "megahertz"), ("ghz", "gigahertz"), ("thz", "terahertz"),
+            ("mph", "miles per hour"), ("kph", "kilometers per hour"), ("fps", "frames per second"),
+            ("tsp", "teaspoons"), ("gal", "gallons"), ("ppm", "parts per million"),
+            ("mol", "moles"), ("kpa", "kilopascals"), ("hpa", "hectopascals"), ("psi", "P S I"),
+        ])
+    }
+    if u.len() == 4 {
+        return lookup_ci(u, [
+            ("mins", "minutes"), ("secs", "seconds"),
+            ("kbps", "kilobits per second"), ("mbps", "megabits per second"), ("gbps", "gigabits per second"),
+            ("tbsp", "tablespoons"), ("kcal", "kilocalories"), ("mmol", "millimoles"),
+            ("mmhg", "millimeters of mercury"),
+        ])
+    }
+    ""
+}
+
+priv fn lookup_slash_unit(u: [u8]) -> str {
+    let cs = lookup_cs(u, [
+        ("mS/cm", "millisiemens per centimeter"), ("S/m", "siemens per meter"),
+        ("W/m2", "watts per square meter"), ("KB/s", "kilobytes per second"),
+        ("kbit/s", "kilobits per second"), ("Mbit/s", "megabits per second"), ("Gbit/s", "gigabits per second"),
+        ("MB/s", "megabytes per second"), ("GB/s", "gigabytes per second"),
+    ])
+    if cs.len() > 0 { return cs }
+    lookup_ci(u, [
+        ("km/h", "kilometers per hour"), ("mi/h", "miles per hour"), ("m/s", "meters per second"),
+        ("ft/s", "feet per second"), ("km/s", "kilometers per second"),
+        ("m3/s", "cubic meters per second"), ("kg/m2", "kilograms per square meter"),
+        ("kg/m3", "kilograms per cubic meter"), ("mg/m3", "milligrams per cubic meter"),
+        ("g/cm3", "grams per cubic centimeter"), ("mg/kg", "milligrams per kilogram"),
+        ("mg/dl", "milligrams per deciliter"), ("kj/mol", "kilojoules per mole"),
+        ("j/mol", "joules per mole"), ("kcal/mol", "kilocalories per mole"),
+        ("g/mol", "grams per mole"), ("mol/l", "moles per liter"), ("g/l", "grams per liter"),
+        ("mg/l", "milligrams per liter"), ("beats/min", "beats per minute"),
+        ("tok/s", "tokens per second"), ("tokens/s", "tokens per second"), ("req/s", "requests per second"),
+    ])
+}
+
+priv fn lookup_pow_unit(u: [u8]) -> str {
+    lookup_ci(u, [
+        ("m2", "square meters"), ("m3", "cubic meters"), ("km2", "square kilometers"),
+        ("mi2", "square miles"), ("cm2", "square centimeters"), ("cm3", "cubic centimeters"),
+        ("mm2", "square millimeters"), ("ft2", "square feet"), ("ft3", "cubic feet"),
+    ])
+}
+
+priv fn lookup_standalone_unit(u: [u8]) -> str {
+    lookup_cs(u, [
+        ("mmHg", "millimeters of mercury"), ("kPa", "kilopascals"), ("MPa", "megapascals"),
+        ("GPa", "gigapascals"), ("kWh", "kilowatt hours"), ("MWh", "megawatt hours"),
+        ("mAh", "milliamp hours"), ("GHz", "gigahertz"), ("MHz", "megahertz"), ("kHz", "kilohertz"),
+        ("kJ/mol", "kilojoules per mole"), ("mg/dL", "milligrams per deciliter"), ("km/h", "kilometers per hour"),
+    ])
+}
+
+priv fn lookup_micro_unit(u: [u8]) -> str {
+    let cs = lookup_cs(u, [
+        ("s", "microseconds"), ("m", "micrometers"), ("g", "micrograms"),
+        ("V", "microvolts"), ("A", "microamps"), ("W", "microwatts"), ("M", "micromolar"),
+        ("S/cm", "microsiemens per centimeter"), ("S/m", "microsiemens per meter"),
+    ])
+    if cs.len() > 0 { return cs }
+    lookup_ci(u, [("l", "microliters"), ("mol", "micromoles")])
+}
+
+priv fn singular_unit(w: str) -> str {
+    let split = if (try w.find(" per ")) is .Ok(k) { k }
+        else if (try w.find(" of ")) is .Ok(k) { k }
+        else { w.len() }
+    let head = w[0..split]
+    let tail = w[split..w.len()]
+    if split < w.len() && head.ends_with("siemens") { return w.clone() }
+    let sh = if head == "feet" { "foot" }
+        else if head == "inches" { "inch" }
+        else if head == "square feet" { "square foot" }
+        else if head == "cubic feet" { "cubic foot" }
+        else if head.ends_with("s") { head[0..head.len() - 1] }
+        else { head }
+    if tail.len() == 0 { sh.clone() } else { "${sh}${tail}" }
+}
+
+// ---------------------------------------------------------------------------
+// Abbreviations, US states, Roman numerals, and chemistry tables
+// ---------------------------------------------------------------------------
+
+priv fn lookup_abbrev_ci(w: [u8]) -> str {
+    lookup_ci(w, [
+        ("mr", "Mister"), ("mrs", "Missus"), ("prof", "Professor"), ("rev", "Reverend"),
+        ("hon", "Honorable"), ("gen", "General"), ("sen", "Senator"), ("rep", "Representative"),
+        ("col", "Colonel"), ("lt", "Lieutenant"), ("sgt", "Sergeant"), ("capt", "Captain"),
+        ("gov", "Governor"), ("pres", "President"), ("apt", "Apartment"), ("ext", "extension"),
+        ("approx", "approximately"), ("est", "estimated"), ("dept", "department"),
+        ("univ", "university"), ("fig", "figure"), ("eq", "equation"), ("ref", "reference"),
+        ("vol", "volume"), ("incl", "including"), ("excl", "excluding"),
+        ("min", "minimum"), ("max", "maximum"), ("avg", "average"),
+        ("mt", "mount"), ("ft", "fort"), ("appt", "appointment"), ("pp", "pages"),
+        ("jr", "Junior"), ("sr", "Senior"), ("inc", "Incorporated"), ("ltd", "Limited"),
+        ("corp", "Corporation"), ("mins", "minutes"), ("hrs", "hours"),
+        ("wks", "weeks"), ("yrs", "years"),
+    ])
+}
+
+priv fn lookup_street_abbr(w: [u8]) -> str {
+    lookup_cs(w, [
+        ("Ave", "Avenue"), ("Rd", "Road"), ("Blvd", "Boulevard"), ("Ln", "Lane"),
+        ("Pkwy", "Parkway"), ("Ct", "Court"), ("Pl", "Place"), ("Ter", "Terrace"),
+        ("Hwy", "Highway"), ("Sq", "Square"),
+    ])
+}
+
+/// True when the token before `at` looks like a street name or ordinal ("Park", "Main", "5th"),
+/// excluding sentence-initial function words and bare house numbers.
+priv fn is_street_prefix(b: [u8], at: u64) -> bool {
+    let j = at
+    while j > 0 && is_space_byte(b[j - 1]) { j -= 1 }
+    if j == at || j == 0 { return false }
+    let end = j
+    while j > 0 && is_ascii_alnum(b[j - 1]) { j -= 1 }
+    let tok = b[j..end]
+    if tok.len() == 0 { return false }
+    // Ordinal like "5th", "42nd", "1st", "23rd"
+    if tok.len() >= 3 && is_ascii_digit(tok[0]) && is_ascii_digit(tok[tok.len() - 3]) &&
+       in_ci(tok[tok.len() - 2..tok.len()], ["st", "nd", "rd", "th"]) {
+        return true
+    }
+    if !is_ascii_upper(tok[0]) { return false }
+    if tok.len() >= 2 && is_ascii_upper(tok[1]) {
+        return in_cs(tok, ["NW", "NE", "SW", "SE", "US", "SR", "CR"])
+    }
+    !in_cs(tok, [
+        "The", "A", "An", "In", "On", "At", "To", "Of", "For", "By", "From", "With",
+        "Near", "And", "Or", "But", "Is", "Are", "Was", "Were", "As", "Be", "If", "It",
+        "My", "No", "So", "We", "He", "She", "They", "This", "That", "His", "Her",
+        "Our", "Your", "Their", "See", "Call", "Visit", "Use", "Take", "Go", "Get",
+    ])
+}
+
+priv fn is_street_landmark(w: [u8]) -> bool {
+    in_ci(w, [
+        "station", "bridge", "square", "plaza", "park", "mall", "center", "centre",
+        "exit", "stop", "line", "subway", "bus", "ferry", "pier", "wharf", "market",
+        "district", "crossing", "tunnel", "hospital", "library", "museum", "hotel",
+        "hall", "tower", "building", "theater", "theatre",
+    ])
+}
+
+priv fn lookup_us_state(w: [u8]) -> str {
+    if w.len() != 2 { return "" }
+    lookup_cs(w, [
+        ("AL", "Alabama"), ("AK", "Alaska"), ("AZ", "Arizona"), ("AR", "Arkansas"),
+        ("CA", "California"), ("CO", "Colorado"), ("CT", "Connecticut"), ("DE", "Delaware"),
+        ("DC", "D C"), ("FL", "Florida"), ("GA", "Georgia"), ("HI", "Hawaii"),
+        ("ID", "Idaho"), ("IL", "Illinois"), ("IN", "Indiana"), ("IA", "Iowa"),
+        ("KS", "Kansas"), ("KY", "Kentucky"), ("LA", "Louisiana"), ("ME", "Maine"),
+        ("MD", "Maryland"), ("MA", "Massachusetts"), ("MI", "Michigan"), ("MN", "Minnesota"),
+        ("MS", "Mississippi"), ("MO", "Missouri"), ("MT", "Montana"), ("NE", "Nebraska"),
+        ("NV", "Nevada"), ("NH", "New Hampshire"), ("NJ", "New Jersey"), ("NM", "New Mexico"),
+        ("NY", "New York"), ("NC", "North Carolina"), ("ND", "North Dakota"), ("OH", "Ohio"),
+        ("OK", "Oklahoma"), ("OR", "Oregon"), ("PA", "Pennsylvania"), ("RI", "Rhode Island"),
+        ("SC", "South Carolina"), ("SD", "South Dakota"), ("TN", "Tennessee"), ("TX", "Texas"),
+        ("UT", "Utah"), ("VT", "Vermont"), ("VA", "Virginia"), ("WA", "Washington"),
+        ("WV", "West Virginia"), ("WI", "Wisconsin"), ("WY", "Wyoming"),
+    ])
+}
+
+priv fn parse_roman_upper(w: [u8]) -> u64 {
+    if w.len() == 0 || w.len() > 8 { return 0 }
+    let total: u64 = 0
+    let prev: u64 = 0
+    let i = w.len()
+    while i > 0 {
+        i -= 1
+        let v: u64 = match w[i] {
+            'I' => 1
+            'V' => 5
+            'X' => 10
+            'L' => 50
+            'C' => 100
+            _ => return 0
+        }
+        if v < prev {
+            if total < v { return 0 }
+            total -= v
+        } else {
+            total += v
+            prev = v
+        }
+    }
+    if total >= 1 && total <= 100 { total } else { 0 }
+}
+
+priv fn match_roman_card_ctx(b: [u8], at: u64) -> u64 {
+    let words: [str; 36] = [
+        "super bowls", "super bowl", "world wars", "world war",
+        "appendices", "appendix", "chapters", "chapter", "sections", "section",
+        "volumes", "volume", "figures", "figure", "phases", "phase",
+        "classes", "class", "tables", "table", "stages", "stage",
+        "scenes", "scene", "parts", "part", "books", "book",
+        "types", "type", "steps", "step", "camps", "camp", "acts", "act",
+    ]
+    for w in words {
+        let len = w.len()
+        if at + len <= b.len() && ascii_eq_ci(b[at..at + len], w) && is_word_end(b, at + len) {
+            return at + len
+        }
+    }
+    at
+}
+
+priv fn is_monarch_name(w: [u8]) -> bool {
+    in_cs(w, [
+        "Henry", "Elizabeth", "Louis", "Charles", "George", "Edward", "Richard",
+        "Philip", "James", "William", "Paul", "John", "Benedict", "Pius", "Leo",
+        "Gregory", "Nicholas", "Alexander", "Frederick", "Catherine", "Peter",
+    ])
+}
+
+priv fn is_chem_elem1(c: u8) -> bool {
+    match c {
+        'H' | 'B' | 'C' | 'N' | 'O' | 'F' | 'P' | 'S' | 'K' | 'V' | 'Y' | 'I' | 'W' | 'U' => true
+        _ => false
+    }
+}
+
+priv fn is_chem_elem2(a: u8, b: u8) -> bool {
+    if !is_ascii_upper(a) || !is_ascii_lower(b) { return false }
+    let pair: u16 = (a.to_u16() << 8) | b.to_u16()
+    match pair {
+        0x4865 | 0x4c69 | 0x4265 | 0x4e65 | 0x4e61 | 0x4d67 | 0x416c | 0x5369 | 0x436c | 0x4172 |
+        0x4361 | 0x5363 | 0x5469 | 0x4372 | 0x4d6e | 0x4665 | 0x436f | 0x4e69 | 0x4375 | 0x5a6e |
+        0x4761 | 0x4765 | 0x4173 | 0x5365 | 0x4272 | 0x4b72 | 0x5262 | 0x5372 | 0x5a72 | 0x4e62 |
+        0x4d6f | 0x5275 | 0x5268 | 0x5064 | 0x4167 | 0x4364 | 0x496e | 0x536e | 0x5362 | 0x5465 |
+        0x5865 | 0x4373 | 0x4261 | 0x4c61 | 0x4365 | 0x4e64 | 0x536d | 0x4575 | 0x4764 | 0x5462 |
+        0x4479 | 0x486f | 0x4572 | 0x546d | 0x5962 | 0x4c75 | 0x4866 | 0x5461 | 0x5265 | 0x4f73 |
+        0x4972 | 0x5074 | 0x4175 | 0x4867 | 0x546c | 0x5062 | 0x4269 | 0x506f | 0x4174 | 0x526e |
+        0x4672 | 0x5261 | 0x4163 | 0x5468 | 0x5061 | 0x4e70 | 0x5075 | 0x416d | 0x436d | 0x426b | 0x4366 => true
+        _ => false
+    }
+}
+
+priv fn lookup_simple_chem(w: [u8]) -> str {
+    lookup_cs(w, [
+        ("NaCl", "N A C L"), ("HCl", "H C L"), ("HBr", "H B R"), ("HF", "H F"),
+        ("NaOH", "N A O H"), ("KOH", "K O H"), ("LiOH", "L I O H"), ("CaO", "C A O"),
+        ("MgO", "M G O"), ("ZnO", "Z N O"), ("CuO", "C U O"), ("FeO", "F E O"),
+        ("AgCl", "A G C L"), ("KCl", "K C L"), ("NaBr", "N A B R"), ("KBr", "K B R"),
+        ("NaF", "N A F"), ("CO", "C O"), ("GaAs", "G A A S"), ("SiC", "S I C"), ("GaN", "G A N"),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Context word lists (dates, money, magnitudes, units, count nouns)
+// ---------------------------------------------------------------------------
+
+priv fn is_det_bytes(w: [u8]) -> bool {
+    in_ci(w, [
+        "a", "an", "the", "this", "that", "each", "every",
+        "its", "his", "her", "my", "our", "their", "your",
+    ])
+}
+
+/// True when a currency amount at `start..end` modifies a following noun ("a $3 surcharge",
+/// "a flat $25 fee"), while leaving "$3 more", "costs $3", "$3 each", and "$3 per person" plural.
+priv fn is_money_attributive(b: [u8], start: u64, end: u64) -> bool {
+    if end >= b.len() || !is_space_byte(b[end]) { return false }
+    let nw = next_alpha_word(b, end)
+    if nw.len() == 0 { return false }
+    let p1 = prev_alpha_word(b, start)
+    let p2 = prev2_alpha_word(b, start)
+    let has_det = is_det_bytes(p1) || (is_det_bytes(p2) && !in_ci(p1, [
+        "of", "for", "at", "to", "by", "in", "on", "from", "with", "is", "are", "was", "were",
+        "cost", "costs", "paid", "pay", "pays", "worth", "about", "around", "over", "under",
+        "only", "just", "up", "down", "plus", "minus", "save", "saved", "charge", "charged",
+        "spend", "spent", "owe", "owed", "earn", "earned", "gets", "got",
+    ]))
+    if !has_det { return false }
+    !in_ci(nw, [
+        "more", "less", "fewer", "extra", "off", "each", "apiece", "total", "altogether",
+        "only", "plus", "minus", "up", "down", "back", "away", "out", "above", "below",
+        "over", "under", "again", "already", "still", "too", "also", "instead", "here",
+        "there", "now", "then", "today", "tonight", "tomorrow", "yesterday", "daily",
+        "weekly", "monthly", "yearly", "annually", "hourly", "nightly", "ago", "later",
+        "earlier", "before", "after", "further", "higher", "lower", "cheaper", "worth",
+        "short", "shy", "left", "remaining", "owed", "due", "paid", "spent", "saved",
+        "raised", "lost", "gained", "needed", "required", "available", "included",
+        "per", "for", "in", "on", "at", "to", "by", "of", "with", "from", "into", "onto",
+        "through", "during", "until", "since", "without", "within", "between", "around",
+        "about", "near", "toward", "towards", "across", "along", "against", "and", "or",
+        "nor", "but", "yet", "so", "as", "than", "that", "which", "who", "whom", "whose",
+        "where", "when", "while", "if", "unless", "because", "although", "though", "whether",
+        "a", "an", "the", "this", "these", "those", "i", "you", "he", "she", "it", "we",
+        "they", "me", "him", "her", "us", "them", "my", "your", "his", "its", "our", "their",
+        "all", "both", "some", "any", "no", "none", "every", "many", "much", "few", "several",
+        "is", "are", "was", "were", "be", "been", "being", "have", "has", "had", "do", "does",
+        "did", "will", "would", "shall", "should", "can", "could", "may", "might", "must",
+        "gets", "gives", "buys", "pays", "goes", "comes", "makes", "takes", "means", "seems",
+        "looks", "stays", "becomes", "remains", "covers", "includes", "equals", "costs",
+    ])
+}
+
+priv fn is_code_cue(w: [u8]) -> bool {
+    in_ci(w, [
+        "text", "code", "pin", "passcode", "otp", "order", "dial", "call", "calling",
+        "confirmation", "verification", "reference", "ref", "ticket", "tracking", "booking",
+        "reservation", "account", "acct", "invoice", "receipt", "serial", "voucher",
+        "coupon", "shortcode", "sms", "zip", "postal",
+    ])
+}
+
+priv fn is_magnitude_context_word(w: [u8]) -> bool {
+    in_ci(w, [
+        "users", "viewers", "views", "downloads", "followers", "subscribers", "people",
+        "dollars", "euros", "pounds", "yen", "parameters", "params", "tokens", "samples",
+        "rows", "records", "requests", "jobs", "copies", "units", "shares", "votes", "cases",
+        "patients", "devices", "homes", "cars", "barrels", "tons", "acres", "miles", "years",
+        "visitors", "customers", "members", "entries", "words", "files",
+    ])
+}
+
+priv fn is_unit_attr_head(w: [u8]) -> bool {
+    in_ci(w, [
+        "ssd", "hdd", "ram", "drive", "disk", "card", "chip", "power", "current", "voltage",
+        "battery", "charger", "adapter", "cable", "motor", "dash", "sprint", "race", "run",
+        "stage", "lap", "swim", "relay", "course", "track", "trail", "hike", "walk", "trip",
+        "flight", "tablet", "dose", "pill", "capsule", "bottle", "jar", "bag", "box", "pack",
+        "wall", "rock", "drop", "climb", "jump", "pipe", "wire", "beam", "rod", "pool",
+        "lens", "screen", "display", "panel", "limit", "cap", "file", "video", "stream",
+        "shift", "break", "delay", "timer", "window", "zone", "radius", "band", "channel",
+        "plan", "tier", "model", "unit", "engine", "sensor", "processor", "server", "supply",
+        "output", "input", "line", "grid", "range", "height", "width", "length", "depth",
+        "distance", "elevation", "speed", "weight", "mass", "capacity", "memory", "storage",
+        "diameter", "thickness", "span", "mirror", "aperture", "orbit", "altitude",
+        "wavelength", "resolution",
+    ])
+}
+
+priv fn is_version_product(w: [u8]) -> bool {
+    in_ci(w, [
+        "version", "ver", "release", "rel", "rev", "revision", "edition", "section", "clause",
+        "http", "tls", "ssl", "usb", "pci", "pcie", "hdmi", "bluetooth", "wifi",
+        "android", "ios", "macos", "windows", "linux", "ubuntu", "debian", "fedora",
+        "python", "rust", "go", "node", "nodejs", "java", "php", "ruby", "perl", "swift", "kotlin",
+        "gcc", "clang", "llvm", "cmake", "git", "docker", "kubernetes", "postgres", "postgresql",
+        "mysql", "sqlite", "redis", "nginx", "apache", "cuda", "pytorch", "tensorflow",
+        "gpt", "claude", "gemini", "llama", "mistral", "qwen", "deepseek", "blood", "kitten",
+        "kittentts", "whisper", "ffmpeg", "openssl", "curl", "bash", "zsh", "xcode", "chrome",
+        "firefox", "safari", "react", "vue", "angular", "django", "flask", "rails", "blender",
+    ])
+}
+
+priv fn is_designator_prefix(w: [u8]) -> bool {
+    in_ci(w, [
+        "room", "flight", "suite", "gate", "bus", "route", "apt", "apartment", "unit",
+        "building", "bldg", "hall", "locker", "cabin", "berth", "terminal", "pier", "dock",
+        "platform", "track", "highway", "hwy", "interstate", "ext", "extension", "port", "colon",
+    ])
+}
+
+priv fn is_count_noun_after_num(w: [u8]) -> bool {
+    in_ci(w, [
+        "bytes", "bits", "kilobytes", "megabytes", "gigabytes", "terabytes", "pixels",
+        "samples", "tokens", "words", "chars", "characters", "lines", "rows", "columns",
+        "entries", "records", "items", "objects", "files", "pages", "books", "copies",
+        "units", "pieces", "parts", "steps", "points", "votes", "seats", "people", "persons",
+        "users", "members", "players", "fans", "guests", "students", "workers", "employees",
+        "soldiers", "troops", "passengers", "crew", "victims", "deaths", "cases", "patients",
+        "homes", "houses", "rooms", "beds", "cars", "vehicles", "ships", "planes", "flights",
+        "miles", "kilometers", "meters", "feet", "yards", "inches", "acres", "hectares",
+        "pounds", "kilograms", "grams", "ounces", "tons", "tonnes", "liters", "gallons",
+        "dollars", "euros", "cents", "yen", "years", "months", "weeks", "days", "hours",
+        "minutes", "seconds", "milliseconds", "degrees", "watts", "volts", "hertz", "kelvin",
+        "calories", "kilocalories", "parsecs",
+    ])
+}

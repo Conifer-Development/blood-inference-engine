@@ -1,0 +1,422 @@
+/// Compact vocabulary and pronunciation dictionary readers for `bie.phon`.
+///
+/// Both files are treated as untrusted input: syntax, UTF-8, escapes, and sizes are validated
+/// without allocating from untrusted length fields. The pronunciation dictionary stores all keys
+/// and phoneme values in a single flat byte arena with a sorted index and a 256-way first-byte
+/// table, giving fast load times, low memory, and HashDoS-proof binary-search lookups.
+namespace bie.phon
+
+/// Why loading a vocabulary, dictionary, or unknown-word model failed.
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+priv const NO_ID: u32 = 0xffffffff
+priv const MAX_DICT_BYTES: u64 = 256 * 1024 * 1024
+priv const MAX_VOCAB_BYTES: u64 = 4 * 1024 * 1024
+priv const MAX_ENTRY_LEN: u64 = 65535
+
+/// Phoneme symbol -> token id table.
+priv struct Vocab {
+    ascii: [u32; 128]
+    /// Sorted `(codepoint << 32) | id` pairs for non-ASCII symbols.
+    wide: Vec<u64>
+    comma_id: u32
+    end_id: u32
+}
+
+priv fn parse_vocab(bytes: [u8]) -> Vocab fails { Error } {
+    if bytes.len() == 0 || bytes.len() > MAX_VOCAB_BYTES {
+        fail Error { message: "bad vocab size" }
+    }
+    let root = std.json.Cursor.new(bytes)
+    let ascii: [u32; 128] = [NO_ID; 128]
+    let wide: Vec<u64> = []
+    let count: u64 = 0
+    while (root.next_field() catch { std.json.Bad { at, .. } => fail Error { message: "bad vocab JSON at $at" } }) is .Some(field) {
+        let key = field.key_str() catch { std.json.Bad { at, .. } => fail Error { message: "bad vocab key at $at" } }
+        let id_u64 = field.value.as_u64() catch { std.json.Bad { at, .. } => fail Error { message: "bad vocab id at $at" } }
+        if id_u64 >= NO_ID.to_u64() {
+            fail Error { message: "vocab id out of range" }
+        }
+        let id = id_u64.to_u32()
+        // Validate single Unicode scalar key.
+        let ch: u32 = 0
+        let n_chars: u64 = 0
+        for c in key.chars() {
+            ch = c.to_u64().to_u32()
+            n_chars += 1
+        }
+        if n_chars != 1 {
+            fail Error { message: "vocab symbol must be one character" }
+        }
+        // English v1 filtering skips U+0289 (reserved unused id in v2).
+        if ch < 128 {
+            ascii[ch.to_u64()] = id
+        } else {
+            wide.push((ch.to_u64() << 32) | id.to_u64())
+        }
+        count += 1
+    }
+    if !root.at_end() {
+        fail Error { message: "trailing data in vocab JSON" }
+    }
+    if count == 0 {
+        fail Error { message: "empty vocab" }
+    }
+    wide.sort()
+    // Deduplicate sorted wide entries (last wins in JSON, though sort keeps equal keys adjacent).
+    let dedup: Vec<u64> = Vec.with_capacity(wide.len())
+    for item in wide {
+        let cp = item >> 32
+        if dedup.len() > 0 && (dedup[dedup.len() - 1] >> 32) == cp {
+            dedup[dedup.len() - 1] = item
+        } else {
+            dedup.push(item)
+        }
+    }
+    let comma_id = ascii[44]
+    Vocab { ascii, wide: move dedup, comma_id, end_id: 10 }
+}
+
+/// Token id for Unicode scalar `cp`, or `NO_ID` if absent.
+@inline
+priv fn vocab_lookup(v: Vocab, cp: u32) -> u32 {
+    if cp < 128 {
+        return v.ascii[cp.to_u64()]
+    }
+    let lo: u64 = 0
+    let hi = v.wide.len()
+    let target = cp.to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let cur = v.wide[mid] >> 32
+        if cur < target {
+            lo = mid + 1
+        } else if cur > target {
+            hi = mid
+        } else {
+            return (v.wide[mid] & 0xffffffff).to_u32()
+        }
+    }
+    NO_ID
+}
+
+/// Whether `cp` is in the English v1 vocab (excludes U+0289).
+@inline
+priv fn vocab_has_en(v: Vocab, cp: u32) -> bool {
+    cp != 0x0289 && vocab_lookup(v, cp) != NO_ID
+}
+
+/// Packed entry in the dictionary byte arena. `val` immediately follows `key`.
+@derive(Copy)
+priv struct DictEntry {
+    key_off: u32
+    key_len: u16
+    val_len: u16
+}
+
+/// Flat sorted word -> phoneme dictionary.
+priv struct Dict {
+    arena: Vec<u8>
+    entries: Vec<DictEntry>
+    /// `buckets[b]..buckets[b+1]` is the slice of `entries` whose key starts with byte `b`.
+    buckets: [u32; 257]
+}
+
+priv fn empty_dict() -> Dict {
+    Dict { arena: [], entries: [], buckets: [0; 257] }
+}
+
+priv fn dict_count(d: Dict) -> u64 { d.entries.len() }
+
+/// Parses a flat JSON object `{"word": "phonemes", ...}` directly into a compact sorted arena.
+priv fn parse_dict(bytes: [u8]) -> Dict fails { Error } {
+    if bytes.len() > MAX_DICT_BYTES {
+        fail Error { message: "dictionary file too large" }
+    }
+    let n = bytes.len()
+    let utf8_clean = (try std.bytes.validate_utf8(bytes)).is_ok()
+    let at = skip_ws(bytes, 0, n)
+    if at >= n || bytes[at] != '{' {
+        fail Error { message: "dictionary must be a JSON object" }
+    }
+    at = skip_ws(bytes, at + 1, n)
+    // Size tightly to avoid Vec/Bytes doubling reallocations (~1 MiB saved on cmu_misaki_us.json).
+    let arena = std.bytes.Bytes.with_capacity(if n > 1024 { n * 71 / 100 + 64 } else { n })
+    let entries: Vec<DictEntry> = Vec.with_capacity(if n > 1024 { n / 27 + 16 } else { 16 })
+    let sorted = true
+    let has_dups = false
+
+    if at < n && bytes[at] == '}' {
+        at = skip_ws(bytes, at + 1, n)
+        if at != n { fail Error { message: "trailing data after dictionary" } }
+        return empty_dict()
+    }
+
+    while true {
+        if at >= n || bytes[at] != '"' {
+            fail Error { message: "expected dictionary key at byte $at" }
+        }
+        let key_off = arena.len()
+        at = parse_json_str(bytes, at, n, utf8_clean, mut arena)?
+        let key_len = arena.len() - key_off
+        if key_len > MAX_ENTRY_LEN {
+            fail Error { message: "dictionary key too long" }
+        }
+        at = skip_ws(bytes, at, n)
+        if at >= n || bytes[at] != ':' {
+            fail Error { message: "expected ':' in dictionary at byte $at" }
+        }
+        at = skip_ws(bytes, at + 1, n)
+        if at >= n || bytes[at] != '"' {
+            fail Error { message: "expected dictionary string value at byte $at" }
+        }
+        let val_off = arena.len()
+        at = parse_json_str(bytes, at, n, utf8_clean, mut arena)?
+        let val_len = arena.len() - val_off
+        if val_len > MAX_ENTRY_LEN {
+            fail Error { message: "dictionary value too long" }
+        }
+        if key_off > 0x7fffffff || arena.len() > 0x7fffffff {
+            fail Error { message: "dictionary arena overflow" }
+        }
+        if key_len > 0 {
+            let entry = DictEntry {
+                key_off: key_off.to_u32()
+                key_len: key_len.to_u16()
+                val_len: val_len.to_u16()
+            }
+            if entries.len() > 0 && sorted {
+                let prev = entries[entries.len() - 1]
+                let a = arena.view_of()
+                let ord = cmp_bytes(
+                    a[prev.key_off.to_u64()..prev.key_off.to_u64() + prev.key_len.to_u64()],
+                    a[key_off..key_off + key_len],
+                )
+                match ord {
+                    .Less => {}
+                    .Equal => { has_dups = true }
+                    .Greater => { sorted = false }
+                }
+            }
+            entries.push(entry)
+        }
+        at = skip_ws(bytes, at, n)
+        if at >= n {
+            fail Error { message: "unterminated dictionary object" }
+        }
+        if bytes[at] == ',' {
+            at = skip_ws(bytes, at + 1, n)
+            continue
+        }
+        if bytes[at] == '}' {
+            at = skip_ws(bytes, at + 1, n)
+            break
+        }
+        fail Error { message: "expected ',' or '}' in dictionary at byte $at" }
+    }
+    if at != n {
+        fail Error { message: "trailing data after dictionary" }
+    }
+
+    let raw = std.bytes.Bytes.into_vec(move arena)
+    if !sorted {
+        // Stable tie-break on key_off so later JSON duplicate wins.
+        entries.sort_by { a, b =>
+            let ka = raw[a.key_off.to_u64()..a.key_off.to_u64() + a.key_len.to_u64()]
+            let kb = raw[b.key_off.to_u64()..b.key_off.to_u64() + b.key_len.to_u64()]
+            let c = cmp_bytes(ka, kb)
+            if c == .Equal { a.key_off.cmp(b.key_off) } else { c }
+        }
+        has_dups = true
+    }
+    if has_dups && entries.len() > 1 {
+        let out: Vec<DictEntry> = Vec.with_capacity(entries.len())
+        for e in entries {
+            if out.len() > 0 {
+                let p = out[out.len() - 1]
+                if p.key_len == e.key_len {
+                    let kp = raw[p.key_off.to_u64()..p.key_off.to_u64() + p.key_len.to_u64()]
+                    let ke = raw[e.key_off.to_u64()..e.key_off.to_u64() + e.key_len.to_u64()]
+                    if eq_bytes(kp, ke) {
+                        out[out.len() - 1] = e
+                        continue
+                    }
+                }
+            }
+            out.push(e)
+        }
+        entries = move out
+    }
+
+    let buckets: [u32; 257] = [0; 257]
+    for e in entries {
+        let b = raw[e.key_off.to_u64()].to_u64()
+        buckets[b + 1] += 1
+    }
+    for i in 1u64..257 {
+        buckets[i] += buckets[i - 1]
+    }
+    Dict { arena: move raw, entries: move entries, buckets }
+}
+
+/// Looks up `key` (exact UTF-8 bytes) and returns its phoneme string if present.
+priv fn dict_get(d: Dict, key: [u8]) -> Option<str> {
+    if key.len() == 0 || d.entries.len() == 0 {
+        return .None
+    }
+    let b = key[0].to_u64()
+    let lo = d.buckets[b].to_u64()
+    let hi = d.buckets[b + 1].to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let e = d.entries[mid]
+        let ks = e.key_off.to_u64()
+        let kl = e.key_len.to_u64()
+        match cmp_bytes(d.arena[ks..ks + kl], key) {
+            .Less => { lo = mid + 1 }
+            .Greater => { hi = mid }
+            .Equal => {
+                let vs = ks + kl
+                let vl = e.val_len.to_u64()
+                let s = std.text.from_utf8_slice(d.arena[vs..vs + vl]) catch { std.Malformed { .. } => return .None }
+                return .Some(s)
+            }
+        }
+    }
+    .None
+}
+
+@inline
+priv fn skip_ws(b: [u8], at: u64, n: u64) -> u64 {
+    let i = at
+    while i < n {
+        let c = b[i]
+        if c == ' ' || c == '\n' || c == '\r' || c == '\t' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+@inline
+priv fn hex_val(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i32() }
+    if c >= 'a' && c <= 'f' { return (c - 'a' + 10).to_i32() }
+    if c >= 'A' && c <= 'F' { return (c - 'A' + 10).to_i32() }
+    -1
+}
+
+priv fn parse_hex4(b: [u8], at: u64, n: u64) -> u32 fails { Error } {
+    if at + 4 > n { fail Error { message: "truncated unicode escape at byte $at" } }
+    let v: u32 = 0
+    for i in 0u64..4 {
+        let h = hex_val(b[at + i])
+        if h < 0 { fail Error { message: "invalid hex escape at byte ${at + i}" } }
+        v = (v << 4) | h.to_u32()
+    }
+    v
+}
+
+/// Parses a JSON string starting at the opening `"` and appends decoded UTF-8 bytes into `out`.
+priv fn parse_json_str(b: [u8], start: u64, n: u64, utf8_clean: bool, mut out: std.bytes.Bytes) -> u64 fails { Error } {
+    let i = start + 1
+    let seg = i
+    let q_vec = std.simd.u8x16.splat('"')
+    let bs_vec = std.simd.u8x16.splat('\\')
+    let sp_vec = std.simd.u8x16.splat(0x20)
+    while i < n {
+        while i + 16 <= n {
+            let chunk = std.simd.u8x16.load(b, i)
+            let stop = ((chunk == q_vec) | (chunk == bs_vec) | (chunk < sp_vec)).bitmask()
+            if stop != 0 {
+                i += stop.trailing_zeros().to_u64()
+                break
+            }
+            i += 16
+        }
+        if i >= n { break }
+        let c = b[i]
+        if c == '"' {
+            if i > seg {
+                if !utf8_clean {
+                    std.bytes.validate_utf8(b[seg..i]) catch {
+                        std.Malformed { .. } => fail Error { message: "invalid UTF-8 in dictionary string at byte $seg" }
+                    }
+                }
+                out.push_bytes(b[seg..i])
+            }
+            return i + 1
+        }
+        if c == '\\' {
+            if i > seg {
+                if !utf8_clean {
+                    std.bytes.validate_utf8(b[seg..i]) catch {
+                        std.Malformed { .. } => fail Error { message: "invalid UTF-8 in dictionary string at byte $seg" }
+                    }
+                }
+                out.push_bytes(b[seg..i])
+            }
+            i += 1
+            if i >= n { fail Error { message: "unterminated escape in dictionary at byte $i" } }
+            let esc = b[i]
+            if esc != 'u' {
+                let decoded: u8 = match esc {
+                    '"' => '"', '\\' => '\\', '/' => '/', 'b' => 0x08
+                    'f' => 0x0c, 'n' => '\n', 'r' => '\r', 't' => '\t'
+                    _ => fail Error { message: "unknown escape in dictionary at byte $i" }
+                }
+                out.push_byte(decoded)
+                i += 1
+            } else {
+                let u1 = parse_hex4(b, i + 1, n)?
+                i += 5
+                if u1 >= 0xd800 && u1 <= 0xdbff {
+                    if i + 6 > n || b[i] != '\\' || b[i + 1] != 'u' {
+                        fail Error { message: "unpaired high surrogate at byte $i" }
+                    }
+                    let u2 = parse_hex4(b, i + 2, n)?
+                    if u2 < 0xdc00 || u2 > 0xdfff {
+                        fail Error { message: "invalid low surrogate at byte $i" }
+                    }
+                    i += 6
+                    let cp = 0x10000 + (((u1 - 0xd800) << 10) | (u2 - 0xdc00))
+                    let _ = out.push_scalar(cp)
+                } else if u1 >= 0xdc00 && u1 <= 0xdfff {
+                    fail Error { message: "unexpected low surrogate at byte $i" }
+                } else {
+                    let _ = out.push_scalar(u1)
+                }
+            }
+            seg = i
+            continue
+        }
+        if c < 0x20 {
+            fail Error { message: "unescaped control character in dictionary at byte $i" }
+        }
+        i += 1
+    }
+    fail Error { message: "unterminated string in dictionary at byte $start" }
+}
+
+@inline
+priv fn cmp_bytes(a: [u8], b: [u8]) -> Ordering {
+    let m = std.num.min(a.len(), b.len())
+    for i in 0..m {
+        if a[i] != b[i] {
+            return a[i].cmp(b[i])
+        }
+    }
+    a.len().cmp(b.len())
+}
+
+@inline
+priv fn eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}

@@ -1,0 +1,175 @@
+/// Hostile tests for K-quant kernels (`Q4_K`, `Q5_K`, `Q6_K`, `Q5_0` and stored tiles `Q4_Kx16`,
+/// `Q5_Kx16`, `Q6_Kx16`): broken scales (NaN, +/-Inf, -0.0, subnormals, max f16), non-finite and
+/// extreme activations, empty dimensions, odd row tails, and cross-unit consistency.
+namespace bie.kernel
+
+/// Stamps broken or extreme f16 scale bits into every block of `w`.
+priv fn stamp_k_scales(t: DType, mut w: [u8], d_bits: u16, dmin_bits: u16) {
+    let size = t.block_bytes()
+    for b in 0..w.len() / size {
+        let p = b * size
+        if t is .Q6_K {
+            w[p + 208] = d_bits.to_u8()
+            w[p + 209] = (d_bits >> 8).to_u8()
+        } else if t is .Q5_0 {
+            w[p] = d_bits.to_u8()
+            w[p + 1] = (d_bits >> 8).to_u8()
+        } else {
+            w[p] = d_bits.to_u8()
+            w[p + 1] = (d_bits >> 8).to_u8()
+            w[p + 2] = dmin_bits.to_u8()
+            w[p + 3] = (dmin_bits >> 8).to_u8()
+        }
+    }
+}
+
+test "hostile kernel K-quant: broken f16 scales (NaN, Inf, subnormal, max) never trap in dequant, matmul, stored or ready_rows" {
+    provide { std.tasks.PoolTasks } {
+        let t0 = std.perf.now_ns()
+        let scale_pairs: [(u16, u16); 7] = [
+            (0x7e00, 0x3c00), // NaN d, 1.0 dmin
+            (0x3c00, 0x7e00), // 1.0 d, NaN dmin
+            (0x7c00, 0x3c00), // +Inf d, 1.0 dmin
+            (0xfc00, 0xfc00), // -Inf d, -Inf dmin
+            (0x8000, 0x8000), // -0.0 d, -0.0 dmin
+            (0x0001, 0x0001), // min f16 subnormal
+            (0x7bff, 0x7bff), // max finite f16 (65504.0)
+        ]
+        let (rows, cols) = (16u64, 512u64)
+        let x_fin = values(901, 5 * cols, 1.0)
+        let x_zero: Vec<f32> = Vec.filled(5 * cols, 0.0)
+        let x_nonfin = x_fin.clone()
+        x_nonfin[0] = std.f32.NAN
+        x_nonfin[32] = std.f32.INFINITY
+        x_nonfin[64] = -std.f32.INFINITY
+        x_nonfin[96] = std.f32.from_bits(1) // min f32 subnormal
+
+        for t in [DType.Q4_K, .Q5_K, .Q6_K, .Q5_0] {
+            for (db, mb) in scale_pairs {
+                let w: Vec<u8> = Vec.filled(rows * t.row_bytes(cols), 0xaa)
+                stamp_k_scales(t, mut w.view_of_mut(), db, mb)
+
+                // Dequantize never traps.
+                let deq: Vec<f32> = Vec.filled(rows * cols, 0.0)
+                dequantize(t, w, mut deq)
+                // Finite scale pairs must yield finite dequantized weights.
+                if db == 0x8000 || db == 0x0001 || db == 0x7bff {
+                    for v in deq { assert v.is_finite() }
+                }
+
+                for u in UNITS {
+                    let s = scratch_for(u)
+                    for n in [1u64, 4, 5] {
+                        for x in [x_fin.view_of()[0..n * cols], x_zero.view_of()[0..n * cols], x_nonfin.view_of()[0..n * cols]] {
+                            let y: Vec<f32> = Vec.filled(n * rows, 0.0)
+                            matmul(t, w, rows, cols, x, n, mut y, mut s)
+                            let rsize = ready_bytes(t, u, cols, n)
+                            let rbuf: Vec<u8> = Vec.filled(n * rsize, 0)
+                            for i in 0..n {
+                                ready(t, u, x[i * cols..(i + 1) * cols], n, mut rbuf.slice_mut(i * rsize, (i + 1) * rsize))
+                            }
+                            let yr: Vec<f32> = Vec.filled(n * rows, 0.0)
+                            ready_rows(t, u, w, 0, rows, x, rbuf, cols, n, mut Pack.new(), mut yr)
+                            // Non-NaN finite results must match bit-for-bit between matmul and ready_rows.
+                            for k in 0..y.len() {
+                                if y[k].is_nan() { assert yr[k].is_nan() } else { assert y[k].to_bits() == yr[k].to_bits() }
+                            }
+                        }
+                    }
+
+                    // Stored tiles for Q4_K, Q5_K, Q6_K.
+                    if t.tiled(u) is .Some(form) {
+                        let tiles = tiles_of(form, w, cols)
+                        for n in [1u64, 4, 5] {
+                            for x in [x_fin.view_of()[0..n * cols], x_zero.view_of()[0..n * cols], x_nonfin.view_of()[0..n * cols]] {
+                                let ys: Vec<f32> = Vec.filled(n * rows, 0.0)
+                                matmul_stored(form, tiles, rows, cols, x, n, mut ys, mut s, 2)
+                                let rsize = ready_bytes(form, u, cols, n)
+                                let rbuf: Vec<u8> = Vec.filled(n * rsize, 0)
+                                for i in 0..n {
+                                    ready(form, u, x[i * cols..(i + 1) * cols], n, mut rbuf.slice_mut(i * rsize, (i + 1) * rsize))
+                                }
+                                let yr: Vec<f32> = Vec.filled(n * rows, 0.0)
+                                ready_rows(form, u, tiles, 0, rows, x, rbuf, cols, n, mut Pack.new(), mut yr)
+                                for k in 0..ys.len() {
+                                    if ys[k].is_nan() { assert yr[k].is_nan() } else { assert ys[k].to_bits() == yr[k].to_bits() }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert (std.perf.now_ns() - t0) / 1_000_000 < 8000
+    }
+}
+
+test "hostile kernel K-quant: empty dimensions and odd row counts across all units" {
+    provide { std.tasks.PoolTasks } {
+        for t in [DType.Q4_K, .Q5_K, .Q6_K, .Q5_0] {
+            let empty_u8: [u8] = []
+            let empty_f32: [f32] = []
+            let deq_empty: Vec<f32> = []
+            dequantize(t, empty_u8, mut deq_empty)
+
+            for u in UNITS {
+                let s = scratch_for(u)
+                // rows = 0
+                let y0: Vec<f32> = []
+                matmul(t, empty_u8, 0, 256, values(1, 256, 1.0), 1, mut y0, mut s)
+                // n = 0
+                let w1: Vec<u8> = Vec.filled(t.row_bytes(256), 0)
+                matmul(t, w1, 1, 256, empty_f32, 0, mut y0, mut s)
+                // cols = 0 -> fills y with 0.0
+                let yz: Vec<f32> = Vec.filled(4, 99.0)
+                matmul(t, empty_u8, 2, 0, empty_f32, 2, mut yz, mut s)
+                for v in yz { assert v == 0.0 }
+
+                // Stored tiles with cols = 0 or rows = 0
+                if t.tiled(u) is .Some(form) {
+                    let out0: Vec<u8> = []
+                    store_tiles(form, empty_u8, 0, mut out0)
+                    store_tiles(form, empty_u8, 256, mut out0)
+                    let yz2: Vec<f32> = Vec.filled(16, 42.0)
+                    matmul(form, empty_u8, 16, 0, empty_f32, 1, mut yz2, mut s)
+                    for v in yz2 { assert v == 0.0 }
+                }
+
+                // Odd row counts (1, 15, 17) on untiled K-quants agree bit-for-bit with scalar_k_dot.
+                let cols: u64 = 256
+                let r = std.rand.seeded(77)
+                for rows in [1u64, 15, 17] {
+                    let w = random_k_weights(mut r, t, rows, cols)
+                    let row = t.row_bytes(cols)
+                    for n in [1u64, 3, 5] {
+                        let x = values(13 + n, n * cols, 0.5)
+                        let y: Vec<f32> = Vec.filled(n * rows, 0.0)
+                        matmul(t, w, rows, cols, x, n, mut y, mut s)
+                        for i in 0..n {
+                            for rr in 0..rows {
+                                let want = scalar_k_dot(t, w[rr * row..(rr + 1) * row], x[i * cols..(i + 1) * cols])
+                                assert y[i * rows + rr].to_bits() == want.to_bits()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "hostile kernel K-quant: stored tiles agree bit-for-bit across all four units including Pairs and odd superblock counts" {
+    provide { std.tasks.PoolTasks } {
+        let r = std.rand.seeded(0x6b16_cafe)
+        for t in [DType.Q4_K, .Q5_K, .Q6_K] {
+            // 1, 2, 3 superblocks (tests both paired and lone tail superblocks in Q6_Kx16).
+            for cols in [256u64, 512, 768] {
+                let w = random_k_weights(mut r, t, 16, cols)
+                let x = random_floats(mut r, 5 * cols)
+                for u in UNITS {
+                    assert stored_k_matches(t, u, w, 16, cols, x, 5)
+                }
+            }
+        }
+    }
+}

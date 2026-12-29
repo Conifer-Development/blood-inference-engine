@@ -1,0 +1,336 @@
+/// Standard German spelling and stress. See Eisenberg, German (1994),
+/// Demberg (2006), ch. 7 on word stress, and IDS grammis,
+/// Fugenelement. A/O/U denote umlauts, S denotes sharp s in the input only.
+namespace bie.phon
+
+priv fn de_ascii(word: str) -> str {
+    let b: Vec<u8> = []
+    for ch in word.chars() {
+        let c = ch.to_u64()
+        if c < 128 { b.push(c.to_u8()) }
+        else if c == 0x308 && b.len() > 0 {
+            let i = b.len() - 1
+            if b[i] == 'a' || b[i] == 'o' || b[i] == 'u' { b[i] -= 32 }
+        } else {
+            let cp = if c >= 0xc0 && c <= 0xde { c + 32 } else { c }
+            let plain: u8 = match cp {
+                0xe4 => 'A', 0xf6 => 'O', 0xfc => 'U', 0xdf => 'S'
+                0xe0 | 0xe1 | 0xe2 | 0xe3 | 0xe5 => 'a'
+                0xe6 => 'A'
+                0xe7 => 's'
+                0xe8 | 0xe9 | 0xea | 0xeb => 'e'
+                0xec | 0xed | 0xee | 0xef => 'i'
+                0xf0 => 'd'
+                0xf1 => 'n'
+                0xf2 | 0xf3 | 0xf4 | 0xf5 => 'o'
+                0xf8 => 'O'
+                0xf9 | 0xfa | 0xfb => 'u'
+                0xfd | 0xff => 'y'
+                0xfe => 't'
+                _ => 0
+            }
+            if plain != 0 { b.push(plain) }
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn de_vowel(c: u8) -> bool { vowel(c) || c == 'A' || c == 'O' || c == 'y' }
+
+priv fn de_pair(a: u8, b: u8) -> str {
+    if b == 'i' || b == 'y' {
+        if a == 'a' || a == 'e' { return "I" }
+    }
+    if b == 'u' {
+        if a == 'a' { return "W" }
+        if a == 'A' || a == 'e' { return "ɔø" }
+    }
+    if a == 'i' && b == 'e' { return "iː" }
+    if a == b && strong(a) { return match a { 'a' => "ɑː", 'o' => "oː", _ => "eː" } }
+    ""
+}
+
+priv fn de_stress(w: str) -> u64 {
+    // Frequent separable particles and loanword stress patterns.
+    if in_cs(w, ["warum", "woher", "daher", "damit", "davon", "sogar", "dahin", "sofort", "dazu"]) { return 3 }
+    if w.starts_with("deshalb") || w.starts_with("termin") || w.starts_with("berlin") { return 4 }
+    if w.starts_with("elektro") { return 2 }
+    if w.starts_with("veget") && w.len() > 5 { return 5 }
+    for stem in ["vega", "berei", "zurUck", "natur", "natUr", "paket", "musik", "minut", "bUro", "sekun"] {
+        if w.starts_with(stem) { return 3 }
+    }
+    if w.starts_with("geimp") || w.starts_with("erinn") || w.starts_with("geei") || w.starts_with("beei") || w.starts_with("beamt") { return 2 }
+    if w.starts_with("dieselb") { return 4 }
+    for suffix in ["ieren", "ierte", "iert", "ierung", "ismus", "istin", "ion", "ionen", "itAt", "ment", "enz", "eur", "ant", "anten", "ell", "bol", "ei", "ent", "al", "Os", "tur", "meter", "metern", "fon", "loge", "graf", "zent", "gramm", "iv", "il", "atisch", "atische", "atischen", "ina", "issa", "ade", "anz"] {
+        if w.len() > suffix.len() + 2 && w.ends_with(suffix) {
+            let start = w.len() - suffix.len()
+            // Do not detach a suffix from a diphthong, as in Pfeil.
+            if de_pair(w.byte(start - 1), w.byte(start)) != "" { continue }
+            if suffix == "itAt" { return start + 2 }
+            return if suffix.starts_with("io") || suffix == "ment" || suffix == "bol" || suffix == "tur" || suffix == "fon" ||
+                      suffix == "loge" || suffix == "zent" || suffix.starts_with("meter") { start + 1 }
+                   else if suffix == "gramm" || suffix == "graf" { start + 2 } else { start }
+        }
+    }
+    let i: u64 = 0
+    for prefix in ["ent", "emp", "ver", "zer", "er", "ge", "be"] {
+        let a = prefix.len()
+        if !w.starts_with(prefix) || w.len() < a + 3 { continue }
+        if prefix == "er" && (w[a + 1..] == "en" || w.starts_with("ern") || w.starts_with("erste") && w.len() <= 7) { break }
+        if prefix == "ge" && (w.starts_with("gegen") || w.starts_with("gehe") || w.starts_with("geld") || w.starts_with("gelt") || w.starts_with("geb") && w[a + 1..] == "en" || w.starts_with("gern")) { break }
+        if w[a..] == "hen" || w[a..] == "ten" { break }
+        if prefix == "be" && (w.starts_with("ber") || w.starts_with("bess") || w.starts_with("beste") && w.len() <= 6) { break }
+        if a == 2 && (de_vowel(w.byte(a)) || w.byte(a) == w.byte(a + 1)) { break }
+        if has_vowel_bytes(w[a..]) { i = a }
+        break
+    }
+    while i < w.len() && (!de_vowel(w.byte(i)) || w.byte(i) == 'u' && before(w, i) == 'q' || w.byte(i) == 'y' && de_vowel(letter(w, i + 1))) { i += 1 }
+    i
+}
+
+priv fn de_long(w: str, i: u64) -> bool {
+    let n = letter(w, i + 1)
+    let t = letter(w, i + 2)
+    if w.byte(i) == 'i' && in_cs(w[i..], ["iv", "il", "ina", "it", "ite", "iten"]) { return true }
+    if i == 4 && (w.starts_with("termin") || w.starts_with("berlin")) { return true }
+    if w[i..] == "on" && before(w, i) == 'i' { return true }
+    if n == 'x' || n == 'p' && t == 0 && w.byte(i) == 'o' { return false }
+    if before(w, i) == 's' && w[i..].starts_with("uch") { return true }
+    if n == 'g' && t == 't' && (i == 0 || !de_vowel(before(w, i))) { return true }
+    if i == 1 && (w.starts_with("liter") || w.starts_with("kilo")) { return true }
+    if n == 'r' && (t == 't' || t == 'l') && (w.byte(i) == 'U' || w.byte(i) == 'O') { return true }
+    if n == 0 || n == 'h' || n == 'S' { return true }
+    if in_cs(w, ["das", "was", "hat", "ab", "ob", "von", "man", "mit", "im", "in", "am", "ich", "bis", "um", "zum", "vor", "davon", "damit", "warum", "es", "an", "bin", "ist", "hin", "weg", "des", "noch"]) { return false }
+    if in_cs(w, ["gibt", "gab", "habt", "legt", "sagt", "trAgt", "fragt", "lebt", "steht", "nAchste", "groS", "hoch", "nach", "buch", "sucht", "sprache", "schon", "erst", "montag", "rad", "gut"]) { return true }
+    if w.byte(i) == 'i' && n == 't' && t == 'e' { return true }
+    if w.byte(i) == 'i' { return in_cs(w, ["dir", "mir", "wir", "gib", "musik", "kino", "tiger"]) }
+    t == 0 || de_vowel(t)
+}
+
+priv fn de_sound(c: u8, long: bool) -> str {
+    if long {
+        return match c {
+            'a' => "ɑː", 'e' => "eː", 'i' => "iː", 'o' => "oː", 'u' => "uː", 'A' => "ɛː", 'O' => "øː", _ => "yː"
+        }
+    }
+    match c { 'a' => "a", 'e' | 'A' => "ɛ", 'i' => "ɪ", 'o' => "ɔ", 'u' => "ʊ", 'O' => "œ", _ => "ʏ" }
+}
+
+priv fn de_part(w: str, accent: str) -> str {
+    let stress = de_stress(w)
+    let secondary = false
+    let i: u64 = 0
+    let out = ""
+    while i < w.len() {
+        let c = w.byte(i)
+        let p = before(w, i)
+        let n = letter(w, i + 1)
+        let t = letter(w, i + 2)
+        if i == stress { out.push(accent) }
+        if c == 'y' && (de_vowel(n) || n == 0 && i > 0) {
+            out.push(if n == 0 { "iː" } else { "j" })
+            i += 1
+            continue
+        }
+        if de_vowel(c) {
+            // An unstressed e is reduced in inflectional endings. The
+            // second root of a long word usually retains its full vowel.
+            let weak = c == 'e' && i > stress && (n == 0 || n == 'r' || n == 'n' || n == 'l' || n == 's' || n == 'm' || n == 't') &&
+                       (i + 3 >= w.len() || i < stress + 4 || w[i..].starts_with("end"))
+            if i > stress + 3 && !secondary && !weak && accent == "ˈ" && !in_cs(w[i..], ["ig", "ich", "isch", "in", "is", "igen", "ige"]) {
+                out.push("ˌ")
+                secondary = true
+            }
+            if i > stress && c == 'i' && n == 'e' && (t == 'n' || t == 'r') && !w.ends_with("ieren") {
+                out.push("ɪ")
+                i += 1
+                continue
+            }
+            let pair = de_pair(c, n)
+            if pair != "" && i + 1 != stress {
+                out.push(pair)
+                i += 2
+                continue
+            }
+            if i != stress && c == 'e' {
+                if n == 'r' && weak && !de_vowel(t) { out.push("ɜ")
+                    i += 2
+                    continue }
+                if weak || i == 1 && (p == 'g' || p == 'b') { out.push("ə")
+                    i += 1
+                    continue }
+            }
+            let long = de_long(w, i) && !(i > stress && (c == 'i' && n != 0 || c == 'u' && (n == 'n' || n == 's' || n == 'm')))
+            out.push(de_sound(c, long))
+            i += 1
+            continue
+        }
+        let onset = i == 0 || i > 0 && p == 't' && n == 'p' || i + 2 == stress && (p == 'e' || p == 'r' || p == 't')
+        let final = n == 0 || n == 't' || n == 's' || n == 'k' || n == 'p' || n == 'z'
+        let symbol = match c {
+            's' if n == 'h' && i == 0 => { i += 1
+                "ʃ" }
+            's' if n == 'c' && t == 'h' => { i += 2
+                "ʃ" }
+            's' if onset && (n == 't' || n == 'p') => "ʃ"
+            's' if de_vowel(n) && !(n == 'i' && t == 'o') && p != 's' && p != 't' => "z"
+            'S' => "s"
+            'c' if n == 'h' => { i += 1
+                if t == 's' && (letter(w, i + 2) != 't' || w.starts_with("wAch")) { "k" }
+                else if p == 'a' || p == 'o' || p == 'u' && !(i > 2 && (w.byte(i - 3) == 'e' || w.byte(i - 3) == 'A')) { "x" } else { "ç" } }
+            'c' if n == 'k' => ""
+            'c' if front(n) => "ʦ"
+            'c' => "k"
+            'z' => "ʦ"
+            't' if n == 'z' => ""
+            's' if n == 's' && w[i..].starts_with("ssion") => { i += 2
+                "sj" }
+            's' if n == 'i' && t == 'o' => { i += 1
+                if p == 's' { "sj" } else { "zj" } }
+            't' if n == 'i' && t == 'o' => { i += 1
+                "ʦj" }
+            't' if n == 'h' => { i += 1
+                "t" }
+            'n' if n == 'g' && (t == 'r' || i > stress && i > 0 && w.byte(i - 1) == 'e') => "n"
+            'n' if n == 'g' => { i += 1
+                "ŋ" }
+            'n' if n == 'k' => "ŋ"
+            'h' if de_vowel(p) && i + 1 != stress => ""
+            'b' if final => "p"
+            'd' if n == 't' => ""
+            'd' if final => "t"
+            'g' if n == 0 && p == 'i' && i > 2 && w.byte(i - 2) != 'e' => "ç"
+            'g' => if final { "k" } else { "ɡ" }
+            'p' if n == 'h' => { i += 1
+                "f" }
+            'q' if n == 'u' => { i += 1
+                "kv" }
+            'r' if n == 'r' && (p == 'h' || de_vowel(t)) && !w.starts_with("err") && !w.starts_with("verr") => "r"
+            'r' if n == 'r' && (i == 1 && w.starts_with("er") || i == 2 && w.starts_with("ver")) => "ɾr"
+            'r' => if i == 0 || de_vowel(n) && (de_vowel(p) || p == 'f' || p == 's' || p == 'b' || p == 'h' || p == 'n') { "r" } else { "ɾ" }
+            'v' if n == 0 || w[i..].starts_with("vor") || w[i..].starts_with("von") => "f"
+            'v' => if p == 'n' || de_vowel(p) || w.starts_with("veg") || w.starts_with("volum") || w.starts_with("vi") && !w.starts_with("vie") { "v" } else { "f" }
+            'w' => "v"
+            'x' => "ks"
+            _ => w[i..i + 1].clone()
+        }
+        out.push(symbol)
+        if c == n { i += 1 }
+        i += 1
+    }
+    out
+}
+
+/// Productive linking s and common compound heads. Use a secondary accent
+/// on the right member and restart onset and final-devoicing rules there.
+priv fn de_split(w: str) -> u64 {
+    if w.len() < 6 { return 0 }
+    for suffix in ["ungs", "heits", "keits", "schafts", "lings", "ions"] {
+        if (try w.find(suffix)) is .Ok(i) && i > 0 && i + suffix.len() + 3 <= w.len() { return i + suffix.len() }
+    }
+    // -en and -er linking forms before another root. Avoid splitting
+    // infinitive suffixes and first syllables like ver- or ent-.
+    if w.len() >= 9 {
+        for i in 3..w.len() - 5 {
+            if w.byte(i) != 'e' || (w.byte(i + 1) != 'n' && w.byte(i + 1) != 'r') { continue }
+            let right = w[i + 2..]
+            if !has_vowel_bytes(w[..i]) || !has_vowel_bytes(right) || in_cs(right, ["lich", "ung", "ungen", "keit", "schaft", "haft", "isch", "lein"]) { continue }
+            if !de_vowel(right.byte(0)) && !de_vowel(w.byte(i - 1)) { return i + 2 }
+        }
+    }
+    for head in ["werk", "werke", "recht", "rechte", "halle", "lesen", "wohnung", "dienst", "ring", "packung", "stopp", "wagen", "schiff", "schiffe", "training", "nummer", "stunde", "flug", "reich", "sprechen", "zentrum", "teig", "sturm", "verkehr", "platz", "gas", "weg", "wege", "zeug", "haus", "zeit", "karte", "geld", "preis", "spiel", "buch", "land", "stadt"] {
+        if w.len() >= head.len() + 3 && w.ends_with(head) { return w.len() - head.len() }
+    }
+    for prefix in ["elektro", "arbeit", "leben", "zeit", "land", "bund", "jahr", "welt", "haus", "wasser", "stadt", "haupt", "schul", "auto",
+                   "kinder", "bahn", "kirchen", "drauf", "dahin", "gummi", "straSe", "woche", "tag", "eisen", "mutter", "spiel", "buch", "hand", "deutsch",
+                   "recht", "leer", "hin", "an", "auf", "aus", "zurUck", "unter", "Uber", "hier", "drei", "kopf", "rad", "raum", "fest", "groS", "block", "fern", "schluss", "vor", "ein", "ab", "mit", "nach", "durch"] {
+        let a = prefix.len()
+        if w.len() < a + 3 || !w.starts_with(prefix) { continue }
+        if prefix == "an" && !w.starts_with("aner") && !w.starts_with("ang") && !w.starts_with("anl") && !w.starts_with("anh") { continue }
+        if in_cs(prefix, ["arbeit", "leben"]) && w.byte(a) == 's' { a += 1 }
+        if in_cs(prefix, ["tag", "jahr", "land", "bund"]) && w[a..].starts_with("es") { a += 2 }
+        if in_cs(prefix, ["woche", "straSe"]) && w.byte(a) == 'n' { a += 1 }
+        if w.len() < a + 3 || in_cs(w[a..], ["ten", "ter", "nen", "ner", "ung", "lich", "lichkeit", "fach", "zig"]) { continue }
+        if has_vowel_bytes(w[a..]) { return a }
+    }
+    0
+}
+
+/// Written-out numerals can contain several stress groups. Keep each scale
+/// and the unit before und distinct, even within a single written token.
+priv fn de_numeral(w: str) -> str {
+    if w.len() < 7 || w == "hundert" || w == "tausend" { return "" }
+    let out = ""
+    let pos: u64 = 0
+    for marker in ["tausend", "hundert", "und"] {
+        if marker == "und" && !w.contains("zig") && !w.contains("Sig") { break }
+        if (try w[pos..].find(marker)) is .Ok(off) {
+            let group = w[pos..pos + off]
+            if group.len() > 0 {
+                if !in_cs(group, ["ein", "zwei", "drei", "vier", "fUnf", "sechs", "sieben", "acht", "neun", "zehn",
+                                  "elf", "zwOlf", "dreizehn", "vierzehn", "fUnfzehn", "sechzehn", "siebzehn", "achtzehn", "neunzehn"]) { return "" }
+                out.push(de_part(group, if pos == 0 { "ˈ" } else { "ˌ" }))
+            } else if marker == "und" { return "" }
+            out.push(match marker { "hundert" => "hʊndɜt", "tausend" => "tWzənt", _ => "ʊnt" })
+            pos += off + marker.len()
+        }
+    }
+    if pos == 0 { return "" }
+    if pos < w.len() { out.push(de_part(w[pos..], "ˌ")) }
+    out
+}
+
+priv fn german(word: str) -> str {
+    let w = de_ascii(word)
+    // Common borrowings retain their French endings or English stress.
+    if in_cs(w, ["restaurant", "restaurants"]) { return if w.ends_with("s") { "rˌɛstoːrˈɑ̃s" } else { "rˌɛstoːrˈɑ̃" } }
+    if w == "computer" { return "kɔmpjˈuːtɜ" }
+    if w == "iphone" { return "ˈIfoːn" }
+    if w == "smartphone" { return "smˈɑːɾtfoːn" }
+    if w == "laptop" { return "lˈɛptɔp" }
+    if w == "hotel" { return "hoːtˈɛl" }
+    if w.ends_with("eau") && w.len() > 3 { return "${de_part(w[..w.len() - 3], "")}ˈoː" }
+    if (w.ends_with("age") || w.ends_with("agen")) && w.len() > 4 {
+        let stem = w[..w.len() - (if w.ends_with("n") { 4u64 } else { 3u64 })]
+        if in_cs(stem, ["gar", "mass", "pass", "et", "blam", "mont", "report", "band", "cour", "coll", "gag", "vis", "plant", "sabot", "equip"]) {
+            let end = if w.ends_with("n") { "ən" } else { "ə" }
+            return "${de_part(stem, "")}ˈɑːʒ$end"
+        }
+    }
+    if w.ends_with("ment") && in_cs(w[..w.len() - 4], ["engage", "arrange", "abonne", "apparte", "regle"]) {
+        return "${de_part(w[..w.len() - 4], "ˌ")}mˈɑ̃"
+    }
+    if w == "baby" { return "bˈAbi" }
+    if w == "zoom" { return "zˈuːm" }
+    if w == "update" || w == "updates" { return if w == "update" { "ˈʌpdAt" } else { "ˈʌpdAts" } }
+    if w.starts_with("cyber") { return "sˈIbɜ${de_part(w[5..], "ˌ")}" }
+    if w == "cent" { return "sˈɛnt" }
+    if w == "job" { return "ʤˈɔp" }
+    if w == "internet" { return "ˈɪntɜnˌɛt" }
+    if w == "download" { return "dˈWnloːt" }
+    let foreign = loan(w)
+    if foreign != "" { return foreign }
+    let weak = match w {
+        "vom" => "fɔm", "uns" => "ʊns", "habe" => "hɑːbə", "will" => "vɪl", "euch" => "ɔøç", "ihnen" => "ˌiːnən"
+        "sind" => "zɪnt", "noch" => "nɔx", "doch" => "dɔx", "mir" => "miːɾ", "man" => "man", "war" => "vɑːɾ"
+        "ihr" => "iːɾ", "da" => "dɑː", "ins" => "ɪns", "zum" => "ʦʊm", "zur" => "ʦuːɾ", "so" => "zoː", "hat" => "hat"
+        "die" => "diː", "der" => "dɛɾ", "den" => "deːn", "dem" => "deːm", "das" => "das", "des" => "dɛs"
+        "ich" => "ɪç", "ist" => "ɪst", "du" => "duː", "sie" => "ziː", "und" => "ʊnt", "es" => "ɛs"
+        "er" => "ɛɾ", "zu" => "ʦuː", "ein" => "In", "im" => "ɪm", "in" => "ɪn", "mit" => "mɪt"
+        "auf" => "Wf", "aus" => "Ws", "von" => "fɔn", "bei" => "bI", "am" => "am", "nach" => "nɑːx"
+        "sich" => "zɪç", "wir" => "viːɾ", "als" => "als", "an" => "an", "fUr" => "fyːɾ", "um" => "ʊm"
+        _ => ""
+    }
+    if weak != "" { return weak }
+    if (w.starts_with("dar") || w.starts_with("wor")) && w.len() > 4 && de_vowel(w.byte(3)) { return if w.byte(0) == 'd' { "dɑː${de_part(w[2..], "ˈ")}" } else { "voː${de_part(w[2..], "ˈ")}" } }
+    if w.starts_with("dahin") && w.len() > 7 { return "dɑːhˈɪn${de_part(w[5..], "ˌ")}" }
+    if w.starts_with("herein") && w.len() > 8 { return "hɛrˈIn${de_part(w[6..], "ˌ")}" }
+    let number = de_numeral(w)
+    if number != "" { return number }
+    let split = de_split(w)
+    if split > 0 { return "${de_part(w[..split], "ˈ")}${de_part(w[split..], "ˌ")}" }
+    if in_cs(w, ["wie", "mich", "dich", "ihn", "bin", "bis", "dass", "sein", "mein", "denn", "dann", "hast"]) { return de_part(w, "") }
+    let light = in_cs(w, ["wenn", "Uber", "unter", "jetzt", "sollte", "vor", "seine", "deine", "meine", "werde", "hAtte", "ganz", "soll", "mehr", "gegen",
+                            "eine", "einem", "einer", "eines", "einen", "haben", "wird", "werden", "kann", "hatte", "kOnnen", "auch", "aber", "oder", "schon", "wurde", "ihre", "ihren", "diese", "dieser", "diesem"])
+    de_part(w, if light { "ˌ" } else { "ˈ" })
+}

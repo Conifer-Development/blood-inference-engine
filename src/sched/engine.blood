@@ -218,15 +218,43 @@ priv fn round<V: Vocab>(mut e: Engine, t: V, mut events: Vec<Event>, forward: ([
         let ran = e.batch[i]
         if !ran.logits { continue }
         let k = e.active_in(ran.slot.to_u64())
-        let token = e.active[k].job.sampler.pick(e.logits[row * e.vocab..(row + 1) * e.vocab])
+        let token = sample_row(mut e, t, k, row, mut events)
         row += 1
-        if e.active[k].job.accept(t, token, e.ctx, mut events) is .Some(finish) {
-            events.push(e.active[k].job.done(finish))
-            e.release(k)
-            if drafted { break }
+        if drafted {
+            let .Some(picked) = token else { break }
+            if !confirm(mut e, i, picked) { break }
         }
-        if drafted && !confirm(mut e, i, token) { break }
     }
+}
+
+/// The caller can run likely next inputs at the end of a forward pass, leaving
+/// their logits after the requested rows. Consume one such row while the same job
+/// is still running and the scheduler really chose that input at this position.
+/// On a miss the caller must discard the remaining guesses for this slot.
+pub fn Engine.accept_draft(mut e: Engine, t: bie.tok.Tokenizer, id: u64, input: bie.model.Step, row: u64, mut events: Vec<Event>) -> bool {
+    accept_extra(mut e, t, id, input, row, mut events)
+}
+
+priv fn accept_extra<V: Vocab>(mut e: Engine, t: V, id: u64, input: bie.model.Step, row: u64, mut events: Vec<Event>) -> bool {
+    if !input.logits || e.vocab == 0 || row >= e.logits.len() / e.vocab || row < e.batch.count({ s => s.logits }) { return false }
+    let .Some(k) = e.active.find_index({ a => a.job.id == id }) else { return false }
+    let slot = e.active[k].slot
+    if slot != input.slot.to_u64() || e.slots[slot].cache.len() != input.pos.to_u64()
+        || e.active[k].job.made == 0 || e.active[k].job.last != input.token { return false }
+    e.slots[slot].cache.push(input.token)
+    let _ = sample_row(mut e, t, k, row, mut events)
+    true
+}
+
+/// Consume a row exactly once. Return the token only if the job is still active.
+priv fn sample_row<V: Vocab>(mut e: Engine, t: V, k: u64, row: u64, mut events: Vec<Event>) -> Option<u32> {
+    let token = e.active[k].job.sampler.pick(e.logits[row * e.vocab..(row + 1) * e.vocab])
+    if e.active[k].job.accept(t, token, e.ctx, mut events) is .Some(finish) {
+        events.push(e.active[k].job.done(finish))
+        e.release(k)
+        return .None
+    }
+    .Some(token)
 }
 
 /// Moves waiting jobs into free slots, first come first served.

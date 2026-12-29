@@ -5,6 +5,14 @@ namespace bie.audio
 pub enum Error {
     /// The input bytes are not a supported, well-formed WAV file.
     BadWav { message: str }
+    /// The input bytes are not a well-formed FLAC stream, or failed a CRC/MD5 check.
+    BadFlac { message: str }
+    /// The input bytes are not a decodable MP3 stream, or are mostly damaged.
+    BadMp3 { message: str }
+    /// The input format is empty, unrecognized, or an unsupported container (M4A, Ogg/Opus, WebM).
+    BadFormat { message: str }
+    /// The recording exceeds the maximum duration limit.
+    TooLong { max_seconds: u64 }
     /// A sample rate is outside the supported range (4,000 to 768,000 Hz).
     BadRate { rate: u32 }
     /// A required GGUF metadata key is absent or has the wrong type.

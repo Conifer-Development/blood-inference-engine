@@ -1,0 +1,356 @@
+/// Systematic hostile and fuzz tests for SpeedASR frontend (`bie.zipfront`):
+/// `load.blood` (config, tokens, safetensors), `cut.blood`, `fbank.blood`, `decode.blood`, and `text.blood`.
+/// Default run stays well under 10 seconds; set `BIE_FUZZ=1` for longer fuzzing.
+namespace bie.zipfront
+
+priv fn fuzz_long() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("BIE_FUZZ") ?? "") != ""
+}
+
+test "hostile zipfront config.json: truncations, byte mutations, duplicates, deep nesting" {
+    let t0 = std.perf.now_ns()
+    let cfg_str = sample_config()
+    let cfg = std.bytes.of_str(cfg_str)
+    validate_config(cfg)?
+
+    // 1. Every truncation fails cleanly.
+    for i in 0..cfg.len() {
+        let mem0 = std.perf.heap_bytes()
+        assert (try validate_config(cfg[0..i])).is_err()
+        assert std.perf.heap_bytes() - mem0 <= 65536 + cfg.len() * 16
+    }
+
+    // 2. Every byte mutated to edge values.
+    let probes: [u8; 8] = [0x00, 0x22, 0x2c, 0x30, 0x5c, 0x7b, 0x7d, 0xff]
+    for pos in 0..cfg.len() {
+        for val in probes {
+            if cfg[pos] == val { continue }
+            let m = cfg.clone()
+            m[pos] = val
+            let mem0 = std.perf.heap_bytes()
+            let _ = try validate_config(m)
+            assert std.perf.heap_bytes() - mem0 <= 65536 + m.len() * 16
+        }
+    }
+
+    // 3. Targeted hostile configs: duplicates (including duplicate dither!), bad values, bad types, trailing, deep nesting.
+    let bad_swaps: [(str, str); 18] = [
+        ("\"schema_version\": 1", "\"schema_version\": 2"),
+        ("\"schema_version\": 1", "\"schema_version\": 1, \"schema_version\": 1"),
+        ("\"model_type\": \"offline_zipformer_transducer\"", "\"model_type\": \"other\""),
+        ("\"causal\": false", "\"causal\": true"),
+        ("\"use_transducer\": true", "\"use_transducer\": false"),
+        ("\"vocab_size\": 500", "\"vocab_size\": 499"),
+        ("\"decoder_dim\": 512", "\"decoder_dim\": 256"),
+        ("\"joiner_dim\": 512", "\"joiner_dim\": 256"),
+        ("\"context_size\": 3", "\"context_size\": 2"),
+        ("\"feature_dim\": 80", "\"feature_dim\": 40"),
+        ("\"blank_id\": 0", "\"blank_id\": 1"),
+        ("\"unk_id\": 7", "\"unk_id\": 8"),
+        ("\"sample_rate\": 16000", "\"sample_rate\": 24000"),
+        ("\"num_mel_bins\": 80", "\"num_mel_bins\": 128"),
+        ("\"snip_edges\": false", "\"snip_edges\": true"),
+        ("\"high_freq\": -400", "\"high_freq\": 400"),
+        ("\"dither\": 0", "\"dither\": 0.5"),
+        ("\"dither\": 0", "\"dither\": 0, \"dither\": 0"),
+    ]
+    for (old, rep) in bad_swaps {
+        assert (try validate_config(std.bytes.of_str(cfg_str.replace(old, rep)))).is_err()
+    }
+
+    assert (try validate_config(std.bytes.of_str("$cfg_str extra"))).is_err()
+
+    // Deep nesting in unknown field
+    let deep = std.bytes.Bytes.new()
+    deep.push_str("{\"x\":")
+    for _ in 0..2000u64 { deep.push_byte('[') }
+    deep.push_byte('0')
+    for _ in 0..2000u64 { deep.push_byte(']') }
+    deep.push_byte(',')
+    let trimmed = cfg_str.trim()
+    deep.push_str(trimmed[1..trimmed.len()])
+    assert (try validate_config(deep.view_of())).is_err()
+
+    assert (std.perf.now_ns() - t0) / 1_000_000 < 5000
+}
+
+test "hostile zipfront tokens.txt: truncations, mutations, edge IDs, fuzzing" {
+    provide { std.sys.SystemEnv } {
+        let t0 = std.perf.now_ns()
+        let tok_str = sample_tokens()
+        let tok = std.bytes.of_str(tok_str)
+        assert parse_tokens(tok)?.len() == VOCAB_SIZE
+
+        // 1. Every truncation fails cleanly (except trailing newline after complete line 499).
+        for i in 0..tok.len() - 1 {
+            let mem0 = std.perf.heap_bytes()
+            assert (try parse_tokens(tok[0..i])).is_err()
+            assert std.perf.heap_bytes() - mem0 <= 65536 + tok.len() * 16
+        }
+
+        // 2. Byte mutations on head and tail of tokens.txt.
+        let probes: [u8; 7] = [0x00, 0x0a, 0x20, 0x2d, 0x39, 0x80, 0xff]
+        for pos in 0..160u64 {
+            for val in probes {
+                if tok[pos] == val { continue }
+                let m = tok.clone()
+                m[pos] = val
+                let _ = try parse_tokens(m)
+            }
+        }
+        for pos in tok.len() - 96..tok.len() {
+            for val in probes {
+                if tok[pos] == val { continue }
+                let m = tok.clone()
+                m[pos] = val
+                let _ = try parse_tokens(m)
+            }
+        }
+
+        // 3. Targeted malformed token files.
+        let bad_cases: [str; 10] = [
+            "",
+            "a 0\n",
+            tok_str.replace("t499 499", "t499 500"),
+            tok_str.replace("t499 499", "t499 -1"),
+            tok_str.replace("t499 499", "t499 99999999999999999999"),
+            tok_str.replace("t499 499", "t499 49a"),
+            tok_str.replace("t499 499", " 499"),
+            tok_str.replace("t499 499", "t499"),
+            tok_str.replace("t499 499", "t499 498"),
+            "${tok_str}extra 500\n",
+        ]
+        for s in bad_cases {
+            assert (try parse_tokens(std.bytes.of_str(s))).is_err()
+        }
+
+        // The message says how long a wrong id is and never repeats it.
+        assert (try parse_tokens(std.bytes.of_str("a ${"7".repeat(5000)}\n"))) is .Err(Error { message }) && message == "invalid token id of 5000 bytes"
+
+        // Randomized mutations
+        let rounds: u64 = if fuzz_long() { 5000 } else { 500 }
+        let rng = std.rand.seeded(0x70ce_4500)
+        for _ in 0..rounds {
+            let b = tok.clone()
+            for _ in 0..1 + rng.below(4) {
+                let at = rng.below(b.len())
+                b[at] = rng.next().to_u8()
+            }
+            if rng.below(4) == 0 { b.truncate(rng.below(b.len() + 1)) }
+            let mem0 = std.perf.heap_bytes()
+            let _ = try parse_tokens(b)
+            assert std.perf.heap_bytes() - mem0 <= 131072 + b.len() * 16
+        }
+
+        assert (std.perf.now_ns() - t0) / 1_000_000 < 8000
+    }
+}
+
+test "hostile zipfront weights: header truncations, header byte mutations, non-finite per tensor" {
+    let t0 = std.perf.now_ns()
+    let (_, w) = identity_front()?
+    let cfg = std.bytes.of_str(sample_config())
+    let tok = std.bytes.of_str(sample_tokens())
+    let hdr_len = std.bytes.load_u64_le(w, 0)
+    let hdr_end = 8 + hdr_len
+
+    // 1. Every header truncation fails cleanly with bounded memory.
+    for i in 0..hdr_end + 8 {
+        let mem0 = std.perf.heap_bytes()
+        assert (try Front.load(cfg, w[0..i], tok)).is_err()
+        assert std.perf.heap_bytes() - mem0 <= 262144 + i * 16
+    }
+
+    // 2. Every byte of the 8-byte prefix and JSON header mutated to edge values.
+    let probes: [u8; 6] = [0x00, 0x01, 0x22, 0x7b, 0x7d, 0xff]
+    for pos in 0..hdr_end {
+        for val in probes {
+            if w[pos] == val { continue }
+            let m = w.clone()
+            m[pos] = val
+            let _ = try Front.load(cfg, m, tok)
+        }
+    }
+
+    // 3. Non-finite float (NaN, +Inf, -Inf) placed inside EVERY ONE of the 6 tensors must be rejected.
+    let sf = bie.safe.parse(w)?
+    for name in [
+        "decoder.embedding.weight",
+        "decoder.conv.weight",
+        "joiner.decoder_proj.weight",
+        "joiner.decoder_proj.bias",
+        "joiner.output_linear.weight",
+        "joiner.output_linear.bias",
+    ] {
+        let .Some(t) = sf.find(name) else { assert false; return }
+        for bits in [0x7fc00000u32, 0x7f800000u32, 0xff800000u32] {
+            let bad = w.clone()
+            let off = t.offset
+            bad[off + 0] = (bits & 0xff).to_u8()
+            bad[off + 1] = ((bits >> 8) & 0xff).to_u8()
+            bad[off + 2] = ((bits >> 16) & 0xff).to_u8()
+            bad[off + 3] = ((bits >> 24) & 0xff).to_u8()
+            assert (try Front.load(cfg, bad, tok)).is_err()
+        }
+    }
+
+    assert (std.perf.now_ns() - t0) / 1_000_000 < 8000
+}
+
+priv fn check_cuts_partition(n: u64, parts: [(u64, u64)]) -> bool {
+    if n == 0 { return parts.is_empty() }
+    if parts.is_empty() { return false }
+    let prev: u64 = 0
+    for (from, to) in parts {
+        if from != prev || to <= from || to - from > MAX_PART || to > n { return false }
+        prev = to
+    }
+    prev == n
+}
+
+test "hostile zipfront cut.blood and fbank.blood: empty, one sample, NaN/Inf, very long, full scale, constant" {
+    provide { std.sys.SystemEnv } {
+        let t0 = std.perf.now_ns()
+        let fb = Fbank.new()
+        let s = FbankScratch.new()
+        let out: Vec<f32> = []
+
+        // 1. Empty sound
+        assert cuts([]).is_empty()
+        assert silent([])
+        assert fbank_frames(0) == 0
+        fb.compute([], mut s, mut out)?
+        assert out.is_empty()
+
+        // 2. One-sample sounds (finite, full scale, extreme, NaN, ±Inf)
+        for v in [0.0f32, 0.0004, 0.001, 1.0, -1.0, std.f32.MAX] {
+            let one: [f32; 1] = [v]
+            assert check_cuts_partition(1, cuts(one))
+            fb.compute(one, mut s, mut out)?
+            assert out.is_empty()
+        }
+        assert silent([0.0]) && !silent([1.0]) && !silent([-1.0])
+        // Non-finite samples must NOT be misclassified as silent, and Fbank.compute must reject them!
+        for bad in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
+            let one: [f32; 1] = [bad]
+            assert check_cuts_partition(1, cuts(one))
+            assert !silent(one)
+            assert (try fb.compute(one, mut s, mut out)).is_err()
+        }
+
+        // 3. NaN and Infinity inside short (400 samples) and long (> 20 s = 350,000 samples) sounds
+        for bad in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
+            let short = Vec.filled<f32>(400, 0.1)
+            short[200] = bad
+            assert !silent(short)
+            assert (try fb.compute(short, mut s, mut out)).is_err()
+
+            // > 20 s with NaN/Inf in the search window [MIN_CUT..MAX_PART]
+            let long_bad = Vec.filled<f32>(350_000, 0.1)
+            long_bad[MIN_CUT + 100] = bad
+            long_bad[MIN_CUT + QUIET_WINDOW + 50] = bad
+            let c = cuts(long_bad)
+            assert check_cuts_partition(350_000, c)
+            assert !silent(long_bad)
+        }
+
+        // 4. Full-scale (±1.0, Nyquist alternating ±1.0, square wave) and huge finite floats (1e30, f32::MAX)
+        let nyquist = Vec.with_capacity<f32>(1600)
+        for i in 0..1600u64 { nyquist.push(if i % 2 == 0 { 1.0 } else { -1.0 }) }
+        fb.compute(nyquist, mut s, mut out)?
+        assert out.len() == fbank_frames(1600) * FBANK_BINS
+        for v in out { assert v.is_finite() }
+
+        let square = Vec.with_capacity<f32>(1600)
+        for i in 0..1600u64 { square.push(if (i / 16) % 2 == 0 { 1.0 } else { -1.0 }) }
+        fb.compute(square, mut s, mut out)?
+        assert out.len() == fbank_frames(1600) * FBANK_BINS
+        for v in out { assert v.is_finite() }
+
+        // Huge finite samples that overflow frame_mean or power_spectrum: must either fail cleanly or stay finite!
+        for big_v in [1.0e25f32, 1.0e38f32, std.f32.MAX] {
+            let huge = Vec.with_capacity<f32>(800)
+            for i in 0..800u64 { huge.push(if i % 2 == 0 { big_v } else { -big_v }) }
+            match try fb.compute(huge, mut s, mut out) {
+                .Ok(_) => { for v in out { assert v.is_finite() } }
+                .Err(_) => {}
+            }
+            let huge_const = Vec.filled<f32>(800, big_v)
+            match try fb.compute(huge_const, mut s, mut out) {
+                .Ok(_) => { for v in out { assert v.is_finite() } }
+                .Err(_) => {}
+            }
+        }
+
+        // 5. Constant signals at various scales (0, silent threshold, ±0.5, ±1.0, tiny subnormal)
+        let floor = ENERGY_FLOOR.ln()
+        for cval in [0.0f32, 0.0005, 0.5, -0.5, 1.0, -1.0, 1.0e-30, -1.0e-30] {
+            let sig = Vec.filled<f32>(800, cval)
+            fb.compute(sig, mut s, mut out)?
+            assert out.len() == fbank_frames(800) * FBANK_BINS
+            for v in out {
+                assert v.is_finite() && std.f32.abs(v - floor) < 1.0e-4
+            }
+        }
+
+        // 6. Very long sound (5 minutes = 4.8M samples default; 20 minutes = 19.2M samples in BIE_FUZZ mode)
+        let long_n: u64 = if fuzz_long() { 19_200_000 } else { 4_800_000 }
+        let very_long = Vec.filled<f32>(long_n, 0.25)
+        let tc = std.perf.now_ns()
+        let memc = std.perf.heap_bytes()
+        let long_cuts = cuts(very_long)
+        let cut_ms = (std.perf.now_ns() - tc) / 1_000_000
+        let cut_alloc = std.perf.heap_bytes() - memc
+        assert check_cuts_partition(long_n, long_cuts)
+        assert cut_ms < 2000 && cut_alloc < 1024 * 1024
+
+        // Full 20-second part (320,000 samples = 2,000 frames) through Fbank.compute
+        let part20 = Vec.filled<f32>(MAX_PART, 0.0)
+        for i in 0..MAX_PART { part20[i] = if i % 40 < 20 { 0.5 } else { -0.5 } }
+        let tf = std.perf.now_ns()
+        let memf = std.perf.heap_bytes()
+        fb.compute(part20, mut s, mut out)?
+        let fb_ms = (std.perf.now_ns() - tf) / 1_000_000
+        let fb_alloc = std.perf.heap_bytes() - memf
+        assert out.len() == 2000 * FBANK_BINS
+        for v in out { assert v.is_finite() }
+        assert fb_ms < 2000 && fb_alloc <= 2 * 1024 * 1024
+
+        assert (std.perf.now_ns() - t0) / 1_000_000 < 8000
+    }
+}
+
+test "hostile zipfront decode and text: bad row sizes, non-finite rows, bad token IDs" {
+    provide { std.tasks.PoolTasks } {
+        let (f, w) = identity_front()?
+        let s = Scratch.new()
+        let ids: Vec<u32> = []
+        let frames: Vec<u32> = []
+
+        // Empty rows
+        f.decode(w, [], mut s, mut ids, mut frames)?
+        assert ids.is_empty() && frames.is_empty()
+
+        // Misaligned row lengths (1, 511, 513)
+        for n in [1u64, 511, 513] {
+            assert (try f.decode(w, Vec.filled<f32>(n, 0.0), mut s, mut ids, mut frames)).is_err()
+        }
+
+        // Non-finite values in encoder rows
+        for bad in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
+            let row = Vec.filled<f32>(JOINER_DIM, 0.0)
+            row[17] = bad
+            assert (try f.decode(w, row, mut s, mut ids, mut frames)).is_err()
+        }
+
+        // Extreme finite values in encoder rows (never trap)
+        let ext = Vec.filled<f32>(JOINER_DIM * 5, std.f32.MAX)
+        f.decode(w, ext, mut s, mut ids, mut frames)?
+        assert ids.len() <= 5
+
+        // Hostile token ID sequences in Front.text
+        assert (try f.text([500])).is_err()
+        assert (try f.text([std.u32.MAX])).is_err()
+        assert f.text([5, 6, 2, 3, 4, 0, 1, 7])? == ""
+    }
+}

@@ -1,0 +1,110 @@
+/// Castilian spelling, including distinción (c/z vs s) and ll vs y.
+/// References: RAE, Ortografía de la lengua española, chs. I and II
+/// (letters and written stress), and Martínez-Celdrán et al., Castilian
+/// Spanish, Journal of the International Phonetic Association 33 (2003).
+namespace bie.phon
+
+priv fn es_silent_u(w: str, i: u64) -> bool {
+    let p = before(w, i)
+    letter(w, i) == 'u' && (p == 'g' || p == 'q') && front(letter(w, i + 1))
+}
+
+/// Positions of the syllabic vowels. An acute accent on a high vowel
+/// separates it from its neighbour. In two high vowels the second wins.
+priv fn es_nuclei(s: Spelling) -> Vec<u64> {
+    let w = s.letters
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < w.len() {
+        let c = w.byte(i)
+        let n = letter(w, i + 1)
+        if !vowel(c) || es_silent_u(w, i) { i += 1
+            continue }
+        if !strong(c) && vowel(n) && i != s.accent && c != n { i += 1
+            continue }
+        out.push(i)
+        if strong(c) && (n == 'i' || n == 'u') && i + 1 != s.accent && !vowel(letter(w, i + 2)) { i += 1 }
+        i += 1
+    }
+    out
+}
+
+priv fn es_stress(s: Spelling, nuclei: [u64]) -> u64 {
+    let w = s.letters
+    if s.accent < w.len() { return s.accent }
+    if nuclei.is_empty() || in_cs(w, ["el", "la", "las", "los", "lo", "le", "les", "me", "te", "se", "nos", "os", "mi", "mis", "tu", "tus", "su", "sus",
+                                      "de", "del", "al", "en", "por", "con", "sin", "a", "y", "e", "o", "u", "que", "si", "ni"]) { return std.u64.MAX }
+    let end = w.byte(w.len() - 1)
+    let regular = vowel(end) || ((end == 'n' || end == 's') && vowel(before(w, w.len() - 1)))
+    nuclei[nuclei.len() - (if regular && nuclei.len() > 1 { 2 } else { 1 })]
+}
+
+/// Kitten represents several falling diphthongs by a single vocabulary id.
+priv fn es_pair(a: u8, b: u8) -> str {
+    if b == 'i' || b == 'y' {
+        return match a { 'a' => "I", 'e' => "A", 'o' => "oɪ", 'u' => "uj", _ => "" }
+    }
+    if b == 'u' { return match a { 'a' => "W", 'e' => "eʊ", 'o' => "oʊ", _ => "" } }
+    ""
+}
+
+priv fn spanish(s: Spelling, last: u8, next: u8) -> str {
+    let w = s.letters
+    if w == "y" { return "i" }
+    let nuclei = es_nuclei(s)
+    let stress = es_stress(s, nuclei)
+    let out = ""
+    let i: u64 = 0
+    while i < w.len() {
+        let c = w.byte(i)
+        let n = letter(w, i + 1)
+        let p = if i == 0 { last } else { w.byte(i - 1) }
+        let after = if n == 0 { ascii_lower_byte(next) } else { n }
+        let nasal = p == 'n' || p == 'm'
+        let start = p == 0 || nasal
+        if es_silent_u(w, i) || c == 'h' { i += 1
+            continue }
+        if i == stress { out.push("ˈ") }
+        else if nuclei.len() >= 3 && i == nuclei[0] && stress >= nuclei[2] { out.push("ˌ") }
+        if vowel(c) && i != s.accent && !strong(c) && vowel(n) && c != n {
+            out.push(if c == 'i' { "j" } else { "w" })
+            i += 1
+            continue
+        }
+        let pair = es_pair(c, n)
+        if pair != "" && i + 1 != s.accent && !vowel(letter(w, i + 2)) && (strong(c) || n == 'y') {
+            out.push(pair)
+            i += 2
+            continue
+        }
+        let symbol = match c {
+            'b' | 'v' => if start { "b" } else { "β" }
+            'c' if n == 'h' => { i += 1
+                "ʧ" }
+            'c' if front(n) => "θ"
+            'c' | 'q' => "k"
+            'd' => if start || p == 'l' || n == 0 { "d" } else { "ð" }
+            'g' if front(n) => "x"
+            'g' => if start { "ɡ" } else { "ɣ" }
+            'j' => "x"
+            'l' if n == 'l' => { i += 1
+                "ʎ" }
+            'n' if after == 'p' || after == 'b' || after == 'v' || after == 'm' => "m"
+            'n' if after == 'k' || after == 'g' || after == 'q' || (n == 'c' && !front(letter(w, i + 2))) => "ŋ"
+            'N' => "ɲ"
+            'r' if n == 'r' => { i += 1
+                "r" }
+            'r' => if i == 0 || p == 'n' || p == 'l' || p == 's' { "r" } else { "ɾ" }
+            'U' => "u"
+            'x' if w.starts_with("mexic") || w == "oaxaca" => "x"
+            'x' => if i == 0 { "s" } else { "ks" }
+            'y' => if n == 0 { "i" } else { "ʝ" }
+            'z' => "θ"
+            'e' if i == stress && n == 'n' && letter(w, i + 2) != 0 && !vowel(w.byte(i + 2)) => "ɛ"
+            _ => w[i..i + 1].clone()
+        }
+        out.push(symbol)
+        i += 1
+    }
+    out
+}

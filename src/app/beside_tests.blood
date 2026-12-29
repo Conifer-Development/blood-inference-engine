@@ -1,0 +1,68 @@
+/// The task with the rounds, without a model: it then refuses every job it gets to see.
+namespace bie.app
+
+priv fn question(id: u64) -> bie.server.Job {
+    bie.server.Job { id, work: .Say { text: "Hi.", voice: 0, speed: 1.0 }, max_tokens: 1, temperature: 0.0, top_p: 1.0, top_k: 0, seed: 0, stops: [] }
+}
+
+test "a job that is cancelled before the next round never runs" {
+    provide { std.tasks.PoolTasks } {
+        let none: [u8] = []
+        let rounds = Rounds.new(2, House {})
+        rounds.send([], [question(1), question(2), question(3)])
+        rounds.send([1, 3], [])
+        // The id of a cancelled job may come again with the cancel.
+        rounds.send([9], [question(3)])
+        let ids: Vec<u64> = []
+        scope {
+            let work = fork { rounds.run(Shelf { writer: none, ears: none, encoder: none, mouth: none, codec: none }) }
+            while rounds.busy() {
+                for r in move rounds.replies(1_000_000) { if r is .Refused { id, .. } { ids.push(id) } }
+            }
+            // With nothing left, the task still ends its work.
+            rounds.send([], [question(4)])
+            rounds.send([4], [])
+            while rounds.busy() { for _ in move rounds.replies(1_000_000) {} }
+            rounds.close()
+            std.tasks.Task.join(move work)
+        }
+        rounds.release()
+        assert ids == [2, 3]
+    }
+}
+
+test "a new order cannot erase a load failure before the other waiters see it" {
+    provide { std.tasks.PoolTasks } {
+        let p = bie.say.Pool.new(2, true)
+        let h = Hearing {}
+        let t = bie.server.Turn {}
+        for id in 1..=2u64 {
+            h.speak(p, Order { id, tongue: 1, voice: 0, text: "casa", speed: 1.0 }, mut t)
+        }
+        // The load finishes between checking old orders and taking new ones.
+        h.go_on(p, mut t)
+        scope {
+            let loader = fork {
+                let first = true
+                p.fetch { _ =>
+                    let why = if first { "missing" } else { "retry" }
+                    first = false
+                    .Err(bie.say.Error { message: why })
+                }
+            }
+            while p.ready(1) is .Soon { let _ = p.events(1_000_000) }
+            h.speak(p, Order { id: 3, tongue: 1, voice: 0, text: "casa", speed: 1.0 }, mut t)
+            h.go_on(p, mut t)
+            // Once these orders have heard the failure, the next one retries.
+            h.speak(p, Order { id: 4, tongue: 1, voice: 0, text: "casa", speed: 1.0 }, mut t)
+            while p.ready(1) is .Soon { let _ = p.events(1_000_000) }
+            h.go_on(p, mut t)
+            p.close()
+            std.tasks.Task.join(move loader)
+        }
+        p.release()
+        assert h.orders.is_empty() && t.opened.is_empty() && t.replies.len() == 4
+        for id in 1..=3u64 { assert t.replies[id - 1] is .Refused { id: x, why: .Failed("missing") } && x == id }
+        assert t.replies[3] is .Refused { id: 4, why: .Failed("retry") }
+    }
+}

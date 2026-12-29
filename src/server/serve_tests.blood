@@ -81,6 +81,81 @@ test "the reader takes short prompts first and forgets cancelled ones" {
         let order: Vec<u64> = []
         while p.next() is .Some(u) { order.push(u.jobs[0].id) }
         assert order == [2, 4, 1]
+
+        // Four recordings of the longest kind are enough at once.
+        for id in 5..9u64 {
+            assert !p.is_full()
+            p.hold(id, MOST_SOUND / 4)
+        }
+        assert p.is_full()
+        // One that the reader refused was never held.
+        p.take(link, .Forget(1))
+        assert p.is_full()
+        p.take(link, .Forget(6))
+        assert !p.is_full() && p.sound == MOST_SOUND / 4 * 3
+    }
+}
+
+priv fn sent(id: u64, tag: str, bytes: u64) -> Command {
+    let file = Vec.filled<u8>(bytes, 0)
+    for i in 0..4u64 { file[i] = tag.byte(i) }
+    .Submit { input: .Recording { file, language: "", context: "" }, jobs: [job(id)] }
+}
+
+test "small recordings that keep coming can't keep a larger one out, and a FLAC counts as large" {
+    provide { std.sys.Net.Live } {
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+        defer handle.release()
+        let link = Link.new(move server)
+        defer link.release()
+        for (tag, bytes) in [("RIFF", 320u64), ("fLaC", 8)] {
+            let p = Pile {}
+            p.take(link, sent(1, tag, bytes))
+            let before: u64 = 0
+            loop {
+                for id in 0..2u64 { p.take(link, sent(100 + 2 * before + id, "RIFF", 16)) }
+                let .Some(u) = p.next() else { break }
+                if u.jobs[0].id == 1 { break }
+                before += 1
+                assert before <= MOST_PASSED
+            }
+            assert before == MOST_PASSED
+            // From then on it is the turn of the others, the oldest of the small ones first.
+            assert p.next() is .Some(u) && u.jobs[0].id == 100 + before
+        }
+    }
+}
+
+test "a short recording doesn't wait for the long ones of others, and one that could be long does" {
+    provide { std.sys.Net.Live } {
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+        defer handle.release()
+        let link = Link.new(move server)
+        defer link.release()
+        let p = Pile {}
+        for id in 1..=4u64 { p.hold(id, LONGEST) }
+        assert p.is_full()
+        p.take(link, sent(5, "fLaC", 400))
+        assert p.next() is .None
+        // Ten seconds at 48 kHz in two channels, twice, and then a third for which the room is not certain.
+        for id in 6..=8u64 { p.take(link, sent(id, "RIFF", 1_920_044)) }
+        for id in 6..=7u64 {
+            assert p.next() is .Some(u) && u.jobs[0].id == id
+            p.hold(id, 640_000)
+        }
+        p.hold(9, LONGEST - 2_000_000)
+        assert p.next() is .None
+        // More than there should ever be is no reason to stop.
+        p.hold(10, LONGEST)
+        assert p.next() is .None
+        for id in [9u64, 10] { p.take(link, .Forget(id)) }
+        assert p.next() is .Some(u) && u.jobs[0].id == 8
+        // The long one goes on when a long one is done, whatever the short ones hold.
+        assert p.next() is .None
+        p.take(link, .Forget(2))
+        assert p.next() is .Some(u) && u.jobs[0].id == 5
+        for id in [1u64, 3, 4, 6, 7] { p.take(link, .Forget(id)) }
+        assert p.sound == 0 && p.short == 0
     }
 }
 
@@ -119,7 +194,7 @@ test "metrics put a time in its bucket and add buckets up" {
     s.first_text.add(std.u64.MAX)
     s.count_reply("/v1/completions", 200)
     s.count_reply("/v1/completions", 200)
-    let text = s.render(5, 4).to_str()?
+    let text = s.render(5, 4, 3).to_str()?
     assert text.contains("bie_time_to_first_text_seconds_bucket{le=\"0.01\"} 1\n")
     assert text.contains("bie_time_to_first_text_seconds_bucket{le=\"0.025\"} 2\n")
     assert text.contains("bie_time_to_first_text_seconds_bucket{le=\"300.0\"} 2\n")

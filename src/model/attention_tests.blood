@@ -37,7 +37,7 @@ test "four score reductions preserve lane order and signed zero" {
     let c = std.simd.f32x8.from_array([2.0, 1.0, -4.0, 8.0, -2.0, 0.5, 0.25, -9.0])
     let d = std.simd.f32x8.splat(0.125)
     let out: [f32; 6] = [9.0; 6]
-    put_scores(mut out, 1, a, b, c, d)
+    put_scores(0.125, mut out, 1, a, b, c, d)
     let rows = [a, b, c, d]
     for i in 0..4 {
         assert out[i + 1].to_bits() == (std.simd.f32x8.reduce_add(rows[i]) * 0.125).to_bits()
@@ -46,21 +46,23 @@ test "four score reductions preserve lane order and signed zero" {
 }
 
 test "four causal queries match single steps exactly across score tails and long contexts" {
-    let rng = std.rand.seeded(42)
-    let keys = [rng.range_f32(-1.0, 1.0) for _ in 0..4096u64 * 64]
-    let vals = [rng.range_f32(-1.0, 1.0) for _ in 0..4096u64 * 64]
-    let stride: u64 = 3 * 64
-    let scores = 4 * stride
-    for n in [1u64, 4, 5, 7, 8, 9, 127, 128, 509, 512, 4093] {
-        let pitch = n + 3
-        let w = [rng.range_f32(-1.0, 1.0) for _ in 0..scores + 4 * pitch]
-        let single = w.clone()
-        attend_four(mut w.view_of_mut(), 0, stride, scores, pitch, keys, vals, n)
-        for r in 0..4 {
-            let end = (n + r) * 64
-            attend_one(mut single.view_of_mut(), r * stride, scores, keys[0..end], vals[0..end], 64)
+    for hd in [64u64, 128] {
+        let rng = std.rand.seeded(42)
+        let keys = [rng.range_f32(-1.0, 1.0) for _ in 0..4096u64 * hd]
+        let vals = [rng.range_f32(-1.0, 1.0) for _ in 0..4096u64 * hd]
+        let stride: u64 = 3 * hd
+        let scores = 4 * stride
+        for n in [1u64, 4, 5, 7, 8, 9, 127, 128, 509, 512, 4093] {
+            let pitch = n + 3
+            let w = [rng.range_f32(-1.0, 1.0) for _ in 0..scores + 4 * pitch]
+            let single = w.clone()
+            attend_four(hd, mut w.view_of_mut(), 0, stride, scores, pitch, keys, vals, n)
+            for r in 0..4 {
+                let end = (n + r) * hd
+                attend_one(mut single.view_of_mut(), r * stride, scores, keys[0..end], vals[0..end], hd)
+            }
+            for i in 0..scores { assert w[i].to_bits() == single[i].to_bits() }
         }
-        for i in 0..scores { assert w[i].to_bits() == single[i].to_bits() }
     }
 }
 

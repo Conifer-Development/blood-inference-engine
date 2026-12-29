@@ -1,0 +1,325 @@
+namespace bie.parakeet
+
+/// Contiguous relative-position projections for panels `p_lo .. p_lo + count` across all 24 layers.
+/// Layout: `[layer 0..24][head 0..8][p - p_lo 0..count][dim 0..128][t 0..16]`.
+priv struct PosTable {
+    p_lo: u64 = 16
+    count: u64 = 0
+    data: Vec<f32> = []
+}
+
+priv fn panel_sinusoid(panels: [u64]) -> Vec<f32> {
+    let rates: [f64; 512] = [0.0; 512]
+    let ln_10k = -(10000.0f64).ln()
+    for i in 0..512u64 { rates[i] = (ln_10k * i.to_f64() / 512.0).exp() }
+    let x = Vec.filled<f32>(panels.len() * 16 * 1024, 0.0)
+    for k in 0..panels.len() {
+        let p = panels[k]
+        for t in 0..16u64 {
+            let dist = MAX_ROWS.to_f64() - (p * 16 + t).to_f64()
+            let base = (k * 16 + t) * 1024
+            for i in 0..512u64 {
+                let a = dist * rates[i]
+                x[base + 2 * i] = a.sin().to_f32()
+                x[base + 2 * i + 1] = a.cos().to_f32()
+            }
+        }
+    }
+    x
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn head_stride_of(count: u64) -> u64 { count * 2048 + 64 }
+
+priv fn build_layer_table(
+    m: Matrix,
+    want_lo: u64,
+    want_count: u64,
+    old_lo: u64,
+    old_count: u64,
+    old_layer: [f32],
+    new_panels: [u64],
+    sin_new: [f32],
+    mut dst: [f32],
+) {
+    let want_hs = head_stride_of(want_count)
+    if old_count > 0 {
+        let old_hs = head_stride_of(old_count)
+        let copy_len = old_count * 2048
+        let shift = (old_lo - want_lo) * 2048
+        for h in 0..8u64 {
+            let src_at = h * old_hs
+            let dst_at = h * want_hs + shift
+            let _ = std.slice.copy_from(mut dst[dst_at..dst_at + copy_len], old_layer[src_at..src_at + copy_len])
+        }
+    }
+    let rows = new_panels.len() * 16
+    let projected = Vec.filled<f32>(rows * 1024, 0.0)
+    run_int(m, sin_new, mut projected.slice_mut(0, rows * 1024), false)
+    for h in 0..8u64 {
+        let h_off = h * 128
+        for k in 0..new_panels.len() {
+            let rel_p = new_panels[k] - want_lo
+            let s_off = k * 16
+            let base = h * want_hs + rel_p * 2048
+            for j in 0..128u64 {
+                let col = h_off + j
+                for t in 0..16u64 {
+                    dst[base + j * 16 + t] = projected[(s_off + t) * 1024 + col]
+                }
+            }
+        }
+    }
+}
+
+priv fn widen_table(e: Encoder, prev: PosTable, want_lo: u64, want_count: u64) -> PosTable needs { std.tasks.Tasks } {
+    let old_lo = prev.p_lo
+    let old_count = prev.count
+    let old_hi = old_lo + old_count
+    let new_panels: Vec<u64> = []
+    for p in want_lo..want_lo + want_count {
+        if old_count == 0 || p < old_lo || p >= old_hi { new_panels.push(p) }
+    }
+    let sin_new = panel_sinusoid(new_panels)
+    let layer_stride = 8 * head_stride_of(want_count)
+    let old_stride = if old_count > 0 { 8 * head_stride_of(old_count) } else { 0 }
+    let out = Vec.filled<f32>(24 * layer_stride, 0.0)
+    let rel = e.rel.view_of()
+    let old_data = prev.data.view_of()
+    std.tasks.par_for_chunks_mut(mut out.slice_mut(0, 24 * layer_stride), layer_stride) { i, mut dst =>
+        let old_slice = if old_count > 0 { old_data[i * old_stride..(i + 1) * old_stride] } else { old_data[0..0] }
+        build_layer_table(rel[i], want_lo, want_count, old_lo, old_count, old_slice, new_panels, sin_new, mut dst)
+    }
+    PosTable { p_lo: want_lo, count: want_count, data: move out }
+}
+
+priv fn want_range(n: u64) -> (u64, u64) {
+    let band = (n - 1) / 64
+    (16 - 4 * band, 8 * (band + 1))
+}
+
+priv fn ensure_owned_table(e: Encoder, n: u64, mut table: PosTable) needs { std.tasks.Tasks } {
+    let (want_lo, want_count) = want_range(n)
+    if table.count < want_count {
+        let prev = std.mem.replace(mut table, PosTable {})
+        table = widen_table(e, prev, want_lo, want_count)
+    }
+}
+
+/// Returns a shared handle to a table covering at least `n` rows. Any widening runs outside `cache`
+/// while concurrent shorter clips continue reading the already-published table without waiting.
+priv fn ensure_shared_table(
+    e: Encoder,
+    cache: view std.sync.Mutex<Vec<std.sync.Shared<PosTable>>>,
+    n: u64,
+) -> std.sync.Shared<PosTable> needs { std.tasks.Tasks } {
+    let (want_lo, want_count) = want_range(n)
+    let cur = cache.with { tables =>
+        let out = Vec.new_linear<std.sync.Shared<PosTable>>()
+        let v = tables.view_linear()
+        if v.len() > 0 { out.push_linear(v[0].share()) }
+        out
+    }
+    if cur.len_linear() > 0 {
+        let enough = cur.view_linear()[0].with { t => t.count >= want_count }
+        if enough {
+            let sh = cur.view_linear()[0].share()
+            cur.drain_with { move t => t.release() }
+            return sh
+        }
+    }
+    let widened = if cur.len_linear() > 0 {
+        cur.view_linear()[0].with { prev => widen_table(e, prev, want_lo, want_count) }
+    } else {
+        widen_table(e, PosTable {}, want_lo, want_count)
+    }
+    cur.drain_with { move t => t.release() }
+    let sh = std.sync.Shared.new(move widened)
+    let (chosen, stale) = cache.with { mut tables =>
+        let v = tables.view_linear()
+        if v.len() > 0 && v[0].with({ t => t.count >= want_count }) {
+            let keep = v[0].share()
+            let drop_vec = Vec.new_linear<std.sync.Shared<PosTable>>()
+            drop_vec.push_linear(move sh)
+            return (move keep, move drop_vec)
+        }
+        let ret = sh.share()
+        let next = Vec.new_linear<std.sync.Shared<PosTable>>()
+        next.push_linear(move sh)
+        let old = std.mem.replace(mut tables, move next)
+        (move ret, move old)
+    }
+    stale.drain_with { move t => t.release() }
+    chosen
+}
+
+/// Each call computes eight query rows by sixteen output columns.
+/// We use the same product for content scores, position scores and A V.
+@overflow(wrap)
+priv fn product8(x: [f32], stride: u64, panel: [f32], n: u64, mut out: [f32], pitch: u64) {
+    let (a0, b0) = (broadcast(0.0), broadcast(0.0))
+    let (a1, b1) = (broadcast(0.0), broadcast(0.0))
+    let (a2, b2) = (broadcast(0.0), broadcast(0.0))
+    let (a3, b3) = (broadcast(0.0), broadcast(0.0))
+    let (a4, b4) = (broadcast(0.0), broadcast(0.0))
+    let (a5, b5) = (broadcast(0.0), broadcast(0.0))
+    let (a6, b6) = (broadcast(0.0), broadcast(0.0))
+    let (a7, b7) = (broadcast(0.0), broadcast(0.0))
+    let x0 = x[0*stride..0*stride+n]
+    let x1 = x[1*stride..1*stride+n]
+    let x2 = x[2*stride..2*stride+n]
+    let x3 = x[3*stride..3*stride+n]
+    let x4 = x[4*stride..4*stride+n]
+    let x5 = x[5*stride..5*stride+n]
+    let x6 = x[6*stride..6*stride+n]
+    let x7 = x[7*stride..7*stride+n]
+    for j in 0..n {
+        let lo = load8(panel, 16*j)
+        let hi = load8(panel, 16*j+8)
+        let v0 = broadcast(x0[j])
+        a0 = madd(v0, lo, a0)
+        b0 = madd(v0, hi, b0)
+        let v1 = broadcast(x1[j])
+        a1 = madd(v1, lo, a1)
+        b1 = madd(v1, hi, b1)
+        let v2 = broadcast(x2[j])
+        a2 = madd(v2, lo, a2)
+        b2 = madd(v2, hi, b2)
+        let v3 = broadcast(x3[j])
+        a3 = madd(v3, lo, a3)
+        b3 = madd(v3, hi, b3)
+        let v4 = broadcast(x4[j])
+        a4 = madd(v4, lo, a4)
+        b4 = madd(v4, hi, b4)
+        let v5 = broadcast(x5[j])
+        a5 = madd(v5, lo, a5)
+        b5 = madd(v5, hi, b5)
+        let v6 = broadcast(x6[j])
+        a6 = madd(v6, lo, a6)
+        b6 = madd(v6, hi, b6)
+        let v7 = broadcast(x7[j])
+        a7 = madd(v7, lo, a7)
+        b7 = madd(v7, hi, b7)
+    }
+    store8(mut out, 0*pitch, a0)
+    store8(mut out, 0*pitch+8, b0)
+    store8(mut out, 1*pitch, a1)
+    store8(mut out, 1*pitch+8, b1)
+    store8(mut out, 2*pitch, a2)
+    store8(mut out, 2*pitch+8, b2)
+    store8(mut out, 3*pitch, a3)
+    store8(mut out, 3*pitch+8, b3)
+    store8(mut out, 4*pitch, a4)
+    store8(mut out, 4*pitch+8, b4)
+    store8(mut out, 5*pitch, a5)
+    store8(mut out, 5*pitch+8, b5)
+    store8(mut out, 6*pitch, a6)
+    store8(mut out, 6*pitch+8, b6)
+    store8(mut out, 7*pitch, a7)
+    store8(mut out, 7*pitch+8, b7)
+}
+
+/// R for query i and key j is stored at MAX_ROWS - i + j.
+/// Round the start down once for all eight queries. At most two extra
+/// panels cover the shifted starts and the partial last vector.
+@overflow(wrap)
+priv fn head(m: Attention, layer_pos: [f32], p_lo: u64, qkv: [f32], n: u64, h: u64, mut dst: [f32]) {
+    one_head(m, layer_pos, p_lo, qkv[h*128..], n, h, 3072, 1024, mut dst)
+}
+
+@overflow(wrap)
+priv fn one_head(m: Attention, layer_pos: [f32], p_lo: u64, qkv: [f32], n: u64, h: u64, stride: u64, step: u64, mut dst: [f32]) {
+    let keys: [f32; 40960] = [0.0; 40960]
+    let values: [f32; 40960] = [0.0; 40960]
+    let content: [f32; 1024] = [0.0; 1024]
+    let relative: [f32; 1024] = [0.0; 1024]
+    let scores: [f32; 2560] = [0.0; 2560]
+    let offsets: [f32; 2816] = [0.0; 2816]
+    let result: [f32; 1024] = [0.0; 1024]
+    for t in 0..n {
+        let at = t*stride
+        for j in 0..128u64 { keys[t/16*2048+j*16+t%16] = qkv[at+step+j] }
+        for p in 0..8u64 {
+            let i = (p*n+t)*16
+            store8(mut values, i, load8(qkv, at+2*step+16*p))
+            store8(mut values, i+8, load8(qkv, at+2*step+16*p+8))
+        }
+    }
+    let head_base = h * (layer_pos.len() / 8)
+    for group in 0..(n+7)/8 {
+        let t = group*8
+        let rows = std.num.min(n-t, 8)
+        for i in 0..rows {
+            for j in 0..16u64 {
+                let at = h*128+j*8
+                let a = load8(qkv, (t+i)*stride+j*8)
+                store8(mut content, i*128+j*8, a+load8(m.u, at))
+                store8(mut relative, i*128+j*8, a+load8(m.v, at))
+            }
+        }
+        let base = (MAX_ROWS-t-7)/16*16
+        let skip = MAX_ROWS-t-base
+        for j in 0..(n+15)/16 {
+            product8(content, 128, keys[j*2048..j*2048+2048], 128, mut scores[j*16..2560], 320)
+        }
+        let p0 = base / 16 - p_lo
+        for j in 0..(n+skip+15)/16 {
+            let at = head_base + (p0 + j) * 2048
+            product8(relative, 128, layer_pos[at..at+2048], 128, mut offsets[j*16..2816], 352)
+        }
+        for i in 0..rows {
+            for j in 0..(n+7)/8 {
+                let a = load8(scores, i*320+j*8)
+                let b = load8(offsets, i*352+skip-i+j*8)
+                store8(mut scores, i*320+j*8, (a+b)*broadcast(0.08838834764831845))
+            }
+            bie.kernel.softmax(mut scores[i*320..i*320+n])
+        }
+        for j in 0..8u64 {
+            product8(scores, 320, values[j*n*16..(j+1)*n*16], n, mut result[j*16..1024], 128)
+        }
+        for j in 0..rows*16 { store8(mut dst, t*128+j*8, load8(result, j*8)) }
+    }
+}
+
+priv fn attention_heads(m: Attention, layer_pos: [f32], p_lo: u64, n: u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    normalized_project(m.norm, m.qkv, n, mut w)
+    let qkv_rows = w.b.view_of()
+    std.tasks.par_for_chunks_mut(mut w.a.slice_mut(0, n*1024), n*128) { h, mut part =>
+        head(m, layer_pos, p_lo, qkv_rows, n, h, mut part)
+    }
+}
+
+priv fn gather_heads(heads: [f32], n: u64, start: u64, mut dst: [f32]) {
+    gather_columns(heads, n, start, 1024, mut dst)
+}
+
+@inline(always)
+priv fn gather_columns(heads: [f32], n: u64, start: u64, width: u64, mut dst: [f32]) {
+    for t in 0..dst.len()/width {
+        for h in 0..width/128 {
+            let from = (h*n+start+t)*128
+            let to = t*width+h*128
+            let _ = std.slice.copy_from(mut dst[to..to+128], heads[from..from+128])
+        }
+    }
+}
+
+priv fn attend(m: Attention, layer_pos: [f32], p_lo: u64, n: u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    attention_heads(m, layer_pos, p_lo, n, mut w)
+    gather_heads(w.a, n, 0, mut w.b.slice_mut(0, n*1024))
+    project(m.out, w.b, n, mut w.x, true, false)
+}
+
+priv fn striped_heads(m: Attention, layer_pos: [f32], p_lo: u64, n: u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    norm_pack(m.norm, m.qkv, n, mut w)
+    let packed = w.packed.view_of()
+    std.tasks.par_for_chunks_mut(mut w.a.slice_mut(0, n*1024), n*128) { h, mut part =>
+        let qkv: [f32; 122880] = [0.0; 122880]
+        for k in 0..3u64 {
+            stripe(m.qkv, packed, n, k*1024+h*128, mut qkv[k*n*128..(k+1)*n*128])
+        }
+        one_head(m, layer_pos, p_lo, qkv, n, h, 128, 128*n, mut part)
+    }
+}

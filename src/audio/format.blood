@@ -1,0 +1,108 @@
+/// Tells WAV, FLAC and MP3 files apart by their content, and turns any of them into mono sound at one rate.
+namespace bie.audio
+
+/// Skips one or more leading ID3v2 tags, returning the offset after them (or `b.len()` if truncated).
+fn skip_id3v2(b: [u8], from: u64) -> u64 {
+    let pos = from
+    while pos + 10 <= b.len() && b[pos] == 'I' && b[pos + 1] == 'D' && b[pos + 2] == '3' {
+        if b[pos + 3] == 0xff || b[pos + 4] == 0xff { break }
+        if ((b[pos + 6] | b[pos + 7] | b[pos + 8] | b[pos + 9]) & 0x80) != 0 { break }
+        let size = (b[pos + 6].to_u64() << 21) | (b[pos + 7].to_u64() << 14) | (b[pos + 8].to_u64() << 7) | b[pos + 9].to_u64()
+        let next = pos + 10 + size + (if (b[pos + 5] & 0x10) != 0 { 10 } else { 0 })
+        if next > b.len() { return b.len() }
+        pos = next
+    }
+    pos
+}
+
+priv fn has_tag(b: [u8], at: u64, tag: [u8]) -> bool { b.len() >= at + tag.len() && std.bytes.eq(b[at..at + tag.len()], tag) }
+
+/// The name of a file that begins like something else that people record with.
+priv fn other_format(b: [u8]) -> str {
+    if has_tag(b, 0, b"OggS") { return if std.bytes.find(b, 0, std.num.min(b.len(), 96), b"OpusHead") < std.num.min(b.len(), 96) { "Ogg/Opus" } else { "Ogg" } }
+    if has_tag(b, 0, [0x1a, 0x45, 0xdf, 0xa3]) { return "WebM" }
+    if has_tag(b, 4, b"ftyp") { return "M4A/MP4" }
+    // The second is AAC without a container. It begins as an MP3 does, but for the two bits of the layer.
+    if has_tag(b, 0, b"ADIF") || (b.len() >= 6 && b[0] == 0xff && (b[1] & 0xf6) == 0xf0 && ((b[2] >> 2) & 0x0f) < 13) { return "M4A/AAC" }
+    if has_tag(b, 0, b"FORM") && (has_tag(b, 8, b"AIFF") || has_tag(b, 8, b"AIFC")) { return "AIFF" }
+    ""
+}
+
+/// Sound on its way to one rate, with a limit. It may change its own rate on the way, as an MP3 made of two may.
+struct Funnel {
+    to: u32
+    max_seconds: u64
+    /// One for each rate so far, since an MP3 could go back and forth all the time. The current one is `now`.
+    resamplers: Vec<(u32, Resampler)> = []
+    now: u64 = 0
+    /// Samples at the current rate, and the seconds before those.
+    taken: u64 = 0
+    before: f64 = 0.0
+    out: Vec<f32> = []
+}
+
+fn Funnel.take(mut f: Funnel, rate: u32, x: [f32]) fails { Error } {
+    if f.resamplers.is_empty() || f.resamplers[f.now].0 != rate {
+        f.finish()
+        f.now = 0
+        while f.now < f.resamplers.len() && f.resamplers[f.now].0 != rate { f.now += 1 }
+        if f.now == f.resamplers.len() { f.resamplers.push((rate, Resampler.for_file(rate, f.to)?)) }
+    }
+    f.taken += x.len()
+    if f.before + f.taken.to_f64() / rate.to_f64() > f.max_seconds.to_f64() { fail .TooLong { max_seconds: f.max_seconds } }
+    f.out.reserve(resampled_len(x.len(), rate.to_u64(), f.to.to_u64()))
+    f.resamplers[f.now].1.push(x, mut f.out)
+}
+
+/// Lets out what the current rate still holds back.
+fn Funnel.finish(mut f: Funnel) {
+    if f.taken == 0 { return }
+    f.before += f.taken.to_f64() / f.resamplers[f.now].0.to_f64()
+    f.taken = 0
+    f.resamplers[f.now].1.finish(mut f.out)
+}
+
+/// Samples of all channels that a second of the longest recording may cost: two at 192 kHz, or eight at 48.
+/// Silence at 655 kHz in eight channels packs 14,000 to 1, and would keep a core busy for most of a minute.
+priv const MOST_A_SECOND: u64 = 384_000
+
+/// How many samples at `to_rate` a file can unpack to at most, going by its size. Nothing for a FLAC, which can hold hours in a few bytes.
+pub fn most_samples(bytes: [u8], to_rate: u32) -> Option<u64> {
+    let file = bytes[skip_id3v2(bytes, 0)..]
+    if has_tag(file, 0, b"fLaC") { return .None }
+    // A WAV has at least one byte for each sample. An MP3 has 8 kbit for each second, less what frames are rounded down by:
+    // 26 bytes instead of 26.12 at 22,050 Hz.
+    let bytes_a_second: u64 = if has_tag(file, 0, b"RIFF") { MIN_RATE.to_u64() } else { 995 }
+    .Some(file.len() * to_rate.to_u64() / bytes_a_second)
+}
+
+/// Turns a WAV, FLAC or MP3 file into mono sound at `to_rate` Hz. Refuses one of more than `max_seconds`.
+pub fn decode_recording(bytes: [u8], to_rate: u32, max_seconds: u64) -> Vec<f32> fails { Error } {
+    // Tags of an MP3, which some programs put before other files too.
+    let file = bytes[skip_id3v2(bytes, 0)..]
+    let other = other_format(file)
+    if other != "" { fail .BadFormat { message: "$other files are not supported" } }
+    let f = Funnel { to: to_rate, max_seconds }
+    if has_tag(file, 0, b"RIFF") {
+        let sound = parse_wav(file)?
+        f.take(sound.rate, sound.samples)?
+    } else if has_tag(file, 0, b"fLaC") {
+        let spent: u64 = 0
+        let mono: Vec<f32> = []
+        decode_flac_blocks<Error>(file) { info, ch_buf, stride, size =>
+            if info.total_samples > max_seconds * info.rate.to_u64() { fail .TooLong { max_seconds } }
+            spent += size * info.channels.to_u64()
+            if spent > max_seconds * MOST_A_SECOND {
+                fail .BadFlac { message: "${info.channels} channels at ${info.rate} samples a second unpack to more than a recording may" }
+            }
+            mono.clear()
+            mix_flac_block_mono(info, ch_buf, stride, size, mut mono)
+            f.take(info.rate, mono)?
+        }?
+    } else {
+        decode_mp3_stream<Error>(file) { rate, x => f.take(rate, x)? }?
+    }
+    f.finish()
+    if f.out.is_empty() { fail .BadFormat { message: "the recording is empty" } }
+    f.out
+}

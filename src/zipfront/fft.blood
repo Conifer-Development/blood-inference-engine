@@ -1,0 +1,398 @@
+/// 512-point real-to-complex FFT computed via a 256-point complex Stockham radix-4 FFT.
+///
+/// Precomputes all twiddle factors once in `Fft512`; `power_spectrum` performs no allocations
+/// and produces identical results across scalar, AVX2, and native builds.
+namespace bie.zipfront
+
+const FFT_SIZE: u64 = 512
+const FFT_HALF: u64 = 256
+
+/// Precomputed twiddle tables for the 256-point complex Stockham radix-4 FFT and real unpack.
+struct Fft512 {
+    // Stage 2 (m=4, q=16): p in 1..4, k in 0..4 -> 12 entries
+    priv tw2_re: Vec<f32>
+    priv tw2_im: Vec<f32>
+    // Stage 3 (m=16, q=4): p in 1..4, k in 0..16 -> 48 entries
+    priv tw3_re: Vec<f32>
+    priv tw3_im: Vec<f32>
+    // Stage 4 (m=64, q=1): p in 1..4, k in 0..64 -> 192 entries
+    priv tw4_re: Vec<f32>
+    priv tw4_im: Vec<f32>
+    // Real-to-complex unpack twiddles: W_512^k for k in 0..128
+    priv un_re: Vec<f32>
+    priv un_im: Vec<f32>
+}
+
+/// Reusable scratch buffers for one 512-point real FFT (4 KiB, fits in L1d).
+struct FftScratch {
+    priv a_re: [f32; 256]
+    priv a_im: [f32; 256]
+    priv b_re: [f32; 256]
+    priv b_im: [f32; 256]
+}
+
+fn FftScratch.new() -> FftScratch {
+    FftScratch {
+        a_re: [0.0; 256]
+        a_im: [0.0; 256]
+        b_re: [0.0; 256]
+        b_im: [0.0; 256]
+    }
+}
+
+priv fn make_radix4_twiddles(m: u64) -> (Vec<f32>, Vec<f32>) {
+    let n = 3 * m
+    let re: Vec<f32> = Vec.with_capacity(n)
+    let im: Vec<f32> = Vec.with_capacity(n)
+    let step = -std.f64.TAU / (4 * m).to_f64()
+    for p in 1..4u64 {
+        for k in 0..m {
+            let angle = step * (p * k).to_f64()
+            re.push(std.f64.cos(angle).to_f32())
+            im.push(std.f64.sin(angle).to_f32())
+        }
+    }
+    (move re, move im)
+}
+
+fn Fft512.new() -> Fft512 {
+    let (tw2_re, tw2_im) = make_radix4_twiddles(4)
+    let (tw3_re, tw3_im) = make_radix4_twiddles(16)
+    let (tw4_re, tw4_im) = make_radix4_twiddles(64)
+    let un_re: Vec<f32> = Vec.with_capacity(128)
+    let un_im: Vec<f32> = Vec.with_capacity(128)
+    let step = -std.f64.TAU / FFT_SIZE.to_f64()
+    for k in 0..128u64 {
+        let angle = step * k.to_f64()
+        un_re.push(std.f64.cos(angle).to_f32())
+        un_im.push(std.f64.sin(angle).to_f32())
+    }
+    Fft512 {
+        tw2_re: move tw2_re, tw2_im: move tw2_im
+        tw3_re: move tw3_re, tw3_im: move tw3_im
+        tw4_re: move tw4_re, tw4_im: move tw4_im
+        un_re: move un_re, un_im: move un_im
+    }
+}
+
+@inline(always)
+priv fn cmul_re(ar: f32, ai: f32, br: f32, bi: f32) -> f32 { ar.fma(br, -(ai * bi)) }
+
+@inline(always)
+priv fn cmul_im(ar: f32, ai: f32, br: f32, bi: f32) -> f32 { ar.fma(bi, ai * br) }
+
+@inline(always)
+priv fn cmul8_re(ar: simd<f32, 8>, ai: simd<f32, 8>, br: simd<f32, 8>, bi: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.fma(ar, br, -(ai * bi))
+}
+
+@inline(always)
+priv fn cmul8_im(ar: simd<f32, 8>, ai: simd<f32, 8>, br: simd<f32, 8>, bi: simd<f32, 8>) -> simd<f32, 8> {
+    std.simd.f32x8.fma(ar, bi, ai * br)
+}
+
+/// Computes `out[b] = |X[b]|^2` for `b in 0..256` from 400 real samples (zero-padded to 512).
+fn Fft512.power_spectrum(fft: Fft512, x: [f32], mut s: FftScratch, mut out: [f32])
+    requires x.len() == 400 && out.len() == FFT_HALF
+{
+    // Pack 400 real samples (+ 112 zeros) into 256 complex values: z[n] = x[2n] + i*x[2n+1].
+    for n in 0..200u64 {
+        s.a_re[n] = x[2 * n]
+        s.a_im[n] = x[2 * n + 1]
+    }
+    for n in 200..256u64 {
+        s.a_re[n] = 0.0
+        s.a_im[n] = 0.0
+    }
+
+    // Stage 1: radix-4, m=1, q=64, (a -> b), no twiddles.
+    for j in 0..64u64 {
+        let z0r = s.a_re[j]; let z0i = s.a_im[j]
+        let z1r = s.a_re[j + 64]; let z1i = s.a_im[j + 64]
+        let z2r = s.a_re[j + 128]; let z2i = s.a_im[j + 128]
+        let z3r = s.a_re[j + 192]; let z3i = s.a_im[j + 192]
+
+        let e0r = z0r + z2r; let e0i = z0i + z2i
+        let e1r = z0r - z2r; let e1i = z0i - z2i
+        let o0r = z1r + z3r; let o0i = z1i + z3i
+        let o1r = z1r - z3r; let o1i = z1i - z3i
+
+        let base = j * 4
+        s.b_re[base] = e0r + o0r
+        s.b_im[base] = e0i + o0i
+        s.b_re[base + 1] = e1r + o1i
+        s.b_im[base + 1] = e1i - o1r
+        s.b_re[base + 2] = e0r - o0r
+        s.b_im[base + 2] = e0i - o0i
+        s.b_re[base + 3] = e1r - o1i
+        s.b_im[base + 3] = e1i + o1r
+    }
+
+    // Stage 2: radix-4, m=4, q=16, (b -> a).
+    for j in 0..16u64 {
+        let out_base = j * 16
+        for k in 0..4u64 {
+            let i0 = j * 4 + k
+            let i1 = (j + 16) * 4 + k
+            let i2 = (j + 32) * 4 + k
+            let i3 = (j + 48) * 4 + k
+
+            let z0r = s.b_re[i0]; let z0i = s.b_im[i0]
+            let z1r = cmul_re(s.b_re[i1], s.b_im[i1], fft.tw2_re[k], fft.tw2_im[k])
+            let z1i = cmul_im(s.b_re[i1], s.b_im[i1], fft.tw2_re[k], fft.tw2_im[k])
+            let z2r = cmul_re(s.b_re[i2], s.b_im[i2], fft.tw2_re[4 + k], fft.tw2_im[4 + k])
+            let z2i = cmul_im(s.b_re[i2], s.b_im[i2], fft.tw2_re[4 + k], fft.tw2_im[4 + k])
+            let z3r = cmul_re(s.b_re[i3], s.b_im[i3], fft.tw2_re[8 + k], fft.tw2_im[8 + k])
+            let z3i = cmul_im(s.b_re[i3], s.b_im[i3], fft.tw2_re[8 + k], fft.tw2_im[8 + k])
+
+            let e0r = z0r + z2r; let e0i = z0i + z2i
+            let e1r = z0r - z2r; let e1i = z0i - z2i
+            let o0r = z1r + z3r; let o0i = z1i + z3i
+            let o1r = z1r - z3r; let o1i = z1i - z3i
+
+            s.a_re[out_base + k] = e0r + o0r
+            s.a_im[out_base + k] = e0i + o0i
+            s.a_re[out_base + 4 + k] = e1r + o1i
+            s.a_im[out_base + 4 + k] = e1i - o1r
+            s.a_re[out_base + 8 + k] = e0r - o0r
+            s.a_im[out_base + 8 + k] = e0i - o0i
+            s.a_re[out_base + 12 + k] = e1r - o1i
+            s.a_im[out_base + 12 + k] = e1i + o1r
+        }
+    }
+
+    // Stage 3: radix-4, m=16, q=4, (a -> b), SIMD f32x8 across k.
+    let tw3_re = fft.tw3_re.view_of()
+    let tw3_im = fft.tw3_im.view_of()
+    for j in 0..4u64 {
+        let out_base = j * 64
+        let k: u64 = 0
+        while k < 16 {
+            let i0 = j * 16 + k
+            let i1 = (j + 4) * 16 + k
+            let i2 = (j + 8) * 16 + k
+            let i3 = (j + 12) * 16 + k
+
+            let z0r = std.simd.f32x8.load_slice(s.a_re, i0)
+            let z0i = std.simd.f32x8.load_slice(s.a_im, i0)
+
+            let a1r = std.simd.f32x8.load_slice(s.a_re, i1)
+            let a1i = std.simd.f32x8.load_slice(s.a_im, i1)
+            let w1r = std.simd.f32x8.load_slice(tw3_re, k)
+            let w1i = std.simd.f32x8.load_slice(tw3_im, k)
+            let z1r = cmul8_re(a1r, a1i, w1r, w1i)
+            let z1i = cmul8_im(a1r, a1i, w1r, w1i)
+
+            let a2r = std.simd.f32x8.load_slice(s.a_re, i2)
+            let a2i = std.simd.f32x8.load_slice(s.a_im, i2)
+            let w2r = std.simd.f32x8.load_slice(tw3_re, 16 + k)
+            let w2i = std.simd.f32x8.load_slice(tw3_im, 16 + k)
+            let z2r = cmul8_re(a2r, a2i, w2r, w2i)
+            let z2i = cmul8_im(a2r, a2i, w2r, w2i)
+
+            let a3r = std.simd.f32x8.load_slice(s.a_re, i3)
+            let a3i = std.simd.f32x8.load_slice(s.a_im, i3)
+            let w3r = std.simd.f32x8.load_slice(tw3_re, 32 + k)
+            let w3i = std.simd.f32x8.load_slice(tw3_im, 32 + k)
+            let z3r = cmul8_re(a3r, a3i, w3r, w3i)
+            let z3i = cmul8_im(a3r, a3i, w3r, w3i)
+
+            let e0r = z0r + z2r; let e0i = z0i + z2i
+            let e1r = z0r - z2r; let e1i = z0i - z2i
+            let o0r = z1r + z3r; let o0i = z1i + z3i
+            let o1r = z1r - z3r; let o1i = z1i - z3i
+
+            std.simd.f32x8.store_slice(e0r + o0r, mut s.b_re, out_base + k)
+            std.simd.f32x8.store_slice(e0i + o0i, mut s.b_im, out_base + k)
+            std.simd.f32x8.store_slice(e1r + o1i, mut s.b_re, out_base + 16 + k)
+            std.simd.f32x8.store_slice(e1i - o1r, mut s.b_im, out_base + 16 + k)
+            std.simd.f32x8.store_slice(e0r - o0r, mut s.b_re, out_base + 32 + k)
+            std.simd.f32x8.store_slice(e0i - o0i, mut s.b_im, out_base + 32 + k)
+            std.simd.f32x8.store_slice(e1r - o1i, mut s.b_re, out_base + 48 + k)
+            std.simd.f32x8.store_slice(e1i + o1r, mut s.b_im, out_base + 48 + k)
+            k += 8
+        }
+    }
+
+    // Stage 4: radix-4, m=64, q=1, (b -> a), SIMD f32x8 across k.
+    let tw4_re = fft.tw4_re.view_of()
+    let tw4_im = fft.tw4_im.view_of()
+    let k: u64 = 0
+    while k < 64 {
+        let z0r = std.simd.f32x8.load_slice(s.b_re, k)
+        let z0i = std.simd.f32x8.load_slice(s.b_im, k)
+
+        let b1r = std.simd.f32x8.load_slice(s.b_re, 64 + k)
+        let b1i = std.simd.f32x8.load_slice(s.b_im, 64 + k)
+        let w1r = std.simd.f32x8.load_slice(tw4_re, k)
+        let w1i = std.simd.f32x8.load_slice(tw4_im, k)
+        let z1r = cmul8_re(b1r, b1i, w1r, w1i)
+        let z1i = cmul8_im(b1r, b1i, w1r, w1i)
+
+        let b2r = std.simd.f32x8.load_slice(s.b_re, 128 + k)
+        let b2i = std.simd.f32x8.load_slice(s.b_im, 128 + k)
+        let w2r = std.simd.f32x8.load_slice(tw4_re, 64 + k)
+        let w2i = std.simd.f32x8.load_slice(tw4_im, 64 + k)
+        let z2r = cmul8_re(b2r, b2i, w2r, w2i)
+        let z2i = cmul8_im(b2r, b2i, w2r, w2i)
+
+        let b3r = std.simd.f32x8.load_slice(s.b_re, 192 + k)
+        let b3i = std.simd.f32x8.load_slice(s.b_im, 192 + k)
+        let w3r = std.simd.f32x8.load_slice(tw4_re, 128 + k)
+        let w3i = std.simd.f32x8.load_slice(tw4_im, 128 + k)
+        let z3r = cmul8_re(b3r, b3i, w3r, w3i)
+        let z3i = cmul8_im(b3r, b3i, w3r, w3i)
+
+        let e0r = z0r + z2r; let e0i = z0i + z2i
+        let e1r = z0r - z2r; let e1i = z0i - z2i
+        let o0r = z1r + z3r; let o0i = z1i + z3i
+        let o1r = z1r - z3r; let o1i = z1i - z3i
+
+        std.simd.f32x8.store_slice(e0r + o0r, mut s.a_re, k)
+        std.simd.f32x8.store_slice(e0i + o0i, mut s.a_im, k)
+        std.simd.f32x8.store_slice(e1r + o1i, mut s.a_re, 64 + k)
+        std.simd.f32x8.store_slice(e1i - o1r, mut s.a_im, 64 + k)
+        std.simd.f32x8.store_slice(e0r - o0r, mut s.a_re, 128 + k)
+        std.simd.f32x8.store_slice(e0i - o0i, mut s.a_im, 128 + k)
+        std.simd.f32x8.store_slice(e1r - o1i, mut s.a_re, 192 + k)
+        std.simd.f32x8.store_slice(e1i + o1r, mut s.a_im, 192 + k)
+        k += 8
+    }
+
+    // Unpack 256-point complex Z into 256 real-FFT power bins (b = 0..255).
+    let dc = s.a_re[0] + s.a_im[0]
+    out[0] = dc * dc
+    let mid_r = s.a_re[128]
+    let mid_i = s.a_im[128]
+    out[128] = mid_r.fma(mid_r, mid_i * mid_i)
+
+    let un_re = fft.un_re.view_of()
+    let un_im = fft.un_im.view_of()
+    for b in 1..128u64 {
+        let m = 256 - b
+        let z1r = s.a_re[b]; let z1i = s.a_im[b]
+        let z2r = s.a_re[m]; let z2i = s.a_im[m]
+
+        let er = 0.5 * (z1r + z2r)
+        let ei = 0.5 * (z1i - z2i)
+        let or_ = 0.5 * (z1i + z2i)
+        let oi = 0.5 * (z2r - z1r)
+
+        let wr = un_re[b]; let wi = un_im[b]
+        let wor = cmul_re(wr, wi, or_, oi)
+        let woi = cmul_im(wr, wi, or_, oi)
+
+        let xr = er + wor; let xi = ei + woi
+        out[b] = xr.fma(xr, xi * xi)
+
+        let yr = er - wor; let yi = ei - woi
+        out[m] = yr.fma(yr, yi * yi)
+    }
+}
+
+/// Scalar twin of `Fft512.power_spectrum` using the exact same FMA order.
+priv fn power_spectrum_scalar(fft: Fft512, x: [f32], mut s: FftScratch, mut out: [f32])
+    requires x.len() == 400 && out.len() == FFT_HALF
+{
+    for n in 0..200u64 {
+        s.a_re[n] = x[2 * n]
+        s.a_im[n] = x[2 * n + 1]
+    }
+    for n in 200..256u64 {
+        s.a_re[n] = 0.0
+        s.a_im[n] = 0.0
+    }
+    for j in 0..64u64 {
+        let z0r = s.a_re[j]; let z0i = s.a_im[j]
+        let z1r = s.a_re[j + 64]; let z1i = s.a_im[j + 64]
+        let z2r = s.a_re[j + 128]; let z2i = s.a_im[j + 128]
+        let z3r = s.a_re[j + 192]; let z3i = s.a_im[j + 192]
+        let e0r = z0r + z2r; let e0i = z0i + z2i
+        let e1r = z0r - z2r; let e1i = z0i - z2i
+        let o0r = z1r + z3r; let o0i = z1i + z3i
+        let o1r = z1r - z3r; let o1i = z1i - z3i
+        let base = j * 4
+        s.b_re[base] = e0r + o0r; s.b_im[base] = e0i + o0i
+        s.b_re[base + 1] = e1r + o1i; s.b_im[base + 1] = e1i - o1r
+        s.b_re[base + 2] = e0r - o0r; s.b_im[base + 2] = e0i - o0i
+        s.b_re[base + 3] = e1r - o1i; s.b_im[base + 3] = e1i + o1r
+    }
+    for j in 0..16u64 {
+        let out_base = j * 16
+        for k in 0..4u64 {
+            let i0 = j * 4 + k; let i1 = (j + 16) * 4 + k
+            let i2 = (j + 32) * 4 + k; let i3 = (j + 48) * 4 + k
+            let z0r = s.b_re[i0]; let z0i = s.b_im[i0]
+            let z1r = cmul_re(s.b_re[i1], s.b_im[i1], fft.tw2_re[k], fft.tw2_im[k])
+            let z1i = cmul_im(s.b_re[i1], s.b_im[i1], fft.tw2_re[k], fft.tw2_im[k])
+            let z2r = cmul_re(s.b_re[i2], s.b_im[i2], fft.tw2_re[4 + k], fft.tw2_im[4 + k])
+            let z2i = cmul_im(s.b_re[i2], s.b_im[i2], fft.tw2_re[4 + k], fft.tw2_im[4 + k])
+            let z3r = cmul_re(s.b_re[i3], s.b_im[i3], fft.tw2_re[8 + k], fft.tw2_im[8 + k])
+            let z3i = cmul_im(s.b_re[i3], s.b_im[i3], fft.tw2_re[8 + k], fft.tw2_im[8 + k])
+            let e0r = z0r + z2r; let e0i = z0i + z2i
+            let e1r = z0r - z2r; let e1i = z0i - z2i
+            let o0r = z1r + z3r; let o0i = z1i + z3i
+            let o1r = z1r - z3r; let o1i = z1i - z3i
+            s.a_re[out_base + k] = e0r + o0r; s.a_im[out_base + k] = e0i + o0i
+            s.a_re[out_base + 4 + k] = e1r + o1i; s.a_im[out_base + 4 + k] = e1i - o1r
+            s.a_re[out_base + 8 + k] = e0r - o0r; s.a_im[out_base + 8 + k] = e0i - o0i
+            s.a_re[out_base + 12 + k] = e1r - o1i; s.a_im[out_base + 12 + k] = e1i + o1r
+        }
+    }
+    for j in 0..4u64 {
+        let out_base = j * 64
+        for k in 0..16u64 {
+            let i0 = j * 16 + k; let i1 = (j + 4) * 16 + k
+            let i2 = (j + 8) * 16 + k; let i3 = (j + 12) * 16 + k
+            let z0r = s.a_re[i0]; let z0i = s.a_im[i0]
+            let z1r = cmul_re(s.a_re[i1], s.a_im[i1], fft.tw3_re[k], fft.tw3_im[k])
+            let z1i = cmul_im(s.a_re[i1], s.a_im[i1], fft.tw3_re[k], fft.tw3_im[k])
+            let z2r = cmul_re(s.a_re[i2], s.a_im[i2], fft.tw3_re[16 + k], fft.tw3_im[16 + k])
+            let z2i = cmul_im(s.a_re[i2], s.a_im[i2], fft.tw3_re[16 + k], fft.tw3_im[16 + k])
+            let z3r = cmul_re(s.a_re[i3], s.a_im[i3], fft.tw3_re[32 + k], fft.tw3_im[32 + k])
+            let z3i = cmul_im(s.a_re[i3], s.a_im[i3], fft.tw3_re[32 + k], fft.tw3_im[32 + k])
+            let e0r = z0r + z2r; let e0i = z0i + z2i
+            let e1r = z0r - z2r; let e1i = z0i - z2i
+            let o0r = z1r + z3r; let o0i = z1i + z3i
+            let o1r = z1r - z3r; let o1i = z1i - z3i
+            s.b_re[out_base + k] = e0r + o0r; s.b_im[out_base + k] = e0i + o0i
+            s.b_re[out_base + 16 + k] = e1r + o1i; s.b_im[out_base + 16 + k] = e1i - o1r
+            s.b_re[out_base + 32 + k] = e0r - o0r; s.b_im[out_base + 32 + k] = e0i - o0i
+            s.b_re[out_base + 48 + k] = e1r - o1i; s.b_im[out_base + 48 + k] = e1i + o1r
+        }
+    }
+    for k in 0..64u64 {
+        let z0r = s.b_re[k]; let z0i = s.b_im[k]
+        let z1r = cmul_re(s.b_re[64 + k], s.b_im[64 + k], fft.tw4_re[k], fft.tw4_im[k])
+        let z1i = cmul_im(s.b_re[64 + k], s.b_im[64 + k], fft.tw4_re[k], fft.tw4_im[k])
+        let z2r = cmul_re(s.b_re[128 + k], s.b_im[128 + k], fft.tw4_re[64 + k], fft.tw4_im[64 + k])
+        let z2i = cmul_im(s.b_re[128 + k], s.b_im[128 + k], fft.tw4_re[64 + k], fft.tw4_im[64 + k])
+        let z3r = cmul_re(s.b_re[192 + k], s.b_im[192 + k], fft.tw4_re[128 + k], fft.tw4_im[128 + k])
+        let z3i = cmul_im(s.b_re[192 + k], s.b_im[192 + k], fft.tw4_re[128 + k], fft.tw4_im[128 + k])
+        let e0r = z0r + z2r; let e0i = z0i + z2i
+        let e1r = z0r - z2r; let e1i = z0i - z2i
+        let o0r = z1r + z3r; let o0i = z1i + z3i
+        let o1r = z1r - z3r; let o1i = z1i - z3i
+        s.a_re[k] = e0r + o0r; s.a_im[k] = e0i + o0i
+        s.a_re[64 + k] = e1r + o1i; s.a_im[64 + k] = e1i - o1r
+        s.a_re[128 + k] = e0r - o0r; s.a_im[128 + k] = e0i - o0i
+        s.a_re[192 + k] = e1r - o1i; s.a_im[192 + k] = e1i + o1r
+    }
+    let dc = s.a_re[0] + s.a_im[0]
+    out[0] = dc * dc
+    let mid_r = s.a_re[128]; let mid_i = s.a_im[128]
+    out[128] = mid_r.fma(mid_r, mid_i * mid_i)
+    for b in 1..128u64 {
+        let m = 256 - b
+        let z1r = s.a_re[b]; let z1i = s.a_im[b]
+        let z2r = s.a_re[m]; let z2i = s.a_im[m]
+        let er = 0.5 * (z1r + z2r); let ei = 0.5 * (z1i - z2i)
+        let or_ = 0.5 * (z1i + z2i); let oi = 0.5 * (z2r - z1r)
+        let wr = fft.un_re[b]; let wi = fft.un_im[b]
+        let wor = cmul_re(wr, wi, or_, oi); let woi = cmul_im(wr, wi, or_, oi)
+        let xr = er + wor; let xi = ei + woi
+        out[b] = xr.fma(xr, xi * xi)
+        let yr = er - wor; let yi = ei - woi
+        out[m] = yr.fma(yr, yi * yi)
+    }
+}

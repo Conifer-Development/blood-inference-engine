@@ -1,0 +1,291 @@
+namespace bie.zipasr
+
+test "pool repeats final row and combines only the stack prefix" {
+    let x = Vec.filled<f32>(3*512, 1.0)
+    x[512] = 3.0
+    x[1024] = 5.0
+    let y: Vec<f32> = []
+    assert pool(x, 3, 1, [0.25, 0.75], mut y) == 2
+    assert y[0] == 2.5 && y[1] == 5.0
+    let stack = Stack { d: 1, pool: [0.25, 0.75], mix: [2.0], layers: [] }
+    combine(stack, 3, y, mut x)
+    assert x[0] == 4.0 && x[512] == 2.0 && x[1024] == 5.0
+    assert x[1] == 1.0 && x[512+384] == 1.0
+    mix([3.0], [-1.0], mut y.slice_mut(0, 1))
+    assert y[0] == 3.5
+}
+
+test "relative positions and nonlinear attention use signed offsets and head zero" {
+    let b = offsets()
+    assert b[994*48+1] < 0.0 && b[996*48+1] > 0.0
+    assert b[995*48] == 1.0 && b[995*48+1] == 0.0 && b[994*48+47] == 1.0
+    provide { std.tasks.PoolTasks } {
+        let out: Vec<f32> = []
+        attend([1.0, 0.0, 2.0, 3.0, 0.0, 4.0], [0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0], 2, 2, 1, true, mut out)
+        assert out[0] == 6.0 && out[1] == 4.0
+    }
+}
+
+test "reject wrong ranks, invalid floats and ambiguous settings" {
+    let header = r#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(header.len())
+    bytes.push_str(header)
+    bytes.push_u32_le(0x7fc00000)
+    let f = bie.safe.parse(bytes)?
+    provide { Mapped(bytes.view_of()) } {
+        let data = Loader { int8: true }
+        assert (try tensor(f, mut data, "w", [1])).is_err()
+        assert (try tensor(f, mut data, "w", [])).is_err()
+        assert (try tensor(f, mut data, "w", [2])).is_err()
+    }
+    assert !architecture(r#"{"schema_version":1,"schema_version":2}"#)?
+    provide { std.tasks.PoolTasks } {
+        assert (try Encoder.load("{}", bytes)).is_err()
+    }
+}
+
+priv fn compare(dir: str, name: str, x: [f32], stride: u64, d: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let oracle = floats(std.sys.Fs.read("$dir/$name.bin")?)?
+    for i in 0..oracle.len() {
+        let actual = x[(i/d)*stride+i%d]
+        if !((actual-oracle[i]).abs() <= 0.0001*(1.0+oracle[i].abs())) {
+            fail Error { message: "$name at $i got $actual expected ${oracle[i]}" }
+        }
+    }
+}
+
+/// Optional release oracle. Export the arrays in stages.npz and encogold.npz
+/// under their key names with a .bin suffix (contiguous little-endian F32).
+test "SpeedASR release stages on the five second reference part" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        check_release()?
+    }
+}
+
+priv fn check_release() needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    let .Some(dir) = std.sys.Env.var("BIE_ZIP_DIR") else { return }
+    let model = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$dir/speedasr.safetensors"))?
+    defer std.ReadMap.close(move model) ?? ()
+    let e = Encoder.load_float(std.sys.Fs.read("$dir/speed/model_config.json")?, model.view_of())?
+    let features = floats(std.sys.Fs.read("$dir/feature.bin")?)?
+    let w = Workspace.new()
+    let y: Vec<f32> = []
+    assert e.encode(model.view_of(), features, mut w, mut y)? == 123
+    assert y.len() == 123*512
+    compare(dir,"encoder",y,512,512)?
+    let u: u64 = 246
+    embed(e.embed, features, 500, u, mut w)
+    compare(dir,"encoder_embed",w.x,192,192)?
+    for k in 0..u*512 { w.full[k] = 0.0 }
+    for j in 0..6u64 {
+        let m = e.stacks[j]
+        let n = if j == 0 { u } else { pool(w.full, u, m.d, m.pool, mut w.x) }
+        for i in 0..m.layers.len() {
+            forward(m.layers[i], n, mut w)
+            if j == 0 && i == 0 {
+                compare(dir,"encoder.encoders.0.layers.0.bypass",w.x,192,192)?
+                let a = floats(std.sys.Fs.read("$dir/encoder.encoders.0.layers.0.self_attn_weights.bin")?)?
+                for h in 0..4u64 {
+                    for t in 0..u {
+                        for k in 0..u { assert (w.scores[(t*4+h)*u+k]-a[(h*u+t)*u+k]).abs() < 0.0001 }
+                    }
+                }
+            }
+        }
+        combine(m, u, w.x, mut w.full)
+        compare(dir,"encoder.encoders.$j",w.full,512,m.d)?
+    }
+}
+
+test "reject overflowing shapes, overlapping tensors and truncated headers" {
+    assert (try index([])).is_err()
+    let size = std.bytes.Bytes.new()
+    size.push_u64_le(std.u64.MAX)
+    assert (try index(size)).is_err()
+    for header in [
+        r#"{"a":{"shape":[18446744073709551615],"dtype":"F32","data_offsets":[0,4]}}"#,
+        r#"{"a":{"shape":[1],"dtype":"F32","data_offsets":[0,4]},"b":{"shape":[1],"dtype":"F32","data_offsets":[0,4]}}"#,
+    ] {
+        let b = std.bytes.Bytes.new()
+        b.push_u64_le(header.len())
+        b.push_str(header)
+        b.push_u32_le(0)
+        assert (try index(b)).is_err()
+    }
+}
+
+test "SpeedASR release mixed-length lanes, reuse and worker count" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        check_lanes()?
+    }
+}
+
+priv fn check_lanes() needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    let .Some(dir) = std.sys.Env.var("BIE_ZIP_DIR") else { return }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$dir/speedasr.safetensors"))?
+    defer std.ReadMap.close(move map) ?? ()
+    let data = map.view_of()
+    let cfg = std.sys.Fs.read("$dir/speed/model_config.json")?
+    let e = Encoder.load(cfg, data)?
+    let indexed = from_file(cfg, "$dir/speedasr.safetensors")?
+    let features = floats(std.sys.Fs.read("$dir/feature.bin")?)?
+    let w = Workspace.new()
+    let y: Vec<f32> = [1.0]
+    assert (try e.encode(data, features.view_of()[0..7999], mut w, mut y)).is_err()
+    assert y.is_empty()
+    let lanes: Vec<Lane> = []
+    for n in [100u64, 101u64, 250u64, 500u64, 1000u64, 1500u64, 2000u64] {
+        let lane = Lane.new()
+        let f = Vec.with_capacity<f32>(n * 80)
+        for i in 0..n * 80 { f.push(features[i % features.len()]) }
+        lane.features = move f
+        lanes.push(move lane)
+    }
+    e.encode_many(data, mut lanes.view_of_mut())?
+    assert lanes[0].rows.len() == 23*512
+    assert lanes[1].rows.len() == 24*512
+    assert lanes[3].rows.len() == 123*512
+    for lane in lanes {
+        let _ = indexed.encode([], lane.features, mut w, mut y)?
+        assert y.len() == lane.rows.len()
+        for i in 0..y.len() { assert y[i].to_bits() == lane.rows[i].to_bits() }
+    }
+    for count in [1u64, 2u64, 3u64, 5u64, 8u64, 16u64] {
+        provide { Wide(count) } {
+            for lane in lanes {
+                let _ = e.encode(data, lane.features, mut w, mut y)?
+                let before = std.perf.heap_allocs()
+                let t = e.encode(data, lane.features, mut w, mut y)?
+                assert std.perf.heap_allocs() == before
+                assert t*512 == y.len() && y.len() == lane.rows.len()
+                for i in 0..y.len() { assert y[i].to_bits() == lane.rows[i].to_bits() }
+            }
+        }
+    }
+    let step = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release(move step)
+    provide { Varying(step) } {
+        for lane in lanes {
+            let t = e.encode(data, lane.features, mut w, mut y)?
+            assert t*512 == y.len() && y.len() == lane.rows.len()
+            for i in 0..y.len() { assert y[i].to_bits() == lane.rows[i].to_bits() }
+        }
+    }
+    features[0] = std.f32.INFINITY
+    assert (try e.encode(data, features, mut w, mut y)).is_err()
+    assert y.is_empty()
+}
+
+priv layer Wide(n: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { n }
+    ..
+}
+
+priv layer Varying(step: std.sync.Shared<std.sync.Atomic<u64>>): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 {
+        let widths: [u64; 9] = [1, 8, 2, 16, 3, 5, 4, 1, 7]
+        widths[step.with { w => w.fetch_add(1, .Relaxed) } % 9]
+    }
+    ..
+}
+
+priv fn synth_vec(mut rng: std.rand.Rng, n: u64, scale: f32) -> Vec<f32> {
+    [(rng.below(2001).to_f32() - 1000.0) * 0.001 * scale for _ in 0..n]
+}
+
+priv fn synth_int(mut rng: std.rand.Rng, unit: bie.kernel.Unit, c: u64, d: u64) -> Matrix {
+    let m = int_matrix(c, synth_vec(mut rng, d, 0.1), unit)
+    let raw = synth_vec(mut rng, c * d, 0.5)
+    pack_rows(mut m, 0, raw, 1)
+    m
+}
+
+priv fn synth_pair(mut rng: std.rand.Rng, unit: bie.kernel.Unit, d: u64, hidden: u64, splits: u64) -> Pair {
+    Pair {
+        up: synth_int(mut rng, unit, d, hidden * splits),
+        down: synth_int(mut rng, unit, hidden, d),
+    }
+}
+
+priv fn synth_block(mut rng: std.rand.Rng, unit: bie.kernel.Unit, d: u64, b: u64, h: u64, k: u64) -> Block {
+    let ff: Vec<Pair> = []
+    for i in 1..=3u64 { ff.push(synth_pair(mut rng, unit, d, (i + 2) * b / 4, 1)) }
+    let attn: Vec<Pair> = []
+    let conv: Vec<Pair> = []
+    let filters: Vec<Depth> = []
+    for _ in 0..2u64 {
+        attn.push(synth_pair(mut rng, unit, d, 12 * h, 1))
+        conv.push(synth_pair(mut rng, unit, d, d, 2))
+        filters.push(Depth { taps: synth_vec(mut rng, k * d, 0.2), bias: synth_vec(mut rng, d, 0.1) })
+    }
+    let pos = synth_vec(mut rng, h * 4 * 256, 0.2)
+    Block {
+        heads: h, positions: move pos,
+        qkp: synth_int(mut rng, unit, d, 68 * h),
+        ff: move ff, nonlinear: synth_pair(mut rng, unit, d, 3 * d / 4, 3),
+        attention: move attn, conv: move conv, depth: move filters,
+        mid: synth_vec(mut rng, d, 0.5), end: synth_vec(mut rng, d, 0.5),
+        norm: Norm { bias: synth_vec(mut rng, d, 0.1), scale: 1.0 },
+    }
+}
+
+test "striped block matches reference bit for bit across units, lengths, widths and varying width" {
+    provide { std.tasks.PoolTasks } {
+        for unit in [bie.kernel.Unit.Dot, .Madd, .Sdot] {
+            let rng = std.rand.seeded(43)
+            let blk = synth_block(mut rng, unit, 384, 1024, 4, 15)
+            let w = Workspace.new()
+            for n in [64u64, 1, 7, 8, 9, 15, 16, 31, 62] {
+                let x = synth_vec(mut rng, n * 384, 1.5)
+                grow(mut w.x, n * 384)
+                let _ = std.slice.copy_from(mut w.x.slice_mut(0, n * 384), x)
+                provide { Wide(1) } { forward(blk, n, mut w) }
+                let want = w.x.slice(0, n * 384)
+                for width in [2u64, 3, 5, 8, 16] {
+                    let _ = std.slice.copy_from(mut w.x.slice_mut(0, n * 384), x)
+                    provide { Wide(width) } { forward_striped(blk, n, mut w) }
+                    for j in 0..n * 384 {
+                        assert w.x[j].to_bits() == want[j].to_bits() && want[j].is_finite()
+                    }
+                }
+                let step = std.sync.Shared.new_atomic(0u64)
+                defer std.sync.Shared.release(move step)
+                let _ = std.slice.copy_from(mut w.x.slice_mut(0, n * 384), x)
+                provide { Varying(step) } { forward_striped(blk, n, mut w) }
+                for j in 0..n * 384 {
+                    assert w.x[j].to_bits() == want[j].to_bits()
+                }
+            }
+        }
+    }
+}
+
+test "indexed reads reuse scratch, accept unaligned data and reject a stale file" {
+    let h = r#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(h.len()+1)
+    b.push_str(h)
+    b.push_str(" ")
+    b.push_u32_le(3.5f32.to_bits())
+    let f = bie.safe.parse(b)?
+    assert (b.len()-4)%4 != 0
+    assert !check_ranges(f, b.len())?
+    assert (try check_ranges(f, b.len()-1)).is_err()
+    assert (try check_ranges(f, 1)).is_err()
+    assert (try check_ranges(f, b.len()+1)).is_err()
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/weights", b.view_of().to_vec())?
+        let fd = std.sys.Fs.open("/weights", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        provide { Positioned(fd) } {
+            let data = Loader { int8: true }
+            for _ in 0..2 {
+                assert tensor(f, mut data, "w", [1])?[0] == 3.5
+                assert data.buf.len() == 4
+            }
+            assert (try Source.read(b.len()-1, 4, mut data.buf)).is_err()
+            assert (try Source.read(std.u64.MAX, 4, mut data.buf)).is_err()
+        }
+    }
+}

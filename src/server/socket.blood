@@ -1,0 +1,185 @@
+/// One WebSocket after its handshake (RFC 6455), without the socket itself: bytes go in, whole messages come out, and what is to be sent
+/// waits in `tx`. The `http` package knows how a single frame is written. What the frames of a connection may be and add up to is decided here.
+namespace bie.server
+
+/// The most bytes of one message, however many frames it comes in.
+priv const MAX_MESSAGE: u64 = 1_048_576
+
+/// A client that sends without reading what it gets is not read on once this many bytes wait for it.
+priv const TX_HIGH: u64 = 65_536
+
+/// Reasons to end a connection, as numbered by the standard.
+priv const CLOSE_NORMAL: u16 = 1000
+priv const CLOSE_GOING: u16 = 1001
+priv const CLOSE_PROTOCOL: u16 = 1002
+priv const CLOSE_KIND: u16 = 1003
+priv const CLOSE_TEXT: u16 = 1007
+priv const CLOSE_POLICY: u16 = 1008
+priv const CLOSE_SIZE: u16 = 1009
+priv const CLOSE_BUSY: u16 = 1013
+
+struct Wire {
+    /// What came, of which `at` bytes are done with.
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    at: u64 = 0
+    /// The message under way, if its frames so far weren't the last.
+    parts: Vec<u8> = []
+    split: bool = false
+    /// What goes out, of which `sent` bytes have.
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    /// What the last ping held. One answer is enough for all that came before it.
+    ping: Option<Vec<u8>> = .None
+    /// The last frame is in `tx`. Nothing that still comes in counts.
+    over: bool = false
+}
+
+/// Bytes that wait to be sent.
+fn Wire.unsent(w: Wire) -> u64 { w.tx.len() - w.sent }
+
+/// Queues a text message.
+fn Wire.send(mut w: Wire, text: [u8]) {
+    if !w.over { http.ws_encode_frame_into(mut w.tx, true, http.WS_OPCODE_TEXT, text, .None) }
+}
+
+fn Wire.send_ping(mut w: Wire) {
+    if !w.over { http.ws_encode_frame_into(mut w.tx, true, http.WS_OPCODE_PING, [], .None) }
+}
+
+/// Says goodbye. `why` has at most 123 bytes.
+fn Wire.close(mut w: Wire, code: u16, why: str) {
+    if w.over { return }
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(code)
+    body.push_str(why)
+    http.ws_encode_frame_into(mut w.tx, true, http.WS_OPCODE_CLOSE, body, .None)
+    w.over = true
+    // All of it could be a megabyte or two that nobody will look at.
+    w.rx = std.bytes.Bytes.new()
+    w.at = 0
+    w.parts = []
+    w.ping = .None
+}
+
+/// Counts `n` more bytes as sent.
+fn Wire.count_sent(mut w: Wire, n: u64) {
+    w.sent += n
+    if w.sent >= w.tx.len() {
+        w.tx.clear()
+        w.sent = 0
+    } else if w.sent > TX_HIGH {
+        w.tx.consume(w.sent)
+        w.sent = 0
+    }
+}
+
+/// The next whole message, if it is there. Answers pings, and ends the connection if the client does or breaks a rule.
+fn Wire.next(mut w: Wire) -> Option<Vec<u8>> {
+    while !w.over {
+        let rest = w.rx.view_range(w.at, w.rx.len())
+        // Known from the second byte on, so nobody can send a megabyte first.
+        if rest.len() >= 2 && rest[1] & 0x80 == 0 {
+            w.close(CLOSE_PROTOCOL, "Frames from a client must be masked.")
+            break
+        }
+        match move http.ws_decode_frame(rest, MAX_MESSAGE - w.parts.len()) {
+            .Incomplete => {
+                w.rx.consume(w.at)
+                w.at = 0
+                break
+            }
+            .TooLarge { .. } => w.close(CLOSE_SIZE, "A message can have at most $MAX_MESSAGE bytes.")
+            // The package also refuses a whole text that isn't UTF-8.
+            .Malformed => if rest[0] == 0x81 && fits(rest) { w.close(CLOSE_TEXT, "A text must be UTF-8.") } else { w.close(CLOSE_PROTOCOL, "This isn't a valid frame.") }
+            .Frame { frame, consumed } => {
+                w.at += consumed
+                let http.WsFrame { fin, opcode, payload, .. } = move frame
+                if w.take(fin, opcode, move payload) is .Some(message) { return .Some(message) }
+            }
+        }
+    }
+    .None
+}
+
+/// Whether the length of a frame is written in the shortest way, as it must be.
+priv fn fits(frame: [u8]) -> bool {
+    match frame[1] & 0x7f {
+        126 => frame[2] > 0 || frame[3] > 125
+        // It is under 2^63 and over 65,535.
+        127 => frame[2] < 0x80 && (frame[2..8].any({ b => b > 0 }))
+        _ => true
+    }
+}
+
+/// Takes in one frame. Answers with the message it ends.
+priv fn Wire.take(mut w: Wire, fin: bool, opcode: u8, move payload: Vec<u8>) -> Option<Vec<u8>> {
+    match opcode {
+        http.WS_OPCODE_PING => w.ping = .Some(payload)
+        http.WS_OPCODE_PONG => {}
+        http.WS_OPCODE_CLOSE => {
+            // The same code goes back. A client may also give none. Half a code or one that may not be sent, such as 1005, is malformed above.
+            let code = if payload.len() >= 2 { payload[0].to_u16() << 8 | payload[1].to_u16() } else { CLOSE_NORMAL }
+            w.close(code, "")
+        }
+        http.WS_OPCODE_BINARY => w.close(CLOSE_KIND, "Messages must be JSON in text frames, with the sound as base64.")
+        http.WS_OPCODE_TEXT if w.split => w.close(CLOSE_PROTOCOL, "A new message began inside another one.")
+        http.WS_OPCODE_TEXT if fin => return .Some(payload)
+        http.WS_OPCODE_TEXT => {
+            w.split = true
+            w.parts = payload
+        }
+        _ if !w.split => w.close(CLOSE_PROTOCOL, "There is no message to continue.")
+        _ => {
+            w.parts.append_copy(payload)
+            if fin {
+                w.split = false
+                let whole = std.mem.take(mut w.parts)
+                if std.bytes.is_valid_utf8(whole) { return .Some(whole) }
+                w.close(CLOSE_TEXT, "A text must be UTF-8.")
+            }
+        }
+    }
+    .None
+}
+
+/// Queues the answer to the last ping, unless so much waits already that the client can't be reading.
+fn Wire.answer_ping(mut w: Wire) {
+    if w.over || w.ping is .None || w.unsent() > TX_HIGH { return }
+    if std.mem.replace(mut w.ping, .None) is .Some(payload) { http.ws_encode_frame_into(mut w.tx, true, http.WS_OPCODE_PONG, payload, .None) }
+}
+
+/// What a client has to say in its request to be let in: the head of the reply, or why not.
+priv fn shake_hands(req: http.Request) -> http.ResponseHead fails { ApiError } {
+    let named = req.header("Upgrade") ?? ""
+    if !req.head().is_upgrade() || named.trim().lower() != "websocket" {
+        fail ApiError { status: 426, message: "This is a WebSocket. Connect with a client for those.", code: "upgrade_required" }
+    }
+    if (req.header("Sec-WebSocket-Version") ?? "").trim() != "13" {
+        fail ApiError { status: 426, message: "This server only knows version 13 of WebSocket.", code: "upgrade_required" }
+    }
+    let accept = http.websocket_accept_key(req.header("Sec-WebSocket-Key") ?? "")
+    if accept == "" || req.head().content_length > 0 || req.head().chunked { fail ApiError { message: "The WebSocket handshake isn't valid.", code: "bad_request" } }
+    let head = http.ResponseHead.new(101)
+    let fields: Vec<(str, str)> = [("Upgrade", "websocket"), ("Connection", "Upgrade"), ("Sec-WebSocket-Accept", accept)]
+    // Compression and other extensions are optional, so leaving them out of the reply is the way to decline.
+    if offered(req).any({ p => p == PROTOCOL }) { fields.push(("Sec-WebSocket-Protocol", PROTOCOL.clone())) }
+    for (name, value) in fields { head.headers.set(name, value) ?? () }
+    head
+}
+
+/// The name that browsers' clients of OpenAI's API ask for, and how they send the key, since a page can't set headers.
+priv const PROTOCOL: str = "realtime"
+priv const KEY_PROTOCOL: str = "openai-insecure-api-key."
+
+/// The protocols that a client offers.
+priv fn offered(req: http.Request) -> Vec<str> {
+    [p.trim().clone() for p in (req.header("Sec-WebSocket-Protocol") ?? "").split(",")]
+}
+
+/// The API key among the protocols, if it is there.
+priv fn key_offered(req: http.Request) -> Option<str> {
+    for p in offered(req) {
+        if p.starts_with(KEY_PROTOCOL) { return .Some(p[KEY_PROTOCOL.len()..].clone()) }
+    }
+    .None
+}

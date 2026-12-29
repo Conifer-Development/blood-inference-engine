@@ -3,10 +3,10 @@
 #   scripts/build-release.sh OUT_DIR x64-avx2 x64-avx512vnni
 #   scripts/build-release.sh OUT_DIR arm64
 # Needs musl-dev for the target. To cross-build, unpack the target's musl and musl-dev packages and point
-# BLOOD_MUSL_SYSROOT at them.
+# BLOOD_MUSL_SYSROOT at them. The linker also needs the target's libgcc: on Ubuntu 24.04, libgcc-13-dev-arm64-cross.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-[ $# -ge 2 ] || { sed -n '2,4p' "$0" >&2; exit 2; }
+[ $# -ge 2 ] || { sed -n '2,6p' "$0" >&2; exit 2; }
 mkdir -p "$1"
 out=$(cd "$1" && pwd)
 shift

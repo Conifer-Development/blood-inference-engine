@@ -61,6 +61,10 @@ before the work on memory and start-up. In them `bie-4t` runs with
 `--threads 4`, and `qwentts.cpp-8t` is qwentts.cpp changed in one line to use every CPU. `voice-speak-4-bit`,
 `voice-speak-long` and `voice-hear-cuts` say in the file how they were made.
 
+`live-low.json` is from `live.py`, which measures [live transcription](../docs/benchmarks.md#live-transcription). It holds back nothing on a noisy machine, so look at
+`stolen_cpus` in each run. `turns.json` is from `turns.py`, which measures [how well the server finds the end of a turn](../docs/benchmarks.md#the-end-of-a-turn), on recordings that
+`turn_set.py` makes from public ones.
+
 ## What still favours one side
 
 - **For bie: temperature 0.** bie then only looks for the largest logit. Above 0 it runs a softmax over the whole

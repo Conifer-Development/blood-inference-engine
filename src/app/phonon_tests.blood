@@ -1,0 +1,147 @@
+/// Phonon from the command line and behind the server. The network itself needs its real weights, so a made-up one stands in for it.
+namespace bie.app
+
+priv fn put_phonon() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/p")?
+    std.sys.Fs.write("/p/config.json", std.bytes.of_str("{}"))?
+    std.sys.Fs.write("/p/model.fermion", std.bytes.of_str("damaged"))?
+    std.sys.Fs.write("/x.wav", bie.audio.write_wav(Vec.filled<f32>(16000, 0.25), 16000))?
+}
+
+test "what the folder of Phonon can't do is said in one line" {
+    provide { Sandbox } {
+        put_phonon()?
+        let cases: Vec<(Vec<str>, u8, str)> = [
+            (["transcribe", "/p", "/x.wav", "--mmproj", "e"], 2, "/p has its own encoder: leave out --mmproj")
+            (["transcribe", "/p", "/x.wav", "--context", "Olaf"], 2, "Phonon can't be told what may come up: leave out --context")
+            (["transcribe", "/p", "/x.wav", "--language", "ja"], 1, "Phonon doesn't know \"ja\", only Bulgarian, Croatian, Czech, ")
+            (["transcribe", "/p", "/gone.wav"], 1, "can't read /gone.wav: ")
+            (["transcribe", "/p", "/x.wav", "--language", "pt-BR"], 1, "can't use /p: ")
+            (["speak", "/p", "hi", "-o", "/y.wav"], 1, "/p is Phonon, which listens and can't speak")
+            (["serve", "--asr", "/p", "--mmproj", "e"], 2, "/p has its own encoder: leave out --mmproj")
+            (["serve", "--asr", "/p"], 1, "can't use /p: ")
+            (["serve", "--tts", "/p"], 1, "/p is Phonon, which listens and can't speak")
+            (["chat", "/p"], 1, "/p is a directory, not a GGUF file. It is a model for `bie transcribe` and `bie serve --asr`\n")
+        ]
+        for (args, code, message) in cases {
+            let r = run_with(args, "", false)?
+            assert r.err.starts_with("bie: $message")
+            assert r.code == code && r.out == ""
+        }
+        let r = run_with(["inspect", "/p"], "", false)?
+        assert r.code == 0 && r.out.contains("no: can't use /p: ") && r.out.contains("NVIDIA") && r.out.contains("Fermion Research")
+        assert r.out.contains("https://creativecommons.org/licenses/by/4.0/")
+        std.sys.Fs.remove("/p/config.json")?
+        assert run_with(["transcribe", "/p", "/x.wav"], "", false)?.err == "bie: there is no file /p/config.json. Phonon needs its config.json and model.fermion, see the README\n"
+        // An archive that nobody unpacked.
+        std.sys.Fs.make_dir_all("/z")?
+        std.sys.Fs.write("/z/phonon-2.5.bps.tar.zst", std.bytes.of_str("packed"))?
+        assert run_with(["transcribe", "/z", "/x.wav"], "", false)?.err == "bie: /z is a directory, not a GGUF file. Unpack the phonon-2.5.bps.tar.zst in it first, see the README\n"
+        // With only this file there is no telling whose folder it is.
+        std.sys.Fs.remove("/p/model.fermion")?
+        std.sys.Fs.write("/p/config.json", std.bytes.of_str("{}"))?
+        assert !run_with(["transcribe", "/p", "/x.wav", "--mmproj", "e"], "", false)?.err.contains("Kitten")
+    }
+}
+
+test "a language that Phonon has changes nothing, and any other is refused with the whole list" {
+    provide { std.sys.Clock.Live } {
+        let desk = Desk { broad: true }
+        let wav = bie.audio.write_wav(Vec.filled<f32>(16000, 0.25), 16000)
+        for language in ["", "auto", "de", "German", " GERMAN ", "pt-BR", "uk"] {
+            assert desk.read(.Recording { file: wav.clone(), language: language.clone(), context: " " }) is .Ok(.Listen { language: "", .. })
+        }
+        for language in ["ja", "Klingon", "d", "-", "e", "German-ish"] {
+            let .Err(.Bad { param: "language", message }) = desk.read(.Recording { file: wav.clone(), language: language.clone(), context: "" }) else { assert false; return }
+            assert message.contains("Bulgarian") && message.contains("Ukrainian") && message.contains("finds the language itself")
+        }
+        assert desk.read(.Recording { file: wav, language: "", context: "Olaf" }) is .Err(.Bad { param: "prompt", .. })
+        // Floats on the scale of 16-bit samples are the client's fault, not the server's.
+        let loud = float_wav([0.25, 30000.0, 0.25])
+        assert desk.read(.Recording { file: loud, language: "", context: "" }) is .Err(.Bad { param: "file", .. })
+    }
+}
+
+/// A WAV of 32-bit floats at 16 kHz.
+priv fn float_wav(samples: [f32]) -> Vec<u8> {
+    let bytes = samples.len().to_u32() * 4
+    // RIFF, WAVE, fmt and data, with format 3 and one channel.
+    let words: Vec<u32> = [0x46464952, 36 + bytes, 0x45564157, 0x20746d66, 16, 0x10003, 16000, 64000, 0x200004, 0x61746164, bytes]
+    for x in samples { words.push(x.to_bits()) }
+    let out: Vec<u8> = []
+    for w in words {
+        for i in 0..4u32 { out.push(((w >> (8 * i)) & 0xff).to_u8()) }
+    }
+    out
+}
+
+test "rounds of the server with Phonon: text in order, one end each, no language, and a cancelled recording" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let none: [u8] = []
+        let shelf = Shelf { writer: none, ears: none, encoder: none, mouth: none, codec: none }
+        let says = Vec.new_linear<bie.say.Pool>()
+        let hears = Vec.new_linear<bie.hear.Pool>()
+        hears.push_linear(bie.parakeet.new_pool(3))
+        let text: Vec<str> = ["", "", "", ""]
+        let ends: Vec<u64> = []
+        let long: Vec<f64> = [1.0, 600.0, 45.0, 0.0]
+        let pools = hears.view_linear()
+        let live = LivePool.new(3)
+        let rounds = Rounds.new(3, House {})
+        let hearing = Hearing {}
+        scope {
+            let others = fork { rounds.run(shelf) }
+            let lanes = fork { bie.parakeet.run_made_up(pools[0]) }
+            let t = bie.server.Turn {}
+            for (id, seconds) in [(0u64, 1u64), (1, 600), (2, 45), (3, 0)] {
+                let samples = Vec.filled<f32>(seconds * 16000, 0.25)
+                t.jobs.push(bie.server.Job { id, work: .Listen { samples, language: "", context: [] }, max_tokens: 0, temperature: 0.0, top_p: 1.0, top_k: 0, seed: 0, stops: [] })
+            }
+            loop {
+                beside_turn(says.view_linear(), pools, live, rounds, mut hearing, 3, mut t)
+                for r in move std.mem.take(mut t.replies) {
+                    match r {
+                        .Text { id, text: more } => {
+                            assert !ends.contains(id)
+                            text[id].push(more)
+                        }
+                        .Heard { id, text: all, language, seconds, words } => {
+                            assert words.is_empty()
+                            assert language == "" && seconds == long[id] && all == text[id]
+                        }
+                        .Done { id, .. } => ends.push(id)
+                        _ => { assert false }
+                    }
+                }
+                if !t.busy { break }
+                t.cancels = if ends.contains(0) && !ends.contains(1) { [1] } else { [] }
+            }
+            pools[0].close()
+            rounds.close()
+            std.tasks.Task.join(move lanes)
+            std.tasks.Task.join(move others)
+        }
+        rounds.release()
+        live.release()
+        says.drain_with { move p => p.release() }
+        hears.drain_with { move p => p.release() }
+        assert ends.len() == 3 && !ends.contains(1) && text[0] != "" && text[2].split(" ").len() == 3 && text[3] == "" && !hearing.someone_waits()
+    }
+}
+
+test "an incomplete Parakeet folder is recognized by every command" {
+    provide { Sandbox } {
+        std.sys.Fs.make_dir_all("/n")?
+        std.sys.Fs.write("/n/model.safetensors", std.bytes.of_str("short"))?
+        std.sys.Fs.write("/n/config.json", std.bytes.of_str("{}"))?
+        std.sys.Fs.write("/x.wav", bie.audio.write_wav(Vec.filled<f32>(16000, 0.25), 16000))?
+        let r = run_with(["inspect", "/n"], "", false)?
+        assert r.out.contains("NVIDIA Parakeet TDT 0.6B v3") && r.out.contains("CC BY 4.0")
+        assert r.out.contains("there is no file /n/tokenizer.json") && !r.out.contains("Fermion")
+        assert run_with(["transcribe", "/n", "/x.wav", "--language", "ja"], "", false)?.err.contains("Parakeet doesn't know")
+        assert run_with(["serve", "--asr", "/n"], "", false)?.err.contains("/n/tokenizer.json")
+        std.sys.Fs.write("/n/tokenizer.json", std.bytes.of_str("{}"))?
+        assert run_with(["transcribe", "/n", "/x.wav"], "", false)?.err.contains("damaged Parakeet TDT 0.6B v3 config.json")
+        assert run_with(["speak", "/n", "hi", "-o", "/y.wav"], "", false)?.err.contains("Parakeet, which listens")
+    }
+}

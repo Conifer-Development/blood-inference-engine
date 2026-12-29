@@ -567,3 +567,181 @@ test "full disk and unwritable folder fail cleanly without leaving half-written 
         }
     }
 }
+
+priv fn quantize_mem_to(input: [u8], to: bie.kernel.DType, only: str) -> (Vec<u8>, Report) needs { std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/in.gguf", input.to_vec())?
+        let r = quantize("/in.gguf", "/out.gguf", Options { only: only.clone(), to })?
+        let out = std.sys.Fs.read("/out.gguf")?
+        (move out, r)
+    }
+}
+
+priv fn mse(a: [f32], b: [f32]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..a.len() {
+        let d = a[i].to_f64() - b[i].to_f64()
+        sum += d * d
+    }
+    sum / a.len().to_f64()
+}
+
+test "Q5_K and Q4_K quantize accurately and handle edge and non-finite inputs safely" {
+    // Normal smooth/random weights: Q5_K MSE << Q4_K MSE < Q4_0 MSE.
+    let vals = ramp_floats(256 * 8, 4242)
+    let q5k: Vec<u8> = Vec.filled(8 * Q5_K_BYTES, 0)
+    let q4k: Vec<u8> = Vec.filled(8 * Q4_K_BYTES, 0)
+    let q40: Vec<u8> = Vec.filled(8 * 8 * Q4_0_BYTES, 0)
+    quantize_k_blocks(vals, 31, mut q5k)
+    quantize_k_blocks(vals, 15, mut q4k)
+    quantize_q4_0_blocks(vals, mut q40)
+
+    let d5k: Vec<f32> = Vec.filled(256 * 8, 0.0)
+    let d4k: Vec<f32> = Vec.filled(256 * 8, 0.0)
+    let d40: Vec<f32> = Vec.filled(256 * 8, 0.0)
+    bie.kernel.dequantize(.Q5_K, q5k, mut d5k)
+    bie.kernel.dequantize(.Q4_K, q4k, mut d4k)
+    bie.kernel.dequantize(.Q4_0, q40, mut d40)
+
+    let e5k = mse(vals, d5k)
+    let e4k = mse(vals, d4k)
+    let e40 = mse(vals, d40)
+    assert e5k < e4k * 0.35 && e4k < e40 && e5k < 0.001
+
+    // Edge cases: all zeros, constant negative, all positive, huge finite, tiny subnormal, NaN/Inf.
+    let edges: Vec<Vec<f32>> = [
+        [0.0 for _ in 0..256u64]
+        [-1.5 for _ in 0..256u64]
+        [(i.to_f32() + 1.0) * 0.01 for i in 0..256u64]
+        [if i == 0 { 1e20 } else if i == 1 { -1e20 } else { 0.5 } for i in 0..256u64]
+        [if i == 0 { 1e-35 } else { 0.0 } for i in 0..256u64]
+        [if i == 0 { std.f32.NAN } else if i == 1 { std.f32.INFINITY } else if i == 2 { -std.f32.INFINITY } else { (i.to_f32() - 128.0) * 0.01 } for i in 0..256u64]
+    ]
+    for x in edges {
+        let b5: Vec<u8> = Vec.filled(Q5_K_BYTES, 0)
+        let b4: Vec<u8> = Vec.filled(Q4_K_BYTES, 0)
+        let b8: Vec<u8> = Vec.filled(8 * Q8_0_BYTES, 0)
+        quantize_k_superblock(x, 31, mut b5)
+        quantize_k_superblock(x, 15, mut b4)
+        quantize_q8_0_blocks(x, mut b8)
+        let r5: Vec<f32> = Vec.filled(256, 0.0)
+        let r4: Vec<f32> = Vec.filled(256, 0.0)
+        let r8: Vec<f32> = Vec.filled(256, 0.0)
+        bie.kernel.dequantize(.Q5_K, b5, mut r5)
+        bie.kernel.dequantize(.Q4_K, b4, mut r4)
+        bie.kernel.dequantize(.Q8_0, b8, mut r8)
+        for j in 0..256u64 {
+            assert !r5[j].is_nan() && !r4[j].is_nan() && !r8[j].is_nan()
+        }
+    }
+    // Constant negative reconstructs accurately via `min`.
+    let neg: Vec<f32> = [-1.5 for _ in 0..256u64]
+    let bn: Vec<u8> = Vec.filled(Q5_K_BYTES, 0)
+    quantize_k_superblock(neg, 31, mut bn)
+    let dn: Vec<f32> = Vec.filled(256, 0.0)
+    bie.kernel.dequantize(.Q5_K, bn, mut dn)
+    assert mse(neg, dn) < 1e-4
+}
+
+test "plan_dtype handles Q5_K and Q4_K eligibility, precision skip, and Q8_0 fallback" {
+    // Multiples of 256 convert to target; lower/equal precision is skipped.
+    assert plan_dtype("blk.0.ffn_down.weight", [256, 4], .F32, .Q5_K, "") == (.Q5_K, true, false)
+    assert plan_dtype("blk.0.ffn_down.weight", [256, 4], .Q8_0, .Q5_K, "") == (.Q5_K, true, false)
+    assert plan_dtype("blk.0.ffn_down.weight", [256, 4], .Q6_K, .Q5_K, "") == (.Q5_K, true, false)
+    assert plan_dtype("blk.0.ffn_down.weight", [256, 4], .Q5_K, .Q5_K, "") == (.Q5_K, false, false)
+    assert plan_dtype("blk.0.ffn_down.weight", [256, 4], .Q5_0, .Q5_K, "") == (.Q5_0, false, false)
+    assert plan_dtype("blk.0.ffn_down.weight", [256, 4], .Q4_0, .Q5_K, "") == (.Q4_0, false, false)
+    assert plan_dtype("blk.0.ffn_down.weight", [256, 4], .Q5_K, .Q4_K, "") == (.Q4_K, true, false)
+    assert plan_dtype("blk.0.ffn_down.weight", [256, 4], .Q4_K, .Q4_K, "") == (.Q4_K, false, false)
+    assert plan_dtype("blk.0.ffn_down.weight", [256, 4], .Q4_0, .Q4_K, "") == (.Q4_0, false, false)
+    // Non-256 multiple of 32 falls back to Q8_0: F32/F16 converts, Q8_0 stays untouched.
+    assert plan_dtype("blk.0.attn_q.weight", [896, 896], .F32, .Q5_K, "") == (.Q8_0, true, true)
+    assert plan_dtype("blk.0.attn_q.weight", [896, 896], .F16, .Q5_K, "") == (.Q8_0, true, true)
+    assert plan_dtype("blk.0.attn_q.weight", [896, 896], .Q8_0, .Q5_K, "") == (.Q8_0, false, true)
+    assert plan_dtype("blk.0.attn_q.weight", [896, 896], .F32, .Q4_K, "") == (.Q8_0, true, true)
+    // Kept-by-name and non-32-multiple rows never convert or count as fallback.
+    assert plan_dtype("token_embd.weight", [896, 1024], .F32, .Q5_K, "") == (.F32, false, false)
+    assert plan_dtype("odd.weight", [30, 2], .F32, .Q5_K, "") == (.F32, false, false)
+}
+
+test "Q5_K and Q4_K GGUF round trip, fallback, file_type, and unsupported target refusal" {
+    provide { std.tasks.PoolTasks } {
+        let b = start(3, 5, 2)
+        put_key(mut b, "general.architecture", T_STR)
+        put_str(mut b, "qwen3")
+        put_key(mut b, "general.file_type", T_U32)
+        b.out.push_u32_le(0)
+
+        let p_k1 = f32_bytes(ramp_floats(256 * 3, 101))
+        let p_k2 = q8_0_bytes(ramp_floats(256 * 2, 102))
+        let p_fb_f32 = f32_bytes(ramp_floats(64 * 2, 103))
+        let p_fb_q8 = q8_0_bytes(ramp_floats(64 * 2, 104))
+        let p_embd = f32_bytes(ramp_floats(256 * 2, 105))
+        let specs: Vec<(str, Vec<u64>, u32, Vec<u8>)> = [
+            ("blk.0.ffn_down.weight", [256, 3], 0, move p_k1)
+            ("blk.0.ffn_up.weight", [256, 2], 8, move p_k2)
+            ("blk.0.attn_q.weight", [64, 2], 0, move p_fb_f32)
+            ("blk.0.attn_k.weight", [64, 2], 8, move p_fb_q8)
+            ("token_embd.weight", [256, 2], 0, move p_embd)
+        ]
+        let off: u64 = 0
+        for s in specs {
+            put_tensor(mut b, s.0, s.1, s.2, off)
+            off = align_up(off + s.3.len(), 32) ?? 0
+        }
+        pad_to(mut b, 32)
+        for s in specs {
+            pad_to(mut b, 32)
+            b.out.push_bytes(s.3)
+        }
+        let inp = std.bytes.Bytes.into_vec(move b.out)
+        let fin = bie.gguf.parse(inp)?
+
+        for (target, want_ft) in [(bie.kernel.DType.Q5_K, 16u64), (bie.kernel.DType.Q4_K, 14u64)] {
+            let (out, rep) = quantize_mem_to(inp, target, "")?
+            // 2 converted to target + 1 F32 fallback converted to Q8_0 = 3 changed; 2 total fallbacks.
+            assert rep.changed == 3 && rep.fallback == 2 && rep.total == 5
+            let fout = bie.gguf.parse(out)?
+            assert fout.get_u64("general.file_type") == .Some(want_ft)
+            assert fout.tensor("blk.0.ffn_down.weight") is .Some(t0) && t0.dtype == target
+            assert fout.tensor("blk.0.ffn_up.weight") is .Some(t1) && t1.dtype == target
+            assert fout.tensor("blk.0.attn_q.weight") is .Some(t2) && t2.dtype == .Q8_0
+            assert fout.tensor("blk.0.attn_k.weight") is .Some(t3) && t3.dtype == .Q8_0
+            // Already-Q8_0 fallback is copied byte-for-byte.
+            let .Some(in_k) = fin.tensor("blk.0.attn_k.weight") else { fail NotFound {} }
+            let .Some(out_k) = fout.tensor("blk.0.attn_k.weight") else { fail NotFound {} }
+            assert out[out_k.offset..out_k.offset + out_k.bytes] == inp[in_k.offset..in_k.offset + in_k.bytes]
+            // Embedding is untouched.
+            let .Some(in_e) = fin.tensor("token_embd.weight") else { fail NotFound {} }
+            let .Some(out_e) = fout.tensor("token_embd.weight") else { fail NotFound {} }
+            assert out_e.dtype == .F32 && out[out_e.offset..out_e.offset + out_e.bytes] == inp[in_e.offset..in_e.offset + in_e.bytes]
+        }
+
+        // Unsupported target format is refused cleanly.
+        let bad: Option<(Vec<u8>, Report)> = try quantize_mem_to(inp, .F32, "")
+        assert bad.is_none()
+    }
+}
+
+test "Q5_K and Q4_K output bytes are identical for 1, 2, 4 and 8 threads" {
+    provide { std.tasks.PoolTasks } {
+        let b = start(3, 1, 1)
+        put_key(mut b, "general.architecture", T_STR)
+        put_str(mut b, "qwen3")
+        // 64 super-blocks (> 16 inline threshold) so multiple threads run in parallel.
+        let rows: u64 = 64
+        let cols: u64 = 256
+        put_tensor(mut b, "blk.0.ffn_gate.weight", [cols, rows], 0, 0)
+        pad_to(mut b, 32)
+        b.out.push_bytes(f32_bytes(ramp_floats(cols * rows, 888)))
+        let inp = std.bytes.Bytes.into_vec(move b.out)
+
+        for target in [bie.kernel.DType.Q5_K, bie.kernel.DType.Q4_K] {
+            let base = provide { Workers(1) } { quantize_mem_to(inp, target, "")? }.0
+            for threads in [2u64, 4u64, 8u64] {
+                let got = provide { Workers(threads) } { quantize_mem_to(inp, target, "")? }.0
+                assert got == base
+            }
+        }
+    }
+}

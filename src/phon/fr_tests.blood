@@ -1,0 +1,64 @@
+namespace bie.phon
+
+test "French nasal vowels, glides, silence, elision and liaison" {
+    for (text, phones) in [
+        ("les enfants", "lez ɑ̃fˈɑ̃"), ("les héros", "le eʁˈo"), ("nous avons", "nuz avˈɔ̃"),
+        ("pain", "pˈɛ̃"), ("bon", "bˈɔ̃"), ("bonne", "bˈɔn"), ("chemin", "ʃəmˈɛ̃"),
+        ("oiseau", "wazˈo"), ("je parle", "ʒə pˈaʁl"), ("ils parlent", "il pˈaʁl"),
+        ("qu’elle", "kɛl"), ("l'eau", "lˈo"), ("finir", "finˈiʁ"), ("journée", "ʒuʁnˈe")
+    ] { assert romance_chunks(text, .French) == [phones.clone()] }
+    assert language("français")? == .French && language("fr-CA")? == .French
+    assert romance_chunks("école", .French) == romance_chunks("École", .French)
+}
+
+test "French dates, quantities and abbreviations" {
+    for (text, words) in [
+        ("71", "soixante et onze"), ("80", "quatre vingts"), ("97", "quatre vingt dix sept"),
+        ("1 001 301", "un million mille trois cent un"), ("2 000 €", "deux mille euros"),
+        ("1ère place", "première place"), ("5e", "cinquième"), ("9ème", "neuvième"),
+        ("le 01/05/2025", "le premier mai deux mille vingt cinq"), ("2028-02-29", "vingt neuf février deux mille vingt huit"),
+        ("à 01h05", "à une heure cinq"), ("22:40", "vingt deux heures quarante"),
+        ("3,05 €", "trois euros cinq centimes"), ("-2,5 °C", "moins deux virgule cinq degrés celsius"),
+        ("30 km/h", "trente kilomètres par heure"), ("1 minute", "une minute"), ("50 %", "cinquante pour cent"),
+        ("Mme Leroy", "madame leroy"), ("M. Dupré", "monsieur dupré"), ("PDF", "pé dé effe"),
+        ("0612345678", "zéro six douze trente quatre cinquante six soixante dix huit")
+    ] { assert french_tokens(text) == words.split(" ") }
+}
+
+test "French short dates, fractions and agreement" {
+    for (text, words) in [
+        ("le 1/2 à 20h", "le premier février à vingt heures"), ("21/3", "vingt et un mars"),
+        ("1/5", "premier mai"), ("du lun. au ven. inclus", "du lundi au vendredi inclus"),
+        ("21/03/2026", "vingt et un mars deux mille vingt six"),
+        ("1/2 cuillère", "une demi cuillère"), ("1/2 citron", "un demi citron"),
+        ("3/4 h", "trois quarts d'heure"), ("1/4 de litre", "un quart de litre"),
+        ("21 pommes et 31 voitures", "vingt et une pommes et trente et une voitures"),
+        ("1 baguette et 1 pain", "une baguette et un pain")
+    ] { assert french_tokens(text) == words.split(" ") }
+}
+
+test "French Roman numerals, initials and acronyms" {
+    assert french_tokens("Le vote de l’UE") == ["le", "vote", "de", "l'u", "e"]
+    assert french_tokens("Louis XIV et François Ier") == "louis quatorze et françois premier".split(" ")
+    assert french_tokens("Élisabeth II au XXIe siècle") == "élisabeth deux au vingt et unième siècle".split(" ")
+    assert french_tokens("TVA SNCF RATP PME OTAN UNESCO") ==
+        "té vé a esse enne cé effe erre a té pé pé emme e otan unesco".split(" ")
+}
+
+test "French lateral l, glide and liaison after cent" {
+    for (text, phones) in [
+        ("millilitres", "mililˈitʁ"), ("million", "miljˈɔ̃"), ("illégal", "ileɡˈal"),
+        ("distiller", "distilˈe"), ("pupille", "pypˈij"), ("fille", "fˈij"),
+        ("pour cent", "puʁ sˈɑ̃"), ("pour cent à", "puʁ sˈɑ̃ ˈa"), ("cent ans", "sˈɑ̃t ˈɑ̃")
+    ] { assert romance_chunks(text, .French) == [phones.clone()] }
+}
+
+test "French words that look like short days" {
+    for (text, words) in [
+        ("Je regarde la mer.", "je regarde la mer ."), ("La mer. 3 jours", "la mer . trois jours"),
+        ("C'est un jeu.", "c'est un jeu ."), ("Un jeu. Il gagne", "un jeu . il gagne"),
+        ("Voici Sam.", "voici sam ."), ("Rien de tel.", "rien de tel ."),
+        ("mer. 12 mars", "mercredi douze mars"), ("du lun. au jeu.", "du lundi au jeudi ."),
+        ("du lun. au sam. 9h", "du lundi au samedi neuf heures"), ("Jeu. : fermé", "jeudi : fermé")
+    ] { assert french_tokens(text) == words.split(" ") }
+}

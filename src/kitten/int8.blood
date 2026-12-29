@@ -1,0 +1,503 @@
+/// Input scales cover a complete receptive field or a fixed generator
+/// block, independent of which workers process it.
+namespace bie.kitten
+
+// The ulp here is one, for round-to-nearest-even inputs in [-127, 127].
+priv const ROUND: f32 = 12582912.0
+
+priv struct ByteFilter {
+    unit: bie.kernel.Unit, cols: u64
+    weights: Vec<u8>
+}
+
+/// Convert the large projections and convolutions in place before sharing
+/// the model. This changes the samples and can change phoneme durations.
+/// Everything else stays in float: the embedding, durations, pitch, the
+/// recurrent gates, the noise projections and the final spectrum.
+pub fn Kitten.quantize(mut k: Kitten) needs { std.tasks.Tasks } {
+    let unit = bie.kernel.Scratch.new().unit()
+    compress(mut k.bert.qkv, unit)
+    compress(mut k.bert.project, unit)
+    compress(mut k.bert.expand, unit)
+    compress(mut k.bert.contract, unit)
+    for layer in mut k.cnn { compress(mut layer.conv, unit) }
+    for block in mut k.energy.blocks {
+        compress(mut block.first.conv, unit)
+        compress(mut block.second.conv, unit)
+    }
+    for block in mut k.decoder {
+        compress(mut block.first.conv, unit)
+        compress(mut block.second.conv, unit)
+    }
+    for stage in mut k.generator {
+        compress(mut stage.early, unit)
+        compress(mut stage.late, unit)
+        for step in mut stage.shape { compress(mut step.conv, unit) }
+        for step in mut stage.left { compress(mut step.conv, unit) }
+        for step in mut stage.right { compress(mut step.conv, unit) }
+    }
+}
+
+/// Every 16-output panel starts with its 16 scales and 16 corrections.
+/// Workers own complete panels. Drop the float weights after each filter.
+@overflow(wrap)
+priv fn compress(mut m: Filter, unit: bie.kernel.Unit) needs { std.tasks.Tasks } {
+    let width = m.c*m.taps
+    if m.packed.is_some() || width > 2048 || m.d%16 != 0 { return }
+    let cols = (width+15)/16*16
+    let span = 128+16*cols
+    let count = m.d/16
+    let weights = Vec.filled<u8>(span*count, 0)
+    let src = m.weights.view_of()
+    // Avoid a parallel job for a small filter.
+    let workers = std.num.min(std.tasks.Tasks.width(), 1+src.len()/32768)
+    let chunk = (count+workers-1)/workers
+    std.tasks.par_for_chunks_mut(mut weights.view_of_mut(), chunk*span) { part, mut dst =>
+        for i in 0..dst.len()/span {
+            let at = (part*chunk+i)*16*width
+            pack_bytes_panel(src[at..at+16*width], width, unit, mut dst[i*span..(i+1)*span])
+        }
+    }
+    m.weights = []
+    if m.bias.is_empty() { m.bias = Vec.filled<f32>(m.d, 0.0) }
+    m.packed = .Some(ByteFilter { unit, cols, weights: move weights })
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn channel_bytes(x: [f32], at: u64, mul: simd<f32, 8>) -> simd<i32, 8> {
+    if at >= x.len() { return std.simd.i32x8.splat(0) }
+    let v = get8(x, at)*mul + splat(ROUND)
+    (v - splat(ROUND)).to_i32()
+}
+
+@inline(always)
+priv fn store_pairs(a: simd<i32, 8>, b: simd<i32, 8>, mut dst: [u8], at: u64) {
+    let (x, y) = (a.to_array(), b.to_array())
+    let pair = std.simd.u8x16.from_array([
+        x[0].to_u8(), y[0].to_u8(), x[1].to_u8(), y[1].to_u8(),
+        x[2].to_u8(), y[2].to_u8(), x[3].to_u8(), y[3].to_u8(),
+        x[4].to_u8(), y[4].to_u8(), x[5].to_u8(), y[5].to_u8(),
+        x[6].to_u8(), y[6].to_u8(), x[7].to_u8(), y[7].to_u8(),
+    ])
+    std.simd.u8x16.store(pair, mut dst, at)
+}
+
+@overflow(wrap)
+priv fn pack_bytes_panel(x: [f32], width: u64, unit: bie.kernel.Unit, mut dst: [u8]) {
+    for lane in 0..2u64 {
+        let peak = splat(0.0)
+        for i in 0..width {
+            peak = std.simd.f32x8.max(peak, get8(x, i*16+lane*8).abs())
+        }
+        let mul = std.simd.f32x8.select(peak > splat(1e-35), splat(127.0)/peak, splat(0.0))
+        std.simd.f32x8.store(peak/splat(127.0), mut dst, lane*32)
+        let sum = std.simd.i32x8.splat(0)
+        let mask = std.simd.i32x8.splat(255)
+        for i in 0..(width+3)/4 {
+            let at = i*64+lane*8
+            let a = channel_bytes(x, at, mul)
+            let b = channel_bytes(x, at+16, mul)
+            let c = channel_bytes(x, at+32, mul)
+            let d = channel_bytes(x, at+48, mul)
+            sum += a+b+c+d
+            let pos = 128+i*64
+            if unit is .Madd {
+                store_pairs(a, b, mut dst, pos+lane*16)
+                store_pairs(c, d, mut dst, pos+32+lane*16)
+            } else {
+                let packed = (a & mask) | ((b & mask) << std.simd.i32x8.splat(8))
+                    | ((c & mask) << std.simd.i32x8.splat(16)) | (d << std.simd.i32x8.splat(24))
+                std.simd.i32x8.store(packed, mut dst, pos+lane*32)
+            }
+        }
+        // Undo the unsigned input zero point once for the whole dot.
+        if !(unit is .Sdot) { std.simd.i32x8.store(sum*std.simd.i32x8.splat(-128), mut dst, 64+lane*32) }
+    }
+}
+
+/// Positive IEEE float bits have the same order as unsigned integers.
+/// A NaN or infinity outranks every finite value, so we can check once
+/// after the reduction, including when a NaN is followed by finite data.
+@inline(always)
+priv fn magnitudes(v: simd<f32, 8>) -> simd<u32, 8> {
+    let a = v.abs().to_array()
+    std.simd.u32x8.from_array([
+        a[0].to_bits(), a[1].to_bits(), a[2].to_bits(), a[3].to_bits(),
+        a[4].to_bits(), a[5].to_bits(), a[6].to_bits(), a[7].to_bits(),
+    ])
+}
+
+/// Low bytes hold signed inputs or unsigned inputs with zero point 128.
+@inline(always)
+priv fn rounded(a0: simd<f32, 8>, b0: simd<f32, 8>, mul: simd<f32, 8>, shift: simd<f32, 8>) -> simd<u8, 16> {
+    let a = (a0*mul + shift).to_array()
+    let b = (b0*mul + shift).to_array()
+    std.simd.u8x16.from_array([
+        a[0].to_bits().to_u8(), a[1].to_bits().to_u8(), a[2].to_bits().to_u8(), a[3].to_bits().to_u8(),
+        a[4].to_bits().to_u8(), a[5].to_bits().to_u8(), a[6].to_bits().to_u8(), a[7].to_bits().to_u8(),
+        b[0].to_bits().to_u8(), b[1].to_bits().to_u8(), b[2].to_bits().to_u8(), b[3].to_bits().to_u8(),
+        b[4].to_bits().to_u8(), b[5].to_bits().to_u8(), b[6].to_bits().to_u8(), b[7].to_bits().to_u8(),
+    ])
+}
+
+@overflow(wrap)
+priv fn encode_window(x: [f32], unit: bie.kernel.Unit, mut q: [u8]) -> f32 {
+    let groups = x.len()/16
+    let row = x[0..groups*16]
+    let (lo, hi) = (std.simd.u32x8.splat(0), std.simd.u32x8.splat(0))
+    for i in 0..groups {
+        lo = std.simd.u32x8.max(lo, magnitudes(get8(row, i*16)))
+        hi = std.simd.u32x8.max(hi, magnitudes(get8(row, i*16+8)))
+    }
+    let top = std.f32.from_bits(std.simd.u32x8.max(lo, hi).reduce_max())
+    if !top.is_finite() { return std.f32.NAN }
+    let mul = splat(if top > 1e-35 { 127.0/top } else { 0.0 })
+    let shift = splat(if unit is .Sdot { ROUND } else { ROUND+128.0 })
+    if unit is .Madd {
+        store_window(row, groups, mul, shift, true, mut q[0..groups*32])
+    } else {
+        store_window(row, groups, mul, shift, false, mut q[0..groups*16])
+    }
+    top/127.0
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn store_window(row: [f32], groups: u64, mul: simd<f32, 8>, shift: simd<f32, 8>, wide: bool, mut dst: [u8]) {
+    for i in 0..groups {
+        let v = rounded(get8(row, i*16), get8(row, i*16+8), mul, shift)
+        if wide {
+            std.simd.i16x16.store(std.simd.i16x16.widen_u8(v), mut dst, i*32)
+        } else {
+            std.simd.u8x16.store(v, mut dst, i*16)
+        }
+    }
+}
+
+/// At most 2048 values per row (Nano's ALBERT contraction). Leave 16
+/// bytes past the final row for the word broadcasts. All paths accumulate
+/// in i32, with absolute sum at most 2048 * (255 + 128) * 127.
+@inline(never)
+@overflow(wrap)
+priv fn byte_range(m: Filter, p: ByteFilter, x: [f32], n: u64, stride: u64, pad: u64,
+    start: u64, add: bool, mut y: [f32]) {
+    let q: [u8; 32784] = [0; 32784]
+    let tmp: [f32; 2048] = [0.0; 2048]
+    let scales: [f32; 32] = [0.0; 32]
+    let rows = y.len()/m.d
+    let step = if p.unit is .Madd { 2*p.cols } else { p.cols }
+    let chunk = std.num.min(32, 32768/step/8*8)
+    let c = m.c
+    for b in 0..(rows+chunk-1)/chunk {
+        let first = b*chunk
+        let count = std.num.min(chunk, rows-first)
+        for j in 0..count {
+            let t = (start+first+j)*stride
+            let dst = j*step
+            if m.dilation == 1 && m.taps*c == p.cols && t >= pad && t+m.taps <= n+pad {
+                let at = (t-pad)*c
+                scales[j] = encode_window(x[at..at+p.cols], p.unit, mut q[dst..dst+step])
+            } else {
+                for a in 0..m.taps {
+                    let pos = t+a*m.dilation-pad
+                    if pos < n {
+                        let _copied = std.slice.copy_from(mut tmp[a*c..(a+1)*c], x[pos*c..(pos+1)*c])
+                    } else {
+                        std.slice.fill(mut tmp[a*c..(a+1)*c], 0.0)
+                    }
+                }
+                scales[j] = encode_window(tmp[0..p.cols], p.unit, mut q[dst..dst+step])
+            }
+        }
+        let out = first*m.d
+        apply_panels(m, p, q, scales, count, step, m.d, add, mut y[out..out+count*m.d])
+    }
+}
+
+/// Quantize the normalized generator block, including its halo, once.
+/// Adjacent windows share up to ten of their eleven rows. The block
+/// boundaries are fixed in generator_step, even with a single worker.
+@inline(never)
+@overflow(wrap)
+priv fn generator_bytes(m: Filter, p: ByteFilter, x: [f32], left: u64, add: bool, mut y: [f32]) {
+    // Allow 12288 inputs including the halo, seven unused rows at the
+    // end of a tile and a 16-byte load. AVX2 widens each input to i16.
+    let raw: [u8; 26112] = [128; 26112]
+    let scales: [f32; 192] = [0.0; 192]
+    let step = if p.unit is .Madd { 2*m.c } else { m.c }
+    let rows = y.len()/m.d
+    // Unsigned zero is 128, including after widening to 16 bits.
+    if p.unit is .Madd {
+        for i in 0..raw.len()/32 { std.simd.i16x16.store(std.simd.i16x16.splat(128), mut raw, i*32) }
+    } else if p.unit is .Sdot {
+        std.slice.fill(mut raw, 0)
+    }
+    let scale = encode_window(x, p.unit, mut raw[left*step..])
+    std.slice.fill(mut scales, scale)
+    if m.dilation == 1 {
+        apply_panels(m, p, raw, scales, rows, step, m.d, add, mut y)
+        return
+    }
+
+    // Group input rows by their position modulo the dilation. Each
+    // group is contiguous again and writes every hop-th output row.
+    let hop = m.dilation
+    let q: [u8; 26112] = [0; 26112]
+    for r in 0..std.num.min(hop, rows) {
+        let count = (rows-r+hop-1)/hop
+        for j in 0..count+m.taps-1 {
+            let at = (r+j*hop)*step
+            let _copied = std.slice.copy_from(mut q[j*step..(j+1)*step], raw[at..at+step])
+        }
+        apply_panels(m, p, q, scales, count, step, hop*m.d, add, mut y[r*m.d..])
+    }
+}
+
+@inline(always)
+priv fn apply_panels(m: Filter, p: ByteFilter, q: [u8], scales: [f32], count: u64, input_step: u64, output_step: u64, add: bool, mut y: [f32]) {
+    match p.unit {
+        .Dot | .Pairs => byte_dots(p, m.bias, q, scales, count, input_step, output_step, add, mut y)
+        .Madd => narrow_dots(p, m.bias, q, scales, count, input_step, output_step, add, mut y, false)
+        .Sdot => narrow_dots(p, m.bias, q, scales, count, input_step, output_step, add, mut y, true)
+    }
+}
+
+@inline(always)
+priv fn write_sum(p: ByteFilter, bias: [f32], o: u64, sum: simd<i32, 8>, scale: f32, add: bool, mut y: [f32], at: u64) {
+    let gain = std.simd.f32x8.load(p.weights, o/16*(128+16*p.cols)+o%16*4)
+    let v = fma(sum.to_f32(), gain*splat(scale), get8(bias, o))
+    put8(mut y, at, if add { get8(y, at) + v } else { v })
+}
+
+@inline(always)
+priv fn write_panel(p: ByteFilter, bias: [f32], o: u64, sum: simd<i32, 16>, scale: f32, add: bool, mut y: [f32], at: u64) {
+    let s = sum.to_array()
+    let lo = std.simd.i32x8.from_array([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+    let hi = std.simd.i32x8.from_array([s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15]])
+    write_sum(p, bias, o, lo, scale, add, mut y, at)
+    write_sum(p, bias, o+8, hi, scale, add, mut y, at+8)
+}
+
+@inline(always)
+priv fn quad(x: [u8], at: u64) -> simd<u8, 64> {
+    let v = std.simd.u8x16.load(x, at).to_array()
+    let (a, b, c, d) = (v[0], v[1], v[2], v[3])
+    std.simd.u8x64.from_array([
+        a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d,
+        a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d,
+        a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d,
+        a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d,
+    ])
+}
+
+/// Eight time steps share two panels of weights. A final unpaired
+/// panel uses the same dot with the second accumulator removed.
+/// The steps are written out, here and in narrow_dots: with loops over
+/// arrays of sums Nano was 12 % slower with AVX-512 and 40 % with AVX2.
+@inline(never)
+@overflow(wrap)
+priv fn byte_dots(p: ByteFilter, bias: [f32], q: [u8], scales: [f32], count: u64, input_step: u64, output_step: u64,
+    add: bool, mut y: [f32]) {
+    let d = bias.len()
+    for pair in 0..d/32 {
+        dot_pair(p, bias, q, scales, count, input_step, output_step, add, mut y, pair*32, true)
+    }
+    if d%32 != 0 { dot_pair(p, bias, q, scales, count, input_step, output_step, add, mut y, d-16, false) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn dot_pair(p: ByteFilter, bias: [f32], q: [u8], scales: [f32], count: u64, input_step: u64, output_step: u64,
+    add: bool, mut y: [f32], o: u64, both: bool) {
+    let c = p.cols
+    let right = if both { o+16 } else { o }
+    // Each 16-output panel has a 128-byte header (8 bytes per output).
+    let left_at = o*(c+8)
+    let right_at = right*(c+8)
+    let w = p.weights.view_of()[left_at+128..left_at+128+16*c]
+    let v = p.weights.view_of()[right_at+128..right_at+128+16*c]
+    let left_zero = std.simd.i32x16.load(p.weights, left_at+64)
+    let right_zero = std.simd.i32x16.load(p.weights, right_at+64)
+    for block in 0..(count+7)/8 {
+        let t = block*8
+        let x0 = q[(t+0)*input_step..(t+0)*input_step+c+16]
+        let (a0, b0) = (left_zero, right_zero)
+        let x1 = q[(t+1)*input_step..(t+1)*input_step+c+16]
+        let (a1, b1) = (left_zero, right_zero)
+        let x2 = q[(t+2)*input_step..(t+2)*input_step+c+16]
+        let (a2, b2) = (left_zero, right_zero)
+        let x3 = q[(t+3)*input_step..(t+3)*input_step+c+16]
+        let (a3, b3) = (left_zero, right_zero)
+        let x4 = q[(t+4)*input_step..(t+4)*input_step+c+16]
+        let (a4, b4) = (left_zero, right_zero)
+        let x5 = q[(t+5)*input_step..(t+5)*input_step+c+16]
+        let (a5, b5) = (left_zero, right_zero)
+        let x6 = q[(t+6)*input_step..(t+6)*input_step+c+16]
+        let (a6, b6) = (left_zero, right_zero)
+        let x7 = q[(t+7)*input_step..(t+7)*input_step+c+16]
+        let (a7, b7) = (left_zero, right_zero)
+        for j in 0..c/4 {
+            let l = std.simd.i8x64.load(w, j*64)
+            let r = std.simd.i8x64.load(v, j*64)
+            let u0 = quad(x0, j*4)
+            a0 = std.simd.u8x64.usdot(a0, u0, l)
+            b0 = std.simd.u8x64.usdot(b0, u0, r)
+            let u1 = quad(x1, j*4)
+            a1 = std.simd.u8x64.usdot(a1, u1, l)
+            b1 = std.simd.u8x64.usdot(b1, u1, r)
+            let u2 = quad(x2, j*4)
+            a2 = std.simd.u8x64.usdot(a2, u2, l)
+            b2 = std.simd.u8x64.usdot(b2, u2, r)
+            let u3 = quad(x3, j*4)
+            a3 = std.simd.u8x64.usdot(a3, u3, l)
+            b3 = std.simd.u8x64.usdot(b3, u3, r)
+            let u4 = quad(x4, j*4)
+            a4 = std.simd.u8x64.usdot(a4, u4, l)
+            b4 = std.simd.u8x64.usdot(b4, u4, r)
+            let u5 = quad(x5, j*4)
+            a5 = std.simd.u8x64.usdot(a5, u5, l)
+            b5 = std.simd.u8x64.usdot(b5, u5, r)
+            let u6 = quad(x6, j*4)
+            a6 = std.simd.u8x64.usdot(a6, u6, l)
+            b6 = std.simd.u8x64.usdot(b6, u6, r)
+            let u7 = quad(x7, j*4)
+            a7 = std.simd.u8x64.usdot(a7, u7, l)
+            b7 = std.simd.u8x64.usdot(b7, u7, r)
+        }
+        let at = t*output_step+o
+        if t+0 < count {
+            write_panel(p, bias, o, a0, scales[t+0], add, mut y, at+0*output_step)
+            if both { write_panel(p, bias, right, b0, scales[t+0], add, mut y, at+0*output_step+16) }
+        }
+        if t+1 < count {
+            write_panel(p, bias, o, a1, scales[t+1], add, mut y, at+1*output_step)
+            if both { write_panel(p, bias, right, b1, scales[t+1], add, mut y, at+1*output_step+16) }
+        }
+        if t+2 < count {
+            write_panel(p, bias, o, a2, scales[t+2], add, mut y, at+2*output_step)
+            if both { write_panel(p, bias, right, b2, scales[t+2], add, mut y, at+2*output_step+16) }
+        }
+        if t+3 < count {
+            write_panel(p, bias, o, a3, scales[t+3], add, mut y, at+3*output_step)
+            if both { write_panel(p, bias, right, b3, scales[t+3], add, mut y, at+3*output_step+16) }
+        }
+        if t+4 < count {
+            write_panel(p, bias, o, a4, scales[t+4], add, mut y, at+4*output_step)
+            if both { write_panel(p, bias, right, b4, scales[t+4], add, mut y, at+4*output_step+16) }
+        }
+        if t+5 < count {
+            write_panel(p, bias, o, a5, scales[t+5], add, mut y, at+5*output_step)
+            if both { write_panel(p, bias, right, b5, scales[t+5], add, mut y, at+5*output_step+16) }
+        }
+        if t+6 < count {
+            write_panel(p, bias, o, a6, scales[t+6], add, mut y, at+6*output_step)
+            if both { write_panel(p, bias, right, b6, scales[t+6], add, mut y, at+6*output_step+16) }
+        }
+        if t+7 < count {
+            write_panel(p, bias, o, a7, scales[t+7], add, mut y, at+7*output_step)
+            if both { write_panel(p, bias, right, b7, scales[t+7], add, mut y, at+7*output_step+16) }
+        }
+    }
+}
+
+@inline(always)
+priv fn pair_word(q: [u8], at: u64) -> simd<i16, 16> {
+    let s = std.simd.i16x8.load(q, at).to_array()
+    let (a, b) = (s[0], s[1])
+    std.simd.i16x16.from_array([a, b, a, b, a, b, a, b, a, b, a, b, a, b, a, b])
+}
+
+@inline(always)
+priv fn signed_word(q: [u8], at: u64) -> simd<i8, 16> {
+    let s = std.simd.i8x16.load(q, at).to_array()
+    let (a, b, c, d) = (s[0], s[1], s[2], s[3])
+    std.simd.i8x16.from_array([a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn signed_sum(sum: simd<i32, 8>, w: [u8], at: u64, x: simd<i8, 16>) -> simd<i32, 8> {
+    let s = sum.to_array()
+    let lo = std.simd.i32x4.from_array([s[0], s[1], s[2], s[3]])
+    let hi = std.simd.i32x4.from_array([s[4], s[5], s[6], s[7]])
+    let a = std.simd.i8x16.sdot(lo, std.simd.i8x16.load(w, at), x).to_array()
+    let b = std.simd.i8x16.sdot(hi, std.simd.i8x16.load(w, at+16), x).to_array()
+    std.simd.i32x8.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+}
+
+/// Four rows by 16 outputs. Widen each unsigned pair on AVX2 to avoid
+/// saturating 16-bit partial sums. ARM uses signed byte dots directly.
+@inline(always)
+@overflow(wrap)
+priv fn narrow_dots(p: ByteFilter, bias: [f32], q: [u8], scales: [f32], count: u64, input_step: u64, output_step: u64,
+    add: bool, mut y: [f32], signed: bool) {
+    let (c, d) = (p.cols, bias.len())
+    let step = if signed { c } else { c*2 }
+    for panel in 0..d/16 {
+        let o = panel*16
+        let start = o*(c+8)
+        let w = p.weights.view_of()[start+128..start+128+16*c]
+        let lo = std.simd.i32x8.load(p.weights, start+64)
+        let hi = std.simd.i32x8.load(p.weights, start+96)
+        for block in 0..(count+3)/4 {
+            let t = block*4
+            let x0 = q[(t+0)*input_step..(t+0)*input_step+step+16]
+            let (a0, b0) = (lo, hi)
+            let x1 = q[(t+1)*input_step..(t+1)*input_step+step+16]
+            let (a1, b1) = (lo, hi)
+            let x2 = q[(t+2)*input_step..(t+2)*input_step+step+16]
+            let (a2, b2) = (lo, hi)
+            let x3 = q[(t+3)*input_step..(t+3)*input_step+step+16]
+            let (a3, b3) = (lo, hi)
+            for j in 0..step/4 {
+                if signed {
+                    let u0 = signed_word(x0, j*4)
+                    a0 = signed_sum(a0, w, j*64, u0)
+                    b0 = signed_sum(b0, w, j*64+32, u0)
+                    let u1 = signed_word(x1, j*4)
+                    a1 = signed_sum(a1, w, j*64, u1)
+                    b1 = signed_sum(b1, w, j*64+32, u1)
+                    let u2 = signed_word(x2, j*4)
+                    a2 = signed_sum(a2, w, j*64, u2)
+                    b2 = signed_sum(b2, w, j*64+32, u2)
+                    let u3 = signed_word(x3, j*4)
+                    a3 = signed_sum(a3, w, j*64, u3)
+                    b3 = signed_sum(b3, w, j*64+32, u3)
+                } else {
+                    let l = std.simd.i16x16.widen_i8(std.simd.i8x16.load(w, j*32))
+                    let r = std.simd.i16x16.widen_i8(std.simd.i8x16.load(w, j*32+16))
+                    let u0 = pair_word(x0, j*4)
+                    a0 += std.simd.i16x16.madd(l, u0)
+                    b0 += std.simd.i16x16.madd(r, u0)
+                    let u1 = pair_word(x1, j*4)
+                    a1 += std.simd.i16x16.madd(l, u1)
+                    b1 += std.simd.i16x16.madd(r, u1)
+                    let u2 = pair_word(x2, j*4)
+                    a2 += std.simd.i16x16.madd(l, u2)
+                    b2 += std.simd.i16x16.madd(r, u2)
+                    let u3 = pair_word(x3, j*4)
+                    a3 += std.simd.i16x16.madd(l, u3)
+                    b3 += std.simd.i16x16.madd(r, u3)
+                }
+            }
+            let at = t*output_step+o
+            if t+0 < count {
+                write_sum(p, bias, o, a0, scales[t+0], add, mut y, at+0*output_step)
+                write_sum(p, bias, o+8, b0, scales[t+0], add, mut y, at+0*output_step+8)
+            }
+            if t+1 < count {
+                write_sum(p, bias, o, a1, scales[t+1], add, mut y, at+1*output_step)
+                write_sum(p, bias, o+8, b1, scales[t+1], add, mut y, at+1*output_step+8)
+            }
+            if t+2 < count {
+                write_sum(p, bias, o, a2, scales[t+2], add, mut y, at+2*output_step)
+                write_sum(p, bias, o+8, b2, scales[t+2], add, mut y, at+2*output_step+8)
+            }
+            if t+3 < count {
+                write_sum(p, bias, o, a3, scales[t+3], add, mut y, at+3*output_step)
+                write_sum(p, bias, o+8, b3, scales[t+3], add, mut y, at+3*output_step+8)
+            }
+        }
+    }
+}

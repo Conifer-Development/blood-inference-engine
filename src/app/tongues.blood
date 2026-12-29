@@ -1,0 +1,205 @@
+/// The languages of a Kitten folder. Each has weights and voices of its own, two files that need not be there. Which languages there are
+/// is up to `config.json`, `bie.say.pack` and `bie.phon`, so a new one needs no change here.
+namespace bie.app
+
+/// What a folder has for one language.
+struct Tongue {
+    /// `Spanish`
+    name: str
+    pack: bie.say.Pack
+    /// The names of its voices.
+    voices: Vec<str> = []
+    /// Its files that aren't in the folder.
+    missing: Vec<str> = []
+    /// What is wrong with those that are.
+    fault: str = ""
+}
+
+/// A folder whose files were looked at and not loaded. The first language is for those who name none.
+struct Folder { dir: str, id: str, name: str, vocab: str, g2p: str, tongues: Vec<Tongue> }
+
+/// Said after what is wrong inside a file, since that seldom tells why.
+priv const TORN: str = ". The download may be incomplete"
+
+/// `Spanish`, from what a [[bie.phon.Language]] shows itself as, so that a new one needs no name here.
+priv fn called(l: bie.phon.Language) -> str { "$l".replace("Language.", "") }
+
+/// What `config.json` says. The names come from a stranger, so they may only be those of files in the folder.
+priv fn read_folder(dir: str, config: [u8]) -> Folder fails { std.json.Bad, Failure } {
+    let c = std.json.Cursor.new(config)
+    let name = c.opt_str("name")? ?? ""
+    let f = Folder {
+        dir: dir.clone(), id: folder_id(dir, name), name
+        vocab: c.opt_str("vocab")? ?? "vocab.json"
+        g2p: c.opt_str("g2p_dir")? ?? "g2p"
+        tongues: []
+    }
+    for x in [f.vocab.clone(), f.g2p.clone()] {
+        if x == "" || x.starts_with(".") || x.contains("/") || x.contains("\\") { fail Failure { message: "a bad file name in config.json" } }
+    }
+    let listed = c.field("languages")?
+    while listed.next_field()? is .Some(field) {
+        let code = field.key_str()?
+        // One that nobody can read aloud yet.
+        let .Ok(language) = try bie.phon.language(code) else { continue }
+        if language.code() != code { continue }
+        let pack = bie.say.pack(config, code) catch { bie.say.Error { .. } => fail Failure { message: "a bad file name in config.json for ${called(language)}" } }
+        let t = Tongue { name: called(language), pack }
+        if c.opt_field("voices")? is .Some(all) && all.opt_field(code)? is .Some(list) {
+            let voices = list
+            while voices.next_elem()? is .Some(v) { t.voices.push(v.str_or("key", "")?) }
+        }
+        if language == .English { f.tongues.insert(0, t) ?? () } else { f.tongues.push(t) }
+    }
+    if f.tongues.is_empty() { fail Failure { message: "it has no English voices, nor any others that bie can use" } }
+    f
+}
+
+/// Looks at the folder `dir`. Damaged files are only noted, for those who need them.
+fn Folder.open(dir: str) -> Folder needs { std.sys.Fs } fails { Failure } {
+    let f = {
+        let config = open_part(dir, "config.json")?
+        defer close_part(move config)
+        read_folder(dir, config.view_of()) catch {
+            std.json.Bad { at, .. } => fail Failure { message: "can't use $dir: config.json is not that of a Kitten model (at byte $at)" }
+            Failure { message } => fail Failure { message: "can't use $dir: $message" }
+        }
+    }
+    for t in mut f.tongues { t.look(dir) }
+    // Without any English file, another language that is whole goes first.
+    if f.tongues[0].missing.len() == 2 && f.tongues.find_index({ t => t.missing.is_empty() }) is .Some(k) {
+        let t = f.tongues.remove(k) ?? return f
+        f.tongues.insert(0, t) ?? ()
+    }
+    f
+}
+
+priv fn Tongue.look(mut t: Tongue, dir: str) needs { std.sys.Fs } {
+    for file in [t.pack.weights.clone(), t.pack.voices.clone()] {
+        if !(std.sys.Fs.exists("$dir/$file") ?? false) { t.missing.push(file.clone()) }
+    }
+    if !t.missing.is_empty() { return }
+    t.fault = try {
+        let map = open_part(dir, t.pack.voices)?
+        defer close_part(move map)
+        t.voices = bie.kitten.voice_names(map.view_of())?
+        ""
+    } catch {
+        Failure { message } => message
+        bie.kitten.Error { message } => "can't use $dir: bad voices for ${t.name}: $message$TORN"
+    }
+}
+
+/// Fails if the files of a language after the first can't be right, as far as their heads tell. They are only loaded when somebody asks.
+fn Folder.check_rest(f: Folder) needs { std.sys.Fs } fails { Failure } {
+    for t in f.tongues[1..] {
+        if !t.missing.is_empty() { continue }
+        if t.fault != "" { fail Failure { message: t.fault.clone() } }
+        let map = open_part(f.dir, t.pack.weights)?
+        defer close_part(move map)
+        let _ = bie.safe.parse(map.view_of()) catch { bie.safe.Error { message } => fail Failure { message: "can't use ${f.dir}: bad weights for ${t.name}: $message$TORN" } }
+    }
+}
+
+/// The files that only English needs, by name: the dictionary, and the settings and weights of a network for unknown words.
+fn Folder.reading(f: Folder) -> (str, str, str) {
+    ("${f.g2p}/cmu_misaki_us.json", "${f.g2p}/g2p_bart_en_us/config.json", "${f.g2p}/g2p_bart_en_us/model.safetensors")
+}
+
+/// Loads language `k`, releasing and closing each mapped file as soon as its reader finishes.
+fn Folder.load(f: Folder, k: u64) -> bie.say.Speaker needs { std.tasks.Tasks, std.sys.Fs } fails { Failure } {
+    let t = f.tongues[k]
+    let cfg = {
+        let config = open_part(f.dir, "config.json")?
+        defer close_part(move config)
+        let bytes = config.view_of()
+        if bytes.len() > 1048576 { fail Failure { message: "can't use ${f.dir}: bad weights: Kitten config too large" } }
+        if t.pack.language != .English {
+            let _ = bie.say.pack(bytes, t.pack.language.code()) catch {
+                bie.say.Error { message } => fail Failure { message: "can't use ${f.dir}: $message" }
+            }
+        }
+        bytes.to_vec()
+    }
+    let voices = {
+        let map = open_part(f.dir, t.pack.voices)?
+        defer close_part(move map)
+        bie.kitten.Voices.load(map.view_of()) catch {
+            bie.kitten.Error { message } => fail Failure { message: "can't use ${f.dir}: bad voices: $message$TORN" }
+        }
+    }
+    let (words, net) = scope {
+        let words = fork { load_folder_words(f, t.pack.language)? }
+        let net = try load_folder_weights(f.dir, t.pack.weights, cfg)
+        (std.tasks.Task.join(move words), net)
+    }
+    let say = bie.say.Speaker.from_parts(words?, net?, move voices)
+    // A voice is known by its place, which was given out before.
+    if say.voices() != t.voices { fail Failure { message: "can't use ${f.dir}: ${t.pack.voices} has changed" } }
+    say
+}
+
+priv fn load_folder_words(f: Folder, language: bie.phon.Language) -> bie.phon.Phonemizer needs { std.sys.Fs } fails { Failure } {
+    let vocab = open_part(f.dir, f.vocab)?
+    defer close_part(move vocab)
+    if language != .English {
+        return bie.phon.Phonemizer.load_language(language, vocab.view_of(), [], .None) catch {
+            bie.phon.Error { message } => fail Failure { message: "can't use ${f.dir}: bad vocabulary: $message$TORN" }
+        }
+    }
+    let (words_path, settings_path, guess_path) = f.reading()
+    let words = open_part(f.dir, words_path)?
+    defer close_part(move words)
+    let settings = open_part(f.dir, settings_path)?
+    defer close_part(move settings)
+    let guess = open_part(f.dir, guess_path)?
+    defer close_part(move guess)
+    bie.phon.Phonemizer.load_language(language, vocab.view_of(), words.view_of(), .Some((settings.view_of(), guess.view_of()))) catch {
+        bie.phon.Error { message } => fail Failure { message: "can't use ${f.dir}: bad dictionary: $message$TORN" }
+    }
+}
+
+priv fn load_folder_weights(dir: str, file: str, config: [u8]) -> bie.kitten.Kitten needs { std.tasks.Tasks, std.sys.Fs } fails { Failure } {
+    let weights = open_part(dir, file)?
+    defer close_part(move weights)
+    bie.kitten.Kitten.load(config, weights.view_of()) catch {
+        bie.kitten.Error { message } => fail Failure { message: "can't use $dir: bad weights: $message$TORN" }
+    }
+}
+
+/// `a, b (English), c (Spanish)`, or without the languages if there is only one.
+priv fn Folder.all_voices(f: Folder) -> str {
+    let here: Vec<str> = []
+    let one = f.tongues.count({ t => t.missing.is_empty() }) < 2
+    for t in f.tongues { if t.missing.is_empty() { here.push(if one { listed(t.voices) } else { "${listed(t.voices)} (${t.name})" }) } }
+    std.text.join(here, ", ")
+}
+
+/// The language and the voice for who asks for `voice` and `language`, either of which may be empty. A voice speaks one language, so naming
+/// it is enough. Whoever names neither gets the first language.
+fn Folder.pick(f: Folder, voice: str, language: str) -> (u64, u64) fails { Misread } {
+    let who = voice.trim().lower()
+    let want = language.trim().lower()
+    let owner = f.tongues.find_index({ t => who != "" && t.voices.any({ v => v.lower() == who }) })
+    let k: u64 = if want != "" && want != "auto" {
+        let known = (try bie.phon.language(want)).ok()
+        f.tongues.find_index({ t => known == .Some(t.pack.language) }) ?? fail Misread {
+            param: "language", message: "the voices don't speak \"$language\", only ${std.text.join([t.name.clone() for t in f.tongues], ", ")}"
+        }
+    } else if who == "" { 0 } else {
+        owner ?? fail Misread { param: "voice", message: "there is no voice \"$voice\", only ${f.all_voices()}" }
+    }
+    let t = f.tongues[k]
+    // Loading the first language says so itself.
+    if k > 0 && !t.missing.is_empty() {
+        fail Misread { param: "language", message: "the files for ${t.name} aren't here: download ${std.text.join(t.missing, " and ")} from where the others came from into the same folder, and start bie again" }
+    }
+    if t.fault != "" { fail Misread { param: "language", message: t.fault.clone() } }
+    if who == "" { return (k, default_voice(t.voices)) }
+    if t.voices.find_index({ v => v.lower() == who }) is .Some(at) { return (k, at) }
+    let others = "only ${listed(t.voices)}"
+    fail Misread { param: "voice", message: match owner {
+        .Some(o) => "the voice \"$voice\" speaks ${f.tongues[o].name}, not ${t.name}. For ${t.name} there are $others"
+        .None => if f.tongues.count({ t => t.missing.is_empty() }) < 2 { "there is no voice \"$voice\", $others" } else { "there is no voice \"$voice\" for ${t.name}, $others" }
+    } }
+}

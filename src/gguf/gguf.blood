@@ -128,7 +128,7 @@ pub fn parse(bytes: [u8]) -> File fails { Error } {
         }
         let room = if data <= bytes.len() { bytes.len() - data } else { 0 }
         if t.offset > room || t.bytes > room - t.offset {
-            fail Error { message: "tensor ${t.name}: its data runs past the end of the file", at }
+            fail Error { message: "tensor ${t.name}: its data runs past the end of the file, so the download may be incomplete", at }
         }
         t.offset += data
     }

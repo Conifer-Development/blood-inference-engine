@@ -1,0 +1,326 @@
+/// NVIDIA Parakeet TDT 0.6B v3, revision 541d1f9. See PARAKEET.md for attribution.
+/// Streams `model.safetensors` in 28 contiguous SHA-256-verified pieces via `pread` so the
+/// 2.51 GB file never enters process RSS. Nothing is returned until every piece digest passes.
+namespace bie.parakeet
+
+priv const ORIG_BYTES: u64 = 2508311120
+priv const ORIG_HEADER_LEN: u64 = 81784
+priv const ORIG_DECODER_END: u64 = 48952376
+priv const ORIG_LAYER_BYTES: u64 = 100765696
+priv const ORIG_STEM_AT: u64 = 2467329080
+priv const ORIG_JOINT_AT: u64 = 2487291448
+
+priv const ORIG_HEADER_SHA: str = "e92eecd9ba48fe284aabfcffc4f9d5528a1800459a7a18efef418d31f83ffc15"
+priv const ORIG_DECODER_SHA: str = "0afeb352384bfd29b30e3b1565ed096d09d92b35f68b4ea7bf899cf59faed207"
+priv const ORIG_STEM_SHA: str = "c93ffd712eb7389d415d9c9c32d7d62646b817820c8c5b100099aa95e851a24b"
+priv const ORIG_JOINT_SHA: str = "0f48f3c78a5ab3637481c189ce72f00d969c66d2c533ad57a4f4fc65d438ea8c"
+
+/// File order slot (`0..24`, lexicographical by layer name) for encoder layer `i`.
+priv const ORIG_LAYER_SLOT: [u64; 24] = [0, 1, 12, 17, 18, 19, 20, 21, 22, 23, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16]
+
+priv const ORIG_LAYER_SHAS: [str; 24] = [
+    "f6837666c56124b8514a69eba326493b02c8736e38ae5fb67cf596913450deea",
+    "d9b09fa9f21183a2ea7b8366a5d1752b2ed8591846da36f2aabda87ce17023de",
+    "3eb5c93b1e9b8b065169febabae409ba8cccb322064d2be287035aeb4c37f43a",
+    "996390f5cb869b608767ed2a134cfc325961703a0f265a50e448199949610302",
+    "dbe8b78d3bb107e6757e7009f1a6bcdec051e38714eb4a32b0e81d4ab0adbeca",
+    "16a46fbb7288e0670961e3f6f26a0d673c77b586d7b9336537a0899c4bc5c447",
+    "ef7ee72fc02881eec8bec8b3e6689ac5899cc9eb44c74e30c90367cea0d96245",
+    "18842e3a7484c344318ebbd53d7bff8dbc1a2f8d8f05ceb5be6ddd7c2a4e666d",
+    "1af8047760dda24b41853c9e6d106ef5736265a84661310e6f03b5437605b3b7",
+    "c6511f54ed363aed6c4c829188f37624ab84c18643906b409241139892f538d8",
+    "5ccfd47ee9fbb2abe94030e297225ae86af8d557f88e72dbb3020feb2d4b2913",
+    "d8115ae988944aedd2d854034d3a1681662c4d05e19c754a553ecbd92fa5ff3b",
+    "cab2294ae81fcd33fb5fb1ed3a1d47ca93ac2e769e977a1807327a4284466615",
+    "c5b5ff038eaaf9438baf17bb3c8e2f80e9a9ca2ddd84d77a72755772b04af51d",
+    "34478c2bf571c9fcb961afc4e0c754442db44b8b1f6e0cd322bf61f1e003cba8",
+    "01b2c744bb61252ed2b2e2462494af53fa97d4bc8afe6213024c1aa99a193de3",
+    "c10ce3eb60318d25311d7c615ef240c469ebbfaeb03dba5a840cad7c78fef395",
+    "54a9500cbe6934b3a0081f54b126b2dd17f8cc5a7d6084cb2b0b7beff3d3e034",
+    "6e668bd17281870d45027b62f17fd1060905cc7b6a29118f0c9bfd93fec4f1a0",
+    "7ceaf0b82fb4088f1923d11e4f1c8b76ac1ccb23aa1d3d62aca2a30bd5fb6d3c",
+    "c65bb454495c1bd46aa319d94fa72d5a64f5898bf406305cf51e95a544d74ee5",
+    "ee42846a13831b30d94b27eb35ac9d5b97083d1529ac81eb1029ec36f5a24b62",
+    "9e53341988d333e605e038e27f8494b2af28ce0e644e4a726b8565d89df99ef9",
+    "05e122cc93247cd37b35e3176dbd0b23bdfe05de7364bf0391e765d438a87f13",
+]
+
+priv fn verify_file(bytes: [u8], name: str, size: u64, sha: str) fails { Error } {
+    if bytes.len() != size || std.enc.hex_32(std.crypto.sha256(bytes)) != sha {
+        fail Error { message: "unsupported or damaged Parakeet TDT 0.6B v3 $name" }
+    }
+}
+
+priv fn open_original_header(config: [u8], fd: std.os.Fd, tokenizer: [u8]) -> (Index, bie.safe.File)
+    needs { std.sys.Fs } fails { Error }
+{
+    verify_file(config, "config.json", 1153, "e747b85e1bdfd300c8b8ac63bac8dd5221f8fe9bc275b48d06c735fcd6971b6e")?
+    verify_file(tokenizer, "tokenizer.json", 1159960, "bd321b096832a3f270bd3b2a88823957920f1a5c5ada71114a26ea729d0cbe91")?
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "checking Parakeet TDT 0.6B v3 model.safetensors: ${kind.message()}" }
+    }
+    if !(st.kind is .File) || st.len != ORIG_BYTES {
+        fail Error { message: "unsupported or damaged Parakeet TDT 0.6B v3 model.safetensors" }
+    }
+    let hdr = std.bytes.Bytes.with_capacity(ORIG_HEADER_LEN)
+    read_fd_exact(fd, 0, ORIG_HEADER_LEN, mut hdr)?
+    verify_file(hdr.view_of(), "model.safetensors", ORIG_HEADER_LEN, ORIG_HEADER_SHA)?
+    let file = bie.safe.parse_header(hdr.view_of(), ORIG_BYTES) catch {
+        bie.safe.Error { message } => fail Error { message: move message }
+    }
+    let records = Map.new<str, Record>()
+    for t in file.tensors() {
+        records.insert(t.name.clone(), Record { at: t.offset, end: t.offset + t.len })
+    }
+    (Index { unit: bie.kernel.Scratch.new().unit(), records: move records }, move file)
+}
+
+/// Tensor names and byte sizes for the pinned NVIDIA Parakeet safetensors release.
+pub fn original_contents(config: [u8], fd: std.os.Fd, tokenizer: [u8]) -> Vec<(str, u64)>
+    needs { std.sys.Fs } fails { Error }
+{
+    let (_, file) = open_original_header(config, fd, tokenizer)?
+    [(t.name.clone(), t.len) for t in file.tensors()]
+}
+
+priv fn vocabulary(tokenizer: [u8]) -> Vec<str> fails { std.json.Bad, Error } {
+    let vocab = std.json.Cursor.new(tokenizer).field("model")?.field("vocab")?
+    let pieces = Vec.filled<str>(8192, "")
+    let seen: [bool; 8192] = [false; 8192]
+    let n: u64 = 0
+    while vocab.next_field()? is .Some(field) {
+        let id = field.value.as_u64()?
+        if id >= 8192 || seen[id] { fail Error { message: "invalid Parakeet label id" } }
+        seen[id] = true
+        let p = field.key_str()?
+        if !p.starts_with("<") { pieces[id] = p.replace("▁", " ") }
+        n += 1
+    }
+    if n != 8192 { fail Error { message: "incomplete Parakeet vocabulary" } }
+    pieces
+}
+
+priv fn full_vector(bytes: [u8], name: str, n: u64) -> Vec<f32> fails { Error } {
+    if bytes.len() != 4*n { fail Error { message: "invalid length of $name" } }
+    bie.safe.floats(bytes) ?? fail Error { message: "non-finite $name" }
+}
+
+/// One scale per output row. The decoder reads rows directly. The encoder
+/// reads four consecutive columns of every row in a panel before moving on.
+@overflow(wrap)
+priv fn quantize(raw: [u8], c: u64, tile: u64, mut bytes: [u8], mut scales: [f32], mut offsets: [i32], factor: f32) fails { Error } {
+    let d = scales.len()
+    if c == 0 || c > 4096 || c%16 != 0 || tile == 0 || d%tile != 0 || raw.len() != c*d*4 {
+        fail Error { message: "invalid Parakeet matrix dimensions" }
+    }
+    let x: [f32; 4096] = [0.0; 4096]
+    let q: [u8; 4096] = [0; 4096]
+    let ones = std.simd.i16x16.splat(1)
+    for r in 0..d {
+        let row = raw[r*c*4..(r+1)*c*4]
+        for j in 0..c/8 { store8(mut x, 8*j, std.simd.f32x8.load(row, 32*j)) }
+        let scale = encode_row(x[..c], mut q, true)
+        if !scale.is_finite() { fail Error { message: "non-finite Parakeet weights" } }
+        if tile == 1 {
+            let _ = std.slice.copy_from(mut bytes[r*c..(r+1)*c], q[..c])
+        } else {
+            let base = r/tile*tile*c+r%tile*4
+            let step = tile*4
+            for j in 0..c/4 {
+                std.bytes.store_u32_le_slice(mut bytes, base+j*step, std.bytes.load_u32_le(q, j*4))
+            }
+        }
+        let acc = std.simd.i32x8.splat(0)
+        for j in 0..c/16 {
+            acc += std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load(q, j*16)), ones)
+        }
+        let sum = acc.reduce_add()
+        scales[r] = scale*factor
+        // Only decoder rows (tile 1) use a fixed activation zero point.
+        offsets[r] = if tile == 1 { -128*sum } else { -sum }
+    }
+}
+
+fn StreamReader.read_vec(mut r: StreamReader, f: Index, fd: std.os.Fd, name: str, n: u64) -> Vec<f32>
+    needs { std.sys.Fs } fails { Error }
+{
+    r.read_rec(f, fd, name)?
+    full_vector(r.buf.view_of(), name, n)?
+}
+
+fn StreamReader.next_norm(mut r: StreamReader, f: Index, fd: std.os.Fd, key: str) -> Norm
+    needs { std.sys.Fs } fails { Error }
+{
+    let bias = r.read_vec(f, fd, "$key.bias", 1024)?
+    Norm { gain: r.read_vec(f, fd, "$key.weight", 1024)?, bias: move bias }
+}
+
+fn StreamReader.next_filter(mut r: StreamReader, f: Index, fd: std.os.Fd, i: u64) -> Filter
+    needs { std.sys.Fs } fails { Error }
+{
+    let key = "encoder.subsampling.layers.$i"
+    let bias = r.read_vec(f, fd, "$key.bias", 256)?
+    Filter { taps: transpose9(r.read_vec(f, fd, "$key.weight", 9 * 256)?, 256), bias: move bias }
+}
+
+/// Streams a float32 weight record in <=512 KiB panel-aligned chunks so each chunk stays in L2
+/// across `pread`, SHA-256, and row quantization.
+fn StreamReader.stream_rows(
+    mut r: StreamReader, f: Index, fd: std.os.Fd, name: str, c: u64, d: u64, tile: u64,
+    mut bytes: [u8], mut scales: [f32], mut offsets: [i32], factor: f32,
+) needs { std.sys.Fs } fails { Error } {
+    let rec = record(f, name)?
+    if rec.at != r.cursor || rec.end - rec.at != c * d * 4 || c == 0 || tile == 0 || d % tile != 0 {
+        fail Error { message: "unsupported or damaged Parakeet TDT 0.6B v3 model.safetensors" }
+    }
+    let chunk = std.num.max(tile, (512 * 1024 / (c * 4)) / tile * tile)
+    let r0: u64 = 0
+    while r0 < d {
+        let n = std.num.min(chunk, d - r0)
+        r.read_raw(fd, n * c * 4)?
+        quantize(r.buf.view_of(), c, tile, mut bytes[r0 * c..(r0 + n) * c],
+            mut scales[r0..r0 + n], mut offsets[r0..r0 + n], factor)?
+        r0 += n
+    }
+}
+
+fn StreamReader.fill_rows(
+    mut r: StreamReader, f: Index, fd: std.os.Fd, name: str, factor: f32, start: u64, d: u64, mut m: Matrix,
+) needs { std.sys.Fs } fails { Error } {
+    m.dynamic = true
+    let end = start + d
+    r.stream_rows(f, fd, name, m.c, d, panel_width(f.unit),
+        mut m.bytes.slice_mut(start * m.c, end * m.c),
+        mut m.scale.slice_mut(start, end), mut m.offset.slice_mut(start, end), factor)?
+}
+
+fn StreamReader.next_matrix(
+    mut r: StreamReader, f: Index, fd: std.os.Fd, name: str, c: u64, d: u64, factor: f32, move bias: Vec<f32>,
+) -> Matrix needs { std.sys.Fs } fails { Error } {
+    let m = matrix(c, d, move bias)
+    m.unit = f.unit
+    r.fill_rows(f, fd, name, factor, 0, d, mut m)?
+    m
+}
+
+fn StreamReader.next_table(
+    mut r: StreamReader, f: Index, fd: std.os.Fd, key: str, d: u64, move bias: Vec<f32>,
+) -> Table needs { std.sys.Fs } fails { Error } {
+    let q = Vec.filled<u8>(640 * d, 0)
+    let scale = Vec.filled<f32>(d, 0.0)
+    let offset = Vec.filled<i32>(d, 0)
+    r.stream_rows(f, fd, key, 640, d, 1, mut q.view_of_mut(), mut scale.view_of_mut(), mut offset.view_of_mut(), 1.0)?
+    Table { unit: f.unit, q: move q, scale: move scale, offset: move offset, bias: move bias }
+}
+
+priv fn original_front(f: Index, fd: std.os.Fd, tokenizer: [u8]) -> Front needs { std.sys.Fs } fails { Error } {
+    let pieces = vocabulary(tokenizer) ?? fail Error { message: "invalid Parakeet tokenizer.json" }
+    let r = StreamReader.new(ORIG_HEADER_LEN, 540_000)
+    r.read_raw(fd, 192)? // 24 × I64 num_batches_tracked scalars
+    let proj_b = r.read_vec(f, fd, "decoder.decoder_projector.bias", 640)?
+    let projection = r.next_table(f, fd, "decoder.decoder_projector.weight", 640, move proj_b)?
+    let embedding = r.next_table(f, fd, "decoder.embedding.weight", 8193, [])?
+    let b_hh0 = r.read_vec(f, fd, "decoder.lstm.bias_hh_l0", 2560)?
+    let b_hh1 = r.read_vec(f, fd, "decoder.lstm.bias_hh_l1", 2560)?
+    let b_ih0 = r.read_vec(f, fd, "decoder.lstm.bias_ih_l0", 2560)?
+    let b_ih1 = r.read_vec(f, fd, "decoder.lstm.bias_ih_l1", 2560)?
+    let hh0 = r.next_table(f, fd, "decoder.lstm.weight_hh_l0", 2560, move b_hh0)?
+    let hh1 = r.next_table(f, fd, "decoder.lstm.weight_hh_l1", 2560, move b_hh1)?
+    let ih0 = r.next_table(f, fd, "decoder.lstm.weight_ih_l0", 2560, move b_ih0)?
+    let ih1 = r.next_table(f, fd, "decoder.lstm.weight_ih_l1", 2560, move b_ih1)?
+    r.finish(ORIG_DECODER_END, ORIG_DECODER_SHA)?
+
+    let jr = StreamReader.new(ORIG_JOINT_AT, 540_000)
+    let jb = jr.read_vec(f, fd, "joint.head.bias", 8198)?
+    let joint = jr.next_table(f, fd, "joint.head.weight", 8198, move jb)?
+    jr.finish(ORIG_BYTES, ORIG_JOINT_SHA)?
+
+    let cells: Vec<Cell> = [
+        Cell { input: move ih0, recurrent: move hh0 },
+        Cell { input: move ih1, recurrent: move hh1 },
+    ]
+    Front { filter: bank(), pieces: move pieces, cells: move cells,
+        embedding: move embedding, projection: move projection, joint: move joint }
+}
+
+priv fn original_stem_proj(f: Index, fd: std.os.Fd) -> (Stem, Matrix) needs { std.sys.Fs } fails { Error } {
+    let r = StreamReader.new(ORIG_STEM_AT, 540_000)
+    let first = r.next_filter(f, fd, 0)?
+    let depth = r.next_filter(f, fd, 2)?
+    let b3 = r.read_vec(f, fd, "encoder.subsampling.layers.3.bias", 256)?
+    let point = r.next_matrix(f, fd, "encoder.subsampling.layers.3.weight", 256, 256, 1.0, move b3)?
+    let last = r.next_filter(f, fd, 5)?
+    let b6 = r.read_vec(f, fd, "encoder.subsampling.layers.6.bias", 256)?
+    let mix = r.next_matrix(f, fd, "encoder.subsampling.layers.6.weight", 256, 256, 1.0, move b6)?
+    let bo = r.read_vec(f, fd, "encoder.subsampling.linear.bias", 1024)?
+    let out = r.next_matrix(f, fd, "encoder.subsampling.linear.weight", 4096, 1024, 1.0, move bo)?
+    let bp = r.read_vec(f, fd, "encoder_projector.bias", 640)?
+    let projection = r.next_matrix(f, fd, "encoder_projector.weight", 1024, 640, 1.0, move bp)?
+    r.finish(ORIG_JOINT_AT, ORIG_STEM_SHA)?
+    (Stem { first: move first, depth: move depth, point: move point, last: move last, mix: move mix, out: move out }, move projection)
+}
+
+priv fn original_block(f: Index, fd: std.os.Fd, i: u64) -> (Block, Matrix) needs { std.sys.Fs } fails { Error } {
+    let at = ORIG_DECODER_END + ORIG_LAYER_SLOT[i] * ORIG_LAYER_BYTES
+    let key = "encoder.layers.$i"
+    let a = "$key.self_attn"
+    let r = StreamReader.new(at, 540_000)
+
+    let dx = r.read_vec(f, fd, "$key.conv.depthwise_conv.weight", 9 * 1024)?
+    let nb = r.read_vec(f, fd, "$key.conv.norm.bias", 1024)?
+    let nm = r.read_vec(f, fd, "$key.conv.norm.running_mean", 1024)?
+    let nv = r.read_vec(f, fd, "$key.conv.norm.running_var", 1024)?
+    let nw = r.read_vec(f, fd, "$key.conv.norm.weight", 1024)?
+    let depth = fuse_depthwise(move dx, nm, nv, Norm { gain: move nw, bias: move nb })
+
+    let conv_up = r.next_matrix(f, fd, "$key.conv.pointwise_conv1.weight", 1024, 2048, 1.0, Vec.filled<f32>(2048, 0.0))?
+    let conv_down = r.next_matrix(f, fd, "$key.conv.pointwise_conv2.weight", 1024, 1024, 1.0, Vec.filled<f32>(1024, 0.0))?
+    let ff1_up = r.next_matrix(f, fd, "$key.feed_forward1.linear1.weight", 1024, 4096, 1.0, Vec.filled<f32>(4096, 0.0))?
+    let ff1_down = r.next_matrix(f, fd, "$key.feed_forward1.linear2.weight", 4096, 1024, 0.5, Vec.filled<f32>(1024, 0.0))?
+    let ff2_up = r.next_matrix(f, fd, "$key.feed_forward2.linear1.weight", 1024, 4096, 1.0, Vec.filled<f32>(4096, 0.0))?
+    let ff2_down = r.next_matrix(f, fd, "$key.feed_forward2.linear2.weight", 4096, 1024, 0.5, Vec.filled<f32>(1024, 0.0))?
+
+    let norm_conv = r.next_norm(f, fd, "$key.norm_conv")?
+    let norm_ff1 = r.next_norm(f, fd, "$key.norm_feed_forward1")?
+    let norm_ff2 = r.next_norm(f, fd, "$key.norm_feed_forward2")?
+    let norm_out = r.next_norm(f, fd, "$key.norm_out")?
+    let norm_att = r.next_norm(f, fd, "$key.norm_self_att")?
+    let u = r.read_vec(f, fd, "$a.bias_u", 1024)?
+    let v = r.read_vec(f, fd, "$a.bias_v", 1024)?
+
+    let qkv_m = matrix(1024, 3072, Vec.filled<f32>(3072, 0.0))
+    qkv_m.unit = f.unit
+    r.fill_rows(f, fd, "$a.k_proj.weight", 1.0, 1024, 1024, mut qkv_m)?
+    let attn_out = r.next_matrix(f, fd, "$a.o_proj.weight", 1024, 1024, 1.0, Vec.filled<f32>(1024, 0.0))?
+    r.fill_rows(f, fd, "$a.q_proj.weight", 1.0, 0, 1024, mut qkv_m)?
+    let rel = r.next_matrix(f, fd, "$a.relative_k_proj.weight", 1024, 1024, 1.0, Vec.filled<f32>(1024, 0.0))?
+    r.fill_rows(f, fd, "$a.v_proj.weight", 1.0, 2048, 1024, mut qkv_m)?
+    r.finish(at + ORIG_LAYER_BYTES, ORIG_LAYER_SHAS[i])?
+
+    let blk = Block {
+        ff1: Pair { up: move ff1_up, down: move ff1_down, norm: move norm_ff1 },
+        ff2: Pair { up: move ff2_up, down: move ff2_down, norm: move norm_ff2 },
+        conv: Pair { up: move conv_up, down: move conv_down, norm: move norm_conv },
+        depth: move depth,
+        attention: Attention { qkv: move qkv_m, out: move attn_out, norm: move norm_att, u: move u, v: move v },
+        norm: move norm_out,
+    }
+    (move blk, move rel)
+}
+
+/// Load the original checkpoint by streaming `model.safetensors` via `pread`, quantizing and
+/// SHA-256-verifying all 28 contiguous pieces in parallel before returning.
+pub fn original(config: [u8], fd: std.os.Fd, tokenizer: [u8]) -> (Front, Encoder)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { Error }
+{
+    let (f, _) = open_original_header(config, fd, tokenizer)?
+    let (fr, sp, loaded) = scope {
+        let fr = fork { original_front(f, fd, tokenizer)? }
+        let sp = fork { original_stem_proj(f, fd)? }
+        let ids: Vec<u64> = [i for i in 0..24u64]
+        let loaded = std.tasks.par_map_dynamic(ids, 1) { i => try original_block(f, fd, i) }
+        (std.tasks.Task.join(move fr), std.tasks.Task.join(move sp), move loaded)
+    }
+    let (stem, projection) = sp?
+    (fr?, assemble_encoder(move stem, move projection, move loaded)?)
+}

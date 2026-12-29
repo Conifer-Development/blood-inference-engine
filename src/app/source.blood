@@ -13,7 +13,7 @@ fn open_model(path: str) -> std.ReadMap needs { std.sys.Fs } fails { Failure } {
         std.sys.IoError { kind, .. } => fail Failure { message: "can't open $path: ${kind.message()}" }
     }
     match st.kind {
-        .Dir => fail Failure { message: "$path is a directory, not a GGUF file" }
+        .Dir => fail Failure { message: "$path is a directory, not a GGUF file${folder_advice(path)}" }
         .File => {}
         // Opening a pipe would wait for a writer.
         _ => fail Failure { message: "$path is not a regular file" }
@@ -24,14 +24,34 @@ fn open_model(path: str) -> std.ReadMap needs { std.sys.Fs } fails { Failure } {
     }
 }
 
+/// What to do with a folder that a command can't use, or nothing if there is no telling.
+priv fn folder_advice(path: str) -> str needs { std.sys.Fs } {
+    if is_kitten(path) { return ". It is a Kitten model, for `bie speak` and `bie serve --tts`" }
+    if is_speedasr(path) || is_phonon(path) { return ". It is a model for `bie transcribe` and `bie serve --asr`" }
+    if std.sys.Fs.exists("$path/$PHONON_ARCHIVE") ?? false { return ". Unpack the $PHONON_ARCHIVE in it first, see the README" }
+    ""
+}
+
+/// Fails if nothing is at `path`, or no GGUF file. For a model whose second file wasn't given: a wrong name should be told first.
+fn check_gguf(path: str) needs { std.sys.Fs } fails { Failure } {
+    if !(std.sys.Fs.exists(path) ?? true) { fail Failure { message: "there is no file or folder $path" } }
+    let map = open_model(path)?
+    defer std.ReadMap.close(move map) ?? ()
+    check_magic(path, map.view_of())?
+}
+
+priv fn check_magic(path: str, data: [u8]) fails { Failure } {
+    let magic: [u8] = "GGUF"
+    if data.len() < 4 || data[..4] != magic { fail Failure { message: "$path is not a GGUF file" } }
+}
+
 /// Gives back the memory of the pages that were read so far, once a model has copied its weights out of them. Whatever is read
 /// again comes from the file. This only saves memory, so a system that won't is fine.
 fn release(map: std.ReadMap) { map.advise(.DontNeed) ?? () }
 
 /// Reads the tables of the model file `path`, whose bytes are `data`.
 fn read_tables(path: str, data: [u8]) -> bie.gguf.File fails { Failure } {
-    let magic: [u8] = "GGUF"
-    if data.len() < 4 || data[..4] != magic { fail Failure { message: "$path is not a GGUF file" } }
+    check_magic(path, data)?
     bie.gguf.parse(data) catch {
         bie.gguf.Error { message, at } => fail Failure { message: "can't use $path: $message (at byte $at)" }
     }

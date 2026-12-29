@@ -1,0 +1,634 @@
+/// Live incremental transcription for SpeedASR (`bie.zipfront` + `bie.zipasr`).
+///
+/// Accepts mono 16 kHz `f32` audio chunks as they arrive and emits:
+/// - `settled`: text that will never change again (prefixed with a single space when continuing
+///   prior nonempty settled text, so concatenating every `settled` delta yields the final text).
+/// - `tentative`: current unsettled suffix that may change as more audio arrives.
+///
+/// Settling rule (chosen on the dev half of the English evaluation corpus):
+/// - Two runs separated by at least 500 ms of audio must agree on a word prefix, holding back the
+///   last agreed word to protect trailing punctuation, capitalization, and subword completions.
+/// - Once the active audio window exceeds 6 s, settled audio is trimmed from the front while
+///   keeping 2 s of left acoustic overlap, and subsequent runs align against the last 8 settled
+///   words by suffix and timestamp.
+/// - After 800 ms of already-decoded silence, redundant encoder passes are skipped and the buffer
+///   shrinks to 400 ms, so `finish()` after trailing silence reuses prior work in ~0 ms.
+/// - A 20 s safety cap (`next_cut`) keeps buffer memory strictly bounded even on hours of audio.
+namespace bie.zipfront
+
+priv const LIVE_AGREE_GAP: u64 = 8_000      // 500 ms at 16 kHz
+priv const LIVE_HOLD_WORDS: u64 = 1
+priv const LIVE_SLIDE_MAX: u64 = 96_000     // 6.0 s at 16 kHz
+priv const LIVE_SLIDE_OVERLAP: u64 = 32_000 // 2.0 s at 16 kHz
+priv const LIVE_SLIDE_MIN_STEP: u64 = 3_200 // 200 ms minimum trim step
+priv const LIVE_SILENCE_SKIP: u64 = 12_800  // 800 ms at 16 kHz
+priv const LIVE_TAIL_WORDS: u64 = 8
+priv const LIVE_MAX_SNAPSHOTS: u64 = 16
+
+/// Options for [[Live.with_options]].
+@derive(Copy)
+pub struct LiveOptions {
+    /// Minimum new audio (ms) before running a decode pass inside [[Live.push]].
+    /// `0` decodes on every `push` call (the caller controls chunk cadence); set e.g. `100`,
+    /// `200`, or `500` when feeding arbitrary WebSocket or chunked HTTP frames.
+    pub step_ms: u64 = 0
+}
+
+/// Incremental result returned by [[Live.push]] and [[Live.finish]].
+@derive(Eq, Show)
+pub struct LiveUpdate {
+    /// Newly settled text from this step (never changes again).
+    pub settled: str
+    /// Current unsettled suffix (may change on later pushes; always empty after `finish`).
+    pub tentative: str
+}
+
+/// Reusable frontend and encoder scratch buffers for [[Live]].
+///
+/// Keeping scratch separate from [[Live]] lets a server hold many concurrent streams while
+/// allocating only one [[LiveScratch]] per worker thread.
+pub struct LiveScratch {
+    priv scratch: Scratch
+    priv work: bie.zipasr.Workspace
+    priv padded: Vec<f32>
+    priv features: Vec<f32>
+    priv rows: Vec<f32>
+    priv ids: Vec<u32>
+    priv frames: Vec<u32>
+}
+
+pub fn LiveScratch.new() -> LiveScratch {
+    LiveScratch {
+        scratch: Scratch.new()
+        work: bie.zipasr.Workspace.new()
+        padded: Vec.filled<f32>(MIN_PART, 0.0)
+        features: []
+        rows: []
+        ids: []
+        frames: []
+    }
+}
+
+priv struct TimedWord {
+    text: str
+    clean: str
+    start_ms: u64
+    word_end_ms: u64
+    end_ms: u64
+}
+
+priv struct Snapshot {
+    at_samples: u64
+    words: Vec<TimedWord>
+}
+
+/// Per-stream state for live incremental SpeedASR transcription.
+///
+/// Memory stays strictly bounded regardless of stream length: the audio window never exceeds
+/// `MAX_PART` (20 s = 1.28 MiB), the settled anchor keeps at most 8 words, and snapshot history
+/// keeps at most 16 recent decodes.
+pub struct Live {
+    priv step_samples: u64
+    priv buf: Vec<f32> = []
+    priv win_start: u64 = 0
+    priv total_samples: u64 = 0
+    priv decoded_samples: u64 = 0
+    priv trailing_silent: u64 = 0
+    priv has_emitted: bool = false
+    priv settled_tail: Vec<TimedWord> = []
+    priv last_rem: Vec<TimedWord> = []
+    priv history: Vec<Snapshot> = []
+    priv decode_runs: u64 = 0
+    priv decode_audio_samples: u64 = 0
+    priv finished: bool = false
+}
+
+/// Creates a live stream that decodes on every [[Live.push]].
+pub fn Live.new() -> Live {
+    Live { step_samples: 0 }
+}
+
+/// Creates a live stream configured with `o`.
+pub fn Live.with_options(o: LiveOptions) -> Live {
+    let per_ms = RATE.to_u64() / 1000
+    Live { step_samples: std.num.min(o.step_ms, std.u64.MAX / per_ms) * per_ms }
+}
+
+/// Number of encoder passes executed so far on this stream.
+pub fn Live.decode_runs(l: Live) -> u64 { l.decode_runs }
+
+/// Total audio samples passed through the encoder so far on this stream.
+pub fn Live.decode_audio_samples(l: Live) -> u64 { l.decode_audio_samples }
+
+/// Current buffered audio samples in the active window (bounded <= `MAX_PART`).
+pub fn Live.buffered_samples(l: Live) -> u64 { l.buf.len() }
+
+/// Lowercase word stripped of trailing `.`, `,`, `?` for robust splice alignment.
+priv fn clean_word(w: str) -> str {
+    let end = w.len()
+    while end > 0 {
+        let b = w.byte(end - 1)
+        if b == '.' || b == ',' || b == '?' { end -= 1 } else { break }
+    }
+    w[0..end].lower()
+}
+
+/// Groups `(ids, frames)` into formatted [[TimedWord]]s matching [[Front.text]] identically.
+priv fn group_timed_words(f: Front, ids: [u32], frames: [u32], win_start_samples: u64) -> Vec<TimedWord> fails { Error } {
+    for id in ids {
+        if id.to_u64() >= f.tokens.len() {
+            fail Error { message: "token id $id out of range (vocab ${f.tokens.len()})" }
+        }
+    }
+    let base_ms = win_start_samples * 1000 / RATE.to_u64()
+    let words: Vec<TimedWord> = []
+    let cur_text = std.text.with_capacity(32)
+    let cur_sf: u64 = 0
+    let cur_ef: u64 = 0
+    let have_cur = false
+
+    for k in 0..ids.len() {
+        let id = ids[k]
+        if id == 0 || id == 1 || id == 7 { continue }
+        let fr = frames[k].to_u64()
+        let piece = f.tokens[id.to_u64()].replace("▁", " ")
+        let i: u64 = 0
+        let n = piece.len()
+        while i < n {
+            if is_ascii_space(piece.byte(i)) {
+                if have_cur {
+                    flush_timed_piece(mut words, cur_text, base_ms + cur_sf * 40, base_ms + cur_ef * 40)
+                    cur_text = std.text.with_capacity(32)
+                    have_cur = false
+                }
+                while i < n && is_ascii_space(piece.byte(i)) { i += 1 }
+            } else {
+                let start = i
+                while i < n && !is_ascii_space(piece.byte(i)) { i += 1 }
+                if !have_cur {
+                    cur_sf = fr
+                    have_cur = true
+                }
+                cur_text.push(piece[start..i])
+                cur_ef = fr
+            }
+        }
+    }
+    if have_cur {
+        flush_timed_piece(mut words, cur_text, base_ms + cur_sf * 40, base_ms + cur_ef * 40)
+    }
+    words
+}
+
+priv fn flush_timed_piece(mut words: Vec<TimedWord>, piece: str, sf_ms: u64, ef_ms: u64) {
+    if piece.is_empty() { return }
+    match piece {
+        "<cap>" => {
+            if !words.is_empty() {
+                let last = words.len() - 1
+                words[last].text = capitalize_word(words[last].text)
+                words[last].clean = clean_word(words[last].text)
+                if ef_ms > words[last].end_ms { words[last].end_ms = ef_ms }
+            }
+        }
+        "<upp>" => {
+            if !words.is_empty() {
+                let last = words.len() - 1
+                words[last].text = words[last].text.upper()
+                words[last].clean = clean_word(words[last].text)
+                if ef_ms > words[last].end_ms { words[last].end_ms = ef_ms }
+            }
+        }
+        "<.>" => {
+            if !words.is_empty() {
+                let last = words.len() - 1
+                words[last].text.push(".")
+                if ef_ms > words[last].end_ms { words[last].end_ms = ef_ms }
+            }
+        }
+        "<,>" => {
+            if !words.is_empty() {
+                let last = words.len() - 1
+                words[last].text.push(",")
+                if ef_ms > words[last].end_ms { words[last].end_ms = ef_ms }
+            }
+        }
+        "<?>" => {
+            if !words.is_empty() {
+                let last = words.len() - 1
+                words[last].text.push("?")
+                if ef_ms > words[last].end_ms { words[last].end_ms = ef_ms }
+            }
+        }
+        _ => {
+            if !is_control_marker(piece) {
+                let cl = clean_word(piece)
+                words.push(TimedWord {
+                    text: piece.clone()
+                    clean: move cl
+                    start_ms: sf_ms
+                    word_end_ms: ef_ms
+                    end_ms: ef_ms
+                })
+            }
+        }
+    }
+}
+
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+/// Returns the index in `ws` of the first word after `tail`.
+priv fn align_after_tail(ws: [TimedWord], tail: [TimedWord]) -> u64 {
+    let tn = tail.len()
+    if tn == 0 { return 0 }
+    let target_ms = tail[tn - 1].word_end_ms
+
+    if ws.len() >= tn {
+        let exact = for i in 0..tn {
+            if ws[i].text != tail[i].text { break false }
+        } else { true }
+        // A repeated prefix may match several positions. Only shortcut an exact timestamp.
+        if exact && ws[tn - 1].word_end_ms == target_ms {
+            return tn
+        }
+    }
+
+    let best_idx: Option<u64> = .None
+    let best_match: u64 = 0
+    let best_exact: u64 = 0
+    let best_dist: u64 = std.u64.MAX
+    let max_k = std.num.min(4u64, tn)
+    for idx in 0..ws.len() {
+        let dist = abs_diff_u64(ws[idx].word_end_ms, target_ms)
+        if dist > 640 { continue }
+        let ml: u64 = 0
+        let ex: u64 = 0
+        for k in 0..max_k {
+            if idx < k { break }
+            let w_cand = ws[idx - k]
+            let w_ref = tail[tn - 1 - k]
+            if w_cand.clean == w_ref.clean {
+                ml += 1
+                if w_cand.text == w_ref.text { ex += 1 }
+            } else {
+                break
+            }
+        }
+        if ml > 0 {
+            // A later repetition can keep the old spelling when the anchor
+            // gains a capital or punctuation. Prefer the closer occurrence.
+            let better = best_idx.is_none()
+                || ml > best_match
+                || (ml == best_match && dist < best_dist)
+                || (ml == best_match && dist == best_dist && ex > best_exact)
+            if better {
+                best_idx = .Some(idx + 1)
+                best_match = ml
+                best_exact = ex
+                best_dist = dist
+            }
+        }
+    }
+    if best_idx is .Some(i) { return i }
+
+    for idx in 0..ws.len() {
+        if ws[idx].word_end_ms > target_ms + 40 { return idx }
+    }
+    ws.len()
+}
+
+priv fn join_words(ws: [TimedWord]) -> str {
+    if ws.is_empty() { return "" }
+    let out = std.text.with_capacity(ws.len() * 6)
+    for i in 0..ws.len() {
+        if i > 0 { out.push(" ") }
+        out.push(ws[i].text)
+    }
+    out
+}
+
+priv fn append_settled_delta(mut delta: str, mut has_emitted: bool, ws: [TimedWord]) {
+    for w in ws {
+        if has_emitted { delta.push(" ") }
+        delta.push(w.text)
+        has_emitted = true
+    }
+}
+
+priv fn append_slice_f32(mut dst: Vec<f32>, src: [f32]) {
+    dst.reserve(src.len())
+    for s in src { dst.push(s) }
+}
+
+priv fn Live.trim_front(mut l: Live, drop: u64) {
+    if drop == 0 { return }
+    if drop >= l.buf.len() {
+        l.win_start += l.buf.len()
+        l.buf.clear()
+        return
+    }
+    let remain = l.buf.len() - drop
+    for i in 0..remain {
+        l.buf[i] = l.buf[i + drop]
+    }
+    l.buf.truncate(remain)
+    l.win_start += drop
+}
+
+priv fn Live.push_tail_word(mut l: Live, move w: TimedWord) {
+    l.settled_tail.push(move w)
+    if l.settled_tail.len() > LIVE_TAIL_WORDS {
+        let drop = l.settled_tail.len() - LIVE_TAIL_WORDS
+        let rem = l.settled_tail.len() - drop
+        for i in 0..rem {
+            l.settled_tail[i] = l.settled_tail[i + drop].clone()
+        }
+        l.settled_tail.truncate(rem)
+    }
+}
+
+priv fn Live.prune_history(mut l: Live) {
+    let keep_samples = LIVE_AGREE_GAP + 19_200 // 500 ms gap + 1.2 s slack
+    let cutoff = if l.total_samples > keep_samples { l.total_samples - keep_samples } else { 0u64 }
+    while l.history.len() > 1 && (l.history.len() > LIVE_MAX_SNAPSHOTS || l.history[0].at_samples < cutoff) {
+        let rem = l.history.len() - 1
+        for i in 0..rem {
+            l.history[i] = Snapshot {
+                at_samples: l.history[i + 1].at_samples
+                words: l.history[i + 1].words.clone()
+            }
+        }
+        l.history.truncate(rem)
+    }
+}
+
+priv fn run_decode_slice(
+    front: Front,
+    encoder: bie.zipasr.Encoder,
+    slice: [f32],
+    slice_start_samples: u64,
+    mut ls: LiveScratch,
+) -> Vec<TimedWord> needs { std.tasks.Tasks } fails { Error } {
+    ls.ids.clear()
+    ls.frames.clear()
+    if slice.is_empty() || silent(slice) { return [] }
+    if slice.len() < MIN_PART {
+        let _ = std.slice.copy_from(mut ls.padded.slice_mut(0, slice.len()), slice)
+        for i in slice.len()..MIN_PART { ls.padded[i] = 0.0 }
+        front.features(ls.padded, mut ls.scratch, mut ls.features)?
+    } else {
+        front.features(slice, mut ls.scratch, mut ls.features)?
+    }
+    let t_rows = encoder.encode([], ls.features, mut ls.work, mut ls.rows) catch {
+        bie.zipasr.Error { message } => fail Error { message: move message }
+    }
+    if ls.rows.len() != t_rows * JOINER_DIM {
+        fail Error { message: "encoder returned ${ls.rows.len()} floats for $t_rows rows" }
+    }
+    front.decode([], ls.rows, mut ls.scratch, mut ls.ids, mut ls.frames)?
+    group_timed_words(front, ls.ids, ls.frames, slice_start_samples)?
+}
+
+fn Live.push_with(
+    mut l: Live,
+    samples: [f32],
+    decode_fn: ([f32], u64) -> Result<Vec<TimedWord>, Error>,
+) -> LiveUpdate fails { Error } {
+    if l.finished {
+        fail Error { message: "cannot push samples after finish()" }
+    }
+    for s in samples {
+        if !s.is_finite() { fail Error { message: "non-finite audio sample" } }
+    }
+
+    // A failed push returns no delta. Only a cut can discard prior audio or
+    // change settled words before another fallible decode in the same call.
+    let old_len = l.buf.len()
+    let old_silent = l.trailing_silent
+    let prior: Option<Live> = if samples.len() > MAX_PART - old_len { .Some(l.clone()) } else { .None }
+    let result = try l.push_valid(samples, decode_fn)
+    if result.is_err() {
+        if move prior is .Some(old) {
+            old.decode_runs = l.decode_runs
+            old.decode_audio_samples = l.decode_audio_samples
+            l = move old
+        } else {
+            l.buf.truncate(old_len)
+            l.total_samples -= samples.len()
+            l.trailing_silent = old_silent
+        }
+    }
+    result?
+}
+
+priv fn Live.push_valid(
+    mut l: Live,
+    samples: [f32],
+    decode_fn: ([f32], u64) -> Result<Vec<TimedWord>, Error>,
+) -> LiveUpdate fails { Error } {
+    let settled_delta = std.text.with_capacity(64)
+    if !samples.is_empty() {
+        if silent(samples) {
+            l.trailing_silent += samples.len()
+        } else {
+            let tail_sil: u64 = 0
+            let k = samples.len()
+            while k > 0 {
+                k -= 1
+                if std.f32.abs(samples[k]) <= 0.0005 { tail_sil += 1 } else { break }
+            }
+            l.trailing_silent = tail_sil
+        }
+        l.total_samples += samples.len()
+    }
+
+    // Fill only the window next_cut would search, even for a single long push.
+    let pos: u64 = 0
+    while samples.len() - pos > MAX_PART - l.buf.len() {
+        let end = pos + (MAX_PART - l.buf.len())
+        append_slice_f32(mut l.buf, samples[pos..end])
+        pos = end
+        let cut_len = quietest(l.buf, MIN_CUT, MAX_PART)
+        let cut_abs_ms = (l.win_start + cut_len) * 1000 / RATE.to_u64()
+        let past_settled = l.settled_tail.is_empty()
+            || cut_abs_ms > l.settled_tail[l.settled_tail.len() - 1].end_ms + 160
+        if past_settled {
+            if !silent(l.buf[0..cut_len]) {
+                l.decode_runs += 1
+                l.decode_audio_samples += cut_len
+            }
+            let ws = decode_fn(l.buf[0..cut_len], l.win_start)?
+            let start_i = align_after_tail(ws, l.settled_tail)
+            append_settled_delta(mut settled_delta, mut l.has_emitted, ws[start_i..])
+            l.trim_front(cut_len)
+            l.settled_tail.clear()
+            l.last_rem.clear()
+            l.history.clear()
+        } else {
+            l.trim_front(cut_len)
+        }
+        l.decoded_samples = std.num.max(l.decoded_samples, l.win_start)
+    }
+    append_slice_f32(mut l.buf, samples[pos..])
+
+    // Respect configured minimum decode cadence.
+    if l.step_samples > 0 && l.total_samples - l.decoded_samples < l.step_samples {
+        return LiveUpdate { settled: move settled_delta, tentative: join_words(l.last_rem) }
+    }
+
+    // Silence fast-path: once >= 800 ms of silence has already been decoded into the model and
+    // only silence arrived since, settle remaining tentative text and skip re-running the encoder.
+    let new_samples = l.total_samples - l.decoded_samples
+    if new_samples > 0 && l.trailing_silent >= new_samples + LIVE_SILENCE_SKIP && l.decoded_samples > l.win_start {
+        if !l.last_rem.is_empty() {
+            append_settled_delta(mut settled_delta, mut l.has_emitted, l.last_rem)
+            l.last_rem.clear()
+        }
+        if l.buf.len() > QUIET_WINDOW {
+            l.trim_front(l.buf.len() - QUIET_WINDOW)
+            l.settled_tail.clear()
+            l.history.clear()
+        }
+        l.decoded_samples = l.total_samples
+        return LiveUpdate { settled: move settled_delta, tentative: "" }
+    }
+
+    // Pure silence before any speech: keep a small rolling tail without invoking the encoder.
+    if silent(l.buf) {
+        if l.buf.len() > QUIET_WINDOW {
+            l.trim_front(l.buf.len() - QUIET_WINDOW)
+        }
+        l.decoded_samples = l.total_samples
+        l.last_rem.clear()
+        return LiveUpdate { settled: move settled_delta, tentative: "" }
+    }
+
+    // Decode the current active window `[win_start, total_samples)`.
+    l.decode_runs += 1
+    l.decode_audio_samples += l.buf.len()
+    let ws = decode_fn(l.buf, l.win_start)?
+    l.decoded_samples = l.total_samples
+    let start_i = align_after_tail(ws, l.settled_tail)
+    let rem = ws[start_i..]
+
+    // Settle the longest word prefix agreeing with a decode >= 500 ms earlier, holding 1 word.
+    let k_settle: u64 = 0
+    if !l.history.is_empty() {
+        let hi = l.history.len()
+        while hi > 0 {
+            hi -= 1
+            if l.total_samples >= l.history[hi].at_samples + LIVE_AGREE_GAP {
+                let p_start = align_after_tail(l.history[hi].words, l.settled_tail)
+                let cand = l.history[hi].words[p_start..]
+                let c: u64 = 0
+                let m = std.num.min(rem.len(), cand.len())
+                while c < m && rem[c].text == cand[c].text { c += 1 }
+                k_settle = if c > LIVE_HOLD_WORDS { c - LIVE_HOLD_WORDS } else { 0u64 }
+                break
+            }
+        }
+    }
+
+    if k_settle > 0 {
+        append_settled_delta(mut settled_delta, mut l.has_emitted, rem[0..k_settle])
+        for j in 0..k_settle {
+            l.push_tail_word(rem[j].clone())
+        }
+    }
+
+    let unsettled = rem[k_settle..]
+    l.last_rem.clear()
+    for w in unsettled { l.last_rem.push(w.clone()) }
+    // Even at one sample per push the bounded history must span the agreement gap.
+    let spacing = (LIVE_AGREE_GAP + LIVE_MAX_SNAPSHOTS - 2) / (LIVE_MAX_SNAPSHOTS - 1)
+    if l.history.is_empty() || l.total_samples - l.history[l.history.len() - 1].at_samples >= spacing {
+        l.history.push(Snapshot { at_samples: l.total_samples, words: move ws })
+        l.prune_history()
+    }
+
+    // Slide the active window once it exceeds 6 s, keeping 2 s of left acoustic overlap.
+    if l.buf.len() > LIVE_SLIDE_MAX && !l.settled_tail.is_empty() {
+        let last_settled_sample = l.settled_tail[l.settled_tail.len() - 1].end_ms * (RATE.to_u64() / 1000)
+        let desired_start = if last_settled_sample > LIVE_SLIDE_OVERLAP {
+            last_settled_sample - LIVE_SLIDE_OVERLAP
+        } else {
+            0u64
+        }
+        let max_start = if l.total_samples > MIN_PART { l.total_samples - MIN_PART } else { 0u64 }
+        let clamped = std.num.min(desired_start, max_start)
+        if clamped > l.win_start + LIVE_SLIDE_MIN_STEP {
+            l.trim_front(clamped - l.win_start)
+        }
+    }
+
+    LiveUpdate { settled: move settled_delta, tentative: join_words(l.last_rem) }
+}
+
+fn Live.finish_with(
+    mut l: Live,
+    decode_fn: ([f32], u64) -> Result<Vec<TimedWord>, Error>,
+) -> LiveUpdate fails { Error } {
+    if l.finished {
+        return LiveUpdate { settled: "", tentative: "" }
+    }
+    let settled_delta = std.text.with_capacity(64)
+
+    let need_decode = l.total_samples > l.decoded_samples
+        && !l.buf.is_empty()
+        && !silent(l.buf)
+        && !(l.trailing_silent >= (l.total_samples - l.decoded_samples) + LIVE_SILENCE_SKIP && l.decoded_samples > l.win_start)
+
+    if need_decode {
+        let part_start: u64 = 0
+        while part_start < l.buf.len() {
+            let part_end = next_cut(l.buf, part_start)
+            if !silent(l.buf[part_start..part_end]) {
+                l.decode_runs += 1
+                l.decode_audio_samples += part_end - part_start
+            }
+            let ws = decode_fn(l.buf[part_start..part_end], l.win_start + part_start)?
+            let start_i = if part_start == 0 { align_after_tail(ws, l.settled_tail) } else { 0u64 }
+            append_settled_delta(mut settled_delta, mut l.has_emitted, ws[start_i..])
+            part_start = part_end
+        }
+    } else if !l.last_rem.is_empty() {
+        append_settled_delta(mut settled_delta, mut l.has_emitted, l.last_rem)
+    }
+
+    l.finished = true
+    l.buf.clear()
+    l.settled_tail.clear()
+    l.last_rem.clear()
+    l.history.clear()
+    l.decoded_samples = l.total_samples
+    LiveUpdate { settled: move settled_delta, tentative: "" }
+}
+
+/// Feeds new mono 16 kHz `samples` and returns newly settled text plus current tentative text.
+/// On error no samples are consumed. The caller may retry the same chunk.
+pub fn Live.push(
+    mut l: Live,
+    front: Front,
+    encoder: bie.zipasr.Encoder,
+    samples: [f32],
+    mut ls: LiveScratch,
+) -> LiveUpdate needs { std.tasks.Tasks } fails { Error } {
+    l.push_with(samples) { slice, start_samples =>
+        try run_decode_slice(front, encoder, slice, start_samples, mut ls)
+    }?
+}
+
+/// Signals end of speech, flushes any remaining audio and tentative text, and returns the final
+/// settled tail (with empty `tentative`). Work done during trailing silence is reused.
+pub fn Live.finish(
+    mut l: Live,
+    front: Front,
+    encoder: bie.zipasr.Encoder,
+    mut ls: LiveScratch,
+) -> LiveUpdate needs { std.tasks.Tasks } fails { Error } {
+    l.finish_with { slice, start_samples =>
+        try run_decode_slice(front, encoder, slice, start_samples, mut ls)
+    }?
+}

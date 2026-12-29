@@ -1,0 +1,27 @@
+namespace bie.kitten
+
+test "only voices that were measured get another level" {
+    let (sum, gain) = GAINS[0]
+    let v = Voices { keys: ["old", "new"], packs: [[], []], sums: [sum, sum + 1], gains: [1.0, 1.0] }
+    assert v.gain(0) == 1.0 && v.gain(1) == 1.0
+    v.even_out()
+    assert v.gain(0) == gain && gain != 1.0 && v.gain(1) == 1.0
+    let seen: Vec<u32> = []
+    for (sum, gain) in GAINS {
+        assert gain > 0.4 && gain < 2.0 && !seen.contains(sum)
+        seen.push(sum)
+    }
+}
+
+priv fn sound(gain: f32) -> Vec<f32> fails { Error } {
+    let wave: Vec<f32> = [if i % 2 == 0 { 1.5 } else { -0.3 } for i in 0..600]
+    let out: Vec<f32> = []
+    append_wave(mut wave.slice_mut(0, 600), gain, mut out)?
+    out
+}
+
+test "a gain comes before the clamp, and 1 changes nothing" {
+    assert sound(1.0)?[300..302] == [1.0f32, -0.3]
+    assert sound(0.5)?[300..302] == [0.75f32, -0.15]
+    assert sound(4.0)?[300..302] == [1.0f32, -1.0]
+}

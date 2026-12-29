@@ -170,7 +170,7 @@ fn same_bits(s: Shape, ids: [u32], n: u64, unit: bie.kernel.Unit, mut shared: Wo
     // The same weights in tiles, where the format and the shape allow them.
     let tiled = Model.load(bie.gguf.parse(data)?)?
     tiled.arrange_for(data, unit) {}
-    assert tiled.tiles.is_empty() != ids.any({ id => id == 2 || id == 8 })
+    assert tiled.tiles.is_empty() != ids.any({ id => id == 2 || id == 8 || id == 12 || id == 13 || id == 14 })
     // With buffers that no larger batch has grown.
     let fresh = Workspace.new()
     fresh.kernel = bie.kernel.scratch_with(unit)

@@ -1,0 +1,155 @@
+/// Unit tests for the shared [[Pool]]: 3-tier preemption, per-urgent thread cap,
+/// remainder priority for first parts, starvation immunity, and language tagging.
+namespace bie.hear
+
+priv fn make_sound(seconds: u64) -> Vec<f32> { Vec.filled<f32>(seconds * 16_000, 0.25) }
+
+priv fn cut_16s(pcm: [f32], from: u64) -> u64 { std.num.min(from + 256_000, pcm.len()) }
+
+priv fn width_of(p: Pool, hand: u64) -> u64 { p.widths.view_linear()[hand].with { a => a.load(.Relaxed) } }
+
+priv fn widths_of(p: Pool, n: u64) -> Vec<u64> { [width_of(p, i) for i in 0..n] }
+
+priv fn grab(p: Pool, hand: u64) -> Option<(u64, u64)> {
+    let (maybe, _) = p.take(hand, cut_16s)
+    let .Some(part) = move maybe else { return .None }
+    let info = (part.id, part.place)
+    part.consume { _ => () }
+    .Some(info)
+}
+
+test "tier-0 short clips preempt tier-1 long first parts and never overbook beyond limit - 1" {
+    let cfg = Config { max_short: 320_000, first_urgent: true, urgent_threads: 0, spare: 6, language: "" }
+    let p = Pool.new(8, 8, move cfg)
+    // Long recording starts part 0 (tier 1) and part 1 (tier 2).
+    p.submit(bie.zipfront.Request { id: 1, samples: make_sound(120) })
+    assert grab(p, 0) == .Some((1, 0))
+    assert grab(p, 1) == .Some((1, 1))
+    assert widths_of(p, 2) == [7, 1]
+
+    // Short clip 1 arrives: preempts BOTH part 0 and part 1; part 0 keeps 1 thread, part 1 pauses.
+    p.submit(bie.zipfront.Request { id: 10, samples: make_sound(5) })
+    assert grab(p, 2) == .Some((10, 0))
+    assert widths_of(p, 3) == [1, 0, 7]
+
+    // Six more short clips arrive (7 total): all 7 get 1 thread each, part 0 keeps 1 thread.
+    for id in 11..18u64 {
+        p.submit(bie.zipfront.Request { id, samples: make_sound(5) })
+    }
+    for h in 3..9u64 {
+        assert grab(p, h).is_some()
+    }
+    assert widths_of(p, 9) == [1, 0, 1, 1, 1, 1, 1, 1, 1]
+    // 8th short clip waits cleanly rather than starting with 0 threads.
+    assert grab(p, 9).is_none()
+
+    p.close()
+    p.release()
+}
+
+test "urgent_threads caps threads per short clip while long parts run, not when lone" {
+    let cfg = Config { max_short: 320_000, first_urgent: false, urgent_threads: 3, spare: 4, language: "English" }
+    let p = Pool.new(8, 8, move cfg)
+
+    // Lone short clip gets all 8 threads.
+    p.submit(bie.zipfront.Request { id: 1, samples: make_sound(5) })
+    assert grab(p, 0) == .Some((1, 0))
+    assert width_of(p, 0) == 8
+    p.put_back(0, .Ok(Transcript { text: "hi", tokens: 1 }))
+    let evs = p.events(0)
+    assert evs.len() == 2 && evs[1] == .Done { id: 1, text: "hi", languages: ["English"], words: [], prompt_tokens: 0, completion_tokens: 1 }
+
+    // 8 long parts start on hands 0..7.
+    p.submit(bie.zipfront.Request { id: 2, samples: make_sound(128) })
+    for h in 0..8u64 { assert grab(p, h) == .Some((2, h)) }
+    assert widths_of(p, 8) == [1, 1, 1, 1, 1, 1, 1, 1]
+
+    // 1 short clip takes 3 threads -> 5 oldest long parts keep running!
+    p.submit(bie.zipfront.Request { id: 3, samples: make_sound(5) })
+    assert grab(p, 8) == .Some((3, 0))
+    assert widths_of(p, 9) == [1, 1, 1, 1, 1, 0, 0, 0, 3]
+
+    // 2 short clips take 3 + 3 threads -> 2 oldest long parts keep running!
+    p.submit(bie.zipfront.Request { id: 4, samples: make_sound(5) })
+    assert grab(p, 9) == .Some((4, 0))
+    assert widths_of(p, 10) == [1, 1, 0, 0, 0, 0, 0, 0, 3, 3]
+
+    // 3 short clips share 7 threads (3, 2, 2) -> oldest long part keeps 1 thread.
+    p.submit(bie.zipfront.Request { id: 5, samples: make_sound(5) })
+    assert grab(p, 10) == .Some((5, 0))
+    assert widths_of(p, 11) == [1, 0, 0, 0, 0, 0, 0, 0, 3, 2, 2]
+
+    p.close()
+    p.release()
+}
+
+test "remainder thread goes to part 0 before longer later parts when first_urgent is false" {
+    let cfg = Config { max_short: 320_000, first_urgent: false, urgent_threads: 3, spare: 4, language: "English" }
+    let p = Pool.new(8, 8, move cfg)
+    // Custom cut where part 0 is shorter (12 s) than parts 1..6 (18 s), 7 parts total.
+    let pcm = make_sound(120)
+    p.submit(bie.zipfront.Request { id: 1, samples: move pcm })
+    for h in 0..7u64 {
+        let (maybe, _) = p.take(h) { xs, from =>
+            let step = if from == 0 { 192_000u64 } else { 288_000u64 }
+            std.num.min(from + step, xs.len())
+        }
+        let .Some(part) = move maybe else { assert false; return }
+        part.consume { _ => () }
+    }
+    // Part 0 on hand 0 must get the 2nd thread despite being shorter than parts 1..6.
+    assert widths_of(p, 7) == [2, 1, 1, 1, 1, 1, 1]
+    p.close()
+    p.release()
+}
+
+test "a flood of pre-queued short clips still lets a waiting long recording start on >= FEW threads" {
+    let cfg = Config { max_short: 320_000, first_urgent: false, urgent_threads: 3, spare: 4, language: "" }
+    let p = Pool.new(8, 8, move cfg)
+    p.submit(bie.zipfront.Request { id: 1, samples: make_sound(120) })
+    for id in 2..20u64 {
+        p.submit(bie.zipfront.Request { id, samples: make_sound(5) })
+    }
+    let long_started = false
+    for h in 0..8u64 {
+        if grab(p, h) is .Some((who, _)) && who == 1 { long_started = true }
+    }
+    assert long_started
+    p.close()
+    p.release()
+}
+
+test "cancel while paused, allow(0) resume, empty clips, and empty language tag" {
+    let cfg = Config { max_short: 320_000, first_urgent: false, urgent_threads: 3, spare: 4, language: "" }
+    let p = Pool.new(4, 4, move cfg)
+    // Empty recording emits Done immediately with empty language list.
+    p.submit(bie.zipfront.Request { id: 9, samples: [] })
+    assert p.events(0) == [.Done { id: 9, text: "", languages: [], words: [], prompt_tokens: 0, completion_tokens: 0 }]
+
+    // Start 2 long parts, then pause one via a short clip.
+    p.submit(bie.zipfront.Request { id: 1, samples: make_sound(120) })
+    assert grab(p, 0) == .Some((1, 0))
+    assert grab(p, 1) == .Some((1, 1))
+    p.submit(bie.zipfront.Request { id: 2, samples: make_sound(5) })
+    assert grab(p, 4) == .Some((2, 0))
+    assert width_of(p, 0) == 1 && width_of(p, 1) == 0 && width_of(p, 4) == 3
+
+    // Cancel recording 1 while hand 1 is paused; returning hand 1 must emit nothing for 1.
+    p.cancel(1)
+    p.put_back(1, .Ok(Transcript { text: "stale", tokens: 1 }))
+    assert p.events(0).is_empty()
+
+    // allow(0) pauses hand 4; allow(4) unpauses hand 4.
+    p.allow(0)
+    assert width_of(p, 4) == 0
+    p.allow(4)
+    assert width_of(p, 4) == 3
+    p.put_back(4, .Ok(Transcript { text: "ok", tokens: 1 }))
+    let evs = p.events(0)
+    assert evs == [
+        .Text { id: 2, text: "ok" }
+        .Done { id: 2, text: "ok", languages: [], words: [], prompt_tokens: 0, completion_tokens: 1 }
+    ]
+    p.close()
+    p.release()
+}

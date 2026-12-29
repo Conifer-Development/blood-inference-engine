@@ -1,0 +1,140 @@
+/// Scan bounded word runs. A dot is sentence punctuation unless it belongs
+/// to a date, ordinal, thousands group, clock time or known abbreviation.
+namespace bie.phon
+
+priv fn de_abbreviation(word: str) -> str {
+    match word {
+        "dr" => "doktor", "prof" => "professor", "hr" => "herr", "dipl" => "diplom", "ing" => "ingenieur"
+        "tel" => "telefon", "nr" => "nummer", "ca" => "circa", "bzw" => "beziehungsweise", "usw" => "und so weiter"
+        "ggf" => "gegebenenfalls", "evtl" => "eventuell", "inkl" => "inklusive", "zzgl" => "zuzüglich", "mwst" => "mehrwertsteuer"
+        "pck" => "päckchen", "pkg" => "packung", "min" => "minuten", "std" => "stunden", "sek" => "sekunden", "max" => "maximal", "mio" => "millionen", "mrd" => "milliarden"
+        "jan" => "januar", "feb" => "februar", "mär" | "mrz" => "märz", "apr" => "april", "aug" => "august"
+        "sep" | "sept" => "september", "okt" => "oktober", "nov" => "november", "dez" => "dezember"
+        _ => ""
+    }
+}
+
+priv fn de_letters(word: str, mut out: Vec<str>) {
+    let names = ["a", "be", "ce", "de", "e", "eff", "ge", "ha", "i", "jott", "ka", "ell", "emm", "enn", "o", "pe",
+                 "ku", "err", "ess", "te", "u", "fau", "we", "iks", "ypsilon", "zett"]
+    for i in 0..word.len() { out.push(names[(word.byte(i) - 'A').to_u64()].clone()) }
+}
+
+priv fn de_weekday(s: str) -> str {
+    match s {
+        "mo" => "montag", "di" => "dienstag", "mi" => "mittwoch", "do" => "donnerstag"
+        "fr" => "freitag", "sa" => "samstag", "so" => "sonntag", _ => ""
+    }
+}
+
+/// Regnal numbers follow a name and need a definite article. Numbered
+/// events and centuries normally have their own article before the number.
+priv fn de_roman(n: u64, prev: str, prior: str, next: str, mut out: Vec<str>) -> bool {
+    if n == 0 { return false }
+    let event = de_ordinal_ending(prev)
+    if event != "er" || prev == "" || prev == "die" {
+        let plural = prev == "die" && (next.ends_with("en") || next.ends_with("spiele"))
+        out.push(de_ordinal(n, if plural || prev == "der" && de_ordinal_ending(prior) == "en" { "en" } else { event }))
+    } else {
+        let female = in_cs(prev, ["elisabeth", "katharina", "maria", "victoria", "elisabetta"])
+        let article = if in_cs(prior, ["mit", "von", "zu", "bei", "nach", "unter", "aus", "seit", "gehört"]) {
+            if female { "der" } else { "dem" }
+        } else if in_cs(prior, ["für", "gegen", "über", "durch", "ohne"]) && !female { "den" }
+        else if female { "die" } else { "der" }
+        out.append_move([article.clone(), de_ordinal(n, if female && article == "der" { "en" } else { de_ordinal_ending(article) })])
+    }
+    true
+}
+
+priv fn german_tokens(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        let c = d.c.to_u64()
+        let n = letter(text, i + d.len)
+        let prev = if out.is_empty() { "" } else { out[out.len() - 1].clone() }
+        let prior = if out.len() < 2 { "" } else { out[out.len() - 2].clone() }
+        if c == '+' || is_ascii_digit(text.byte(i)) {
+            let phone = de_phone(text, i, prev, mut out)
+            if phone > i { i = phone
+                continue }
+        }
+        if (c == 'x' || c == 'X' || c == 0xd7) && is_ascii_digit(before(text, i)) && is_ascii_digit(n) {
+            out.push("mal")
+        } else if latin_letter(c) {
+            let a = i
+            while i < text.len() && i - a < 96 {
+                let ch = std.text.decode_char(text, i)
+                if !latin_letter(ch.c.to_u64()) { break }
+                i += ch.len
+            }
+            let raw = text[a..i]
+            let word = raw.lower()
+            if letter(text, i) == '.' {
+                let next = de_space(text, i + 1)
+                let day = de_weekday(word)
+                if day != "" {
+                    let dash = if text[next..].starts_with("–") { 3u64 } else if letter(text, next) == '-' { 1 } else { 0 }
+                    let b = de_space(text, next + dash)
+                    if dash > 0 && is_ascii_alpha(letter(text, b)) && is_ascii_alpha(letter(text, b + 1)) && letter(text, b + 2) == '.' {
+                        let last = de_weekday(text[b..b + 2].lower())
+                        if last != "" { out.append_move([day, "bis", last])
+                            i = b + 3
+                            continue }
+                    }
+                    let surname = following_word(text, i + 1)
+                    let name = word == "fr" && surname.len() >= 2 && (is_ascii_upper(letter(text, next)) ||
+                               text[next..].starts_with("Ä") || text[next..].starts_with("Ö") || text[next..].starts_with("Ü")) &&
+                               !in_cs(surname, ["uhr", "vormittag", "nachmittag", "abend", "morgen", "mittag"])
+                    out.push(if name { "frau" } else { day })
+                    i += 1
+                    continue
+                }
+                if de_roman(roman_value(raw), prev, prior, following_word(text, i + 1), mut out) {
+                    i += 1
+                    continue
+                }
+                if word.len() == 1 && is_ascii_alpha(letter(text, next)) && letter(text, next + 1) == '.' {
+                    let pair = "$word${text[next..next + 1].lower()}"
+                    let phrase = match pair {
+                        "zb" => "zum beispiel", "dh" => "das heißt", "ua" => "unter anderem", "ia" => "im auftrag"
+                        "va" => "vor allem", _ => ""
+                    }
+                    if phrase != "" { out.append_move(phrase.split(" "))
+                        i = next + 2
+                        continue }
+                }
+                if word.ends_with("str") { out.push("${word[..word.len() - 3]}straße")
+                    i += 1
+                    continue }
+                let expanded = de_abbreviation(word)
+                if expanded != "" { out.append_move(expanded.split(" "))
+                    i += 1
+                    continue }
+            }
+            if raw == "TL" || raw == "EL" || in_cs(prev, ["viertel", "drittel", "halb", "halbe", "halber", "halbes", "halben"]) && de_unit(word, true) != "" {
+                out.append_move(de_unit(word, true).split(" "))
+            } else if raw == "GmbH" { de_letters("GMBH", mut out) }
+            else if spell_letters(raw, false) || in_cs(raw, ["EU", "USA", "USB", "KI", "IT", "PC", "TV", "CD", "ICE", "ARD"]) {
+                de_letters(raw, mut out)
+            } else { out.push(move word) }
+            continue
+        } else if is_ascii_digit(text.byte(i)) || c == 0x20ac || c == 36 {
+            let context = if prev == "der" && de_ordinal_ending(prior) == "en" { prior.clone() }
+                          else if in_cs(prev, ["nur", "genau", "etwa", "knapp", "rund"]) { prior.clone() }
+                          else { prev.clone() }
+            let end = de_quantity(text, i, context, mut out)
+            if end > i { i = end
+                continue }
+        } else if (c == '-' || c == 0x2013 || c == 0x2212) && is_ascii_digit(n) {
+            if is_ascii_digit(before(text, i)) { out.push("bis") }
+            else if !is_ascii_alpha(before(text, i)) { out.push("minus") }
+        } else if c == '+' { out.push("plus") }
+        else if c == '&' { out.push("und") }
+        else if c < 128 && is_kept_punct(c.to_u8()) { out.push(text[i..i + 1].clone()) }
+        else if c == 0x2014 || c == 0x2013 { out.push(",") }
+        i += d.len
+    }
+    out
+}

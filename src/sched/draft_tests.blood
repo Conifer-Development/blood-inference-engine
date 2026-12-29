@@ -1,0 +1,33 @@
+namespace bie.sched
+
+priv fn proposal(slot: u32, pos: u32, token: u32) -> bie.model.Step {
+    bie.model.Step { slot, pos, token, logits: true }
+}
+
+test "extra logits advance only a matching live slot and stop exactly at end of text" {
+    let e = Engine.new(2, 12, 8, TOY_VOCAB)
+    e.submit(request(1, [2], 10, []))?
+    e.submit(request(2, [3], 10, []))?
+    let events: Vec<Event> = []
+    round(mut e, toy(), mut events, { _, batch, mut out =>
+        let at: u64 = 0
+        scripted([0, 1], mut at, batch, mut out)
+        for id in [E_ACUTE_HEAD, E_ACUTE_TAIL, EOG, 0] {
+            for v in 0..TOY_VOCAB { out.push(if v == id { 1.0 } else { 0.0 }) }
+        }
+    })
+    assert !accept_extra(mut e, toy(), 1, proposal(0, 1, 0), 0, mut events)
+    assert !accept_extra(mut e, toy(), 1, proposal(0, 1, 0), 6, mut events)
+    assert !accept_extra(mut e, toy(), 1, proposal(1, 1, 0), 2, mut events)
+    assert !accept_extra(mut e, toy(), 1, proposal(0, 1, 1), 2, mut events)
+    assert !accept_extra(mut e, toy(), 1, proposal(0, 2, 0), 2, mut events)
+    assert accept_extra(mut e, toy(), 2, proposal(1, 1, 1), 2, mut events)
+    assert accept_extra(mut e, toy(), 2, proposal(1, 2, E_ACUTE_HEAD), 3, mut events)
+    assert accept_extra(mut e, toy(), 2, proposal(1, 3, E_ACUTE_TAIL), 4, mut events)
+    assert !accept_extra(mut e, toy(), 2, proposal(1, 4, EOG), 5, mut events)
+    assert e.slots[0].cache == [2] && e.slots[1].cache == [3, 1, E_ACUTE_HEAD, E_ACUTE_TAIL]
+    assert events[2] == .Text { id: 2, text: "é" }
+    assert events[3] == .Done { id: 2, finish: .Stop, prompt_tokens: 1, cached_tokens: 0, completion_tokens: 4 }
+    e.cancel(1)
+    assert !accept_extra(mut e, toy(), 1, proposal(0, 1, 0), 2, mut events)
+}

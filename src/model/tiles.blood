@@ -4,9 +4,9 @@
 /// the layers use them. The rest is read where it lies in the file.
 namespace bie.model
 
-/// Bytes before the first tile. A large block from the system's allocator starts 16 bytes into a page. Its weights come 32
-/// bytes later, and this puts half of the blocks on cache lines.
-priv const LEAD: u64 = 16
+/// Bytes before the first tile. A large block from the system's allocator starts 16 bytes into a page, so
+/// 48 bytes of lead put the first tile on a 64-byte cache line.
+priv const LEAD: u64 = 48
 
 /// Bytes one thread rearranges at a time.
 priv const PIECE: u64 = 1 << 17
@@ -14,9 +14,12 @@ priv const PIECE: u64 = 1 << 17
 /// Bytes that are copied between two calls of `copied`. Until then they are in memory twice.
 priv const TWICE: u64 = 32 << 20
 
+/// `n` rounded up to a 64-byte cache line.
+priv fn align64(n: u64) -> u64 { (n + 63) / 64 * 64 }
+
 /// Whether tiles can take the place of `w`.
 priv fn fits_tiles(w: Weight, unit: bie.kernel.Unit) -> bool {
-    w.t.tiled(unit).is_some() && w.rows % bie.kernel.TILE == 0 && w.cols > 0
+    w.t.tiled(unit).is_some() && w.rows % bie.kernel.TILE == 0 && w.cols > 0 && w.cols % w.t.block_len() == 0
 }
 
 /// Copies `w` into `tiles` and points it there.
@@ -40,15 +43,21 @@ priv fn settle(mut w: Weight, data: [u8], unit: bie.kernel.Unit, mut tiles: Vec<
     }
     w.t = t
     w.at = at
-    at += w.bytes
+    at += align64(w.bytes)
 }
 
 /// Bytes for the tiles of `all`, or 0 if none has a form for them. Also 0 if they would take more than the whole file: tensors of a
 /// real file don't overlap, so only a file made to use up memory gets there.
 priv fn tile_bytes(all: [Weight], unit: bie.kernel.Unit, data: [u8]) -> u64 {
+    let raw: u64 = 0
     let sum: u64 = 0
-    for w in all { if fits_tiles(w, unit) { sum += w.bytes } }
-    if sum > data.len() { 0 } else { sum }
+    for w in all {
+        if fits_tiles(w, unit) {
+            raw += w.bytes
+            sum += align64(w.bytes)
+        }
+    }
+    if raw > data.len() { 0 } else { sum }
 }
 
 /// Whether tiles can take the place of a layer's query, key and value. Threads split the three as one list of rows, so either

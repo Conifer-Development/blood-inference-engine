@@ -1,0 +1,364 @@
+/// SpeedASR transducer greedy decoder, cached prediction network, and reusable scratch buffers.
+namespace bie.zipfront
+
+priv const SPEC_BLOCK: u64 = 4
+
+/// Reusable scratch buffers for `Front.features` and `Front.decode`.
+/// No steady-state allocations occur once created.
+pub struct Scratch {
+    priv scoring: bool = false
+    priv scores: Vec<f64> = []
+    priv fbank: FbankScratch
+    priv conv: Vec<f32>
+    priv pred: Vec<f32>
+    priv joint: Vec<f32>
+    priv logits: Vec<f32>
+}
+
+pub fn Scratch.new() -> Scratch {
+    Scratch {
+        fbank: FbankScratch.new()
+        conv: Vec.filled<f32>(DECODER_DIM, 0.0)
+        pred: Vec.filled<f32>(JOINER_DIM, 0.0)
+        joint: Vec.filled<f32>(SPEC_BLOCK * JOINER_DIM, 0.0)
+        logits: Vec.filled<f32>(SPEC_BLOCK * OUT_PANELS * PANEL_ROWS, 0.0)
+    }
+}
+
+/// Computes `F x 80` Kaldi filterbank features from mono 16 kHz `pcm`.
+pub fn Front.features(f: Front, pcm: [f32], mut s: Scratch, mut features: Vec<f32>) fails { Error } {
+    f.fbank.compute(pcm, mut s.fbank, mut features)?
+}
+
+/// Computes `conv(embedding[h]) -> ReLU -> joiner.decoder_proj` into `pred`.
+/// `h` holds three context token IDs (negative entries contribute zero).
+priv fn compute_prediction(
+    embedding: [f32],
+    conv_weight: [f32],
+    decoder_proj_w: [f32],
+    decoder_proj_b: [f32],
+    h: [i32; 3],
+    mut conv: [f32],
+    mut pred: [f32],
+) {
+    for i in 0..DECODER_DIM { conv[i] = 0.0 }
+    for p in 0..CONTEXT_SIZE {
+        let tok = h[p]
+        if tok < 0 { continue }
+        let emb_base = tok.to_u64() * DECODER_DIM
+        let w_pos = p * DECODER_DIM * CONV_GROUP_CH
+        for g in 0..CONV_GROUPS {
+            let ic_base = emb_base + g * CONV_GROUP_CH
+            let e0 = embedding[ic_base]
+            let e1 = embedding[ic_base + 1]
+            let e2 = embedding[ic_base + 2]
+            let e3 = embedding[ic_base + 3]
+            let oc_base = g * CONV_GROUP_CH
+            let w_g = w_pos + g * (CONV_GROUP_CH * CONV_GROUP_CH)
+            for og in 0..CONV_GROUP_CH {
+                let w_o = w_g + og * CONV_GROUP_CH
+                let acc = conv[oc_base + og]
+                acc = e0.fma(conv_weight[w_o], acc)
+                acc = e1.fma(conv_weight[w_o + 1], acc)
+                acc = e2.fma(conv_weight[w_o + 2], acc)
+                acc = e3.fma(conv_weight[w_o + 3], acc)
+                conv[oc_base + og] = acc
+            }
+        }
+    }
+    // ReLU in-place.
+    let zero = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= DECODER_DIM {
+        let v = std.simd.f32x8.max(std.simd.f32x8.load_slice(conv, i), zero)
+        std.simd.f32x8.store_slice(v, mut conv, i)
+        i += 8
+    }
+    matvec_panel16(decoder_proj_w, decoder_proj_b, DEC_PANELS, DECODER_DIM, conv, mut pred)
+}
+
+priv const EXP_LOG2E: f32 = 1.4426950408889634
+priv const EXP_LN2_HI: f32 = 0.693145751953125
+priv const EXP_LN2_LO: f32 = 0.00000142860682030941723212
+priv const ROUND: f32 = 12582912.0 // 1.5 * 2^23
+priv const ROUND_BITS: i32 = 0x4b400000
+
+/// `exp(x)` on `[-20, 0]`, accurate within 2 ULP, bit-identical across SIMD and scalar builds.
+@inline(always)
+@overflow(wrap)
+priv fn exp8_neg(x: simd<f32, 8>) -> simd<f32, 8> {
+    let shifted = std.simd.f32x8.fma(x, std.simd.f32x8.splat(EXP_LOG2E), std.simd.f32x8.splat(ROUND))
+    let k = shifted - std.simd.f32x8.splat(ROUND)
+    let r = std.simd.f32x8.fma(k, std.simd.f32x8.splat(-EXP_LN2_LO), std.simd.f32x8.fma(k, std.simd.f32x8.splat(-EXP_LN2_HI), x))
+    let p = std.simd.f32x8.splat(1.0 / 5040.0)
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0 / 720.0))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0 / 120.0))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0 / 24.0))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0 / 6.0))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.5))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0))
+    let bits = shifted.to_array()
+    let pow = std.simd.f32x8.from_array([
+        std.f32.from_bits((((bits[0].to_bits().to_i32() - ROUND_BITS) + 127) << 23).to_u32()),
+        std.f32.from_bits((((bits[1].to_bits().to_i32() - ROUND_BITS) + 127) << 23).to_u32()),
+        std.f32.from_bits((((bits[2].to_bits().to_i32() - ROUND_BITS) + 127) << 23).to_u32()),
+        std.f32.from_bits((((bits[3].to_bits().to_i32() - ROUND_BITS) + 127) << 23).to_u32()),
+        std.f32.from_bits((((bits[4].to_bits().to_i32() - ROUND_BITS) + 127) << 23).to_u32()),
+        std.f32.from_bits((((bits[5].to_bits().to_i32() - ROUND_BITS) + 127) << 23).to_u32()),
+        std.f32.from_bits((((bits[6].to_bits().to_i32() - ROUND_BITS) + 127) << 23).to_u32()),
+        std.f32.from_bits((((bits[7].to_bits().to_i32() - ROUND_BITS) + 127) << 23).to_u32()),
+    ])
+    p * pow
+}
+
+/// Vectorized `tanh(x)` accurate to < 1e-6 across all finite `f32` values.
+@inline(always)
+priv fn tanh8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.abs(x)
+    let one = std.simd.f32x8.splat(1.0)
+    // Taylor polynomial for |x| < 0.25 (error < 1e-7).
+    let x2 = a * a
+    let poly = std.simd.f32x8.splat(62.0 / 2835.0)
+    poly = std.simd.f32x8.fma(poly, x2, std.simd.f32x8.splat(-17.0 / 315.0))
+    poly = std.simd.f32x8.fma(poly, x2, std.simd.f32x8.splat(2.0 / 15.0))
+    poly = std.simd.f32x8.fma(poly, x2, std.simd.f32x8.splat(-1.0 / 3.0))
+    let small = std.simd.f32x8.fma(a * x2, poly, a)
+
+    // (1 - exp(-2|x|)) / (1 + exp(-2|x|)) for 0.25 <= |x| < 9.010914.
+    let clamped = std.simd.f32x8.min(a, std.simd.f32x8.splat(9.010914))
+    let e = exp8_neg(clamped * std.simd.f32x8.splat(-2.0))
+    let mid = (one - e) / (one + e)
+    let mag = std.simd.f32x8.select(
+        a >= std.simd.f32x8.splat(9.010914),
+        one,
+        std.simd.f32x8.select(a < std.simd.f32x8.splat(0.25), small, mid),
+    )
+    std.simd.f32x8.select(x < std.simd.f32x8.splat(0.0), -mag, mag)
+}
+
+/// Computes `dst[0..512] = tanh(row[0..512] + pred[0..512])`.
+@inline(always)
+priv fn add_tanh512(row: [f32], pred: [f32], mut dst: [f32]) {
+    let k: u64 = 0
+    while k < JOINER_DIM {
+        let v = std.simd.f32x8.load_slice(row, k) + std.simd.f32x8.load_slice(pred, k)
+        std.simd.f32x8.store_slice(tanh8(v), mut dst, k)
+        k += 8
+    }
+}
+
+/// Packed 16-row panel matrix-vector product processing two panels (32 rows) per pass to hide
+/// FMA latency while preserving the exact per-row FMA order of `matvec_panel16_scalar`.
+@inline(never)
+@overflow(wrap)
+priv fn matvec_panel16(w: [f32], bias: [f32], panels: u64, cols: u64, x: [f32], mut y: [f32])
+    requires w.len() == panels * cols * PANEL_ROWS && bias.len() >= panels * PANEL_ROWS && x.len() >= cols && y.len() >= panels * PANEL_ROWS
+{
+    let span = cols * PANEL_ROWS
+    let p: u64 = 0
+    while p + 2 <= panels {
+        let oc0 = p * PANEL_ROWS
+        let oc1 = (p + 1) * PANEL_ROWS
+        let pw0 = w[p * span..(p + 1) * span]
+        let pw1 = w[(p + 1) * span..(p + 2) * span]
+        let a0 = std.simd.f32x8.load_slice(bias, oc0)
+        let b0 = std.simd.f32x8.load_slice(bias, oc0 + 8)
+        let a1 = std.simd.f32x8.load_slice(bias, oc1)
+        let b1 = std.simd.f32x8.load_slice(bias, oc1 + 8)
+        for k in 0..cols {
+            let s = std.simd.f32x8.splat(x[k])
+            let off = k * PANEL_ROWS
+            a0 = std.simd.f32x8.fma(s, std.simd.f32x8.load_slice(pw0, off), a0)
+            b0 = std.simd.f32x8.fma(s, std.simd.f32x8.load_slice(pw0, off + 8), b0)
+            a1 = std.simd.f32x8.fma(s, std.simd.f32x8.load_slice(pw1, off), a1)
+            b1 = std.simd.f32x8.fma(s, std.simd.f32x8.load_slice(pw1, off + 8), b1)
+        }
+        std.simd.f32x8.store_slice(a0, mut y, oc0)
+        std.simd.f32x8.store_slice(b0, mut y, oc0 + 8)
+        std.simd.f32x8.store_slice(a1, mut y, oc1)
+        std.simd.f32x8.store_slice(b1, mut y, oc1 + 8)
+        p += 2
+    }
+    while p < panels {
+        let oc = p * PANEL_ROWS
+        let pw = w[p * span..(p + 1) * span]
+        let a = std.simd.f32x8.load_slice(bias, oc)
+        let b = std.simd.f32x8.load_slice(bias, oc + 8)
+        for k in 0..cols {
+            let s = std.simd.f32x8.splat(x[k])
+            let off = k * PANEL_ROWS
+            a = std.simd.f32x8.fma(s, std.simd.f32x8.load_slice(pw, off), a)
+            b = std.simd.f32x8.fma(s, std.simd.f32x8.load_slice(pw, off + 8), b)
+        }
+        std.simd.f32x8.store_slice(a, mut y, oc)
+        std.simd.f32x8.store_slice(b, mut y, oc + 8)
+        p += 1
+    }
+}
+
+/// Packed 16-row panel matrix-matrix product for 4 inputs sharing every weight load.
+/// Uses the exact same FMA accumulation order per row as `matvec_panel16`, giving identical bits.
+@inline(never)
+@overflow(wrap)
+priv fn matmul4_panel16(w: [f32], bias: [f32], panels: u64, cols: u64, x: [f32], mut y: [f32])
+    requires w.len() == panels * cols * PANEL_ROWS && bias.len() >= panels * PANEL_ROWS && x.len() >= 4 * cols && y.len() >= 4 * panels * PANEL_ROWS
+{
+    let span = cols * PANEL_ROWS
+    let stride = panels * PANEL_ROWS
+    let x0 = x[0..cols]
+    let x1 = x[cols..2 * cols]
+    let x2 = x[2 * cols..3 * cols]
+    let x3 = x[3 * cols..4 * cols]
+    for p in 0..panels {
+        let oc = p * PANEL_ROWS
+        let pw = w[p * span..(p + 1) * span]
+        let ba = std.simd.f32x8.load_slice(bias, oc)
+        let bb = std.simd.f32x8.load_slice(bias, oc + 8)
+        let (a0, b0) = (ba, bb)
+        let (a1, b1) = (ba, bb)
+        let (a2, b2) = (ba, bb)
+        let (a3, b3) = (ba, bb)
+        for k in 0..cols {
+            let off = k * PANEL_ROWS
+            let u = std.simd.f32x8.load_slice(pw, off)
+            let v = std.simd.f32x8.load_slice(pw, off + 8)
+            let s0 = std.simd.f32x8.splat(x0[k])
+            a0 = std.simd.f32x8.fma(s0, u, a0)
+            b0 = std.simd.f32x8.fma(s0, v, b0)
+            let s1 = std.simd.f32x8.splat(x1[k])
+            a1 = std.simd.f32x8.fma(s1, u, a1)
+            b1 = std.simd.f32x8.fma(s1, v, b1)
+            let s2 = std.simd.f32x8.splat(x2[k])
+            a2 = std.simd.f32x8.fma(s2, u, a2)
+            b2 = std.simd.f32x8.fma(s2, v, b2)
+            let s3 = std.simd.f32x8.splat(x3[k])
+            a3 = std.simd.f32x8.fma(s3, u, a3)
+            b3 = std.simd.f32x8.fma(s3, v, b3)
+        }
+        std.simd.f32x8.store_slice(a0, mut y, oc)
+        std.simd.f32x8.store_slice(b0, mut y, oc + 8)
+        std.simd.f32x8.store_slice(a1, mut y, stride + oc)
+        std.simd.f32x8.store_slice(b1, mut y, stride + oc + 8)
+        std.simd.f32x8.store_slice(a2, mut y, 2 * stride + oc)
+        std.simd.f32x8.store_slice(b2, mut y, 2 * stride + oc + 8)
+        std.simd.f32x8.store_slice(a3, mut y, 3 * stride + oc)
+        std.simd.f32x8.store_slice(b3, mut y, 3 * stride + oc + 8)
+    }
+}
+
+/// Scalar twin of `matvec_panel16` using the exact same FMA order.
+priv fn matvec_panel16_scalar(w: [f32], bias: [f32], panels: u64, cols: u64, x: [f32], mut y: [f32]) {
+    let span = cols * PANEL_ROWS
+    for p in 0..panels {
+        let oc = p * PANEL_ROWS
+        let p_base = p * span
+        for lane in 0..PANEL_ROWS {
+            let acc = bias[oc + lane]
+            for k in 0..cols {
+                acc = x[k].fma(w[p_base + k * PANEL_ROWS + lane], acc)
+            }
+            y[oc + lane] = acc
+        }
+    }
+}
+
+@inline(always)
+priv fn argmax_vocab(logits: [f32]) -> u32 {
+    let best_id: u32 = 0
+    let best_val = logits[0]
+    for k in 1..VOCAB_SIZE {
+        let v = logits[k]
+        if v > best_val {
+            best_val = v
+            best_id = k.to_u32()
+        }
+    }
+    best_id
+}
+
+/// Greedy transducer decoding over projected encoder rows (`T x 512`).
+///
+/// Clears `ids` and `frames` first. Emits at most one label per encoder row; IDs 0 (`<blk>`)
+/// and 7 (`<unk>`) advance without modifying decoder history. Speculatively evaluates up to 4
+/// rows per weight pass with identical bit-level logits and argmax.
+pub fn Front.decode(f: Front, weights: [u8], rows: [f32], mut s: Scratch, mut ids: Vec<u32>, mut frames: Vec<u32>)
+    needs { std.tasks.Tasks }
+    fails { Error }
+{
+    let _ = weights
+    s.scores.clear()
+    ids.clear()
+    frames.clear()
+    if rows.len() % JOINER_DIM != 0 {
+        fail Error { message: "encoder rows length ${rows.len()} is not a multiple of $JOINER_DIM" }
+    }
+    for x in rows {
+        if !x.is_finite() { fail Error { message: "non-finite encoder row value" } }
+    }
+    let total_rows = rows.len() / JOINER_DIM
+    if total_rows == 0 { return }
+
+    let _ = std.tasks.Tasks.width()
+    let h: [i32; 3] = [-1, -1, 0]
+    let _ = std.slice.copy_from(mut s.pred.view_of_mut(), f.init_pred)
+    let stride = OUT_PANELS * PANEL_ROWS
+
+    let t: u64 = 0
+    while t < total_rows {
+        if t + SPEC_BLOCK <= total_rows {
+            // Compute tanh(row + pred) for 4 consecutive frames against the cached prediction.
+            for b in 0..SPEC_BLOCK {
+                let src = (t + b) * JOINER_DIM
+                let dst = b * JOINER_DIM
+                add_tanh512(rows[src..src + JOINER_DIM], s.pred, mut s.joint[dst..dst + JOINER_DIM])
+            }
+            matmul4_panel16(f.output_linear_w, f.output_linear_b, OUT_PANELS, JOINER_DIM, s.joint, mut s.logits.view_of_mut())
+            let next_t = for b in 0..SPEC_BLOCK {
+                let best = argmax_vocab(s.logits[b * stride..b * stride + VOCAB_SIZE])
+                if best != 0 && best != 7 {
+                    ids.push(best)
+                    frames.push((t + b).to_u32())
+                    if s.scoring { s.scores.push(bie.hear.logprob(s.logits[b * stride..b * stride + VOCAB_SIZE], best.to_u64())) }
+                    h[0] = h[1]
+                    h[1] = h[2]
+                    h[2] = best.to_i32()
+                    compute_prediction(
+                        f.embedding,
+                        f.conv_weight,
+                        f.decoder_proj_w,
+                        f.decoder_proj_b,
+                        h,
+                        mut s.conv.view_of_mut(),
+                        mut s.pred.view_of_mut(),
+                    )
+                    break t + b + 1
+                }
+            } else { t + SPEC_BLOCK }
+            t = next_t
+        } else {
+            let src = t * JOINER_DIM
+            add_tanh512(rows[src..src + JOINER_DIM], s.pred, mut s.joint[0..JOINER_DIM])
+            matvec_panel16(f.output_linear_w, f.output_linear_b, OUT_PANELS, JOINER_DIM, s.joint[0..JOINER_DIM], mut s.logits[0..stride])
+            let best = argmax_vocab(s.logits[0..VOCAB_SIZE])
+            if best != 0 && best != 7 {
+                ids.push(best)
+                frames.push(t.to_u32())
+                if s.scoring { s.scores.push(bie.hear.logprob(s.logits[0..VOCAB_SIZE], best.to_u64())) }
+                h[0] = h[1]
+                h[1] = h[2]
+                h[2] = best.to_i32()
+                compute_prediction(
+                    f.embedding,
+                    f.conv_weight,
+                    f.decoder_proj_w,
+                    f.decoder_proj_b,
+                    h,
+                    mut s.conv.view_of_mut(),
+                    mut s.pred.view_of_mut(),
+                )
+            }
+            t += 1
+        }
+    }
+}

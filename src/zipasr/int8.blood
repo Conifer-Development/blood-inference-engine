@@ -1,0 +1,340 @@
+namespace bie.zipasr
+
+/// Signed symmetric quantization, independently per output channel and
+/// per time step. Round to nearest even with a float whose ulp is one.
+/// Unsigned inputs have a zero point of 128. Signed dot products need no correction.
+/// The largest dot including correction fits i32 (2432 * 255 * 127).
+priv const ROUND: f32 = 12582912.0
+
+priv fn int_matrix(c: u64, move bias: Vec<f32>, unit: bie.kernel.Unit) -> Matrix {
+    let d = bias.len()
+    Matrix {
+        c, d, unit, w: [], bias: move bias, bytes: Vec.filled<u8>(c*d, 0),
+        scale: Vec.filled<f32>(d, 0.0), offset: if unit is .Sdot { [] } else { Vec.filled<i32>(d, 0) },
+    }
+}
+
+/// Quantize directly from output-major rows. Only the third stem filter
+/// needs a tap/channel transpose. Never allocate a full F32 packed block.
+priv fn pack_rows(mut m: Matrix, start: u64, raw: [f32], taps: u64) {
+    let c = m.c
+    // A panel interleaves 16 outputs by pairs for madd or by fours for byte dots.
+    let group = if m.unit is .Madd { 2u64 } else { 4u64 }
+    for r in 0..raw.len()/c {
+        let row = start+r
+        let w = raw[r*c..(r+1)*c]
+        let top: f32 = 0.0
+        for v in w { top = std.num.max(top, v.abs()) }
+        m.scale[row] = top/127.0
+        let mul = if top > 1e-35 { 127.0/top } else { 0.0 }
+        let sum: i32 = 0
+        let base = row/16*16*c+row%16*group
+        for t in 0..taps {
+            for k in 0..c/taps {
+                let i = t*(c/taps)+k
+                let q = (w[k*taps+t]*mul+ROUND)-ROUND
+                sum += q.to_i32()
+                let at = if group == 2 { i/2*32+i%2 } else { i/4*64+i%4 }
+                m.bytes[base+at] = q.to_i32().to_u8()
+            }
+        }
+        if !(m.unit is .Sdot) { m.offset[row] = -128*sum }
+    }
+}
+
+@overflow(wrap)
+priv fn encode_row(x: [f32], mut out: [u8], unit: bie.kernel.Unit) -> f32 {
+    let peak = broadcast(0.0)
+    for j in 0..x.len()/8 {
+        let v = load8(x, j*8).abs()
+        if !(v <= broadcast(std.f32.MAX)).all() { return std.f32.NAN }
+        peak = std.simd.f32x8.select(peak > v, peak, v)
+    }
+    let top = peak.reduce_max()
+    let mul = broadcast(if top > 1e-35 { 127.0/top } else { 0.0 })
+    let shift = broadcast(if unit is .Sdot { ROUND } else { ROUND+128.0 })
+    for j in 0..x.len()/16 {
+        let a = (load8(x, 16*j)*mul+shift).to_array()
+        let b = (load8(x, 16*j+8)*mul+shift).to_array()
+        let bytes = std.simd.u8x16.from_array([
+            a[0].to_bits().to_u8(), a[1].to_bits().to_u8(), a[2].to_bits().to_u8(), a[3].to_bits().to_u8(), a[4].to_bits().to_u8(), a[5].to_bits().to_u8(), a[6].to_bits().to_u8(), a[7].to_bits().to_u8(),
+            b[0].to_bits().to_u8(), b[1].to_bits().to_u8(), b[2].to_bits().to_u8(), b[3].to_bits().to_u8(), b[4].to_bits().to_u8(), b[5].to_bits().to_u8(), b[6].to_bits().to_u8(), b[7].to_bits().to_u8(),
+        ])
+        if unit is .Madd {
+            std.simd.i16x16.store(std.simd.i16x16.widen_u8(bytes), mut out, j*32)
+        } else {
+            std.simd.u8x16.store(bytes, mut out, j*16)
+        }
+    }
+    top/127.0
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn word(x: [u8], i: u64) -> simd<u8, 64> {
+    let n = x[i].to_u32() | x[i+1].to_u32() << 8 | x[i+2].to_u32() << 16 | x[i+3].to_u32() << 24
+    let tmp: [u8; 64] = [0; 64]
+    std.simd.i32x16.store(std.simd.i32x16.splat(n.to_i32()), mut tmp, 0)
+    std.simd.u8x64.load(tmp, 0)
+}
+
+@inline(always)
+priv fn q_stride(c: u64, unit: bie.kernel.Unit) -> u64 {
+    if unit is .Madd { c * 2 } else { c }
+}
+
+priv fn stripe_int(m: Matrix, q: [u8], q_row: u64, scales: [f32], n: u64, first: u64, cols: u64, mut y: [f32]) {
+    match m.unit {
+        .Madd => narrow_panels(m, q, q_row, scales, n, first, cols, mut y, false, false)
+        .Sdot => narrow_panels(m, q, q_row, scales, n, first, cols, mut y, false, true)
+        .Dot | .Pairs => dot_panels(m, q, q_row, scales, n, first, cols, mut y, false)
+    }
+}
+
+@inline(always)
+priv fn finish(m: Matrix, o: u64, s: simd<i32, 16>, scale: f32, mut y: [f32], at: u64, add: bool) {
+    let a = s.to_array()
+    let lo = std.simd.i32x8.from_array([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]])
+    let hi = std.simd.i32x8.from_array([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]])
+    finish_pair(m, o, lo, hi, scale, mut y, at, add)
+}
+
+/// A tile has up to 32 input rows plus 16 bytes of safe read padding.
+/// Use a smaller buffer for the common narrow projections.
+priv fn run_int(m: Matrix, x: [f32], mut y: [f32], add: bool) {
+    if m.c <= 384 {
+        let small: [u8; 12304] = [0; 12304]
+        int_tile(m, x, mut y, add, mut small)
+    } else {
+        let large: [u8; 77840] = [0; 77840]
+        int_tile(m, x, mut y, add, mut large)
+    }
+}
+
+priv fn int_tile(m: Matrix, x: [f32], mut y: [f32], add: bool, mut q: [u8]) {
+    match m.unit {
+        .Madd => narrow_tile(m, x, mut y, add, mut q, false)
+        .Sdot => narrow_tile(m, x, mut y, add, mut q, true)
+        .Dot | .Pairs => dot_tile(m, x, mut y, add, mut q)
+    }
+}
+
+/// 8 times by 32 outputs over output range `first..first+cols`, writing with row stride `cols`.
+/// With a final half panel the second load repeats the first and only the first 16 results are stored.
+@inline(never)
+@overflow(wrap)
+priv fn dot_panels(m: Matrix, q: [u8], q_row: u64, scales: [f32], n: u64, first: u64, cols: u64, mut y: [f32], add: bool) {
+    let c = m.c
+    for p in 0..(cols+31)/32 {
+        let o = first+32*p
+        let other = std.num.min(o+16, first+cols-16)
+        let second = m.bytes.view_of()[other*c..(other+16)*c]
+        let init = std.simd.i32x16.load_slice(m.offset, other)
+        let w = m.bytes.view_of()[o*c..(o+16)*c]
+        let zero = std.simd.i32x16.load_slice(m.offset, o)
+        let out_o = o-first
+        for a in 0..(n+7)/8 {
+            let t = a*8
+            let x0 = q[(t+0)*q_row..(t+0)*q_row+c+16]
+            let (s0, v0) = (zero, init)
+            let x1 = q[(t+1)*q_row..(t+1)*q_row+c+16]
+            let (s1, v1) = (zero, init)
+            let x2 = q[(t+2)*q_row..(t+2)*q_row+c+16]
+            let (s2, v2) = (zero, init)
+            let x3 = q[(t+3)*q_row..(t+3)*q_row+c+16]
+            let (s3, v3) = (zero, init)
+            let x4 = q[(t+4)*q_row..(t+4)*q_row+c+16]
+            let (s4, v4) = (zero, init)
+            let x5 = q[(t+5)*q_row..(t+5)*q_row+c+16]
+            let (s5, v5) = (zero, init)
+            let x6 = q[(t+6)*q_row..(t+6)*q_row+c+16]
+            let (s6, v6) = (zero, init)
+            let x7 = q[(t+7)*q_row..(t+7)*q_row+c+16]
+            let (s7, v7) = (zero, init)
+            for j in 0..c/4 {
+                let weight = std.simd.i8x64.load(w, j*64)
+                let right = std.simd.i8x64.load(second, j*64)
+                let a0 = word(x0, j*4)
+                s0 = std.simd.u8x64.usdot(s0, a0, weight)
+                v0 = std.simd.u8x64.usdot(v0, a0, right)
+                let a1 = word(x1, j*4)
+                s1 = std.simd.u8x64.usdot(s1, a1, weight)
+                v1 = std.simd.u8x64.usdot(v1, a1, right)
+                let a2 = word(x2, j*4)
+                s2 = std.simd.u8x64.usdot(s2, a2, weight)
+                v2 = std.simd.u8x64.usdot(v2, a2, right)
+                let a3 = word(x3, j*4)
+                s3 = std.simd.u8x64.usdot(s3, a3, weight)
+                v3 = std.simd.u8x64.usdot(v3, a3, right)
+                let a4 = word(x4, j*4)
+                s4 = std.simd.u8x64.usdot(s4, a4, weight)
+                v4 = std.simd.u8x64.usdot(v4, a4, right)
+                let a5 = word(x5, j*4)
+                s5 = std.simd.u8x64.usdot(s5, a5, weight)
+                v5 = std.simd.u8x64.usdot(v5, a5, right)
+                let a6 = word(x6, j*4)
+                s6 = std.simd.u8x64.usdot(s6, a6, weight)
+                v6 = std.simd.u8x64.usdot(v6, a6, right)
+                let a7 = word(x7, j*4)
+                s7 = std.simd.u8x64.usdot(s7, a7, weight)
+                v7 = std.simd.u8x64.usdot(v7, a7, right)
+            }
+            let at = t*cols+out_o
+            if t+0 < n { finish(m, o, s0, scales[t+0], mut y, at+0*cols, add) }
+            if t+1 < n { finish(m, o, s1, scales[t+1], mut y, at+1*cols, add) }
+            if t+2 < n { finish(m, o, s2, scales[t+2], mut y, at+2*cols, add) }
+            if t+3 < n { finish(m, o, s3, scales[t+3], mut y, at+3*cols, add) }
+            if t+4 < n { finish(m, o, s4, scales[t+4], mut y, at+4*cols, add) }
+            if t+5 < n { finish(m, o, s5, scales[t+5], mut y, at+5*cols, add) }
+            if t+6 < n { finish(m, o, s6, scales[t+6], mut y, at+6*cols, add) }
+            if t+7 < n { finish(m, o, s7, scales[t+7], mut y, at+7*cols, add) }
+            if o+16 < first+cols {
+                if t+0 < n { finish(m, other, v0, scales[t+0], mut y, at+0*cols+16, add) }
+                if t+1 < n { finish(m, other, v1, scales[t+1], mut y, at+1*cols+16, add) }
+                if t+2 < n { finish(m, other, v2, scales[t+2], mut y, at+2*cols+16, add) }
+                if t+3 < n { finish(m, other, v3, scales[t+3], mut y, at+3*cols+16, add) }
+                if t+4 < n { finish(m, other, v4, scales[t+4], mut y, at+4*cols+16, add) }
+                if t+5 < n { finish(m, other, v5, scales[t+5], mut y, at+5*cols+16, add) }
+                if t+6 < n { finish(m, other, v6, scales[t+6], mut y, at+6*cols+16, add) }
+                if t+7 < n { finish(m, other, v7, scales[t+7], mut y, at+7*cols+16, add) }
+            }
+        }
+    }
+}
+
+priv fn dot_tile(m: Matrix, x: [f32], mut y: [f32], add: bool, mut q: [u8]) {
+    let (c, d) = (m.c, m.d)
+    let count = y.len()/d
+    let scales: [f32; 32] = [0.0; 32]
+    for b in 0..(count+31)/32 {
+        let start = b*32
+        let n = std.num.min(count-start, 32)
+        for t in 0..n {
+            scales[t] = encode_row(x[(start+t)*c..(start+t+1)*c], mut q[t*c..(t+1)*c], .Dot)
+        }
+        dot_panels(m, q, c, scales[0..n], n, 0, d, mut y[start*d..(start+n)*d], add)
+    }
+}
+
+@inline(always)
+priv fn repeat_pair(x: [u8], at: u64) -> simd<i16, 16> {
+    let v = std.simd.i16x8.load(x, at).to_array()
+    let (a, b) = (v[0], v[1])
+    std.simd.i16x16.from_array([a, b, a, b, a, b, a, b, a, b, a, b, a, b, a, b])
+}
+
+@inline(always)
+priv fn repeat_four(x: [u8], at: u64) -> simd<i8, 16> {
+    let v = std.simd.i8x16.load(x, at).to_array()
+    let (a, b, c, d) = (v[0], v[1], v[2], v[3])
+    std.simd.i8x16.from_array([a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d])
+}
+
+/// Use the 16-byte intrinsic directly so both dots inline even without LTO.
+@inline(always)
+@overflow(wrap)
+priv fn signed_eight(acc: simd<i32, 8>, w: [u8], at: u64, x: simd<i8, 16>) -> simd<i32, 8> {
+    let a = acc.to_array()
+    let lo = std.simd.i32x4.from_array([a[0], a[1], a[2], a[3]])
+    let hi = std.simd.i32x4.from_array([a[4], a[5], a[6], a[7]])
+    let l = std.simd.i8x16.sdot(lo, std.simd.i8x16.load(w, at), x).to_array()
+    let r = std.simd.i8x16.sdot(hi, std.simd.i8x16.load(w, at+16), x).to_array()
+    std.simd.i32x8.from_array([l[0], l[1], l[2], l[3], r[0], r[1], r[2], r[3]])
+}
+
+@inline(always)
+priv fn finish_pair(m: Matrix, o: u64, lo: simd<i32, 8>, hi: simd<i32, 8>, scale: f32, mut y: [f32], at: u64, add: bool) {
+    write8(mut y, at, madd(lo.to_f32(), load8(m.scale, o)*broadcast(scale), load8(m.bias, o)), add)
+    write8(mut y, at+8, madd(hi.to_f32(), load8(m.scale, o+8)*broadcast(scale), load8(m.bias, o+8)), add)
+}
+
+/// Four time steps by 16 outputs over output range `first..first+cols`, writing with row stride `cols`.
+@inline(always)
+@overflow(wrap)
+priv fn narrow_panels(m: Matrix, q: [u8], q_row: u64, scales: [f32], n: u64, first: u64, cols: u64, mut y: [f32], add: bool, signed: bool) {
+    let c = m.c
+    let stride = if signed { c } else { c*2 }
+    for p in 0..cols/16 {
+        let o = first+p*16
+        let out_o = p*16
+        let w = m.bytes.view_of()[o*c..(o+16)*c]
+        let lo = if signed { std.simd.i32x8.splat(0) } else { std.simd.i32x8.load_slice(m.offset, o) }
+        let hi = if signed { lo } else { std.simd.i32x8.load_slice(m.offset, o+8) }
+        for a in 0..(n+3)/4 {
+            let t = a*4
+            let x0 = q[t*q_row..t*q_row+stride+16]
+            let x1 = q[(t+1)*q_row..(t+1)*q_row+stride+16]
+            let x2 = q[(t+2)*q_row..(t+2)*q_row+stride+16]
+            let x3 = q[(t+3)*q_row..(t+3)*q_row+stride+16]
+            let (s0, v0) = (lo, hi)
+            let (s1, v1) = (lo, hi)
+            let (s2, v2) = (lo, hi)
+            let (s3, v3) = (lo, hi)
+            // Every quantized projection has a multiple of 16 channels.
+            let size = if signed { 16u64 } else { 32u64 }
+            for k in 0..c/16 {
+                let panel = w[k*256..k*256+256]
+                let q0 = x0[k*size..(k+1)*size+16]
+                let q1 = x1[k*size..(k+1)*size+16]
+                let q2 = x2[k*size..(k+1)*size+16]
+                let q3 = x3[k*size..(k+1)*size+16]
+                for j in 0..size/4 {
+                    if signed {
+                        let a0 = repeat_four(q0, j*4)
+                        s0 = signed_eight(s0, panel, j*64, a0)
+                        v0 = signed_eight(v0, panel, j*64+32, a0)
+                        let a1 = repeat_four(q1, j*4)
+                        s1 = signed_eight(s1, panel, j*64, a1)
+                        v1 = signed_eight(v1, panel, j*64+32, a1)
+                        let a2 = repeat_four(q2, j*4)
+                        s2 = signed_eight(s2, panel, j*64, a2)
+                        v2 = signed_eight(v2, panel, j*64+32, a2)
+                        let a3 = repeat_four(q3, j*4)
+                        s3 = signed_eight(s3, panel, j*64, a3)
+                        v3 = signed_eight(v3, panel, j*64+32, a3)
+                    } else {
+                        let l = std.simd.i16x16.widen_i8(std.simd.i8x16.load(panel, j*32))
+                        let r = std.simd.i16x16.widen_i8(std.simd.i8x16.load(panel, j*32+16))
+                        let a0 = repeat_pair(q0, j*4)
+                        s0 += std.simd.i16x16.madd(l, a0)
+                        v0 += std.simd.i16x16.madd(r, a0)
+                        let a1 = repeat_pair(q1, j*4)
+                        s1 += std.simd.i16x16.madd(l, a1)
+                        v1 += std.simd.i16x16.madd(r, a1)
+                        let a2 = repeat_pair(q2, j*4)
+                        s2 += std.simd.i16x16.madd(l, a2)
+                        v2 += std.simd.i16x16.madd(r, a2)
+                        let a3 = repeat_pair(q3, j*4)
+                        s3 += std.simd.i16x16.madd(l, a3)
+                        v3 += std.simd.i16x16.madd(r, a3)
+                    }
+                }
+            }
+            let at = t*cols+out_o
+            if t+0 < n { finish_pair(m, o, s0, v0, scales[t+0], mut y, at+0*cols, add) }
+            if t+1 < n { finish_pair(m, o, s1, v1, scales[t+1], mut y, at+1*cols, add) }
+            if t+2 < n { finish_pair(m, o, s2, v2, scales[t+2], mut y, at+2*cols, add) }
+            if t+3 < n { finish_pair(m, o, s3, v3, scales[t+3], mut y, at+3*cols, add) }
+        }
+    }
+}
+
+/// Both machines broadcast a 32-bit word. AVX2 widens weights in registers and
+/// inputs once per row. Halving the row count keeps the scratch size unchanged.
+@inline(never)
+@overflow(wrap)
+priv fn narrow_tile(m: Matrix, x: [f32], mut y: [f32], add: bool, mut q: [u8], signed: bool) {
+    let (c, d) = (m.c, m.d)
+    let count = y.len()/d
+    let rows = if signed { 32u64 } else { 16u64 }
+    let stride = if signed { c } else { c*2 }
+    let scales: [f32; 32] = [0.0; 32]
+    for b in 0..(count+rows-1)/rows {
+        let start = b*rows
+        let n = std.num.min(count-start, rows)
+        for t in 0..n {
+            scales[t] = encode_row(x[(start+t)*c..(start+t+1)*c], mut q[t*stride..(t+1)*stride], m.unit)
+        }
+        narrow_panels(m, q, stride, scales[0..n], n, 0, d, mut y[start*d..(start+n)*d], add, signed)
+    }
+}

@@ -1,0 +1,116 @@
+namespace bie.parakeet
+
+/// Says it has `n` workers, however many there are.
+priv layer Wide(n: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { n }
+    ..
+}
+
+priv fn noise(mut rng: std.rand.Rng, n: u64, size: f32) -> Vec<f32> {
+    [(rng.below(2001).to_f32() - 1000.0) * 0.001 * size for _ in 0..n]
+}
+
+priv fn noisy_matrix(mut rng: std.rand.Rng, unit: bie.kernel.Unit, c: u64, d: u64) -> Matrix {
+    let m = matrix(c, d, noise(mut rng, d, 0.1))
+    m.unit = unit
+    m.dynamic = true
+    let bytes = m.bytes.view_of_mut()
+    for i in 0..c * d / 8 { std.bytes.store_u64_le_slice(mut bytes, 8 * i, rng.next()) }
+    for r in 0..d {
+        m.scale[r] = 0.0002 + rng.below(100).to_f32() * 0.000001
+        m.offset[r] = rng.below(4001).to_i32() - 2000
+    }
+    m
+}
+
+priv fn noisy_norm(mut rng: std.rand.Rng) -> Norm { Norm { gain: noise(mut rng, 1024, 1.0), bias: noise(mut rng, 1024, 0.1) } }
+
+priv fn noisy_pair(mut rng: std.rand.Rng, unit: bie.kernel.Unit, hidden: u64, wide: u64) -> Pair {
+    Pair { up: noisy_matrix(mut rng, unit, 1024, wide), down: noisy_matrix(mut rng, unit, hidden, 1024), norm: noisy_norm(mut rng) }
+}
+
+priv fn none() -> Matrix { matrix(0, 0, []) }
+priv fn flat() -> Norm { Norm { gain: [], bias: [] } }
+priv fn gap() -> Pair { Pair { up: none(), down: none(), norm: flat() } }
+priv fn bare() -> Filter { Filter { taps: [], bias: [] } }
+
+/// Block 0 without its first feed-forward, and that of block 1: what one call of `fused_block` computes.
+priv fn noisy_encoder(mut rng: std.rand.Rng, unit: bie.kernel.Unit) -> Encoder {
+    let first = Block {
+        ff1: gap(), ff2: noisy_pair(mut rng, unit, 4096, 4096), conv: noisy_pair(mut rng, unit, 1024, 2048),
+        depth: Filter { taps: noise(mut rng, 9 * 1024, 0.5), bias: noise(mut rng, 1024, 0.1) },
+        attention: Attention {
+            qkv: noisy_matrix(mut rng, unit, 1024, 3072), out: noisy_matrix(mut rng, unit, 1024, 1024), norm: noisy_norm(mut rng),
+            u: noise(mut rng, 1024, 0.1), v: noise(mut rng, 1024, 0.1),
+        },
+        norm: noisy_norm(mut rng),
+    }
+    let next = Block {
+        ff1: noisy_pair(mut rng, unit, 4096, 4096), ff2: gap(), conv: gap(), depth: bare(),
+        attention: Attention { qkv: none(), out: none(), norm: flat(), u: [], v: [] },
+        norm: flat(),
+    }
+    Encoder {
+        stem: Stem { first: bare(), depth: bare(), point: none(), last: bare(), mix: none(), out: none() },
+        blocks: [move first, move next], projection: none(), rel: [],
+    }
+}
+
+test "a block has the same bits step by step and split up, for any number of rows and workers" {
+    provide { std.tasks.PoolTasks } {
+        // Workers split the recording by channel with the first kernel, and by time with the other.
+        for unit in [bie.kernel.Unit.Dot, .Madd] {
+            let rng = std.rand.seeded(41)
+            let e = noisy_encoder(mut rng, unit)
+            // One workspace for all, so that each run finds the leftovers of another length.
+            let w = Workspace.new()
+            for n in [320u64, 1, 7, 8, 9, 31, 64, 65, 319] {
+                let (lo, count) = want_range(n)
+                let pos = noise(mut rng, 8 * head_stride_of(count), 0.2)
+                let x = noise(mut rng, n * 1024, 2.0)
+                let want: Vec<f32> = []
+                grow(mut w.x, (n + 8) * 1024)
+                grow(mut w.a, (n + 8) * 1024)
+                for width in [1u64, 2, 3, 8, 16] {
+                    let _ = std.slice.copy_from(mut w.x.slice_mut(0, n * 1024), x)
+                    provide { Wide(width) } {
+                        if width == 1 { step_block(e, 0, pos, lo, n, mut w) } else { fused_block(e, 0, pos, lo, n, mut w) }
+                    }
+                    if width == 1 { want = w.x.slice(0, n * 1024) }
+                    for j in 0..n * 1024 { assert w.x[j].to_bits() == want[j].to_bits() && want[j].is_finite() }
+                }
+            }
+        }
+    }
+}
+
+test "rows of zeros, tiny and huge values are exact enough, and nothing hides NaN or infinity" {
+    let (c, d) = (16u64, 32u64)
+    let raw = std.bytes.Bytes.new()
+    for r in 0..d { for j in 0..c { raw.push_u32_le((if r == 0 { 0.0f32 } else { (j.to_f32() - 7.5) * r.to_f32() }).to_bits()) } }
+    for unit in [bie.kernel.Unit.Dot, .Madd, .Sdot] {
+        let m = matrix(c, d, Vec.filled<f32>(d, 0.5))
+        m.unit = unit
+        m.dynamic = true
+        quantize(raw.view_of(), c, panel_width(unit), mut m.bytes.view_of_mut(), mut m.scale.view_of_mut(), mut m.offset.view_of_mut(), 1.0)?
+        // Row 0 is zero, row 1 below the normal range, row 2 has one huge value among small ones.
+        let x = Vec.filled<f32>(9 * c, 0.0)
+        for j in 0..c { x[c + j] = 1e-40; x[2 * c + j] = 1.0 }
+        x[2 * c + 3] = -1e30
+        // Rows 4 to 8 can't be right: NaN, both infinities, and a range that isn't finite.
+        x[4 * c + 9] = std.f32.NAN
+        x[5 * c] = std.f32.INFINITY
+        x[6 * c + 15] = -std.f32.INFINITY
+        x[7 * c + 1] = 3e38
+        x[7 * c + 2] = -3e38
+        x[8 * c + 14] = std.f32.NAN
+        let y = Vec.filled<f32>(9 * d, 0.0)
+        run_int(m, x, mut y.view_of_mut(), false)
+        for r in 0..d {
+            assert y[r] == 0.5 && y[d + r] == 0.5 && y[3 * d + r] == 0.5
+            let want = 4.5e30 * r.to_f32()
+            assert (y[2 * d + r] - want).abs() <= 0.02 * want + 0.5
+            for t in 4..9u64 { assert !y[t * d + r].is_finite() }
+        }
+    }
+}

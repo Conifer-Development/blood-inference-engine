@@ -199,7 +199,7 @@ priv fn Model.layers_over(m: Model, data: [u8], mut c: Cache, mut w: Workspace, 
         project(layer.k, layer.k_bias, data, m.tiles, w.normed[0..n * d], n, mut w.k.slice_mut(0, n * kvdim), mut w.vector, mut w.kernel)
         if layer.k_norm is .Some(norm) { normalize_heads(norm, data, cfg.rms_eps, mut w.k.slice_mut(0, n * kvdim), mut w.vector) }
         project(layer.v, layer.v_bias, data, m.tiles, w.normed[0..n * d], n, mut w.v.slice_mut(0, n * kvdim), mut w.vector, mut w.kernel)
-        c.store(l, batch, mut w.k.slice_mut(0, n * kvdim), w.v, w.cos, w.sin)
+        c.store_batch(l, batch, mut w.k.slice_mut(0, n * kvdim), w.v, w.cos, w.sin)
         if l + 1 == cfg.layers && wanted < n {
             // Nothing after the cache reads the other steps' rows.
             keep_wanted(batch, mut w.x, d)

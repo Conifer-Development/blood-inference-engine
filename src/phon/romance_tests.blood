@@ -1,0 +1,215 @@
+namespace bie.phon
+
+test "Spanish stress, glides, allophones, digraphs and written accents" {
+    for (word, phones) in [
+        ("casa", "kˈasa"), ("papá", "papˈa"), ("árbol", "ˈaɾβol"), ("canción", "kanθjˈon"),
+        ("guitarra", "ɡitˈara"), ("pingüino", "piŋɡwˈino"), ("hoy", "ˈoɪ"), ("río", "rˈio"),
+        ("coche", "kˈoʧe"), ("llave", "ʎˈaβe"), ("niño", "nˈiɲo"), ("queso", "kˈeso"),
+        ("México", "mˈexiko"), ("viaje", "bjˈaxe"), ("ciudad", "θjuðˈad"), ("aire", "ˈIɾe")
+    ] { assert spanish(spelling(word), 0, 0) == phones }
+    assert romance_chunks("¿Hola, cómo estás?", .Spanish) == ["ˈola, kˈomo estˈas?"]
+    assert romance_chunks("¡BUENOS DÍAS!", .Spanish) == romance_chunks("Buenos días!", .Spanish)
+    assert romance_chunks("Niño, pingüino.", .Spanish) == romance_chunks("Niño, pingüino.", .Spanish)
+    assert romance_chunks("La vida", .Spanish) == ["la βˈiða"]
+}
+
+test "Italian vowels, stress, digraphs, consonant length and elision" {
+    for (word, phones) in [
+        ("ciao", "ʧˈao"), ("pizza", "pˈiʦːa"), ("figlio", "fˈiʎo"), ("bagno", "bˈaɲɲo"),
+        ("chiesa", "kjˈɛza"), ("città", "ʧitːˈa"), ("oggi", "ˈɔʤːɪ"), ("grazie", "ɡrˈaʦje"),
+        ("Maria", "marˈia"), ("signor", "siɲɲˈor"), ("caffè", "kafːˈɛ"), ("perché", "perkˈe"), ("notte", "nˈɔtːe"), ("scena", "ʃˈena"),
+        ("quattro", "kwˈatːro"), ("piccolo", "pˈikːolo"), ("rosso", "rˈoSo"), ("acqua", "ˈakːwa")
+    ] { assert italian(spelling(word)) == phones }
+    assert romance_chunks("L’acqua", .Italian) == ["lˈakːwa"]
+    assert romance_chunks("Città", .Italian) == romance_chunks("CITTÀ", .Italian)
+    assert romance_chunks("John Smith, New York.", .Spanish) == ["ʤˈon smˈiθ, njˈu jˈork."]
+    assert romance_chunks("John Smith, New York.", .Italian) == ["ʤˈɔn smˈiθ, njˈu jˈɔrk."]
+}
+
+test "quantities, calendar, clock and titles go through the same sound rules as words" {
+    for (text, words) in [
+        ("Dra. Ruiz", "doctora ruiz"), ("Sr. Gómez", "señor gómez"), ("EE. UU.", "estados unidos"), ("Plan B", "plan be"),
+        ("€1.234,05", "mil doscientos treinta y cuatro euros con cinco céntimos"),
+        ("21 USD", "veintiún dólares"), ("-3,05 %", "menos tres coma cero cinco por ciento"),
+        ("2026-01-02", "dos de enero de dos mil veintiséis"), ("09:30", "nueve y treinta"),
+        ("23/08/2024", "veintitrés de agosto de dos mil veinticuatro"), ("1 km", "un kilómetro"),
+        ("1.000.000 €", "un millón de euros"), ("0001", "cero cero cero uno")
+    ] { assert romance_tokens(text, .Spanish) == words.split(" ") }
+    for (text, words) in [
+        ("Sig.ra Rossi", "signora rossi"), ("Dott. Bianchi", "dottor bianchi"),
+        ("$28,31", "ventotto dollari e trentuno centesimi"), ("1 €", "un euro"),
+        ("€0,01", "zero euro e un centesimo"), ("1.083", "mille ottantatré"),
+        ("01/05/2026", "primo maggio duemila ventisei"), ("18:05", "diciotto e cinque"),
+        ("08:00", "otto in punto"), ("−7,5%", "meno sette virgola cinque per cento"),
+        ("21 kg", "ventuno chili"), ("108", "centotto")
+    ] { assert romance_tokens(text, .Italian) == words.split(" ") }
+}
+
+test "regional language names, v1 framing, long and malformed text" {
+    assert language(" ES-mx ")? == .Spanish && language("Italian")? == .Italian
+    assert language("auto")? == .English && language("")? == .English
+    assert (try language("ru")).is_err()
+    assert language("fr")? == .French
+    assert (try Phonemizer.load_language(.Italian, "{}", [], .None)).is_err()
+    let vocab = r#"{"a":43,"o":57,"l":54,"ˈ":156,"ʧ":133," ":16}"#
+    let es = Phonemizer.load_language(.Spanish, vocab, [], .None)?
+    let it = Phonemizer.load_language(.Italian, vocab, [], .None)?
+    assert es.read("Hola") == [[0u32,156,57,54,43,10,0]]
+    assert it.read("Ciao") == [[0u32,133,156,43,57,10,0]]
+    for text in ["", "🖐", "a".repeat(4096), "ñ".repeat(4096), "0".repeat(4096),
+                 "1’".repeat(2048), "9.999.999.999.999,99 $".repeat(100), "− € -$ -1 0:0:9 99/00/2021".repeat(100),
+                 "́́́".repeat(512), "cqugli’xx\0---€€1234-éé/..".repeat(256)] {
+        for l in [Language.Spanish, .Italian, .Portuguese, .German, .French] {
+            for ps in romance_chunks(text, l) { assert char_count(ps) <= MAX_PHON }
+        }
+    }
+}
+
+test "arbitrary letters, marks, currencies, fractions and Unicode" {
+    let alphabet = ["a", "e", "i", "u", "q", "g", "r", "é", "ñ", "È", "ü", "’", "́", "̃", "你", "🙂", "\0", " ", "7", "9", ".", ",", "/", "-", "−", "€", "$", "%", ":", "0", "°", "º", "ª", "@", "+", "W", "ñ", "1"]
+    let seed: u64 = 593
+    for _ in 0..128 {
+        let input = ""
+        for _ in 0..96 {
+            seed = (seed * 1664525 + 1013904223) % 4294967296
+            input.push(alphabet[seed % alphabet.len()])
+        }
+        for l in [Language.Spanish, .Italian, .Portuguese, .German, .French] {
+            for ps in romance_chunks(input, l) { assert char_count(ps) <= MAX_PHON }
+        }
+    }
+}
+
+test "ranges, signs, clocks, temperatures and compound units" {
+    for (text, words) in [
+        ("COVID-19", "covid diecinueve"), ("10-15 personas", "diez a quince personas"),
+        ("-12 °C", "menos doce grados celsius"), ("120 km/h", "ciento veinte kilómetros por hora"),
+        ("las 14:30 h", "las catorce y treinta"), ("8:00-14:00", "ocho en punto a catorce en punto"),
+        ("$1,200.50", "mil doscientos dólares con cincuenta céntimos"), ("5 + 4", "cinco más cuatro"),
+        ("1/2 taza", "media taza"), ("10 ml", "diez mililitros")
+    ] { assert romance_tokens(text, .Spanish) == words.split(" ") }
+    for (text, words) in [
+        ("2019-2020", "duemila diciannove a duemila venti"),
+        ("dalle 8.00-14.30", "dalle otto in punto a quattordici e trenta"),
+        ("alle 14.30", "alle quattordici e trenta"), ("ore 09.05", "ore nove e cinque"),
+        ("14.30", "quattordici virgola tre zero"), ("20°C", "venti gradi celsius"),
+        ("1,5 l", "uno virgola cinque litri"), ("90 km/h", "novanta chilometri orari"),
+        ("$1,200.50", "mille duecento dollari e cinquanta centesimi")
+    ] { assert romance_tokens(text, .Italian) == words.split(" ") }
+}
+
+test "articles, ordinals, agreement and elision before numbers" {
+    for (text, words) in [
+        ("1 persona", "una persona"), ("21 años", "veintiún años"), ("200 personas", "doscientas personas"),
+        ("301 cartas", "trescientas una cartas"), ("21 personas", "veintiuna personas"),
+        ("3º", "tercero"), ("1ª planta", "primera planta"), ("1er piso", "primer piso"),
+        ("2do", "segundo"), ("nº 5", "número cinco"), ("3.º premio", "tercer premio")
+    ] { assert romance_tokens(text, .Spanish) == words.split(" ") }
+    for (text, words) in [
+        ("1 persona", "una persona"), ("1 giorno", "un giorno"), ("1 studente", "uno studente"),
+        ("3° piano", "terzo piano"), ("1 ora", "un'ora"), ("dell'80 %", "dell'ottanta per cento"),
+        ("l’1 gennaio", "l'uno gennaio"), ("d'acqua", "dacqua")
+    ] { assert romance_chunks(text, .Italian) == romance_chunks(words, .Italian) }
+}
+
+test "letters, addresses and phones use local names and preserve zeros" {
+    assert romance_tokens("DNI BBC USB PDF ONU NATO", .Spanish) == "de ene i be be ce u ese be pe de efe onu nato".split(" ")
+    assert romance_tokens("DNI BBC USB PDF ONU NATO", .Italian) == "di enne i bi bi ci u esse bi pi di effe onu nato".split(" ")
+    assert romance_tokens("info@ejemplo.com", .Spanish) == "info arroba ejemplo punto com".split(" ")
+    assert romance_tokens("www.example.com", .Italian) == "vu vu vu punto example punto com".split(" ")
+    assert romance_tokens("+34 600-123-045", .Spanish) == "más tres cuatro seis cero cero uno dos tres cero cuatro cinco".split(" ")
+    assert romance_tokens("+39 06 1200 4321", .Italian) == "più tre nove zero sei uno due zero zero quattro tre due uno".split(" ")
+}
+
+test "titles, centuries, dimensions and address abbreviations" {
+    assert romance_tokens("siglo XXI, Felipe VI, rey V", .Spanish) == "siglo veintiuno , felipe sexto , rey quinto".split(" ")
+    assert romance_tokens("XX secolo, Giovanni XXIII, XVI", .Italian) == "ventesimo secolo , giovanni ventitreesimo , sedicesimo".split(" ")
+    assert romance_tokens("Dom Pedro II, século XXI", .Portuguese) == "dom pedro segundo , século vinte e um".split(" ")
+    assert romance_tokens("DI MI LI CD IL vi", .Italian) == "di mi li ci di il vi".split(" ")
+    assert romance_tokens("3x1, 1080×720", .Spanish) == "tres por uno , mil ochenta por setecientos veinte".split(" ")
+    assert romance_tokens("4X2", .Italian) == ["quattro", "per", "due"]
+    assert romance_tokens("C/ Mayor L-V Tel. ext.", .Spanish) == "calle mayor lunes a viernes teléfono extensión".split(" ")
+    assert romance_tokens("Tel. int. dx sx", .Italian) == "telefono interno destra sinistra".split(" ")
+}
+
+test "grouped identifiers, telephone numbers, noun and fraction gender" {
+    assert romance_tokens("98765-4321", .Portuguese) == "nove oito sete seis cinco quatro três dois um".split(" ")
+    assert romance_tokens("123.456.789-09", .Portuguese) == "um dois três quatro cinco seis sete oito nove zero nove".split(" ")
+    assert romance_tokens("06 1234567", .Italian) == "zero sei uno due tre quattro cinque sei sette".split(" ")
+    assert romance_tokens("1/2 colher, 1 noite", .Portuguese) == "meia colher , uma noite".split(" ")
+    assert romance_tokens("1 parte, 1 clase, 1 llave", .Spanish) == "una parte , una clase , una llave".split(" ")
+    assert romance_tokens("1 notte, 1 chiave", .Italian) == "una notte , una chiave".split(" ")
+}
+
+test "Italian productive stress, plural verbs and attached pronouns" {
+    for (word, i) in [("ancora", 3u64), ("chimiche", 2), ("ragionevole", 6), ("fotografo", 3), ("biologo", 2),
+                      ("rapido", 1), ("modulo", 1), ("ventesima", 4), ("telefonami", 3), ("parlamene", 1),
+                      ("mandami", 1), ("mandano", 1), ("scrivono", 3), ("italiano", 5), ("amico", 2)] {
+        assert it_stress(spelling(word)) == i
+    }
+    assert italian(spelling("ancora")).contains("ˈɔ")
+}
+
+test "Roman XL needs context, sizes and consonant initials spell out" {
+    assert romance_tokens("talla XL, capítulo XL", .Spanish) == "talla equis ele , capítulo cuarenta".split(" ")
+    assert romance_tokens("taglia XL", .Italian) == ["taglia", "ics", "elle"]
+    assert romance_tokens("camiseta XL", .Portuguese) == ["camiseta", "xis", "ele"]
+    for l in [Language.Spanish, .Italian, .Portuguese] {
+        for word in ["XL", "XXL", "XS", "CD", "DC", "MC", "CC", "DVD", "MM"] {
+            assert romance_tokens(word, l).len() == word.len()
+        }
+    }
+}
+
+test "Roman regnal numbers agree with feminine titles and names" {
+    assert romance_tokens("Isabel I, Isabel II", .Spanish) == "isabel primera , isabel segunda".split(" ")
+    assert romance_tokens("Elisabetta II, regina I", .Italian) == "elisabetta seconda , regina prima".split(" ")
+    assert romance_tokens("Elizabeth II, Isabel I", .Portuguese) == "elizabeth segunda , isabel primeira".split(" ")
+    assert romance_tokens("María II y Felipe II", .Spanish) == "maría segunda y felipe segundo".split(" ")
+}
+
+test "Italian stress across inflections, elisions and imperative clitics" {
+    for (word, i) in [("facili", 1u64), ("camere", 1), ("telefoni", 3), ("dell'isola", 4),
+                      ("l’ultima", 1), ("dall'ordine", 4), ("visitano", 1), ("dammene", 1),
+                      ("dimmelo", 1), ("diglielo", 1), ("fammela", 1), ("stammi", 2), ("vattene", 1)] {
+        assert it_stress(spelling(word)) == i
+    }
+    assert romance_chunks("dell’isola", .Italian) == ["dellˈizola"]
+}
+
+test "Single Roman numerals after titled names" {
+    assert romance_tokens("papa Francesco I", .Italian) == ["papa", "francesco", "primo"]
+    assert romance_tokens("papa Giovanni Paolo I", .Italian) == ["papa", "giovanni", "paolo", "primo"]
+    assert romance_tokens("L’imperatore Carlo V", .Italian) == ["l'imperatore", "carlo", "quinto"]
+    assert romance_tokens("el rey Carlos I", .Spanish) == ["el", "rey", "carlos", "primero"]
+    assert romance_tokens("São João I", .Portuguese) == ["são", "joão", "primeiro"]
+    assert romance_tokens("il re Carlo. I libri", .Italian) == ["il", "re", "carlo", ".", "i", "libri"]
+    assert romance_tokens("papa Francesco legge I libri", .Italian) == ["papa", "francesco", "legge", "i", "libri"]
+}
+
+test "Italian verbs in -giano and names of cities keep their early stress" {
+    for (text, phones) in [
+        ("mangiano", "mˈanʤano"), ("lasciano", "lˈaʃano"), ("artigiano", "artiʤˈano"), ("italiano", "italjˈano"),
+        ("Napoli", "nˈapolɪ"), ("Genova", "ʤˈenova"), ("Milano", "milˈano")
+    ] { assert romance_chunks(text, .Italian) == [phones.clone()] }
+}
+
+test "Romance languages do not silently drop bare schemes, R$, silent h or Latin-1 letters" {
+    for l in [Language.Spanish, .Italian, .Portuguese] {
+        for s in ["https://", "https://...", "å ø æ ß ý ÿ ð þ", "h", "hh"] {
+            assert !romance_chunks(s, l).is_empty()
+        }
+    }
+    assert !romance_chunks("R$", .Portuguese).is_empty()
+    assert !romance_chunks(")R$", .Portuguese).is_empty()
+}
+
+test "spaces that don't break are spaces, in every language" {
+    for (text, l) in [("R$ 5 e R$5", Language.Portuguese), ("5 € y 3 kg", .Spanish), ("5 € e 3 kg", .Italian),
+                      ("1 250 € et 20 % à 8 h", .French), ("5 € und 3 kg", .German)] {
+        let plain = romance_chunks(text, l)
+        for space in ["\u{a0}", "\u{202f}"] { assert romance_chunks(text.replace(" ", space), l) == plain }
+    }
+    assert romance_tokens("R$ 5", .Portuguese) == ["cinco", "reais"]
+    assert french_tokens("1 250 €") == ["mille", "deux", "cent", "cinquante", "euros"]
+}

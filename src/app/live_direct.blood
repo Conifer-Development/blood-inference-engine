@@ -1,0 +1,114 @@
+/// What live streams should come to when they never have to wait, for [[bie.app.live_check.main]].
+namespace bie.app
+
+/// Prints a line for each recording of `paths`, and writes its sound to `out_dir`.
+fn check_live(folder: str, step_ms: u64, out_dir: str, paths: [str]) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Failure, std.sys.IoError } {
+    let ear = Ear.load(folder)?
+    let lines = std.tasks.par_map(paths) { path => try check_one(ear, step_ms * MS_BYTES, out_dir, path) }
+    for line in lines {
+        match line {
+            .Ok(text) => std.sys.Stdio.write_out("$text\n")?
+            .Err(e) => fail Failure { message: e.message.clone() }
+        }
+    }
+}
+
+priv fn check_one(ear: Ear, step: u64, out_dir: str, path: str) -> str needs { std.tasks.Tasks, std.sys.Fs } fails { Failure } {
+    let name = (std.path.file_name(path) ?? path.clone()).replace(".wav", "")
+    try {
+        let sound = bie.audio.parse_wav(std.sys.Fs.read(path)?)?
+        let pcm = bie.audio.resample(sound.samples, sound.rate, 24_000)?
+        let bytes: Vec<u8> = Vec.with_capacity(2 * pcm.len())
+        for x in pcm {
+            let v = (std.f32.clamp(std.f32.round(x * 32_768.0), -32_768.0, 32_767.0).to_i32() & 0xffff).to_u32()
+            bytes.push((v & 0xff).to_u8())
+            bytes.push((v >> 8).to_u8())
+        }
+        std.sys.Fs.write("$out_dir/$name.pcm", bytes)?
+        let (text, words, ends) = provide { Threads(1) } {
+            let text = hear_alone(ear, step, bytes)?
+            let (words, ends) = word_ends(ear, bie.audio.resample(sound.samples, sound.rate, bie.zipfront.RATE)?)?
+            (text, words, ends)
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"name\":")
+        std.json.push_str(mut out, name)
+        out.push_str(",\"text\":")
+        std.json.push_str(mut out, text)
+        out.push_str(",\"words\":[")
+        for i in 0..words.len() {
+            if i > 0 { out.push_str(",") }
+            std.json.push_str(mut out, words[i])
+        }
+        out.push_str("],\"ends\":$ends}")
+        out.to_str() ?? ""
+    } catch {
+        bie.zipfront.Error { message } => fail Failure { message: "$path: $message" }
+        bie.zipasr.Error { message } => fail Failure { message: "$path: $message" }
+        std.sys.IoError { kind, .. } => fail Failure { message: "$path: ${kind.message()}" }
+        e => fail Failure { message: "$path: $e" }
+    }
+}
+
+priv fn hear_alone(ear: Ear, step: u64, bytes: [u8]) -> str needs { std.tasks.Tasks } fails { bie.zipfront.Error, bie.audio.Error } {
+    let live = bie.zipfront.Live.new()
+    let resampler = bie.audio.Resampler.new(24_000, bie.zipfront.RATE)?
+    let scratch = bie.zipfront.LiveScratch.new()
+    let samples: Vec<f32> = []
+    let sound: Vec<f32> = []
+    let text = ""
+    let at: u64 = 0
+    // Whole steps first. The end is only known after them, with what is left, which may be nothing.
+    loop {
+        let end = std.num.min(at + step, bytes.len())
+        let last = end - at < step
+        read_samples(bytes[at..end], mut samples)
+        sound.clear()
+        resampler.push(samples, mut sound)
+        if last { resampler.finish(mut sound) }
+        text.push(live.push(ear.front, ear.encoder, sound, mut scratch)?.settled)
+        at = end
+        if last { break }
+    }
+    text.push(live.finish(ear.front, ear.encoder, mut scratch)?.settled)
+    text
+}
+
+/// The words of a recording and when the network had heard each, in milliseconds.
+priv fn word_ends(ear: Ear, pcm: [f32]) -> (Vec<str>, Vec<u64>) needs { std.tasks.Tasks } fails { bie.zipfront.Error, bie.zipasr.Error } {
+    let scratch = bie.zipfront.Scratch.new()
+    let work = bie.zipasr.Workspace.new()
+    let features: Vec<f32> = []
+    let rows: Vec<f32> = []
+    let ids: Vec<u32> = []
+    let frames: Vec<u32> = []
+    let words: Vec<str> = []
+    let ends: Vec<u64> = []
+    let from: u64 = 0
+    while from < pcm.len() {
+        let to = bie.zipfront.next_cut(pcm, from)
+        if to - from >= bie.zipfront.MIN_PART && !bie.zipfront.silent(pcm[from..to]) {
+            ear.front.features(pcm[from..to], mut scratch, mut features)?
+            let _ = ear.encoder.encode([], features, mut work, mut rows)?
+            ear.front.decode([], rows, mut scratch, mut ids, mut frames)?
+            let before = words.len()
+            let last = ""
+            for k in 0..ids.len() {
+                let said = plain(ear.front.text(ids[..k + 1])?)
+                // Punctuation and capitals come later, and add nothing.
+                if said == last { continue }
+                let now = said.split(" ")
+                words.truncate(before)
+                for w in now { words.push(w.clone()) }
+                while ends.len() < words.len() { ends.push(0) }
+                ends[words.len() - 1] = from / 16 + frames[k].to_u64() * 40
+                last = said
+            }
+        }
+        from = to
+    }
+    (words, ends)
+}
+
+/// `text` in small letters without punctuation.
+priv fn plain(text: str) -> str { text.lower().replace(".", "").replace(",", "").replace("?", "").trim().clone() }

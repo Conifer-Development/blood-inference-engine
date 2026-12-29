@@ -51,3 +51,24 @@ test "a text that repeats itself for ever is noticed and cut" {
 test "parts are joined as the script wants it" {
     assert joint("", "a") == "" && joint("One.", "Two.") == " " && joint("一。", "二") == "" && joint("一", "two") == " "
 }
+
+test "a partial audio prompt borrows one part, or gathers only the rows of a mixed batch" {
+    let known = [
+        Rows { key: 11, base: 20, rows: [1.0, 2.0, 3.0, 4.0], start: 8, forced: false, recent: [] }
+        Rows { key: 12, base: 30, rows: [5.0, 6.0, 7.0, 8.0], start: 10, forced: false, recent: [] }
+    ]
+    let drafts = [Draft {}, Draft {}]
+    let steps: Vec<bie.model.Step> = []
+    let rows: Vec<f32> = []
+    let text = bie.model.Step { slot: 0, token: 1, pos: 1, logits: true }
+    let a = bie.model.Step { slot: 0, token: 121, pos: 2, logits: false }
+    let b = bie.model.Step { slot: 1, token: 130, pos: 5, logits: false }
+    let batch = [text, a, b]
+    assert gather(batch[0..2], 100, 2, known, mut drafts, mut steps, mut rows) == .Some(0)
+    assert rows.is_empty() && steps[0] == text && steps[1].token == 101
+    assert gather(batch, 100, 2, known, mut drafts, mut steps, mut rows) is .None
+    assert drafts[1].key == 12 && drafts[0].key == NO_KEY
+    assert rows == [3.0, 4.0, 5.0, 6.0] && steps[1].token == 100 && steps[2].token == 101
+    assert gather(batch[0..1], 100, 2, known, mut drafts, mut steps, mut rows) is .None
+    assert rows.is_empty() && steps == [text]
+}

@@ -1,0 +1,64 @@
+namespace bie.phon
+
+test "German ordinals agree with their context, including written dates" {
+    for (text, words) in [
+        ("am 3. Mai", "am dritten mai"), ("der 8. Juli", "der achte juli"),
+        ("in der 5. Minute", "in der fünften minute"), ("an der 1. Tür", "an der ersten tür"),
+        ("zum 11. Mal", "zum elften mal"), ("den 21. September", "den einundzwanzigsten september"),
+        ("am 2.3.2025", "am zweiten dritten zweitausendfünfundzwanzig"),
+        ("seit 1995", "seit neunzehnhundertfünfundneunzig"),
+        ("um 7:03 Uhr", "um sieben uhr drei"), ("19.15 Uhr", "neunzehn uhr fünfzehn"),
+        ("10:00", "zehn uhr"), ("4:2", "vier zu zwei"), ("um 1 Uhr", "um ein uhr")
+    ] { assert german_tokens(text) == words.split(" ") }
+}
+
+test "German prices and units, dotted and letter abbreviations" {
+    for (text, words) in [
+        ("€ 1.230,05", "eintausendzweihundertdreißig euro fünf cent"), ("kostet 1 €", "kostet einen euro"),
+        ("Linie 12 hält", "linie zwölf hält"), ("kostet nur 1 €", "kostet nur einen euro"),
+        ("3.000.000 €", "drei millionen euro"), ("1,5 kg", "eins komma fünf kilogramm"),
+        ("-12 °C", "minus zwölf grad celsius"), ("31 %", "einunddreißig prozent"),
+        ("120 km/h", "einhundertzwanzig kilometer pro stunde"), ("2-4 Tage", "zwei bis vier tage"),
+        ("z.B. Dr. Schulz", "zum beispiel doktor schulz"), ("d. h. ca. 9 Min.", "das heißt circa neun minuten"),
+        ("Musterstr. 5", "musterstraße fünf"), ("PDF und USB", "pe de eff und u ess be"),
+        ("800x600", "achthundert mal sechshundert")
+    ] { assert german_tokens(text) == words.split(" ") }
+}
+
+test "German length, devoicing, umlauts, compounds and prefix stress" {
+    for (word, phones) in [
+        ("gut", "ɡˈuːt"), ("tag", "tˈɑːk"), ("kind", "kˈɪnt"), ("abend", "ˈɑːbənt"),
+        ("schön", "ʃˈøːn"), ("können", "kˌœnən"), ("licht", "lˈɪçt"), ("nacht", "nˈaxt"),
+        ("heute", "hˈɔøtə"), ("spiel", "ʃpˈiːl"), ("stehen", "ʃtˈeːən"), ("verstehen", "fɛɾʃtˈeːən"),
+        ("erzählen", "ɛɾʦˈɛːlən"), ("feig", "fˈIk"), ("pfeil", "pfˈIl"), ("dauert", "dˈWɜt"), ("richtig", "rˈɪçtɪç")
+    ] { assert german(word) == phones }
+    assert german("häuser") == german("häuser")
+    assert german("hausboot") == "${german("haus")}bˌoːt"
+    assert german("arbeitszeit").ends_with("sʦˌIt")
+    assert german("sicherheitsdienst").ends_with("sdˌiːnst")
+    assert language("de-AT")? == .German && language("Deutsch")? == .German
+}
+
+test "German schedules, telephone groups, recipe quantities and Roman ordinals" {
+    for (text, words) in [
+        ("Mo.–Fr. 9:00–20:30 Uhr", "montag bis freitag neun uhr bis zwanzig uhr dreißig"),
+        ("Fr. Müller am Fr.", "frau müller am freitag"),
+        ("Tel. 089 1234567, Durchwahl 12", "telefon null acht neun eins zwei drei vier fünf sechs sieben , durchwahl zwölf"),
+        ("+49 30/765432", "plus vier neun drei null sieben sechs fünf vier drei zwei"),
+        ("mit 1/2 EL Salz", "mit einem halben esslöffel salz"), ("1/2 TL Salz", "ein halber teelöffel salz"), ("1/3 EL Zucker", "ein drittel esslöffel zucker"),
+        ("1 Pck. Mehl, 1 Std.", "ein päckchen mehl , eine stunde"),
+        ("Ludwig XIV. und das 21. Jahrhundert", "ludwig der vierzehnte und das einundzwanzigste jahrhundert"),
+        ("von Karl IV.", "von karl dem vierten"), ("am II. Tag", "am zweiten tag")
+    ] { assert german_tokens(text) == words.split(" ") }
+    assert german("schmidt") == "ʃmˈɪt"
+    assert german("garage").ends_with("ˈɑːʒə")
+    assert german("computer") == "kɔmpjˈuːtɜ"
+    assert german("nation").ends_with("ʦjˈoːn")
+}
+
+test "German keeps non-German accented Latin letters instead of dropping them" {
+    for text in ["é", "Été", "Café", "ñ", "ç", "å", "ø", "æ", "ý", "ð", "þ"] {
+        assert !romance_chunks(text, .German).is_empty()
+    }
+    assert german("café") == german("cafe")
+}

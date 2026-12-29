@@ -1,0 +1,342 @@
+/// Live streams over real sockets: who gets in, and that whoever misbehaves or leaves costs nothing afterwards.
+namespace bie.server
+
+priv const HELLO: str = "GET /v1/realtime?intent=transcription HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+priv const NONCE: str = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+
+/// A client's end of a connection.
+priv linear struct Phone { fd: std.os.Fd, got: std.bytes.Bytes }
+
+priv fn dial(port: u16, head: str) -> Phone needs { std.sys.Net } fails { std.sys.IoError } {
+    dial_raw(port, head)?
+}
+
+priv fn dial_raw(port: u16, head: [u8]) -> Phone needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let p = Phone { fd: move fd, got: std.bytes.Bytes.new() }
+    std.sys.Net.send(p.fd, head) ?? ()
+    p
+}
+
+priv fn Phone.hang_up(move p: Phone) needs { std.sys.Net } {
+    let Phone { fd, .. } = move p
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn Phone.say(p: Phone, text: str) needs { std.sys.Net } { std.sys.Net.send(p.fd, text_frame(text)) ?? () }
+
+/// Reads until `text` has come. False if the connection ends first.
+priv fn Phone.waits_for(mut p: Phone, text: str) -> bool needs { std.sys.Net } {
+    loop {
+        if std.bytes.find(p.got, 0, p.got.len(), text) < p.got.len() { return true }
+        if (std.sys.Net.recv(p.fd, mut p.got) ?? 0) == 0 { return false }
+    }
+}
+
+/// Everything until the connection ends.
+priv fn Phone.rest(mut p: Phone) -> str needs { std.sys.Net } {
+    while (std.sys.Net.recv(p.fd, mut p.got) ?? 0) > 0 {}
+    std.text.from_utf8_lossy(p.got)
+}
+
+/// Runs a server with fake ears while `client` has its port.
+priv fn with_ears(o: Options, ears: bie.server.fake.Ears, client: (u16) -> bool) -> bool needs {
+    std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Signals.TestControl
+} {
+    let ports = std.sync.Channel.new<u16>(1)
+    let served_well = true
+    let good = scope {
+        let served = fork {
+            // However it ends, the client mustn't wait for a port.
+            defer { let _ = ports.close() }
+            let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+            defer handle.release()
+            let _ = ports.try_send(handle.port())
+            provide { bie.server.fake.LiveFake(ears) } {
+                let f = bie.server.fake.Fake { slots: 2, ctx: 100, delay_ms: 1 }
+                run_all(o, move server, handle, bie.server.fake.tokenize, { mut t => f.round(mut t) })?
+            }
+        }
+        let good = if (try ports.recv()) is .Ok(port) { client(port) } else { false }
+        std.sys.Signals.Test.inject(.Int)
+        served_well = std.tasks.Task.join(move served) is .Ok(_)
+        good
+    }
+    ports.release()
+    good && served_well
+}
+
+/// Waits until `done`, for 5 seconds at most.
+priv fn soon(done: () -> bool) -> bool needs { std.sys.Clock } {
+    for _ in 0..1000 {
+        if done() { return true }
+        std.time.sleep(std.time.millis(5))
+    }
+    false
+}
+
+@timeout(ms: 20000)
+test "a client over a socket: a greeting, text while it talks, and a clean end" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.Signals.Test
+    } {
+        let ears = bie.server.fake.Ears.new()
+        defer ears.release()
+        assert with_ears(ears_options(), ears) { port =>
+            // The first event comes in one piece with the request.
+            let hello = std.bytes.Bytes.new()
+            hello.push_str("$HELLO$NONCE\r\n")
+            hello.push_bytes(text_frame(BY_HAND))
+            hello.push_bytes(text_frame(append_event(200, 1)))
+            let p = try dial_raw(port, hello)
+            let .Ok(p) = move p else { return false }
+            defer p.hang_up()
+            // The answer to the nonce of the standard's own example.
+            let good = p.waits_for("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") && p.waits_for("session.created") && p.waits_for("\"delta\":\" 1\"")
+            p.say(COMMIT)
+            good = good && p.waits_for("\"transcript\":\" 1 of 9600\"")
+            std.sys.Net.send(p.fd, frame(true, 8, [3, 232])) ?? ()
+            // Its own code comes back, and then the end.
+            let all = p.rest()
+            good && all.len() > 0 && ears.open_streams() == 0
+        }
+    }
+}
+
+/// What the server says to a request that isn't let in, or lets in and then closes.
+priv fn reply_to(port: u16, head: str) -> str needs { std.sys.Net } {
+    let .Ok(p) = move try dial(port, head) else { return "" }
+    // A goodbye, which as a request makes no sense, so the server closes either way.
+    std.sys.Net.send(p.fd, frame(true, 8, [3, 232])) ?? ()
+    let all = p.rest()
+    p.hang_up()
+    all
+}
+
+@timeout(ms: 20000)
+test "who isn't let in is told why" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.Signals.Test
+    } {
+        let ears = bie.server.fake.Ears.new()
+        defer ears.release()
+        let end = "Connection: close\r\n\r\n"
+        assert with_ears(ears_options(), ears) { port =>
+            let cases: Vec<(str, str)> = [
+                // No upgrade, one to something else, another version, no nonce or a bad one, and a body.
+                ("GET /v1/realtime?intent=transcription HTTP/1.1\r\nHost: localhost\r\n$end", "HTTP/1.1 426")
+                ("${HELLO.replace("websocket", "h2c")}$NONCE\r\n", "HTTP/1.1 426")
+                ("${HELLO.replace("13", "8")}$NONCE\r\n", "HTTP/1.1 426")
+                ("$HELLO\r\n", "HTTP/1.1 400")
+                ("${HELLO}Sec-WebSocket-Key: short\r\n\r\n", "HTTP/1.1 400")
+                ("$HELLO${NONCE}Content-Length: 1\r\n\r\nx", "HTTP/1.1 400")
+                // A conversation, another model, and a page of another origin.
+                ("${HELLO.replace("?intent=transcription", "")}$NONCE\r\n", "This server doesn't hold conversations")
+                ("${HELLO.replace("transcription", "transcription&model=x")}$NONCE\r\n", "HTTP/1.1 404")
+                ("$HELLO${NONCE}Origin: https://evil.example\r\n\r\n", "HTTP/1.1 403")
+                ("${HELLO.replace("Host: localhost", "Host: evil.example")}$NONCE\r\n", "HTTP/1.1 403")
+                ("${HELLO.replace("GET", "POST")}$NONCE\r\n", "HTTP/1.1 405")
+            ]
+            cases.all({ c => reply_to(port, c.0).contains(c.1) }) && ears.open_streams() == 0
+        }
+        // With a key, it must be there, and pages may send it as a protocol.
+        let keyed = ears_options()
+        keyed.api_key = .Some("secret")
+        assert with_ears(keyed, ears) { port =>
+            let browser = "$HELLO${NONCE}Origin: https://page.example\r\nSec-WebSocket-Protocol: realtime, openai-insecure-api-key"
+            reply_to(port, "$HELLO$NONCE\r\n").contains("HTTP/1.1 401") && reply_to(port, "$browser.wrong\r\n\r\n").contains("HTTP/1.1 401")
+                && reply_to(port, "$browser.secret\r\n\r\n").contains("Sec-WebSocket-Protocol: realtime\r\n")
+                && reply_to(port, "$HELLO${NONCE}Authorization: Bearer secret\r\n\r\n").contains("HTTP/1.1 101")
+        }
+        // Without ears there is nothing to connect to.
+        assert with_ears(Options { model_id: "m" }, ears) { port => reply_to(port, "$HELLO$NONCE\r\n").contains("HTTP/1.1 404") }
+    }
+}
+
+/// Waits until the server counts `n` connections. One counts until the server has seen it hang up, which can be after its stream is gone.
+priv fn counts(port: u16, n: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    soon({ => reply_to(port, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").contains("bie_live_connections $n\n") })
+}
+
+/// What a client gets that wants in: a stream, a refusal before or after the handshake, or nothing at all.
+@derive(Copy)
+priv enum Welcome { In, Refused, Late, Nothing }
+
+priv fn Phone.welcome(mut p: Phone) -> Welcome needs { std.sys.Net } {
+    loop {
+        let all = std.text.from_utf8_lossy(p.got)
+        if all.contains("session.created") { return .In }
+        if all.contains("HTTP/1.1 429") { return .Refused }
+        if all.contains("Too many live connections") { return .Late }
+        if (std.sys.Net.recv(p.fd, mut p.got) ?? 0) == 0 { return .Nothing }
+    }
+}
+
+@timeout(ms: 20000)
+test "of many who come at the same moment, as many get in as there is room for, and all others are told" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.Signals.Test
+    } {
+        let ears = bie.server.fake.Ears.new()
+        defer ears.release()
+        assert with_ears(ears_options(), ears) { port =>
+            let good = true
+            for _ in 0..30 {
+                let crowd = Vec.new_linear<Phone>()
+                for _ in 0..8 {
+                    let .Ok(p) = move try dial(port, "$HELLO$NONCE\r\n") else { continue }
+                    crowd.push_linear(move p)
+                }
+                let (inside, told) = (0u64, 0u64)
+                let left = Vec.new_linear<Phone>()
+                crowd.drain_with { move p =>
+                    match p.welcome() {
+                        .In => inside += 1
+                        .Refused | .Late => told += 1
+                        .Nothing => ()
+                    }
+                    left.push_linear(move p)
+                }
+                left.drain_with { move p => p.hang_up() }
+                good = good && inside == bie.server.fake.ROOM && told == 8 - inside && counts(port, 0)
+            }
+            good
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "whoever breaks a rule, leaves or floods costs nothing afterwards, and the others go on" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.Signals.Test
+    } {
+        let ears = bie.server.fake.Ears.new()
+        defer ears.release()
+        assert with_ears(ears_options(), ears) { port =>
+            let hello = "$HELLO$NONCE\r\n"
+            let .Ok(steady) = move try dial(port, hello) else { return false }
+            defer steady.hang_up()
+            steady.say(BY_HAND)
+            steady.say(append_event(100, 1))
+            let good = soon({ => ears.open_streams() == 1 })
+            // Gone in the middle of a sentence, a dozen times, though there is room for only two more.
+            for _ in 0..12 {
+                let .Ok(p) = move try dial(port, hello) else { return false }
+                good = good && p.waits_for("session.created")
+                p.say(BY_HAND)
+                p.say(append_event(5000, bie.server.fake.STUCK))
+                good = good && soon({ => ears.open_streams() == 2 })
+                p.hang_up()
+                good = good && soon({ => ears.open_streams() == 1 })
+            }
+            // Broken rules: no mask, sound as bytes, and too much at once.
+            for bad in [[0x81u8, 1, 'x'].to_vec(), frame(true, 2, "xx"), [0x81u8, 0xff, 0, 0, 0, 0, 1, 0, 0, 0].to_vec()] {
+                let .Ok(p) = move try dial(port, hello) else { return false }
+                p.say(BY_HAND)
+                p.say(append_event(1000, bie.server.fake.STUCK))
+                std.sys.Net.send(p.fd, bad) ?? ()
+                good = good && p.waits_for("session.created") && p.rest() != ""
+                p.hang_up()
+                good = good && soon({ => ears.open_streams() == 1 })
+            }
+            good = good && counts(port, 1)
+            // Two who ask and never read. A third one finds the server full.
+            let .Ok(a) = move try dial(port, hello) else { return false }
+            let .Ok(b) = move try dial(port, hello) else {
+                a.hang_up()
+                return false
+            }
+            good = good && a.waits_for("session.created") && b.waits_for("session.created")
+            let flood: Vec<u8> = []
+            for _ in 0..500 { flood.append_copy(text_frame("{\"type\":\"nonsense\"}")) }
+            for _ in 0..4 { std.sys.Net.send(a.fd, flood) ?? () }
+            good = good && reply_to(port, hello).contains("HTTP/1.1 429")
+            steady.say(append_event(100, 1))
+            good = good && steady.waits_for("\"delta\":\" 1\"")
+            a.hang_up()
+            b.hang_up()
+            steady.say(COMMIT)
+            good && steady.waits_for("\"transcript\":\" 1 of 9600\"")
+        }
+        assert ears.open_streams() == 0
+    }
+}
+
+@timeout(ms: 20000)
+test "many events at once are all answered without waiting for more to come" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.Signals.Test
+    } {
+        let ears = bie.server.fake.Ears.new()
+        defer ears.release()
+        assert with_ears(ears_options(), ears) { port =>
+            let .Ok(p) = move try dial(port, "$HELLO$NONCE\r\n") else { return false }
+            defer p.hang_up()
+            let all: Vec<u8> = []
+            // Their answers are several times what may wait for a client.
+            for _ in 0..1500 { all.append_copy(text_frame("{\"type\":\"nonsense\"}")) }
+            all.append_copy(text_frame("{\"type\":\"last\"}"))
+            let start = std.perf.now_ns()
+            std.sys.Net.send(p.fd, all) ?? ()
+            // Left to the clock, it would take a second for every 64 KiB.
+            p.waits_for("'last' isn't supported") && std.perf.now_ns() - start < 1_500_000_000
+        }
+    }
+}
+
+test "the silent get a ping, and those who are gone, don't read or want nothing are let go" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+        defer handle.release()
+        defer server.close()
+        let ears = bie.server.fake.Ears.new()
+        defer ears.release()
+        let lobby = Lobby.new(9)
+        defer lobby.release()
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller) ?? ()
+        provide { bie.server.fake.LiveFake(ears) } {
+            let h = Hall {}
+            let at: u64 = 1_000_000
+            for id in 0..5 {
+                let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(handle.port()), .None)?
+                let c = Caller { fd: std.os.into_raw(move fd), session: Session { caller: id, salt: id, wishes: Wishes { turns: .None } }, seen: at, asked: at, took: at }
+                c.session.take(append_event(10, 1), ears_options(), mut c.wire)
+                h.callers.insert(id, move c)
+            }
+            // 0 says nothing. 1 answers pings. 2 doesn't read. 3 said goodbye. 4 has so much waiting that the server doesn't read on.
+            let _ = h.callers.modify(4) { mut c =>
+                if std.mem.replace(mut c.session.now, .None) is .Some(i) {
+                    i.came = MAX_WAITING
+                    c.session.now = .Some(i)
+                }
+            }
+            let _ = h.callers.modify(3, { mut c => c.until = at + LINGER_MS })
+            h.look_after(mut poller, lobby, at + 1000)
+            assert h.callers.len() == 5
+            h.look_after(mut poller, lobby, at + LINGER_MS)
+            assert h.callers.len() == 4 && !h.callers.contains(3) && ears.open_streams() == 4
+            for id in [0u64, 1, 4] { let _ = h.callers.modify(id, { mut c => c.took = at + 9_000_000 }) }
+            h.look_after(mut poller, lobby, at + STUCK_MS)
+            assert !h.callers.contains(2) && ears.open_streams() == 3
+            h.look_after(mut poller, lobby, at + SILENCE_MS / 2)
+            assert h.callers.keys().all({ id => h.callers.lookup(id) is .Some(c) && c.wire.tx.view_of() == [0x89, 0] })
+            // No second ping right away.
+            h.look_after(mut poller, lobby, at + SILENCE_MS / 2 + 1000)
+            assert h.callers.lookup(0) is .Some(c) && c.wire.tx.len() == 2
+            let _ = h.callers.modify(1, { mut c => c.seen = at + SILENCE_MS / 2 })
+            h.look_after(mut poller, lobby, at + SILENCE_MS)
+            assert !h.callers.contains(0) && h.callers.len() == 2 && ears.open_streams() == 2
+            let _ = h.callers.modify(1, { mut c => c.seen = at + IDLE_LIVE_MS })
+            h.look_after(mut poller, lobby, at + IDLE_LIVE_MS)
+            assert h.callers.lookup(1) is .Some(c) && c.wire.over && close_code(c.wire) == 1008 && c.session.now is .None
+            h.say_goodbye(mut poller, lobby)
+            assert h.callers.is_empty() && ears.open_streams() == 0
+        }
+    }
+}

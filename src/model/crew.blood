@@ -390,8 +390,11 @@ fn Model.crew_layers(m: Model, data: [u8], c: Cache, batch: [Step], cos: [f32], 
         p += 1
 
         // Attention, a head of a row at a time. A thread finishes the queries, keys and values it needs for itself.
-        let heads = split_of(n * cfg.heads, 2 * hd * longest + TURN, 1, threads)
         let each = cfg.heads / cfg.kv_heads
+        // On the ASR decoder each pair reads the same cache. Keep the second
+        // query on the same core when there are enough pairs for all threads.
+        let grain = if hd == 128 && each == 2 && n * cfg.kv_heads >= threads { 2 } else { 1 }
+        let heads = split_of(n * cfg.heads, 2 * hd * longest + TURN, grain, threads)
         for i in 0..n * cfg.kv_heads { s.paired[i] = false }
         helped = 0
         while turns.claim(p, heads, mut helped) is .Some((low, high)) {

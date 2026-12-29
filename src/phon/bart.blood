@@ -1,0 +1,561 @@
+/// Pure-Blood character-level BART G2P model for unknown English words.
+///
+/// Loads `config.json` and `model.safetensors` (via `bie.safe`), validates every tensor shape
+/// and dtype as untrusted input, and runs exact Post-LN BART encoder + cached greedy decoder.
+namespace bie.phon
+
+priv const BART_POS_OFFSET: u64 = 2
+priv const BART_LN_EPS: f32 = 0.00001
+priv const INV_SQRT_2: f32 = 0.7071067811865475
+priv const MAX_BART_LAYERS: u64 = 16
+priv const MAX_BART_DIM: u64 = 2048
+priv const MAX_BART_FFN: u64 = 8192
+priv const MAX_BART_VOCAB: u64 = 4096
+priv const MAX_BART_POS: u64 = 512
+
+priv struct Linear {
+    w: Vec<f32>
+    b: Vec<f32>
+    out_dim: u64
+    in_dim: u64
+}
+
+priv struct LayerNorm {
+    w: Vec<f32>
+    b: Vec<f32>
+}
+
+priv struct Attention {
+    q: Linear
+    k: Linear
+    v: Linear
+    out: Linear
+}
+
+priv struct EncoderLayer {
+    self_attn: Attention
+    self_attn_ln: LayerNorm
+    fc1: Linear
+    fc2: Linear
+    final_ln: LayerNorm
+}
+
+priv struct DecoderLayer {
+    self_attn: Attention
+    self_attn_ln: LayerNorm
+    cross_attn: Attention
+    cross_attn_ln: LayerNorm
+    fc1: Linear
+    fc2: Linear
+    final_ln: LayerNorm
+}
+
+/// Owned weights and character tables for a BART grapheme-to-phoneme model.
+priv struct BartG2P {
+    d_model: u64
+    enc_heads: u64
+    dec_heads: u64
+    max_pos: u64
+    vocab_size: u64
+    bos_id: u32
+    eos_id: u32
+    dec_start_id: u32
+    scale_embedding: bool
+    /// ASCII grapheme char -> token id (`0` means unsupported).
+    g2i_ascii: [u32; 128]
+    /// Non-ASCII `(codepoint << 32) | id` pairs, sorted.
+    g2i_wide: Vec<u64>
+    /// Token id -> phoneme Unicode scalar (`0` for special tokens 0..=3).
+    i2p: Vec<u32>
+    shared: Vec<f32>
+    final_logits_bias: Vec<f32>
+    enc_pos: Vec<f32>
+    enc_emb_ln: LayerNorm
+    enc_layers: Vec<EncoderLayer>
+    dec_pos: Vec<f32>
+    dec_emb_ln: LayerNorm
+    dec_layers: Vec<DecoderLayer>
+}
+
+priv fn validate_bart_config(config_bytes: [u8]) fails { Error } {
+    validate_bart_config_json(config_bytes) catch {
+        std.json.Bad { at, .. } => fail Error { message: "bad BART config at $at" }
+        _ => ?
+    }
+}
+
+priv fn validate_bart_config_json(config_bytes: [u8]) fails { Error, std.json.Bad } {
+    let root = std.json.Cursor.new(config_bytes)
+    let seen = Set.new<str>()
+    while root.next_field()? is .Some(field) {
+        if !seen.insert(field.key_str()?) {
+            fail Error { message: "duplicate key in BART config" }
+        }
+        let v = field.value
+        v.skip_value()?
+    }
+    if !root.at_end() {
+        fail Error { message: "trailing data in BART config" }
+    }
+}
+
+priv fn load_bart(config_bytes: [u8], weights_bytes: [u8]) -> BartG2P fails { Error } {
+    if config_bytes.len() == 0 || config_bytes.len() > 1024 * 1024 {
+        fail Error { message: "bad BART config size" }
+    }
+    validate_bart_config(config_bytes)?
+    let c = std.json.Cursor.new(config_bytes)
+    let d_model = c.field("d_model")?.as_u64()? catch { std.json.Bad { at, .. } => fail Error { message: "bad BART config at $at" } }
+    let enc_layers_n = c.field("encoder_layers")?.as_u64()? catch { std.json.Bad { at, .. } => fail Error { message: "bad BART config at $at" } }
+    let dec_layers_n = c.field("decoder_layers")?.as_u64()? catch { std.json.Bad { at, .. } => fail Error { message: "bad BART config at $at" } }
+    let enc_heads = c.field("encoder_attention_heads")?.as_u64()? catch { std.json.Bad { at, .. } => fail Error { message: "bad BART config at $at" } }
+    let dec_heads = c.field("decoder_attention_heads")?.as_u64()? catch { std.json.Bad { at, .. } => fail Error { message: "bad BART config at $at" } }
+    let enc_ffn = c.field("encoder_ffn_dim")?.as_u64()? catch { std.json.Bad { at, .. } => fail Error { message: "bad BART config at $at" } }
+    let dec_ffn = c.field("decoder_ffn_dim")?.as_u64()? catch { std.json.Bad { at, .. } => fail Error { message: "bad BART config at $at" } }
+    let max_pos = c.field("max_position_embeddings")?.as_u64()? catch { std.json.Bad { at, .. } => fail Error { message: "bad BART config at $at" } }
+    let vocab_size = c.field("vocab_size")?.as_u64()? catch { std.json.Bad { at, .. } => fail Error { message: "bad BART config at $at" } }
+    let bos_u64 = c.u64_or("bos_token_id", 1) catch { std.json.Bad { at, .. } => fail Error { message: "bad BART config at $at" } }
+    let eos_u64 = c.u64_or("eos_token_id", 2) catch { std.json.Bad { at, .. } => fail Error { message: "bad BART config at $at" } }
+    let dec_start_u64 = c.u64_or("decoder_start_token_id", bos_u64) catch { std.json.Bad { at, .. } => fail Error { message: "bad BART config at $at" } }
+    let scale_embedding = c.bool_or("scale_embedding", false) catch { std.json.Bad { at, .. } => fail Error { message: "bad BART config at $at" } }
+    let grapheme_chars = c.field("grapheme_chars")?.as_str()? catch { std.json.Bad { at, .. } => fail Error { message: "bad BART grapheme_chars at $at" } }
+    let phoneme_chars = c.field("phoneme_chars")?.as_str()? catch { std.json.Bad { at, .. } => fail Error { message: "bad BART phoneme_chars at $at" } }
+
+    if d_model == 0 || d_model > MAX_BART_DIM ||
+       enc_layers_n == 0 || enc_layers_n > MAX_BART_LAYERS ||
+       dec_layers_n == 0 || dec_layers_n > MAX_BART_LAYERS ||
+       enc_heads == 0 || d_model % enc_heads != 0 ||
+       dec_heads == 0 || d_model % dec_heads != 0 ||
+       enc_ffn == 0 || enc_ffn > MAX_BART_FFN ||
+       dec_ffn == 0 || dec_ffn > MAX_BART_FFN ||
+       max_pos < 4 || max_pos > MAX_BART_POS ||
+       vocab_size < 4 || vocab_size > MAX_BART_VOCAB ||
+       bos_u64 >= vocab_size || eos_u64 >= vocab_size || dec_start_u64 >= vocab_size {
+        fail Error { message: "invalid BART hyperparameters" }
+    }
+
+    let g2i_ascii: [u32; 128] = [0; 128]
+    let g2i_wide: Vec<u64> = []
+    let gi: u64 = 0
+    for ch in grapheme_chars.chars() {
+        if gi >= vocab_size { fail Error { message: "grapheme_chars exceeds vocab_size" } }
+        let cp = ch.to_u64().to_u32()
+        if gi > 3 {
+            if cp < 128 {
+                g2i_ascii[cp.to_u64()] = gi.to_u32()
+            } else {
+                g2i_wide.push((cp.to_u64() << 32) | gi)
+            }
+        }
+        gi += 1
+    }
+    g2i_wide.sort()
+
+    let i2p: Vec<u32> = Vec.filled(vocab_size, 0)
+    let pi: u64 = 0
+    for ch in phoneme_chars.chars() {
+        if pi >= vocab_size { fail Error { message: "phoneme_chars exceeds vocab_size" } }
+        if pi > 3 {
+            i2p[pi] = ch.to_u64().to_u32()
+        }
+        pi += 1
+    }
+
+    let sf = bie.safe.parse(weights_bytes) catch {
+        bie.safe.Error { message } => fail Error { message: "BART safetensors: $message" }
+    }
+    let pos_rows = max_pos + BART_POS_OFFSET
+    let shared = read_f32_2d(sf, weights_bytes, "model.shared.weight", vocab_size, d_model)?
+    let final_logits_bias = if sf.find("final_logits_bias") is .Some(_) {
+        read_f32_2d(sf, weights_bytes, "final_logits_bias", 1, vocab_size)?
+    } else {
+        Vec.filled(vocab_size, 0.0)
+    }
+    let enc_pos = read_f32_2d(sf, weights_bytes, "model.encoder.embed_positions.weight", pos_rows, d_model)?
+    let enc_emb_ln = read_ln(sf, weights_bytes, "model.encoder.layernorm_embedding", d_model)?
+    let enc_layers: Vec<EncoderLayer> = Vec.with_capacity(enc_layers_n)
+    for i in 0..enc_layers_n {
+        let p = "model.encoder.layers.$i"
+        enc_layers.push(EncoderLayer {
+            self_attn: read_attn(sf, weights_bytes, "$p.self_attn", d_model)?
+            self_attn_ln: read_ln(sf, weights_bytes, "$p.self_attn_layer_norm", d_model)?
+            fc1: read_linear(sf, weights_bytes, "$p.fc1", enc_ffn, d_model)?
+            fc2: read_linear(sf, weights_bytes, "$p.fc2", d_model, enc_ffn)?
+            final_ln: read_ln(sf, weights_bytes, "$p.final_layer_norm", d_model)?
+        })
+    }
+    let dec_pos = read_f32_2d(sf, weights_bytes, "model.decoder.embed_positions.weight", pos_rows, d_model)?
+    let dec_emb_ln = read_ln(sf, weights_bytes, "model.decoder.layernorm_embedding", d_model)?
+    let dec_layers: Vec<DecoderLayer> = Vec.with_capacity(dec_layers_n)
+    for i in 0..dec_layers_n {
+        let p = "model.decoder.layers.$i"
+        dec_layers.push(DecoderLayer {
+            self_attn: read_attn(sf, weights_bytes, "$p.self_attn", d_model)?
+            self_attn_ln: read_ln(sf, weights_bytes, "$p.self_attn_layer_norm", d_model)?
+            cross_attn: read_attn(sf, weights_bytes, "$p.encoder_attn", d_model)?
+            cross_attn_ln: read_ln(sf, weights_bytes, "$p.encoder_attn_layer_norm", d_model)?
+            fc1: read_linear(sf, weights_bytes, "$p.fc1", dec_ffn, d_model)?
+            fc2: read_linear(sf, weights_bytes, "$p.fc2", d_model, dec_ffn)?
+            final_ln: read_ln(sf, weights_bytes, "$p.final_layer_norm", d_model)?
+        })
+    }
+
+    BartG2P {
+        d_model
+        enc_heads
+        dec_heads
+        max_pos
+        vocab_size
+        bos_id: bos_u64.to_u32()
+        eos_id: eos_u64.to_u32()
+        dec_start_id: dec_start_u64.to_u32()
+        scale_embedding
+        g2i_ascii
+        g2i_wide: move g2i_wide
+        i2p: move i2p
+        shared: move shared
+        final_logits_bias: move final_logits_bias
+        enc_pos: move enc_pos
+        enc_emb_ln: move enc_emb_ln
+        enc_layers: move enc_layers
+        dec_pos: move dec_pos
+        dec_emb_ln: move dec_emb_ln
+        dec_layers: move dec_layers
+    }
+}
+
+/// Token id for grapheme scalar `cp`, or `0` if outside the BART grapheme table.
+priv fn bart_grapheme_id(m: BartG2P, cp: u32) -> u32 {
+    if cp < 128 { return m.g2i_ascii[cp.to_u64()] }
+    let lo: u64 = 0
+    let hi = m.g2i_wide.len()
+    let target = cp.to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let cur = m.g2i_wide[mid] >> 32
+        if cur < target {
+            lo = mid + 1
+        } else if cur > target {
+            hi = mid
+        } else {
+            return (m.g2i_wide[mid] & 0xffffffff).to_u32()
+        }
+    }
+    0
+}
+
+/// Predicts misaki-alphabet phonemes for an unknown word via greedy BART decoding.
+/// Applies the `ɾ -> T` and `ʔ -> t` substitutions to match misaki v1 output.
+priv fn bart_predict(m: BartG2P, word: str) -> str {
+    let gids: Vec<u32> = []
+    for ch in word.chars() {
+        let id = bart_grapheme_id(m, ch)
+        if id != 0 {
+            gids.push(id)
+        }
+    }
+    if gids.len() == 0 { return "" }
+    let step = m.max_pos - 2
+    let out = std.bytes.Bytes.with_capacity(gids.len() * 2 + 8)
+    let start: u64 = 0
+    while start < gids.len() {
+        let end = std.num.min(start + step, gids.len())
+        let inp: Vec<u32> = Vec.with_capacity(end - start + 2)
+        inp.push(m.bos_id)
+        for i in start..end { inp.push(gids[i]) }
+        inp.push(m.eos_id)
+        let gen = bart_generate_chunk(m, inp)
+        for tok in gen {
+            let idx = tok.to_u64()
+            if idx < m.i2p.len() {
+                let cp = m.i2p[idx]
+                if cp != 0 {
+                    // Apply misaki v1 flap/glottal substitution.
+                    let mapped: u32 = if cp == 0x027e { 'T' } else if cp == 0x0294 { 't' } else { cp }
+                    let _ = out.push_scalar(mapped)
+                }
+            }
+        }
+        start = end
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Runs encoder on `src_ids` and greedy-decodes up to `max_pos` tokens.
+priv fn bart_generate_chunk(m: BartG2P, src_ids: [u32]) -> Vec<u32> {
+    let d = m.d_model
+    let slen = src_ids.len()
+    let scale = if m.scale_embedding { d.to_f32().sqrt() } else { 1.0 }
+
+    // 1. Encoder embeddings + positional embeddings + layernorm_embedding.
+    let enc: Vec<f32> = Vec.filled(slen * d, 0.0)
+    for t in 0..slen {
+        let tok_off = src_ids[t].to_u64() * d
+        let pos_off = (t + BART_POS_OFFSET) * d
+        let dst = t * d
+        for j in 0..d {
+            enc[dst + j] = m.shared[tok_off + j] * scale + m.enc_pos[pos_off + j]
+        }
+        layer_norm_inplace(mut enc[dst..dst + d], m.enc_emb_ln)
+    }
+
+    // 2. Encoder layers.
+    let tmp_q: Vec<f32> = Vec.filled(slen * d, 0.0)
+    let tmp_k: Vec<f32> = Vec.filled(slen * d, 0.0)
+    let tmp_v: Vec<f32> = Vec.filled(slen * d, 0.0)
+    let attn_out: Vec<f32> = Vec.filled(slen * d, 0.0)
+    let proj: Vec<f32> = Vec.filled(d, 0.0)
+    let scores: Vec<f32> = Vec.filled(slen, 0.0)
+    for layer in m.enc_layers {
+        // Self-attention Q, K, V for all encoder positions.
+        for t in 0..slen {
+            let x = enc[t * d..(t + 1) * d]
+            linear_vec(layer.self_attn.q, x, mut tmp_q[t * d..(t + 1) * d])
+            linear_vec(layer.self_attn.k, x, mut tmp_k[t * d..(t + 1) * d])
+            linear_vec(layer.self_attn.v, x, mut tmp_v[t * d..(t + 1) * d])
+        }
+        let head_dim = d / m.enc_heads
+        let inv_sqrt_hd = 1.0 / head_dim.to_f32().sqrt()
+        for t in 0..slen {
+            let out_row = t * d
+            for h in 0..m.enc_heads {
+                let ho = h * head_dim
+                let qh = tmp_q[t * d + ho..t * d + ho + head_dim]
+                for s in 0..slen {
+                    let kh = tmp_k[s * d + ho..s * d + ho + head_dim]
+                    scores[s] = bie.kernel.dot(qh, kh) * inv_sqrt_hd
+                }
+                bie.kernel.softmax(mut scores[0..slen])
+                for j in 0..head_dim { attn_out[out_row + ho + j] = 0.0 }
+                for s in 0..slen {
+                    let vh = tmp_v[s * d + ho..s * d + ho + head_dim]
+                    bie.kernel.axpy(scores[s], vh, mut attn_out[out_row + ho..out_row + ho + head_dim])
+                }
+            }
+        }
+        for t in 0..slen {
+            linear_vec(layer.self_attn.out, attn_out[t * d..(t + 1) * d], mut proj)
+            let dst = t * d
+            for j in 0..d { enc[dst + j] += proj[j] }
+            layer_norm_inplace(mut enc[dst..dst + d], layer.self_attn_ln)
+        }
+        // FFN.
+        let ffn_buf: Vec<f32> = Vec.filled(layer.fc1.out_dim, 0.0)
+        for t in 0..slen {
+            let dst = t * d
+            linear_vec(layer.fc1, enc[dst..dst + d], mut ffn_buf)
+            for v in mut ffn_buf { v = gelu(v) }
+            linear_vec(layer.fc2, ffn_buf, mut proj)
+            for j in 0..d { enc[dst + j] += proj[j] }
+            layer_norm_inplace(mut enc[dst..dst + d], layer.final_ln)
+        }
+    }
+
+    // 3. Precompute cross-attention K and V for each decoder layer.
+    let n_dec = m.dec_layers.len()
+    let cross_k: Vec<Vec<f32>> = Vec.with_capacity(n_dec)
+    let cross_v: Vec<Vec<f32>> = Vec.with_capacity(n_dec)
+    let self_k_cache: Vec<Vec<f32>> = Vec.with_capacity(n_dec)
+    let self_v_cache: Vec<Vec<f32>> = Vec.with_capacity(n_dec)
+    for l in 0..n_dec {
+        let ck: Vec<f32> = Vec.filled(slen * d, 0.0)
+        let cv: Vec<f32> = Vec.filled(slen * d, 0.0)
+        for t in 0..slen {
+            let x = enc[t * d..(t + 1) * d]
+            linear_vec(m.dec_layers[l].cross_attn.k, x, mut ck[t * d..(t + 1) * d])
+            linear_vec(m.dec_layers[l].cross_attn.v, x, mut cv[t * d..(t + 1) * d])
+        }
+        cross_k.push(move ck)
+        cross_v.push(move cv)
+        self_k_cache.push(Vec.with_capacity(m.max_pos * d))
+        self_v_cache.push(Vec.with_capacity(m.max_pos * d))
+    }
+
+    // 4. Incremental greedy decoding loop.
+    let dec_ids: Vec<u32> = Vec.with_capacity(m.max_pos)
+    dec_ids.push(m.dec_start_id)
+
+    let h_cur: Vec<f32> = Vec.filled(d, 0.0)
+    let q_buf: Vec<f32> = Vec.filled(d, 0.0)
+    let k_buf: Vec<f32> = Vec.filled(d, 0.0)
+    let v_buf: Vec<f32> = Vec.filled(d, 0.0)
+    let ctx_buf: Vec<f32> = Vec.filled(d, 0.0)
+    let dec_scores: Vec<f32> = Vec.filled(m.max_pos, 0.0)
+    let dec_ffn_buf: Vec<f32> = Vec.filled(m.dec_layers[0].fc1.out_dim, 0.0)
+    let head_dim = d / m.dec_heads
+    let inv_sqrt_hd = 1.0 / head_dim.to_f32().sqrt()
+
+    for step in 0..m.max_pos - 1 {
+        let cur_tok = dec_ids[step].to_u64()
+        let tok_off = cur_tok * d
+        let pos_off = (step + BART_POS_OFFSET) * d
+        for j in 0..d {
+            h_cur[j] = m.shared[tok_off + j] * scale + m.dec_pos[pos_off + j]
+        }
+        layer_norm_inplace(mut h_cur, m.dec_emb_ln)
+
+        let cache_len = step + 1
+        for l in 0..n_dec {
+            let layer = m.dec_layers[l]
+            // Causal self-attention using cached K, V.
+            linear_vec(layer.self_attn.q, h_cur, mut q_buf)
+            linear_vec(layer.self_attn.k, h_cur, mut k_buf)
+            linear_vec(layer.self_attn.v, h_cur, mut v_buf)
+            for j in 0..d {
+                self_k_cache[l].push(k_buf[j])
+                self_v_cache[l].push(v_buf[j])
+            }
+            for h in 0..m.dec_heads {
+                let ho = h * head_dim
+                let qh = q_buf[ho..ho + head_dim]
+                for s in 0..cache_len {
+                    let kh = self_k_cache[l][s * d + ho..s * d + ho + head_dim]
+                    dec_scores[s] = bie.kernel.dot(qh, kh) * inv_sqrt_hd
+                }
+                bie.kernel.softmax(mut dec_scores[0..cache_len])
+                for j in 0..head_dim { ctx_buf[ho + j] = 0.0 }
+                for s in 0..cache_len {
+                    let vh = self_v_cache[l][s * d + ho..s * d + ho + head_dim]
+                    bie.kernel.axpy(dec_scores[s], vh, mut ctx_buf[ho..ho + head_dim])
+                }
+            }
+            linear_vec(layer.self_attn.out, ctx_buf, mut proj)
+            for j in 0..d { h_cur[j] += proj[j] }
+            layer_norm_inplace(mut h_cur, layer.self_attn_ln)
+
+            // Cross-attention over encoder hidden states.
+            linear_vec(layer.cross_attn.q, h_cur, mut q_buf)
+            for h in 0..m.dec_heads {
+                let ho = h * head_dim
+                let qh = q_buf[ho..ho + head_dim]
+                for s in 0..slen {
+                    let kh = cross_k[l][s * d + ho..s * d + ho + head_dim]
+                    scores[s] = bie.kernel.dot(qh, kh) * inv_sqrt_hd
+                }
+                bie.kernel.softmax(mut scores[0..slen])
+                for j in 0..head_dim { ctx_buf[ho + j] = 0.0 }
+                for s in 0..slen {
+                    let vh = cross_v[l][s * d + ho..s * d + ho + head_dim]
+                    bie.kernel.axpy(scores[s], vh, mut ctx_buf[ho..ho + head_dim])
+                }
+            }
+            linear_vec(layer.cross_attn.out, ctx_buf, mut proj)
+            for j in 0..d { h_cur[j] += proj[j] }
+            layer_norm_inplace(mut h_cur, layer.cross_attn_ln)
+
+            // FFN.
+            linear_vec(layer.fc1, h_cur, mut dec_ffn_buf)
+            for v in mut dec_ffn_buf { v = gelu(v) }
+            linear_vec(layer.fc2, dec_ffn_buf, mut proj)
+            for j in 0..d { h_cur[j] += proj[j] }
+            layer_norm_inplace(mut h_cur, layer.final_ln)
+        }
+
+        // Tied lm_head + final_logits_bias, greedy argmax.
+        let best_id: u32 = 0
+        let best_val = std.f32.NEG_INFINITY
+        for v in 0..m.vocab_size {
+            let row = m.shared[v * d..(v + 1) * d]
+            let s = bie.kernel.dot(row, h_cur) + m.final_logits_bias[v]
+            if s > best_val {
+                best_val = s
+                best_id = v.to_u32()
+            }
+        }
+        dec_ids.push(best_id)
+        if best_id == m.eos_id {
+            break
+        }
+    }
+    dec_ids
+}
+
+@inline
+priv fn gelu(x: f32) -> f32 {
+    0.5 * x * (1.0 + (x * INV_SQRT_2).erf())
+}
+
+@inline
+priv fn linear_vec(lin: Linear, x: [f32], mut out: [f32]) {
+    let in_d = lin.in_dim
+    for r in 0..lin.out_dim {
+        out[r] = bie.kernel.dot(lin.w[r * in_d..(r + 1) * in_d], x) + lin.b[r]
+    }
+}
+
+@inline
+priv fn layer_norm_inplace(mut x: [f32], ln: LayerNorm) {
+    let n = x.len()
+    if n == 0 { return }
+    let nf = n.to_f32()
+    let sum: f32 = 0.0
+    for i in 0..n { sum += x[i] }
+    let mean = sum / nf
+    let var_sum: f32 = 0.0
+    for i in 0..n {
+        let diff = x[i] - mean
+        var_sum = diff.fma(diff, var_sum)
+    }
+    let inv_std = 1.0 / (var_sum / nf + BART_LN_EPS).sqrt()
+    for i in 0..n {
+        x[i] = (x[i] - mean) * inv_std * ln.w[i] + ln.b[i]
+    }
+}
+
+priv fn read_f32_tensor(sf: bie.safe.File, data: [u8], name: str, want_shape: [u64]) -> Vec<f32> fails { Error } {
+    let .Some(t) = sf.find(name) else {
+        fail Error { message: "missing BART tensor $name" }
+    }
+    if t.dtype != "F32" {
+        fail Error { message: "BART tensor $name must be F32, got ${t.dtype}" }
+    }
+    if t.shape.len() != want_shape.len() {
+        fail Error { message: "BART tensor $name rank mismatch" }
+    }
+    let elems: u64 = 1
+    for i in 0..want_shape.len() {
+        if t.shape[i] != want_shape[i] {
+            fail Error { message: "BART tensor $name shape mismatch" }
+        }
+        elems *= want_shape[i]
+    }
+    if t.len != elems * 4 || t.offset > data.len() || t.len > data.len() - t.offset {
+        fail Error { message: "BART tensor $name out of bounds" }
+    }
+    bie.safe.floats(data[t.offset..t.offset + t.len]) catch {
+        _ => fail Error { message: "non-finite weight in BART tensor $name" }
+    }
+}
+
+priv fn read_f32_1d(sf: bie.safe.File, data: [u8], name: str, n: u64) -> Vec<f32> fails { Error } {
+    read_f32_tensor(sf, data, name, [n])?
+}
+
+priv fn read_f32_2d(sf: bie.safe.File, data: [u8], name: str, rows: u64, cols: u64) -> Vec<f32> fails { Error } {
+    read_f32_tensor(sf, data, name, [rows, cols])?
+}
+
+priv fn read_ln(sf: bie.safe.File, data: [u8], prefix: str, d: u64) -> LayerNorm fails { Error } {
+    LayerNorm {
+        w: read_f32_1d(sf, data, "$prefix.weight", d)?
+        b: read_f32_1d(sf, data, "$prefix.bias", d)?
+    }
+}
+
+priv fn read_linear(sf: bie.safe.File, data: [u8], prefix: str, out_dim: u64, in_dim: u64) -> Linear fails { Error } {
+    Linear {
+        w: read_f32_2d(sf, data, "$prefix.weight", out_dim, in_dim)?
+        b: read_f32_1d(sf, data, "$prefix.bias", out_dim)?
+        out_dim
+        in_dim
+    }
+}
+
+priv fn read_attn(sf: bie.safe.File, data: [u8], prefix: str, d: u64) -> Attention fails { Error } {
+    Attention {
+        q: read_linear(sf, data, "$prefix.q_proj", d, d)?
+        k: read_linear(sf, data, "$prefix.k_proj", d, d)?
+        v: read_linear(sf, data, "$prefix.v_proj", d, d)?
+        out: read_linear(sf, data, "$prefix.out_proj", d, d)?
+    }
+}

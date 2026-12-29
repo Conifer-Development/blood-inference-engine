@@ -1,9 +1,11 @@
 /// Tiles that stay: weights rearranged once, when a model is loaded, and then read by every product.
 ///
 /// A stored tile takes the bytes of the [[TILE]] rows it holds, exactly, so row `16 * k` of a matrix still starts where
-/// it did. For each block of 32 columns it has 16 `f16` scales and then the weights in groups of 64 bytes, four
-/// neighbouring columns of every row. For 8-bit weights eight groups make a block. For Q4_0 four do, with columns 0 to 15
-/// in the low halves of the bytes and 16 to 31 in the high ones, as in the file.
+/// it did. Blocks of 32 columns are stored in pairs of two: 64 bytes of `f16` scales (16 for the even block, then 16 for
+/// the odd one), followed by the even block's weight groups and the odd block's weight groups in 64-byte vectors (four
+/// neighbouring columns of every row). That makes every pair a whole number of 64-byte cache lines (1088 bytes for Q8_0,
+/// 576 for Q4_0), so every 64-byte vector load stays on one cache line. A lone odd block at the end of a tile keeps its
+/// 32 bytes of scales in front of its weight groups.
 ///
 /// A processor waits for memory less here than on rows: a tile is one stream, and one instruction uses up 64 bytes. With
 /// the scales of the whole tile in front instead, Zen 5 read tiles 1.6 times slower, since they became two streams.
@@ -14,16 +16,21 @@ pub fn DType.tiled(t: DType, u: Unit) -> Option<DType> {
     match t {
         .Q8_0 => .Some(if u is .Sdot { .Q8_0x16s } else { .Q8_0x16 })
         .Q4_0 => .Some(.Q4_0x16)
+        .Q4_K => .Some(.Q4_Kx16)
+        .Q5_K => .Some(.Q5_Kx16)
+        .Q6_K => .Some(.Q6_Kx16)
         _ => .None
     }
 }
 
 /// Whether `t` is a form of stored tiles.
-pub fn DType.is_tiled(t: DType) -> bool { t is .Q8_0x16 || t is .Q8_0x16s || t is .Q4_0x16 }
+pub fn DType.is_tiled(t: DType) -> bool {
+    t is .Q8_0x16 || t is .Q8_0x16s || t is .Q4_0x16 || t is .Q4_Kx16 || t is .Q5_Kx16 || t is .Q6_Kx16
+}
 
 /// Rearranges whole tiles of rows in the file's layout into `out`, for `t` from [[DType.tiled]].
 pub fn store_tiles(t: DType, w: [u8], cols: u64, mut out: [u8])
-    requires t.is_tiled() && w.len() == out.len() && cols % BLOCK == 0 && w.len() % (TILE * t.row_bytes(cols)) == 0
+    requires t.is_tiled() && w.len() == out.len() && cols % t.block_len() == 0 && (cols == 0 && w.len() == 0 || cols > 0 && w.len() % (TILE * t.row_bytes(cols)) == 0)
 {
     let row = t.row_bytes(cols)
     let tile = TILE * row
@@ -33,8 +40,32 @@ pub fn store_tiles(t: DType, w: [u8], cols: u64, mut out: [u8])
         match t {
             .Q4_0x16 => store_tile(18, 0, from, row, mut out[k * tile..(k + 1) * tile])
             .Q8_0x16 => store_tile(34, 128, from, row, mut out[k * tile..(k + 1) * tile])
-            _ => store_tile(34, 0, from, row, mut out[k * tile..(k + 1) * tile])
+            .Q8_0x16s => store_tile(34, 0, from, row, mut out[k * tile..(k + 1) * tile])
+            .Q4_Kx16 | .Q5_Kx16 | .Q6_Kx16 => store_k_tile(t, from, row, mut out[k * tile..(k + 1) * tile])
+            _ => {}
         }
+    }
+}
+
+@inline(always)
+priv fn store_block(size: u64, groups: u64, flips: simd<u32, 4>, q: u64, a0: [u8], a1: [u8], a2: [u8], a3: [u8], sc_at: u64, wt_at: u64, mut out: [u8]) {
+    let _ = size
+    for k in 0..2 {
+        out[sc_at + q * 8 + k] = a0[k]
+        out[sc_at + q * 8 + 2 + k] = a1[k]
+        out[sc_at + q * 8 + 4 + k] = a2[k]
+        out[sc_at + q * 8 + 6 + k] = a3[k]
+    }
+    for h in 0..groups / 4 {
+        let v0 = (std.simd.u32x4.load(a0, 2 + h * 16) ^ flips).to_array()
+        let v1 = (std.simd.u32x4.load(a1, 2 + h * 16) ^ flips).to_array()
+        let v2 = (std.simd.u32x4.load(a2, 2 + h * 16) ^ flips).to_array()
+        let v3 = (std.simd.u32x4.load(a3, 2 + h * 16) ^ flips).to_array()
+        let at = wt_at + h * 256 + q * 16
+        std.simd.u32x4.from_array([v0[0], v1[0], v2[0], v3[0]]).store(mut out, at)
+        std.simd.u32x4.from_array([v0[1], v1[1], v2[1], v3[1]]).store(mut out, at + 64)
+        std.simd.u32x4.from_array([v0[2], v1[2], v2[2], v3[2]]).store(mut out, at + 128)
+        std.simd.u32x4.from_array([v0[3], v1[3], v2[3], v3[3]]).store(mut out, at + 192)
     }
 }
 
@@ -42,6 +73,8 @@ pub fn store_tiles(t: DType, w: [u8], cols: u64, mut out: [u8])
 priv fn store_tile(size: u64, flip: u8, w: [u8], row: u64, mut out: [u8]) {
     let blocks = row / size
     let groups = (size - 2) / 4
+    let wbytes = groups * 64
+    let blk = 32 + wbytes
     let flips = std.simd.u32x4.splat(flip.to_u32() * 0x01010101)
     // Four rows by 16 bytes at a time, as words to transpose.
     for q in 0..TILE / 4 {
@@ -49,38 +82,35 @@ priv fn store_tile(size: u64, flip: u8, w: [u8], row: u64, mut out: [u8]) {
         let r1 = w[(q * 4 + 1) * row..(q * 4 + 2) * row]
         let r2 = w[(q * 4 + 2) * row..(q * 4 + 3) * row]
         let r3 = w[(q * 4 + 3) * row..(q * 4 + 4) * row]
-        for b in 0..blocks {
-            let a0 = r0[b * size..(b + 1) * size]
-            let a1 = r1[b * size..(b + 1) * size]
-            let a2 = r2[b * size..(b + 1) * size]
-            let a3 = r3[b * size..(b + 1) * size]
-            let to = b * (32 + groups * 64)
-            for k in 0..2 {
-                out[to + q * 8 + k] = a0[k]
-                out[to + q * 8 + 2 + k] = a1[k]
-                out[to + q * 8 + 4 + k] = a2[k]
-                out[to + q * 8 + 6 + k] = a3[k]
-            }
-            for h in 0..groups / 4 {
-                let v0 = (std.simd.u32x4.load(a0, 2 + h * 16) ^ flips).to_array()
-                let v1 = (std.simd.u32x4.load(a1, 2 + h * 16) ^ flips).to_array()
-                let v2 = (std.simd.u32x4.load(a2, 2 + h * 16) ^ flips).to_array()
-                let v3 = (std.simd.u32x4.load(a3, 2 + h * 16) ^ flips).to_array()
-                let at = to + 32 + h * 256 + q * 16
-                std.simd.u32x4.from_array([v0[0], v1[0], v2[0], v3[0]]).store(mut out, at)
-                std.simd.u32x4.from_array([v0[1], v1[1], v2[1], v3[1]]).store(mut out, at + 64)
-                std.simd.u32x4.from_array([v0[2], v1[2], v2[2], v3[2]]).store(mut out, at + 128)
-                std.simd.u32x4.from_array([v0[3], v1[3], v2[3], v3[3]]).store(mut out, at + 192)
-            }
+        let p: u64 = 0
+        while p + 2 <= blocks {
+            let pair = p * blk
+            store_block(size, groups, flips, q, r0[p * size..(p + 1) * size], r1[p * size..(p + 1) * size], r2[p * size..(p + 1) * size], r3[p * size..(p + 1) * size], pair, pair + 64, mut out)
+            let b = p + 1
+            store_block(size, groups, flips, q, r0[b * size..(b + 1) * size], r1[b * size..(b + 1) * size], r2[b * size..(b + 1) * size], r3[b * size..(b + 1) * size], pair + 32, pair + 64 + wbytes, mut out)
+            p += 2
+        }
+        if p < blocks {
+            let to = p * blk
+            store_block(size, groups, flips, q, r0[p * size..(p + 1) * size], r1[p * size..(p + 1) * size], r2[p * size..(p + 1) * size], r3[p * size..(p + 1) * size], to, to + 32, mut out)
         }
     }
 }
 
 /// What is added to the weights a kernel for `u` reads from stored tiles.
-priv fn stored_offset(t: DType, u: Unit) -> i32 { if u is .Sdot { 0 } else if t is .Q4_0x16 { 8 } else { 128 } }
+priv fn stored_offset(t: DType, u: Unit) -> i32 {
+    if t is .Q4_Kx16 || t is .Q5_Kx16 { 1 } else if u is .Sdot { 0 } else if t is .Q4_0x16 { 8 } else { 128 }
+}
 
 /// The kernel that reads tiles of `t` where the processor prefers `u`.
-priv fn stored_unit(t: DType, u: Unit) -> Unit { tile_unit(u, t is .Q4_0x16) }
+priv fn stored_unit(t: DType, u: Unit) -> Unit {
+    tile_unit(u, t is .Q4_0x16 || t is .Q4_Kx16 || t is .Q5_Kx16 || t is .Q6_Kx16)
+}
+
+/// Quantized row stride for stored tiles of format `t`.
+priv fn stored_stride(t: DType, u: Unit, cols: u64) -> u64 {
+    if t is .Q6_Kx16 { q6k_quantized_bytes(cols) } else { quantized_bytes(u, cols) }
+}
 
 /// Whether kernels for `u` can read weights of format `t`. Signed and offset 8-bit tiles look alike, but the wrong kernel would give
 /// wrong numbers.
@@ -92,22 +122,41 @@ priv fn readable(t: DType, u: Unit) -> bool {
     }
 }
 
-/// The 16 weight scales of a block.
+/// The 16 weight scales starting at `at`.
 @inline(always)
-priv fn stored_scales(w: [u8]) -> (simd<f32, 8>, simd<f32, 8>) {
-    (std.simd.f16x8.load(w, 0).to_f32(), std.simd.f16x8.load(w, 16).to_f32())
+priv fn stored_scales_at(w: [u8], at: u64) -> (simd<f32, 8>, simd<f32, 8>) {
+    (std.simd.f16x8.load(w, at).to_f32(), std.simd.f16x8.load(w, at + 16).to_f32())
 }
-
-/// Block `b` of a tile whose blocks have `size` bytes of weights: the scales and those.
-@inline(always)
-@overflow(trap)
-priv fn block_of(w: [u8], b: u64, size: u64) -> [u8] { w[b * (size + 32)..b * (size + 32) + size + 32] }
 
 @inline(always)
 priv fn fix_word(x: [u8], at: u64) -> i32 { std.simd.i32x4.load(x, at).to_array()[0] }
 
+@inline(always)
+fn Lanes16.add_even(l: Lanes16, lo: simd<i32, 8>, hi: simd<i32, 8>, sw0: simd<f32, 8>, sw1: simd<f32, 8>, sx: simd<f32, 8>) -> Lanes16 {
+    Lanes16 { a0: std.simd.f32x8.fma(sw0 * sx, lo.to_f32(), l.a0), a1: l.a1, b0: std.simd.f32x8.fma(sw1 * sx, hi.to_f32(), l.b0), b1: l.b1 }
+}
+
+@inline(always)
+fn Lanes16.add_odd(l: Lanes16, lo: simd<i32, 8>, hi: simd<i32, 8>, sw0: simd<f32, 8>, sw1: simd<f32, 8>, sx: simd<f32, 8>) -> Lanes16 {
+    Lanes16 { a0: l.a0, a1: std.simd.f32x8.fma(sw0 * sx, lo.to_f32(), l.a1), b0: l.b0, b1: std.simd.f32x8.fma(sw1 * sx, hi.to_f32(), l.b1) }
+}
+
+@inline(always)
+fn Lanes8.add_even(l: Lanes8, sum: simd<i32, 8>, scale: simd<f32, 8>) -> Lanes8 {
+    Lanes8 { even: std.simd.f32x8.fma(scale, sum.to_f32(), l.even), odd: l.odd }
+}
+
+@inline(always)
+fn Lanes8.add_odd(l: Lanes8, sum: simd<i32, 8>, scale: simd<f32, 8>) -> Lanes8 {
+    Lanes8 { even: l.even, odd: std.simd.f32x8.fma(scale, sum.to_f32(), l.odd) }
+}
+
 /// Runs the tile `w` on `n` inputs. Results for input `k` go to `out[k * step .. k * step + TILE]`.
 priv fn stored_run(t: DType, u: Unit, w: [u8], x: [u8], stride: u64, n: u64, blocks: u64, mut out: [f32], step: u64) {
+    if t is .Q4_Kx16 || t is .Q5_Kx16 || t is .Q6_Kx16 {
+        kstored_run(t, u, w, x, stride, n, blocks, mut out, step)
+        return
+    }
     let q4 = t is .Q4_0x16
     let k: u64 = 0
     while k + 4 <= n {
@@ -132,22 +181,26 @@ priv fn stored_run(t: DType, u: Unit, w: [u8], x: [u8], stride: u64, n: u64, blo
     }
 }
 
-/// Adds the 32 columns of one block to `acc`.
+/// Adds the 32 columns of one block starting at `off` in `w` to `acc`, using two accumulators to halve the `vpdpbusd` chain.
 @inline(always)
 @overflow(wrap)
-priv fn stored_block(q4: bool, w: [u8], x: [u8], acc: simd<i32, 16>) -> simd<i32, 16> {
-    let s = acc
+priv fn stored_block_at(q4: bool, w: [u8], off: u64, x: [u8], acc: simd<i32, 16>) -> simd<i32, 16> {
+    let s0 = acc
+    let s1 = std.simd.i32x16.splat(0)
     if q4 {
         let mask = std.simd.u8x64.splat(15)
         for g in 0..4 {
-            let v = std.simd.u8x64.load(w, 32 + g * 64)
-            s = std.simd.u8x64.usdot(s, v & mask, spread_word(x, g * 4))
-            s = std.simd.u8x64.usdot(s, (v >> std.simd.u8x64.splat(4)) & mask, spread_word(x, 16 + g * 4))
+            let v = std.simd.u8x64.load(w, off + g * 64)
+            s0 = std.simd.u8x64.usdot(s0, v & mask, spread_word(x, g * 4))
+            s1 = std.simd.u8x64.usdot(s1, (v >> std.simd.u8x64.splat(4)) & mask, spread_word(x, 16 + g * 4))
         }
     } else {
-        for g in 0..8 { s = std.simd.u8x64.usdot(s, std.simd.u8x64.load(w, 32 + g * 64), spread_word(x, g * 4)) }
+        for g in 0..4 {
+            s0 = std.simd.u8x64.usdot(s0, std.simd.u8x64.load(w, off + g * 64), spread_word(x, g * 4))
+            s1 = std.simd.u8x64.usdot(s1, std.simd.u8x64.load(w, off + (g + 4) * 64), spread_word(x, 16 + g * 4))
+        }
     }
-    s
+    s0 + s1
 }
 
 @inline(never)
@@ -159,31 +212,48 @@ priv fn stored1_dot(q4: bool, w: [u8], x: [u8], blocks: u64, mut out: [f32]) {
 /// front, because LLVM can then drop most of the bounds checks. Fewer instructions let the processor look further ahead,
 /// and so read memory faster.
 @derive(Copy)
-priv struct Reader { scales: [u8], fixes: [u8], values: [u8] }
+struct Reader { scales: [u8], fixes: [u8], values: [u8] }
 
 @inline(always)
 @overflow(trap)
-priv fn reader(x: [u8], blocks: u64) -> Reader {
+fn reader(x: [u8], blocks: u64) -> Reader {
     Reader { scales: x[0..blocks * 4 + 12], fixes: x[blocks * 4..blocks * 8 + 12], values: x[blocks * 8..] }
 }
 
-/// Moves on by a block with `size` bytes of values.
+/// Moves on by `count` blocks of `size` value bytes each.
 @inline(always)
-priv fn Reader.rest(r: Reader, size: u64) -> Reader { Reader { scales: r.scales[4..], fixes: r.fixes[4..], values: r.values[size..] } }
+@overflow(trap)
+fn Reader.skip(r: Reader, count: u64, size: u64) -> Reader {
+    Reader { scales: r.scales[count * 4..], fixes: r.fixes[count * 4..], values: r.values[count * size..] }
+}
 
 @inline(always)
 priv fn stored1_dot_as(q4: bool, w: [u8], x: [u8], blocks: u64, mut out: [f32]) {
     let size: u64 = if q4 { 288 } else { 544 }
+    let wbytes: u64 = if q4 { 256 } else { 512 }
+    let pair = 2 * size
     let l = Lanes16.zero()
     let r = reader(x, blocks)
     let left = w[0..blocks * size]
-    while left.len() >= size {
+    while left.len() >= pair {
+        let wp = left[0..pair]
+        let xv = r.values[0..64 + ROW_PAD]
+        let fx = r.fixes[0..20]
+        let sc = r.scales[0..20]
+        let s0 = stored_block_at(q4, wp, 64, xv[0..32 + ROW_PAD], std.simd.i32x16.splat(fix_word(fx, 0)))
+        let (sw00, sw01) = stored_scales_at(wp, 0)
+        l = l.add_even(low_half(s0), high_half(s0), sw00, sw01, spread_f32(sc, 0))
+        let s1 = stored_block_at(q4, wp, 64 + wbytes, xv[32..64 + ROW_PAD], std.simd.i32x16.splat(fix_word(fx, 4)))
+        let (sw10, sw11) = stored_scales_at(wp, 32)
+        l = l.add_odd(low_half(s1), high_half(s1), sw10, sw11, spread_f32(sc, 4))
+        left = left[pair..]
+        r = r.skip(2, 32)
+    }
+    if left.len() >= size {
         let wb = left[0..size]
-        let s = stored_block(q4, wb, r.values[0..32 + ROW_PAD], std.simd.i32x16.splat(fix_word(r.fixes, 0)))
-        let (sw0, sw1) = stored_scales(wb)
-        l = l.add(low_half(s), high_half(s), sw0, sw1, spread_f32(r.scales, 0))
-        left = left[size..]
-        r = r.rest(32)
+        let s = stored_block_at(q4, wb, 32, r.values[0..32 + ROW_PAD], std.simd.i32x16.splat(fix_word(r.fixes, 0)))
+        let (sw0, sw1) = stored_scales_at(wb, 0)
+        l = l.add_even(low_half(s), high_half(s), sw0, sw1, spread_f32(r.scales, 0))
     }
     l.put(mut out, 0)
 }
@@ -197,6 +267,8 @@ priv fn stored4_dot(q4: bool, w: [u8], x: [u8], stride: u64, blocks: u64, mut ou
 @overflow(wrap)
 priv fn stored4_dot_as(q4: bool, w: [u8], x: [u8], stride: u64, blocks: u64, mut out: [f32], step: u64) {
     let size: u64 = if q4 { 288 } else { 544 }
+    let wbytes: u64 = if q4 { 256 } else { 512 }
+    let pair = 2 * size
     let r0 = reader(x[0..stride], blocks)
     let r1 = reader(x[stride..2 * stride], blocks)
     let r2 = reader(x[2 * stride..3 * stride], blocks)
@@ -205,14 +277,18 @@ priv fn stored4_dot_as(q4: bool, w: [u8], x: [u8], stride: u64, blocks: u64, mut
     let l1 = Lanes16.zero()
     let l2 = Lanes16.zero()
     let l3 = Lanes16.zero()
-    let left = w[0..blocks * size]
-    while left.len() >= size {
-        let wb = left[0..size]
+    let pair_at: u64 = 0
+    let b: u64 = 0
+    while b < blocks {
+        let odd = b & 1
+        let has_pair = odd == 1 || b + 1 < blocks
+        let sc_at = pair_at + odd * 32
+        let wt_at = pair_at + (if has_pair { 64 + odd * wbytes } else { 32 })
+        let wb = w[wt_at..wt_at + wbytes]
         let s0 = std.simd.i32x16.splat(fix_word(r0.fixes, 0))
         let s1 = std.simd.i32x16.splat(fix_word(r1.fixes, 0))
         let s2 = std.simd.i32x16.splat(fix_word(r2.fixes, 0))
         let s3 = std.simd.i32x16.splat(fix_word(r3.fixes, 0))
-        // Slices of a known length: one check each here, none per load.
         let q0 = r0.values[0..32 + ROW_PAD]
         let q1 = r1.values[0..32 + ROW_PAD]
         let q2 = r2.values[0..32 + ROW_PAD]
@@ -220,7 +296,7 @@ priv fn stored4_dot_as(q4: bool, w: [u8], x: [u8], stride: u64, blocks: u64, mut
         if q4 {
             let mask = std.simd.u8x64.splat(15)
             for g in 0..4 {
-                let v = std.simd.u8x64.load(wb, 32 + g * 64)
+                let v = std.simd.u8x64.load(wb, g * 64)
                 let lo = v & mask
                 let hi = (v >> std.simd.u8x64.splat(4)) & mask
                 s0 = std.simd.u8x64.usdot(std.simd.u8x64.usdot(s0, lo, spread_word(q0, g * 4)), hi, spread_word(q0, 16 + g * 4))
@@ -230,23 +306,24 @@ priv fn stored4_dot_as(q4: bool, w: [u8], x: [u8], stride: u64, blocks: u64, mut
             }
         } else {
             for g in 0..8 {
-                let v = std.simd.u8x64.load(wb, 32 + g * 64)
+                let v = std.simd.u8x64.load(wb, g * 64)
                 s0 = std.simd.u8x64.usdot(s0, v, spread_word(q0, g * 4))
                 s1 = std.simd.u8x64.usdot(s1, v, spread_word(q1, g * 4))
                 s2 = std.simd.u8x64.usdot(s2, v, spread_word(q2, g * 4))
                 s3 = std.simd.u8x64.usdot(s3, v, spread_word(q3, g * 4))
             }
         }
-        let (sw0, sw1) = stored_scales(wb)
+        let (sw0, sw1) = stored_scales_at(w, sc_at)
         l0 = l0.add(low_half(s0), high_half(s0), sw0, sw1, spread_f32(r0.scales, 0))
         l1 = l1.add(low_half(s1), high_half(s1), sw0, sw1, spread_f32(r1.scales, 0))
         l2 = l2.add(low_half(s2), high_half(s2), sw0, sw1, spread_f32(r2.scales, 0))
         l3 = l3.add(low_half(s3), high_half(s3), sw0, sw1, spread_f32(r3.scales, 0))
-        left = left[size..]
-        r0 = r0.rest(32)
-        r1 = r1.rest(32)
-        r2 = r2.rest(32)
-        r3 = r3.rest(32)
+        if odd == 1 { pair_at += pair }
+        r0 = r0.skip(1, 32)
+        r1 = r1.skip(1, 32)
+        r2 = r2.skip(1, 32)
+        r3 = r3.skip(1, 32)
+        b += 1
     }
     l0.put(mut out, 0)
     l1.put(mut out, step)
@@ -284,67 +361,118 @@ priv fn Halves.rows(h: Halves, fix: i32) -> simd<i32, 8> {
 }
 
 @inline(always)
-priv fn wide16(w: [u8], at: u64) -> simd<i16, 16> { std.simd.i16x16.widen_u8(std.simd.u8x16.load(w, 32 + at)) }
+priv fn wide16_at(w: [u8], at: u64) -> simd<i16, 16> { std.simd.i16x16.widen_u8(std.simd.u8x16.load(w, at)) }
+
+@inline(always)
+priv fn madd_block(wb: [u8], off: u64, xb: [u8], fix: i32) -> (simd<i32, 8>, simd<i32, 8>) {
+    let s = Halves.zero()
+    let t = Halves.zero()
+    for g in 0..8 {
+        let p = spread_four_i16(xb, g * 8)
+        s = s.add(p, wide16_at(wb, off + g * 64), wide16_at(wb, off + g * 64 + 16))
+        t = t.add(p, wide16_at(wb, off + g * 64 + 32), wide16_at(wb, off + g * 64 + 48))
+    }
+    (s.rows(fix), t.rows(fix))
+}
 
 /// 8-bit weights with `i16` inputs (`vpmaddwd`).
 @inline(never)
 priv fn stored1_madd(w: [u8], x: [u8], blocks: u64, mut out: [f32]) {
     let l = Lanes16.zero()
-    for b in 0..blocks {
-        let wb = block_of(w, b, 512)
-        let from = blocks * 8 + b * 64
-        let xb = x[from..from + 64 + ROW_PAD]
-        let s = Halves.zero()
-        let t = Halves.zero()
-        for g in 0..8 {
-            let p = spread_four_i16(xb, g * 8)
-            s = s.add(p, wide16(wb, g * 64), wide16(wb, g * 64 + 16))
-            t = t.add(p, wide16(wb, g * 64 + 32), wide16(wb, g * 64 + 48))
-        }
-        let fix = fix_word(x, blocks * 4 + b * 4)
-        let (sw0, sw1) = stored_scales(wb)
-        l = l.add(s.rows(fix), t.rows(fix), sw0, sw1, spread_f32(x, b * 4))
+    let r = reader(x, blocks)
+    let left = w[0..blocks * 544]
+    while left.len() >= 1088 {
+        let wp = left[0..1088]
+        let xv = r.values[0..128 + ROW_PAD]
+        let (lo0, hi0) = madd_block(wp, 64, xv[0..64 + ROW_PAD], fix_word(r.fixes, 0))
+        let (sw00, sw01) = stored_scales_at(wp, 0)
+        l = l.add_even(lo0, hi0, sw00, sw01, spread_f32(r.scales, 0))
+        let (lo1, hi1) = madd_block(wp, 576, xv[64..128 + ROW_PAD], fix_word(r.fixes, 4))
+        let (sw10, sw11) = stored_scales_at(wp, 32)
+        l = l.add_odd(lo1, hi1, sw10, sw11, spread_f32(r.scales, 4))
+        left = left[1088..]
+        r = r.skip(2, 64)
+    }
+    if left.len() >= 544 {
+        let wb = left[0..544]
+        let (lo, hi) = madd_block(wb, 32, r.values[0..64 + ROW_PAD], fix_word(r.fixes, 0))
+        let (sw0, sw1) = stored_scales_at(wb, 0)
+        l = l.add_even(lo, hi, sw0, sw1, spread_f32(r.scales, 0))
     }
     l.put(mut out, 0)
+}
+
+@inline(always)
+priv fn madd4_half(wb: [u8], off: u64, q0: [u8], q1: [u8], q2: [u8], q3: [u8],
+    f0: i32, f1: i32, f2: i32, f3: i32) -> (simd<i32, 8>, simd<i32, 8>, simd<i32, 8>, simd<i32, 8>)
+{
+    let s0 = Halves.zero()
+    let s1 = Halves.zero()
+    let s2 = Halves.zero()
+    let s3 = Halves.zero()
+    for g in 0..8 {
+        let v = wide16_at(wb, off + g * 64)
+        let u = wide16_at(wb, off + g * 64 + 16)
+        s0 = s0.add(spread_four_i16(q0, g * 8), v, u)
+        s1 = s1.add(spread_four_i16(q1, g * 8), v, u)
+        s2 = s2.add(spread_four_i16(q2, g * 8), v, u)
+        s3 = s3.add(spread_four_i16(q3, g * 8), v, u)
+    }
+    (s0.rows(f0), s1.rows(f1), s2.rows(f2), s3.rows(f3))
 }
 
 /// Eight rows at a time: AVX2 hasn't the registers for the sums of 16 rows and four inputs.
 @inline(never)
 priv fn stored4_madd(w: [u8], x: [u8], stride: u64, blocks: u64, mut out: [f32], step: u64) {
-    let fix = blocks * 4
     let x0 = x[0..stride]
     let x1 = x[stride..2 * stride]
     let x2 = x[2 * stride..3 * stride]
     let x3 = x[3 * stride..4 * stride]
     for side in 0..2 {
+        let r0 = reader(x0, blocks)
+        let r1 = reader(x1, blocks)
+        let r2 = reader(x2, blocks)
+        let r3 = reader(x3, blocks)
         let l0 = Lanes8.zero()
         let l1 = Lanes8.zero()
         let l2 = Lanes8.zero()
         let l3 = Lanes8.zero()
-        for b in 0..blocks {
-            let wb = block_of(w, b, 512)
-            let from = blocks * 8 + b * 64
-            let q0 = x0[from..from + 64 + ROW_PAD]
-            let q1 = x1[from..from + 64 + ROW_PAD]
-            let q2 = x2[from..from + 64 + ROW_PAD]
-            let q3 = x3[from..from + 64 + ROW_PAD]
-            let s0 = Halves.zero()
-            let s1 = Halves.zero()
-            let s2 = Halves.zero()
-            let s3 = Halves.zero()
-            for g in 0..8 {
-                let v = wide16(wb, g * 64 + side * 32)
-                let u = wide16(wb, g * 64 + side * 32 + 16)
-                s0 = s0.add(spread_four_i16(q0, g * 8), v, u)
-                s1 = s1.add(spread_four_i16(q1, g * 8), v, u)
-                s2 = s2.add(spread_four_i16(q2, g * 8), v, u)
-                s3 = s3.add(spread_four_i16(q3, g * 8), v, u)
-            }
+        let left = w[0..blocks * 544]
+        while left.len() >= 1088 {
+            let wp = left[0..1088]
+            let q0 = r0.values[0..128 + ROW_PAD]
+            let q1 = r1.values[0..128 + ROW_PAD]
+            let q2 = r2.values[0..128 + ROW_PAD]
+            let q3 = r3.values[0..128 + ROW_PAD]
+            let (a0, a1, a2, a3) = madd4_half(wp, 64 + side * 32, q0[0..64 + ROW_PAD], q1[0..64 + ROW_PAD], q2[0..64 + ROW_PAD], q3[0..64 + ROW_PAD],
+                fix_word(r0.fixes, 0), fix_word(r1.fixes, 0), fix_word(r2.fixes, 0), fix_word(r3.fixes, 0))
+            let sw0 = std.simd.f16x8.load(wp, side * 16).to_f32()
+            l0 = l0.add_even(a0, sw0 * spread_f32(r0.scales, 0))
+            l1 = l1.add_even(a1, sw0 * spread_f32(r1.scales, 0))
+            l2 = l2.add_even(a2, sw0 * spread_f32(r2.scales, 0))
+            l3 = l3.add_even(a3, sw0 * spread_f32(r3.scales, 0))
+            let (b0, b1, b2, b3) = madd4_half(wp, 576 + side * 32, q0[64..128 + ROW_PAD], q1[64..128 + ROW_PAD], q2[64..128 + ROW_PAD], q3[64..128 + ROW_PAD],
+                fix_word(r0.fixes, 4), fix_word(r1.fixes, 4), fix_word(r2.fixes, 4), fix_word(r3.fixes, 4))
+            let sw1 = std.simd.f16x8.load(wp, 32 + side * 16).to_f32()
+            l0 = l0.add_odd(b0, sw1 * spread_f32(r0.scales, 4))
+            l1 = l1.add_odd(b1, sw1 * spread_f32(r1.scales, 4))
+            l2 = l2.add_odd(b2, sw1 * spread_f32(r2.scales, 4))
+            l3 = l3.add_odd(b3, sw1 * spread_f32(r3.scales, 4))
+            left = left[1088..]
+            r0 = r0.skip(2, 64)
+            r1 = r1.skip(2, 64)
+            r2 = r2.skip(2, 64)
+            r3 = r3.skip(2, 64)
+        }
+        if left.len() >= 544 {
+            let wb = left[0..544]
+            let (a0, a1, a2, a3) = madd4_half(wb, 32 + side * 32, r0.values[0..64 + ROW_PAD], r1.values[0..64 + ROW_PAD], r2.values[0..64 + ROW_PAD], r3.values[0..64 + ROW_PAD],
+                fix_word(r0.fixes, 0), fix_word(r1.fixes, 0), fix_word(r2.fixes, 0), fix_word(r3.fixes, 0))
             let sw = std.simd.f16x8.load(wb, side * 16).to_f32()
-            l0 = l0.block(s0.rows(fix_word(x0, fix + b * 4)), sw * spread_f32(x0, b * 4))
-            l1 = l1.block(s1.rows(fix_word(x1, fix + b * 4)), sw * spread_f32(x1, b * 4))
-            l2 = l2.block(s2.rows(fix_word(x2, fix + b * 4)), sw * spread_f32(x2, b * 4))
-            l3 = l3.block(s3.rows(fix_word(x3, fix + b * 4)), sw * spread_f32(x3, b * 4))
+            l0 = l0.add_even(a0, sw * spread_f32(r0.scales, 0))
+            l1 = l1.add_even(a1, sw * spread_f32(r1.scales, 0))
+            l2 = l2.add_even(a2, sw * spread_f32(r2.scales, 0))
+            l3 = l3.add_even(a3, sw * spread_f32(r3.scales, 0))
         }
         l0.put(mut out, side * 8)
         l1.put(mut out, step + side * 8)
@@ -353,82 +481,140 @@ priv fn stored4_madd(w: [u8], x: [u8], stride: u64, blocks: u64, mut out: [f32],
     }
 }
 
-/// Adds one block's sums to a lane and swaps the two.
 @inline(always)
-priv fn Lanes8.block(l: Lanes8, sum: simd<i32, 8>, scale: simd<f32, 8>) -> Lanes8 {
-    Lanes8 { even: l.odd, odd: std.simd.f32x8.fma(scale, sum.to_f32(), l.even) }
-}
+@overflow(wrap)
+fn Lanes8.put(l: Lanes8, mut out: [f32], at: u64) { std.simd.f32x8.store_slice(l.even + l.odd, mut out, at) }
 
 @inline(always)
 @overflow(wrap)
-priv fn Lanes8.put(l: Lanes8, mut out: [f32], at: u64) { std.simd.f32x8.store_slice(l.even + l.odd, mut out, at) }
-
-/// Adds the products of one input with the 32 weights of a line, eight rows, to `acc`.
-@inline(always)
-@overflow(wrap)
-priv fn nibble_line(acc: simd<i16, 16>, v: simd<u8, 32>, x: [u8], g: u64) -> simd<i16, 16> {
+priv fn pairs_block(wb: [u8], off: u64, xb: [u8], fix: i32, zu: simd<u8, 32>, zi0: simd<i8, 32>, zi1: simd<i8, 32>) -> (simd<i32, 8>, simd<i32, 8>) {
     let mask = std.simd.u8x32.splat(15)
-    acc + byte_pairs(std.simd.i8x32.load(x, g * 32), v & mask)
-        + byte_pairs(std.simd.i8x32.load(x, 128 + g * 32), (v >> std.simd.u8x32.splat(4)) & mask)
+    let sh4 = std.simd.u8x32.splat(4)
+    let ones = std.simd.i16x16.splat(1)
+    let s = std.simd.i16x16.splat(0)
+    let t = s
+    for g in 0..4 {
+        let p0 = spread_four(xb, g * 4)
+        let p1 = spread_four(xb, 16 + g * 4)
+        let v0 = std.simd.u8x32.load(wb, off + g * 64)
+        let v1 = std.simd.u8x32.load(wb, off + 32 + g * 64)
+        s = s + byte_pairs(opaque_i8(p0, zi0), opaque_u8(v0 & mask, zu)) + byte_pairs(opaque_i8(p1, zi0), opaque_u8((v0 >> sh4) & mask, zu))
+        t = t + byte_pairs(opaque_i8(p0, zi1), opaque_u8(v1 & mask, zu)) + byte_pairs(opaque_i8(p1, zi1), opaque_u8((v1 >> sh4) & mask, zu))
+    }
+    let f = std.simd.i32x8.splat(fix)
+    (f + std.simd.i16x16.madd(s, ones), f + std.simd.i16x16.madd(t, ones))
 }
 
 /// Q4_0 with `u8 * i8` pair sums (`vpmaddubsw`), whose eight steps can't overflow 16 bits (see [[byte_pairs]]).
 @inline(never)
 @overflow(wrap)
 priv fn stored1_pairs(w: [u8], x: [u8], blocks: u64, mut out: [f32]) {
-    let ones = std.simd.i16x16.splat(1)
     let l = Lanes16.zero()
-    for b in 0..blocks {
-        let wb = block_of(w, b, 256)
-        let xb = x[blocks * 40 + b * 256..blocks * 40 + b * 256 + 256]
-        let s = std.simd.i16x16.splat(0)
-        let t = s
-        for g in 0..4 {
-            s = nibble_line(s, std.simd.u8x32.load(wb, 32 + g * 64), xb, g)
-            t = nibble_line(t, std.simd.u8x32.load(wb, 64 + g * 64), xb, g)
-        }
-        let fix = std.simd.i32x8.splat(fix_word(x, blocks * 4 + b * 4))
-        let (sw0, sw1) = stored_scales(wb)
-        l = l.add(fix + std.simd.i16x16.madd(s, ones), fix + std.simd.i16x16.madd(t, ones), sw0, sw1, spread_f32(x, b * 4))
+    let r = reader(x, blocks)
+    let left = w[0..blocks * 288]
+    let zu = std.simd.u8x32.splat(0u8.black_box())
+    let zi0 = std.simd.i8x32.splat(0i8.black_box())
+    let zi1 = std.simd.i8x32.splat(0i8.black_box())
+    while left.len() >= 576 {
+        let wp = left[0..576]
+        let xv = r.values[0..64 + ROW_PAD]
+        let (lo0, hi0) = pairs_block(wp, 64, xv[0..32 + ROW_PAD], fix_word(r.fixes, 0), zu, zi0, zi1)
+        let (sw00, sw01) = stored_scales_at(wp, 0)
+        l = l.add_even(lo0, hi0, sw00, sw01, spread_f32(r.scales, 0))
+        let (lo1, hi1) = pairs_block(wp, 320, xv[32..64 + ROW_PAD], fix_word(r.fixes, 4), zu, zi0, zi1)
+        let (sw10, sw11) = stored_scales_at(wp, 32)
+        l = l.add_odd(lo1, hi1, sw10, sw11, spread_f32(r.scales, 4))
+        left = left[576..]
+        r = r.skip(2, 32)
+    }
+    if left.len() >= 288 {
+        let wb = left[0..288]
+        let (lo, hi) = pairs_block(wb, 32, r.values[0..32 + ROW_PAD], fix_word(r.fixes, 0), zu, zi0, zi1)
+        let (sw0, sw1) = stored_scales_at(wb, 0)
+        l = l.add_even(lo, hi, sw0, sw1, spread_f32(r.scales, 0))
     }
     l.put(mut out, 0)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pairs4_half(wb: [u8], off: u64, q0: [u8], q1: [u8], q2: [u8], q3: [u8],
+    f0: i32, f1: i32, f2: i32, f3: i32, zu: simd<u8, 32>, zi: simd<i8, 32>) -> (simd<i32, 8>, simd<i32, 8>, simd<i32, 8>, simd<i32, 8>)
+{
+    let mask = std.simd.u8x32.splat(15)
+    let sh4 = std.simd.u8x32.splat(4)
+    let ones = std.simd.i16x16.splat(1)
+    let z = std.simd.i16x16.splat(0)
+    let (s0, s1, s2, s3) = (z, z, z, z)
+    for g in 0..4 {
+        let v = std.simd.u8x32.load(wb, off + g * 64)
+        let lo = opaque_u8(v & mask, zu)
+        let hi = opaque_u8((v >> sh4) & mask, zu)
+        s0 = s0 + byte_pairs(opaque_i8(spread_four(q0, g * 4), zi), lo) + byte_pairs(opaque_i8(spread_four(q0, 16 + g * 4), zi), hi)
+        s1 = s1 + byte_pairs(opaque_i8(spread_four(q1, g * 4), zi), lo) + byte_pairs(opaque_i8(spread_four(q1, 16 + g * 4), zi), hi)
+        s2 = s2 + byte_pairs(opaque_i8(spread_four(q2, g * 4), zi), lo) + byte_pairs(opaque_i8(spread_four(q2, 16 + g * 4), zi), hi)
+        s3 = s3 + byte_pairs(opaque_i8(spread_four(q3, g * 4), zi), lo) + byte_pairs(opaque_i8(spread_four(q3, 16 + g * 4), zi), hi)
+    }
+    (std.simd.i32x8.splat(f0) + std.simd.i16x16.madd(s0, ones),
+     std.simd.i32x8.splat(f1) + std.simd.i16x16.madd(s1, ones),
+     std.simd.i32x8.splat(f2) + std.simd.i16x16.madd(s2, ones),
+     std.simd.i32x8.splat(f3) + std.simd.i16x16.madd(s3, ones))
 }
 
 @inline(never)
 @overflow(wrap)
 priv fn stored4_pairs(w: [u8], x: [u8], stride: u64, blocks: u64, mut out: [f32], step: u64) {
-    let ones = std.simd.i16x16.splat(1)
-    let fix = blocks * 4
     let x0 = x[0..stride]
     let x1 = x[stride..2 * stride]
     let x2 = x[2 * stride..3 * stride]
     let x3 = x[3 * stride..4 * stride]
+    let zu = std.simd.u8x32.splat(0u8.black_box())
+    let zi = std.simd.i8x32.splat(0i8.black_box())
     for side in 0..2 {
+        let r0 = reader(x0, blocks)
+        let r1 = reader(x1, blocks)
+        let r2 = reader(x2, blocks)
+        let r3 = reader(x3, blocks)
         let l0 = Lanes8.zero()
         let l1 = Lanes8.zero()
         let l2 = Lanes8.zero()
         let l3 = Lanes8.zero()
-        for b in 0..blocks {
-            let wb = block_of(w, b, 256)
-            let from = blocks * 40 + b * 256
-            let q0 = x0[from..from + 256]
-            let q1 = x1[from..from + 256]
-            let q2 = x2[from..from + 256]
-            let q3 = x3[from..from + 256]
-            let z = std.simd.i16x16.splat(0)
-            let (s0, s1, s2, s3) = (z, z, z, z)
-            for g in 0..4 {
-                let v = std.simd.u8x32.load(wb, 32 + g * 64 + side * 32)
-                s0 = nibble_line(s0, v, q0, g)
-                s1 = nibble_line(s1, v, q1, g)
-                s2 = nibble_line(s2, v, q2, g)
-                s3 = nibble_line(s3, v, q3, g)
-            }
+        let left = w[0..blocks * 288]
+        while left.len() >= 576 {
+            let wp = left[0..576]
+            let q0 = r0.values[0..64 + ROW_PAD]
+            let q1 = r1.values[0..64 + ROW_PAD]
+            let q2 = r2.values[0..64 + ROW_PAD]
+            let q3 = r3.values[0..64 + ROW_PAD]
+            let (a0, a1, a2, a3) = pairs4_half(wp, 64 + side * 32, q0[0..32 + ROW_PAD], q1[0..32 + ROW_PAD], q2[0..32 + ROW_PAD], q3[0..32 + ROW_PAD],
+                fix_word(r0.fixes, 0), fix_word(r1.fixes, 0), fix_word(r2.fixes, 0), fix_word(r3.fixes, 0), zu, zi)
+            let sw0 = std.simd.f16x8.load(wp, side * 16).to_f32()
+            l0 = l0.add_even(a0, sw0 * spread_f32(r0.scales, 0))
+            l1 = l1.add_even(a1, sw0 * spread_f32(r1.scales, 0))
+            l2 = l2.add_even(a2, sw0 * spread_f32(r2.scales, 0))
+            l3 = l3.add_even(a3, sw0 * spread_f32(r3.scales, 0))
+            let (b0, b1, b2, b3) = pairs4_half(wp, 320 + side * 32, q0[32..64 + ROW_PAD], q1[32..64 + ROW_PAD], q2[32..64 + ROW_PAD], q3[32..64 + ROW_PAD],
+                fix_word(r0.fixes, 4), fix_word(r1.fixes, 4), fix_word(r2.fixes, 4), fix_word(r3.fixes, 4), zu, zi)
+            let sw1 = std.simd.f16x8.load(wp, 32 + side * 16).to_f32()
+            l0 = l0.add_odd(b0, sw1 * spread_f32(r0.scales, 4))
+            l1 = l1.add_odd(b1, sw1 * spread_f32(r1.scales, 4))
+            l2 = l2.add_odd(b2, sw1 * spread_f32(r2.scales, 4))
+            l3 = l3.add_odd(b3, sw1 * spread_f32(r3.scales, 4))
+            left = left[576..]
+            r0 = r0.skip(2, 32)
+            r1 = r1.skip(2, 32)
+            r2 = r2.skip(2, 32)
+            r3 = r3.skip(2, 32)
+        }
+        if left.len() >= 288 {
+            let wb = left[0..288]
+            let (a0, a1, a2, a3) = pairs4_half(wb, 32 + side * 32, r0.values[0..32 + ROW_PAD], r1.values[0..32 + ROW_PAD], r2.values[0..32 + ROW_PAD], r3.values[0..32 + ROW_PAD],
+                fix_word(r0.fixes, 0), fix_word(r1.fixes, 0), fix_word(r2.fixes, 0), fix_word(r3.fixes, 0), zu, zi)
             let sw = std.simd.f16x8.load(wb, side * 16).to_f32()
-            l0 = l0.block(std.simd.i32x8.splat(fix_word(x0, fix + b * 4)) + std.simd.i16x16.madd(s0, ones), sw * spread_f32(x0, b * 4))
-            l1 = l1.block(std.simd.i32x8.splat(fix_word(x1, fix + b * 4)) + std.simd.i16x16.madd(s1, ones), sw * spread_f32(x1, b * 4))
-            l2 = l2.block(std.simd.i32x8.splat(fix_word(x2, fix + b * 4)) + std.simd.i16x16.madd(s2, ones), sw * spread_f32(x2, b * 4))
-            l3 = l3.block(std.simd.i32x8.splat(fix_word(x3, fix + b * 4)) + std.simd.i16x16.madd(s3, ones), sw * spread_f32(x3, b * 4))
+            l0 = l0.add_even(a0, sw * spread_f32(r0.scales, 0))
+            l1 = l1.add_even(a1, sw * spread_f32(r1.scales, 0))
+            l2 = l2.add_even(a2, sw * spread_f32(r2.scales, 0))
+            l3 = l3.add_even(a3, sw * spread_f32(r3.scales, 0))
         }
         l0.put(mut out, side * 8)
         l1.put(mut out, step + side * 8)
@@ -448,20 +634,20 @@ priv fn signed_group(acc: simd<i32, 8>, w: simd<i8, 32>, x: simd<i8, 16>, lane: 
     ]))
 }
 
-/// The sums of eight rows for the block of weights `w` and of inputs `x`. `side` is 0, or 32 for the last eight rows.
+/// The sums of eight rows for the block of weights starting at `off` in `w` and of inputs `x`.
 @inline(always)
 @overflow(wrap)
-priv fn signed_block(q4: bool, w: [u8], side: u64, x: [u8]) -> simd<i32, 8> {
+priv fn signed_block_at(q4: bool, w: [u8], off: u64, x: [u8]) -> simd<i32, 8> {
     let lo = std.simd.i8x16.load(x, 0)
     let hi = std.simd.i8x16.load(x, 16)
     let s = std.simd.i32x8.splat(0)
     if !q4 {
-        return signed_half(signed_half(s, w, 32 + side, lo), w, 288 + side, hi)
+        return signed_half(signed_half(s, w, off, lo), w, off + 256, hi)
     }
     let mask = std.simd.i8x32.splat(15)
     let eight = std.simd.i8x32.splat(8)
     for g in 0..4 {
-        let v = std.simd.i8x32.load(w, 32 + g * 64 + side)
+        let v = std.simd.i8x32.load(w, off + g * 64)
         s = signed_group(s, (v & mask) - eight, lo, g)
         s = signed_group(s, ((v >> std.simd.i8x32.splat(4)) & mask) - eight, hi, g)
     }
@@ -475,13 +661,27 @@ priv fn stored1_sdot(q4: bool, w: [u8], x: [u8], blocks: u64, mut out: [f32]) {
 
 @inline(always)
 priv fn stored1_sdot_as(q4: bool, w: [u8], x: [u8], blocks: u64, mut out: [f32]) {
-    let size: u64 = if q4 { 256 } else { 512 }
+    let size: u64 = if q4 { 288 } else { 544 }
+    let wbytes: u64 = if q4 { 256 } else { 512 }
+    let pair = 2 * size
     let l = Lanes16.zero()
-    for b in 0..blocks {
-        let wb = block_of(w, b, size)
-        let xb = x[blocks * 8 + b * 32..blocks * 8 + b * 32 + 32]
-        let (sw0, sw1) = stored_scales(wb)
-        l = l.add(signed_block(q4, wb, 0, xb), signed_block(q4, wb, 32, xb), sw0, sw1, spread_f32(x, b * 4))
+    let r = reader(x, blocks)
+    let left = w[0..blocks * size]
+    while left.len() >= pair {
+        let wp = left[0..pair]
+        let xv = r.values[0..64]
+        let (sw00, sw01) = stored_scales_at(wp, 0)
+        l = l.add_even(signed_block_at(q4, wp, 64, xv[0..32]), signed_block_at(q4, wp, 96, xv[0..32]), sw00, sw01, spread_f32(r.scales, 0))
+        let (sw10, sw11) = stored_scales_at(wp, 32)
+        l = l.add_odd(signed_block_at(q4, wp, 64 + wbytes, xv[32..64]), signed_block_at(q4, wp, 96 + wbytes, xv[32..64]), sw10, sw11, spread_f32(r.scales, 4))
+        left = left[pair..]
+        r = r.skip(2, 32)
+    }
+    if left.len() >= size {
+        let wb = left[0..size]
+        let xv = r.values[0..32]
+        let (sw0, sw1) = stored_scales_at(wb, 0)
+        l = l.add_even(signed_block_at(q4, wb, 32, xv), signed_block_at(q4, wb, 64, xv), sw0, sw1, spread_f32(r.scales, 0))
     }
     l.put(mut out, 0)
 }
@@ -493,23 +693,48 @@ priv fn stored4_sdot(q4: bool, w: [u8], x: [u8], stride: u64, blocks: u64, mut o
 
 @inline(always)
 priv fn stored4_sdot_as(q4: bool, w: [u8], x: [u8], stride: u64, blocks: u64, mut out: [f32], step: u64) {
-    let size: u64 = if q4 { 256 } else { 512 }
-    let x1 = x[stride..]
-    let x2 = x[2 * stride..]
-    let x3 = x[3 * stride..]
+    let size: u64 = if q4 { 288 } else { 544 }
+    let wbytes: u64 = if q4 { 256 } else { 512 }
+    let pair = 2 * size
+    let x0 = x[0..stride]
+    let x1 = x[stride..2 * stride]
+    let x2 = x[2 * stride..3 * stride]
+    let x3 = x[3 * stride..4 * stride]
     for side in 0..2 {
+        let r0 = reader(x0, blocks)
+        let r1 = reader(x1, blocks)
+        let r2 = reader(x2, blocks)
+        let r3 = reader(x3, blocks)
         let l0 = Lanes8.zero()
         let l1 = Lanes8.zero()
         let l2 = Lanes8.zero()
         let l3 = Lanes8.zero()
-        for b in 0..blocks {
-            let wb = block_of(w, b, size)
+        let left = w[0..blocks * size]
+        while left.len() >= pair {
+            let wp = left[0..pair]
+            let sw0 = std.simd.f16x8.load(wp, side * 16).to_f32()
+            l0 = l0.add_even(signed_block_at(q4, wp, 64 + side * 32, r0.values[0..32]), sw0 * spread_f32(r0.scales, 0))
+            l1 = l1.add_even(signed_block_at(q4, wp, 64 + side * 32, r1.values[0..32]), sw0 * spread_f32(r1.scales, 0))
+            l2 = l2.add_even(signed_block_at(q4, wp, 64 + side * 32, r2.values[0..32]), sw0 * spread_f32(r2.scales, 0))
+            l3 = l3.add_even(signed_block_at(q4, wp, 64 + side * 32, r3.values[0..32]), sw0 * spread_f32(r3.scales, 0))
+            let sw1 = std.simd.f16x8.load(wp, 32 + side * 16).to_f32()
+            l0 = l0.add_odd(signed_block_at(q4, wp, 64 + wbytes + side * 32, r0.values[32..64]), sw1 * spread_f32(r0.scales, 4))
+            l1 = l1.add_odd(signed_block_at(q4, wp, 64 + wbytes + side * 32, r1.values[32..64]), sw1 * spread_f32(r1.scales, 4))
+            l2 = l2.add_odd(signed_block_at(q4, wp, 64 + wbytes + side * 32, r2.values[32..64]), sw1 * spread_f32(r2.scales, 4))
+            l3 = l3.add_odd(signed_block_at(q4, wp, 64 + wbytes + side * 32, r3.values[32..64]), sw1 * spread_f32(r3.scales, 4))
+            left = left[pair..]
+            r0 = r0.skip(2, 32)
+            r1 = r1.skip(2, 32)
+            r2 = r2.skip(2, 32)
+            r3 = r3.skip(2, 32)
+        }
+        if left.len() >= size {
+            let wb = left[0..size]
             let sw = std.simd.f16x8.load(wb, side * 16).to_f32()
-            let at = blocks * 8 + b * 32
-            l0 = l0.block(signed_block(q4, wb, side * 32, x[at..at + 32]), sw * spread_f32(x, b * 4))
-            l1 = l1.block(signed_block(q4, wb, side * 32, x1[at..at + 32]), sw * spread_f32(x1, b * 4))
-            l2 = l2.block(signed_block(q4, wb, side * 32, x2[at..at + 32]), sw * spread_f32(x2, b * 4))
-            l3 = l3.block(signed_block(q4, wb, side * 32, x3[at..at + 32]), sw * spread_f32(x3, b * 4))
+            l0 = l0.add_even(signed_block_at(q4, wb, 32 + side * 32, r0.values[0..32]), sw * spread_f32(r0.scales, 0))
+            l1 = l1.add_even(signed_block_at(q4, wb, 32 + side * 32, r1.values[0..32]), sw * spread_f32(r1.scales, 0))
+            l2 = l2.add_even(signed_block_at(q4, wb, 32 + side * 32, r2.values[0..32]), sw * spread_f32(r2.scales, 0))
+            l3 = l3.add_even(signed_block_at(q4, wb, 32 + side * 32, r3.values[0..32]), sw * spread_f32(r3.scales, 0))
         }
         l0.put(mut out, side * 8)
         l1.put(mut out, step + side * 8)
@@ -536,13 +761,17 @@ priv fn matmul_stored(t: DType, w: [u8], rows: u64, cols: u64, x: [f32], n: u64,
     let offset = stored_offset(t, u)
     let row = w.len() / rows
     let blocks = cols / BLOCK
-    let stride = quantized_bytes(u, cols)
+    let stride = stored_stride(t, u, cols)
     grow(mut s.inputs, n * stride, 0)
     let each = chunk_items(n, if n * cols < COPY_WORK { 1 } else { threads }, 2)
     std.tasks.par_for_chunks_mut(mut s.inputs[0..n * stride], each * stride) { c, mut out =>
         for k in 0..out.len() / stride {
             let i = c * each + k
-            quantize_row(u, offset, x[i * cols..(i + 1) * cols], mut out[k * stride..(k + 1) * stride])
+            if t is .Q6_Kx16 {
+                quantize_q6k(x[i * cols..(i + 1) * cols], mut out[k * stride..(k + 1) * stride])
+            } else {
+                quantize_row(u, offset, x[i * cols..(i + 1) * cols], mut out[k * stride..(k + 1) * stride])
+            }
         }
     }
     let tiles = rows / TILE

@@ -1,0 +1,314 @@
+namespace bie.say
+
+/// What a fake hand says: one sample for each letter, which depends on the text, the voice and the speed.
+priv fn hum(t: Task, mut out: Vec<f32>) -> Option<str> {
+    if t.piece.text.contains("broken") { return .Some("it broke") }
+    let b: [u8] = t.piece.text
+    for c in b { out.push(((c.to_u64() + t.voice * 7) % 100).to_f32() / 100.0 * t.speed) }
+    .None
+}
+
+priv struct Heard { sounds: Map<u64, Vec<u8>>, over: Vec<u64>, failed: Vec<str> }
+
+/// Runs `threads` hands while `play` feeds the pool, and takes in everything until all texts are over.
+priv fn hear(p: Pool, threads: u64) -> Heard needs { std.tasks.Tasks } {
+    let h = Heard { sounds: Map.new(), over: [], failed: [] }
+    let hands: Vec<u64> = [i for i in 0..threads]
+    scope {
+        let work = fork {
+            provide { Share(std.sync.Shared.new_atomic(threads)) } {
+                std.tasks.par_for(hands) { _i => p.work { mut _w, t, mut out => hum(t, mut out) } }
+            }
+        }
+        while p.has_work() {
+            for e in move p.events(1_000_000) {
+                match e {
+                    .Sound { id, bytes } => {
+                        let all = h.sounds.remove(id) ?? []
+                        all.append_move(move bytes)
+                        h.sounds.insert(id, move all)
+                    }
+                    .Done { id } => h.over.push(id)
+                    .Failed { message, .. } => h.failed.push(message)
+                }
+            }
+        }
+        p.close()
+        std.tasks.Task.join(move work)
+    }
+    h
+}
+
+priv fn alone(text: str, voice: u64, speed: f32) -> Vec<u8> {
+    let out: Vec<f32> = []
+    for p in pieces(text) { let _ = hum(Task { id: 0, generation: 0, place: 0, piece: p.clone(), voice, speed }, mut out) }
+    to_bytes(out)
+}
+
+priv fn story(i: u64) -> str {
+    let out = ""
+    for k in 0..i * 3 % 11 + 1 { out.push("Story $i has a sentence number $k, which is neither long nor short. ") }
+    out
+}
+
+test "every text comes back whole and in order, for any number of hands" {
+    provide { std.tasks.PoolTasks } {
+        for threads in [1u64, 2, 5, 8] {
+            for spare in [false, true] {
+                let p = Pool.new(threads, spare)
+                for i in 0..12 {
+                    p.open(i, i % 3, 1.0 + i.to_f32() / 20.0)
+                    p.add(i, pieces(story(i)), true)
+                }
+                let h = hear(p, threads)
+                p.release()
+                assert h.over.len() == 12 && h.failed.is_empty()
+                for i in 0..12 { assert (h.sounds.get_cloned(i) ?? []) == alone(story(i), i % 3, 1.0 + i.to_f32() / 20.0) }
+            }
+        }
+    }
+}
+
+test "a text that fails ends, and the others go on" {
+    provide { std.tasks.PoolTasks } {
+        let p = Pool.new(3, true)
+        for i in 0..5 {
+            p.open(i, 0, 1.0)
+            p.add(i, pieces(if i == 2 { "This one is fine for a while, and long enough. Then it is broken. And more." } else { story(i) }), true)
+        }
+        let h = hear(p, 3)
+        p.release()
+        assert h.failed == ["it broke"]
+        assert h.over.len() == 4 && !h.over.contains(2)
+    }
+}
+
+test "a cancelled text is never heard of again, and one without pieces is over at once" {
+    provide { std.tasks.PoolTasks } {
+        let p = Pool.new(2, true)
+        p.open(1, 0, 1.0)
+        p.add(1, pieces(story(7)), true)
+        p.open(2, 0, 1.0)
+        p.add(2, [], true)
+        p.open(3, 0, 1.0)
+        p.add(3, pieces(story(3)), true)
+        p.cancel(1)
+        let h = hear(p, 2)
+        p.release()
+        assert h.over.contains(2) && h.over.contains(3) && h.over.len() == 2
+        assert !h.sounds.contains(1)
+        // Cancelling what isn't there does nothing.
+        let q = Pool.new(1, false)
+        q.cancel(9)
+        q.add(9, pieces("Hello."), true)
+        assert !q.has_work()
+        q.release()
+    }
+}
+
+test "pieces may come bit by bit" {
+    provide { std.tasks.PoolTasks } {
+        let p = Pool.new(2, false)
+        p.open(1, 0, 1.0)
+        let all = pieces(story(7))
+        for piece in all { p.add(1, [piece.clone()], false) }
+        p.add(1, [], true)
+        let h = hear(p, 2)
+        p.release()
+        assert (h.sounds.get_cloned(1) ?? []) == alone(story(7), 0, 1.0)
+    }
+}
+
+/// The ids and places of the tasks that come next, with nobody bringing any back.
+priv fn next_tasks(p: Pool, count: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for _ in 0..count { if p.take() is .Some((t, _s)) { out.push((t.id, t.place)) } }
+    out
+}
+
+test "a long text leaves room for whoever comes next, whose first piece is next" {
+    let p = Pool.new(4, true)
+    p.open(1, 0, 1.0)
+    p.add(1, pieces("This sentence has more than forty letters. ".repeat(9)), true)
+    // The first piece alone, until it's back.
+    let .Some((t, s)) = p.take() else { assert false
+        return }
+    assert t.id == 1 && t.place == 0 && next_tasks(p, 3).is_empty()
+    p.put_back(t, move s, [], .None)
+    // Then all hands but one.
+    assert next_tasks(p, 4) == [(1, 1), (1, 2), (1, 3)]
+    p.open(2, 0, 1.0)
+    p.add(2, pieces("Me too."), true)
+    assert next_tasks(p, 1) == [(2, 0)]
+    p.close()
+    p.release()
+}
+
+test "texts take turns by how much they have said" {
+    let p = Pool.new(1, false)
+    for id in 1..3 {
+        p.open(id, 0, 1.0)
+        p.add(id, pieces(if id == 1 { story(7) } else { "Yes, that one is mine.\n\nNo, that one is yours.\n\nWell, take both of them then." }), true)
+    }
+    let order = ""
+    while p.take() is .Some((t, s)) {
+        order.push("${t.id}")
+        p.put_back(t, move s, [], .None)
+    }
+    // The first text starts with a longer piece, so the second gets two before it goes on.
+    assert order.starts_with("12212")
+    p.close()
+    p.release()
+}
+
+test "what is said at once has a limit" {
+    // A 100-letter piece needs 128 places after padding and rounding.
+    for (room, count) in [(ROOM, 4u64), (NANO_ROOM, 2u64)] {
+        let p = Pool.new(8, false)
+        p.board.with { mut b => b.room = room }
+        let long = "word ".repeat(20)
+        for id in 0..8 {
+            p.open(id, 0, 1.0)
+            p.add(id, pieces(long), true)
+        }
+        assert next_tasks(p, 8).len() == count
+        p.close()
+        p.release()
+    }
+}
+
+test "samples to bytes" { assert to_bytes([0.0, 1.0, -1.0, 7.0]) == [0u8, 0, 0xff, 0x7f, 1, 0x80, 0xff, 0x7f] }
+
+test "a hand returning after cancellation cannot answer a new text with the same id" {
+    let p = Pool.new(2, false)
+    p.open(7, 0, 1.0)
+    p.add(7, pieces("Old."), true)
+    let .Some((old, a)) = p.take() else { assert false; return }
+    p.cancel(7)
+    p.open(7, 1, 1.0)
+    p.add(7, pieces("New."), true)
+    let .Some((newer, b)) = p.take() else { assert false; return }
+    p.put_back(old, move a, [1, 2], .None)
+    assert p.events(0).is_empty()
+    p.put_back(newer, move b, [3, 4], .None)
+    let events = p.events(0)
+    p.close()
+    p.release()
+    assert events.len() == 2
+    assert events[0] is .Sound { id: 7, bytes } && bytes == [3u8, 4]
+    assert events[1] is .Done { id: 7 }
+}
+
+test "a steady stream of one-piece texts cannot starve a second piece" {
+    let p = Pool.new(1, true)
+    p.open(1, 0, 1.0)
+    p.add(1, pieces("One."), false)
+    p.add(1, pieces("Two."), true)
+    let .Some((first, space)) = p.take() else { assert false; return }
+    p.put_back(first, move space, [], .None)
+    let served = false
+    for id in 2..66u64 {
+        p.open(id, 0, 1.0)
+        p.add(id, pieces("Hi."), true)
+        let .Some((t, s)) = p.take() else { assert false; return }
+        p.put_back(t, move s, [], .None)
+        let _ = p.events(0)
+        if t.id == 1 { served = true; break }
+    }
+    p.close()
+    p.release()
+    assert served
+}
+
+test "closing the pool wakes event readers and prevents reopening while a hand returns" {
+    let p = Pool.new(1, false)
+    p.open(1, 0, 1.0)
+    p.add(1, pieces("One."), true)
+    let .Some((t, s)) = p.take() else { assert false; return }
+    let _ = p.news.try_recv()
+    p.close()
+    assert p.news.try_recv() is .Err(.Closed)
+    p.open(2, 0, 1.0)
+    p.add(2, pieces("Two."), true)
+    p.put_back(t, move s, [], .None)
+    assert !p.has_work()
+    assert p.news.try_recv() is .Err(.Closed)
+    p.release()
+}
+
+priv fn made_up_guest() -> Speaker needs { std.tasks.Tasks } fails { Error } {
+    let config = "${MADE_UP_CONFIG[..MADE_UP_CONFIG.len() - 2]},\"es\":{\"weights_file\":\"es.st\",\"voices\":\"es.npz\"}}}"
+    Speaker.load(Files { language: .Spanish, config, vocab: made_up_vocab(), dictionary: [], unknown: .None, weights: made_up_weights(), voices: made_up_voices() })?
+}
+
+/// Waits until a wanted speaker is there or refused.
+priv fn settled(p: Pool, speaker: u64) -> Ready {
+    loop {
+        let r = p.ready(speaker)
+        if r != .Soon { return r }
+        let _ = p.events(1_000_000)
+    }
+}
+
+test "speakers come when they are wanted, once each, and one that failed is tried again" {
+    provide { std.tasks.PoolTasks } {
+        let p = Pool.new(2, true)
+        let loads = std.sync.Shared.new_atomic(0)
+        scope {
+            let fetcher = fork {
+                p.fetch { place =>
+                    let nth = loads.with { n => n.fetch_add(1, .Relaxed) }
+                    if place == 2 && nth < 2 { .Err(Error { message: "no file" }) } else { try made_up_guest() }
+                }
+            }
+            assert p.want(0) == .Yes && p.ready(1) == .Soon && !p.has_work() && !p.can_say(1, "casa")
+            assert p.want(1) == .Soon && p.want(2) == .Soon && p.want(1) != .No("")
+            assert settled(p, 1) == .Yes && settled(p, 2) == .No("no file")
+            assert p.want(1) == .Yes && p.can_say(1, "casa") && !p.can_say(1, "?!") && !p.has_work() && !p.someone_waits()
+            assert p.want(2) == .Soon && settled(p, 2) == .Yes
+            let total: u64 = loads.with { n => n.load(.Relaxed) }
+            assert total == 3
+            p.close()
+            assert p.want(3) == .Soon && !p.has_work()
+            std.tasks.Task.join(move fetcher)
+        }
+        loads.release_atomic()
+        p.release()
+    }
+}
+
+/// Whose pieces a lone hand takes, one after the other.
+priv fn turns(speakers: [u64]) -> Vec<u64> {
+    let p = Pool.new(4, false)
+    for id in 0..3u64 {
+        p.open_as(id, speakers[id], 0, 1.0)
+        p.add(id, pieces(story(id + 5)), true)
+    }
+    let order: Vec<u64> = []
+    while p.take() is .Some((t, s)) {
+        assert t.speaker == speakers[t.id]
+        order.push(t.id)
+        p.put_back(t, move s, [], .None)
+    }
+    p.close()
+    p.release()
+    order
+}
+
+test "the texts of all speakers take turns as one" {
+    let same = turns([0, 0, 0])
+    assert same.len() > 6 && turns([0, 1, 2]) == same && turns([2, 1, 1]) == same
+}
+
+test "closing during a load discards the languages still in the queue" {
+    let p = Pool.new(1, true)
+    assert p.want(1) == .Soon && p.want(2) == .Soon
+    // Close while the first load is in progress. The second can never start.
+    p.fetch { place =>
+        assert place == 1
+        p.close()
+        .Err(Error { message: "missing" })
+    }
+    assert !p.has_work() && !p.someone_waits()
+    p.release()
+}

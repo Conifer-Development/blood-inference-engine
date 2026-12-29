@@ -109,6 +109,15 @@ test "a speech's fields are checked" {
     assert said(",\"model\":\"tts-1\"") == "404 model"
     assert said(",\"response_format\":\"mp3\"") == "400 response_format"
     assert said(",\"speed\":1.5") == "400 speed" && said(",\"speed\":\"1\"") == "400 speed"
+    let fast = voices()
+    fast.speeds = true
+    for (speed, want) in [("1", 1.0f32), ("0.25", 0.25), ("4", 4.0)] {
+        assert read_script("{\"input\":\"hi\",\"speed\":$speed}", fast, 1)?.input is .Script { speed: got, .. } && got == want
+    }
+    assert said(",\"speed\":1.00000001") == "400 speed"
+    for speed in ["0.2", "4.1", "-1", "1e99", "true", "0.249999999", "4.00000001"] {
+        assert (try read_script("{\"input\":\"hi\",\"speed\":$speed}", fast, 1)) is .Err(ApiError { status: 400, param: "speed", .. })
+    }
     assert said(",\"stream_format\":\"sse\"") == "400 stream_format"
     assert said(",\"voice\":7") == "400 voice" && said(",\"nonsense\":1") == "400 nonsense"
     assert (try read_script("{}", voices(), 1)) is .Err(ApiError { param: "input", .. })
@@ -195,5 +204,38 @@ test "a recording may be larger than other bodies, but not without end" {
         ])?
         assert got[0].contains("heard 1500000 bytes") && got[1].starts_with("HTTP/1.1 413") && got[2].starts_with("HTTP/1.1 413")
         assert got[3].starts_with("HTTP/1.1 413") && got[4].contains("heard 1500000 bytes")
+    }
+}
+
+test "timestamps use repeated fields in either order and default to segments" {
+    let o = voices()
+    o.timestamps = true
+    let key = "timestamp_granularities[]"
+    let both = read_recording(MEDIA, form([(key.clone(), "word"), ("file", "wav"), ("response_format", "verbose_json"), (key.clone(), "segment"), ("stream", "true")]), o)?
+    assert both.job.timed && !both.stream && both.shape == .Timed(.Verbose { words: true, segments: true })
+    let one = read_recording(MEDIA, form([("file", "wav"), ("response_format", "verbose_json"), (key.clone(), "word")]), o)?
+    assert one.shape == .Timed(.Verbose { words: true, segments: false })
+    let def = read_recording(MEDIA, form([("file", "wav"), ("response_format", "verbose_json")]), o)?
+    assert def.shape == .Timed(.Verbose { words: false, segments: true })
+    let plain = read_recording(MEDIA, form([("file", "wav"), ("stream", "true")]), o)?
+    assert !plain.job.timed && plain.stream && plain.shape is .Json
+    for (fmt, value) in [("srt", "word"), ("json", "segment"), ("verbose_json", "words"), ("verbose_json", "")] {
+        let r = try read_recording(MEDIA, form([("file", "wav"), ("response_format", fmt.clone()), (key.clone(), value.clone())]), o)
+        assert r is .Err(ApiError { status: 400, param, .. }) && param == key
+    }
+    assert heard([("file", "wav"), ("response_format", "verbose_json"), (key.clone(), "segment")]) == "400 timestamp_granularities[]"
+}
+
+test "subtitle replies have their own media type and never send JSON events" {
+    let o = voices()
+    o.timestamps = true
+    let f = flight(false, false, 1)
+    f.kind = .Listen
+    f.words = [bie.hear.Word { text: "Hello!", start: 1, end: 230 }]
+    for (name, mime, stamp) in [("srt", "application/x-subrip", "00:00:00,230"), ("vtt", "text/vtt", "00:00:00.230")] {
+        let ask = read_recording(MEDIA, form([("file", "wav"), ("response_format", name.clone()), ("stream", "true")]), o)?
+        assert ask.job.timed && !ask.stream
+        f.shape = ask.shape
+        assert f.media().starts_with(mime) && f.body().to_str()?.contains(stamp)
     }
 }

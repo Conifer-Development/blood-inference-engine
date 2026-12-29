@@ -1,0 +1,132 @@
+/// Resampling for sound that comes in pieces.
+namespace bie.audio
+
+/// Turns pieces of sound from one rate to another. What comes out, put together, is what [[resample]] makes of the whole, to the bit.
+/// It holds back the few samples that depend on what follows: 1.6 ms from 24 to 16 kHz.
+pub struct Resampler {
+    priv from: u64
+    priv to: u64
+    /// An output sample is `whole` + `rest` / `step_den` input samples after the one before.
+    priv whole: u64
+    priv rest: u64
+    priv step_den: u64
+    priv half: u64
+    /// A row of weights for each place between two input samples that came up so far.
+    priv bank: Vec<f32> = []
+    /// The row of each place in `bank`, from 1 on, or 0 if it has none yet.
+    priv rows: Vec<u32> = []
+    /// The input from sample `first` on.
+    priv kept: Vec<f32> = []
+    priv first: u64 = 0
+    /// Output samples so far. The next one is `phase` / `step_den` past the input sample `center`.
+    priv made: u64 = 0
+    priv center: u64 = 0
+    priv phase: u64 = 0
+}
+
+/// Refuses rates outside 4,000 to 768,000 Hz, and pairs without a small common ratio, such as 44,101 to 16,000.
+pub fn Resampler.new(from: u32, to: u32) -> Resampler fails { Error } {
+    let r = Resampler.for_file(from, to)?
+    if r.step_den > MAX_POLYPHASE { fail .BadRate { rate: from } }
+    r
+}
+
+/// Also takes odd rates, as far as `MAX_WEIGHTS` goes.
+fn Resampler.for_file(from: u32, to: u32) -> Resampler fails { Error } {
+    if from < MIN_RATE || from > MAX_RATE { fail .BadRate { rate: from } }
+    if to < MIN_RATE || to > MAX_RATE { fail .BadRate { rate: to } }
+    let a = from.to_u64()
+    let b = to.to_u64()
+    let g = gcd_u64(a, b)
+    let r = Resampler { from: a, to: b, whole: a / b, rest: a % b / g, step_den: b / g, half: std.f64.ceil(SINC_HALF_ZEROES.to_f64() / Resampler.scale(a, b)).to_u64() }
+    if r.step_den * (2 * r.half + 1) > MAX_WEIGHTS { fail .BadRate { rate: from } }
+    r.rows = Vec.filled(r.step_den, 0)
+    r
+}
+
+/// The highest frequency that stays, as a part of the input's highest.
+priv fn Resampler.scale(from: u64, to: u64) -> f64 { (if to < from { to.to_f64() / from.to_f64() } else { 1.0 }) * ROLLOFF }
+
+/// Where the weights for `phase` / `step_den` of the way between two samples begin in `bank`.
+priv fn Resampler.row(mut r: Resampler, phase: u64) -> u64 {
+    let size = 2 * r.half + 1
+    if r.rows[phase] == 0 {
+        let at = r.bank.len()
+        for _ in 0..size { r.bank.push(0.0) }
+        fill_taps(phase.to_f64() / r.step_den.to_f64(), Resampler.scale(r.from, r.to), r.half, 1.0 / bessel_i0(KAISER_BETA), mut r.bank.slice_mut(at, at + size))
+        r.rows[phase] = (at / size + 1).to_u32()
+    }
+    (r.rows[phase].to_u64() - 1) * size
+}
+
+/// Takes in `x` and appends what it settles to `out`.
+pub fn Resampler.push(mut r: Resampler, x: [f32], mut out: Vec<f32>) {
+    if r.from == r.to {
+        append_samples(mut out, x)
+        return
+    }
+    // In pieces, since it keeps a copy of what it takes in.
+    let at: u64 = 0
+    while at < x.len() {
+        let to = std.num.min(at + 65536, x.len())
+        r.push_piece(x[at..to], mut out)
+        at = to
+    }
+}
+
+priv fn Resampler.push_piece(mut r: Resampler, x: [f32], mut out: Vec<f32>) {
+    append_samples(mut r.kept, x)
+    let end = r.first + r.kept.len()
+    while r.center + r.half < end { r.step(end, mut out) }
+    // What the next output sample starts from.
+    let keep = std.num.min(std.u64.saturating_sub(r.center, r.half), end)
+    let drop = keep - r.first
+    let left = r.kept.len() - drop
+    // Not before it pays, for a stream in tiny pieces.
+    if drop >= left {
+        r.kept.copy_within(0, drop, left)
+        r.kept.truncate(left)
+        r.first = keep
+    }
+}
+
+/// Appends the rest to `out`, as if silence followed. The next piece starts a new sound.
+pub fn Resampler.finish(mut r: Resampler, mut out: Vec<f32>) {
+    let end = r.first + r.kept.len()
+    if r.from != r.to {
+        let total = resampled_len(end, r.from, r.to)
+        while r.made < total { r.step(end, mut out) }
+    }
+    r.kept.clear()
+    r.first = 0
+    r.made = 0
+    r.center = 0
+    r.phase = 0
+}
+
+/// Makes the next output sample of a sound whose input ends at `end`, for now or for good.
+priv fn Resampler.step(mut r: Resampler, end: u64, mut out: Vec<f32>) {
+    let (center, phase) = (r.center, r.phase)
+    let size = 2 * r.half + 1
+    let lo = if center >= r.half { 0 } else { r.half - center }
+    let hi = if center + r.half < end { size } else { std.u64.saturating_sub(end + r.half, center) }
+    r.made += 1
+    r.center += r.whole
+    r.phase += r.rest
+    if r.phase >= r.step_den {
+        r.center += 1
+        r.phase -= r.step_den
+    }
+    if lo >= hi {
+        out.push(0.0)
+        return
+    }
+    let base = center + lo - r.half - r.first
+    let at = r.row(phase)
+    out.push(bie.kernel.dot(r.kept[base..base + (hi - lo)], r.bank[at + lo..at + hi]))
+}
+
+priv fn append_samples(mut out: Vec<f32>, x: [f32]) {
+    out.reserve(x.len())
+    for v in x { out.push(v) }
+}

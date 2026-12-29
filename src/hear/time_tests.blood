@@ -1,0 +1,106 @@
+namespace bie.hear
+
+test "a hand uses its original sample position and skips leading and interior silence" {
+    let c = Clock { timed: true, from: 18_575, to: 23_575 }
+    let pcm = Vec.filled<f32>(80_000, 0.0)
+    for i in 16_000..24_000 { pcm[i] = 0.1 }
+    for i in 56_000..60_000 { pcm[i] = 0.5 }
+    c.listen(pcm)
+    let words: Vec<Word> = [Word { text: "Hello.", start: 0, end: 300 }, Word { text: "Bye.", start: 2600, end: 4000 }]
+    c.place(mut words, 130)
+    assert words[0].start == 19_575 && words[0].end == 19_895
+    assert words[1].start == 22_075 && words[1].end == 22_325
+}
+
+test "steady noise before a word is not taken for sound" {
+    let c = Clock { timed: true, from: 0, to: 5000 }
+    let pcm = [if i % 2 == 0 { 0.006f32 } else { -0.005f32 } for i in 0..80_000u64]
+    for i in 48_000..64_000 { pcm[i] = 0.2 }
+    c.listen(pcm)
+    let words: Vec<Word> = [Word { text: "She", start: 0, end: 0 }]
+    c.place(mut words, 130)
+    assert words[0].start == 3000
+}
+
+test "a word at the end of a sound stays there if it closes a clause, and else opens the next sound" {
+    let c = Clock { timed: true, from: 0, to: 5000 }
+    let pcm = Vec.filled<f32>(80_000, 0.0)
+    for i in 0..80_000 { if i < 16_000 || i >= 48_000 { pcm[i] = 0.2 } }
+    c.listen(pcm)
+    for (first, last, at, start, end) in [
+        ("saw", "it.", 920u64, 940u64, 1000u64), ("saw", "it.", 1040, 940, 1000), ("saw", "it", 920, 3000, 3320), ("saw.", "Oh,", 920, 3000, 3320)
+    ] {
+        let words: Vec<Word> = [Word { text: first.clone(), start: 600, end: 600 }, Word { text: last.clone(), start: at, end: at }]
+        c.place(mut words, 130)
+        assert words[0].start == 730 && words[1].start == start && words[1].end == end
+    }
+}
+
+test "a short padded tail and several labels per frame cannot overrun or overlap" {
+    let c = Clock { timed: true, from: 1000, to: 1123 }
+    let words = [Word { text: "ha", start: t, end: t } for t in [0u64, 0, 900, 900]]
+    c.place(mut words, -30)
+    assert words[0].start == 1000 && words[3].end == 1123
+    for i in 0..words.len() {
+        assert words[i].start < words[i].end
+        if i > 0 { assert words[i - 1].end <= words[i].start }
+    }
+}
+
+test "words keep their order inside the part, whatever the sound and the labels" {
+    let dice: u64 = 1
+    for _ in 0..3000 {
+        let c = Clock { timed: true, from: 5000, to: 6000 }
+        let pcm = Vec.filled<f32>(16_000, 0.0)
+        for i in 0..10 {
+            dice = std.rand.splitmix_mix(dice + 1)
+            if dice % 3 == 0 { for j in 0..800 { pcm[i * 1600 + j] = 0.2 } }
+        }
+        c.listen(pcm)
+        let words: Vec<Word> = []
+        let at: u64 = 0
+        for _ in 0..8 {
+            dice = std.rand.splitmix_mix(dice + 1)
+            at += dice % 250
+            words.push(Word { text: if dice / 250 % 3 == 0 { "a," } else { "a" }, start: at, end: at + dice / 750 % 200 })
+        }
+        c.place(mut words, if dice % 2 == 0 { 130 } else { -30 })
+        let last: u64 = 5000
+        for w in words {
+            assert last <= w.start && w.start < w.end && w.end <= 6000
+            last = w.end
+        }
+    }
+}
+
+test "a silent part and out-of-order workers keep the recording clock" {
+    let p = Pool.new(4, 4, Config { max_short: 320_000 })
+    p.submit(bie.zipfront.Request { id: 1, samples: make_sound(45), timed: true })
+    for hand in 0..3u64 { assert grab(p, hand) == .Some((1, hand)) }
+    let a = Word { text: "a", start: 100, end: 200 }
+    let b = Word { text: "b", start: 32_500, end: 32_900 }
+    p.put_back(2, .Ok(Transcript { text: "b", tokens: 1, words: [b.clone()] }))
+    p.put_back(1, .Ok(Transcript {}))
+    assert p.events(0).is_empty()
+    p.put_back(0, .Ok(Transcript { text: "a", tokens: 1, words: [a.clone()] }))
+    let events = p.events(0)
+    assert events.len() == 3 && events[2] is .Done { text: "a b", words, .. } && words == [a, b]
+    p.close()
+    p.release()
+}
+
+test "a rounded-up resample cannot push the last word beyond the original file" {
+    let p = Pool.new(1, 1, Config { max_short: 320_000 })
+    // 44,099 samples at 44.1 kHz still produce 16,000 at 16 kHz.
+    p.submit(bie.zipfront.Request { id: 1, samples: make_sound(1), timed: true })
+    let (next, _) = p.take(0, cut_16s)
+    if move next is .Some(part) {
+        let clock = part.clock()
+        part.consume { pcm => clock.listen(pcm) }
+        let ws: Vec<Word> = [Word { text: "Hello.", start: 800, end: 960 }]
+        clock.place(mut ws, -30)
+        assert ws[0].end == 999
+    } else { assert false }
+    p.close()
+    p.release()
+}

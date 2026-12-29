@@ -1,0 +1,1039 @@
+/// Text and symbol normalization passes for `bie.phon`: Unicode folding, read-aloud
+/// web/email/file addresses and keyboard shortcuts, abbreviations/Roman numerals/ordinals,
+/// grades/chemical formulas/symbols, whitespace cleanup, and the top-level `normalize` pipeline.
+namespace bie.phon
+
+// ---------------------------------------------------------------------------
+// Pass 1: Unicode punctuation, NFKC-style folding, quotes, dashes, ligatures,
+//         subscripts (H₂O -> H2O), preserving ²/³ for squared/cubed
+// ---------------------------------------------------------------------------
+
+priv fn fold_unicode(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 16)
+    for ch in text.chars() {
+        let cp = ch.to_u64().to_u32()
+        if cp < 0x80 {
+            out.push_byte(cp.to_u8())
+            continue
+        }
+        if cp >= 0xff01 && cp <= 0xff5e {
+            out.push_byte((cp - 0xff01 + 0x21).to_u8())
+            continue
+        }
+        match cp {
+            0x00a0 | 0x2000 | 0x2001 | 0x2002 | 0x2003 | 0x2004 | 0x2005 |
+            0x2006 | 0x2007 | 0x2008 | 0x2009 | 0x200a | 0x202f | 0x205f | 0x3000 => out.push_byte(' ')
+            0x200b | 0x200c | 0x200d | 0xfeff | 0x00ad => {}
+            0x2018 | 0x2019 | 0x201a | 0x201b | 0x2032 | 0x02bb | 0x02bc => out.push_byte('\'')
+            0x201c | 0x201d | 0x201e | 0x201f | 0x2033 | 0x00ab | 0x00bb => out.push_byte('"')
+            0x2014 | 0x2015 => out.push_str(" - ")
+            0x2012 | 0x2013 | 0x2010 | 0x2011 => out.push_byte('-')
+            0x2026 => out.push_str("...")
+            0x2044 => out.push_byte('/')
+            0x00bc | 0x00bd | 0x00be | 0x2150 | 0x2151 | 0x2152 | 0x2153 | 0x2154 |
+            0x2155 | 0x2156 | 0x2157 | 0x2158 | 0x2159 | 0x215a | 0x215b | 0x215c |
+            0x215d | 0x215e => {
+                if out.len() > 0 && is_ascii_digit(out.view_of()[out.len() - 1]) { out.push_byte(' ') }
+                let f = match cp {
+                    0x00bc => "1/4", 0x00bd => "1/2", 0x00be => "3/4", 0x2150 => "1/7",
+                    0x2151 => "1/9", 0x2152 => "1/10", 0x2153 => "1/3", 0x2154 => "2/3",
+                    0x2155 => "1/5", 0x2156 => "2/5", 0x2157 => "3/5", 0x2158 => "4/5",
+                    0x2159 => "1/6", 0x215a => "5/6", 0x215b => "1/8", 0x215c => "3/8",
+                    0x215d => "5/8", _ => "7/8",
+                }
+                out.push_str(f)
+            }
+            0x2080 | 0x2070 => out.push_byte('0')
+            0x2081 | 0x00b9 => out.push_byte('1')
+            0x2082 => out.push_byte('2')
+            0x2083 => out.push_byte('3')
+            0x2084 | 0x2074 => out.push_byte('4')
+            0x2085 | 0x2075 => out.push_byte('5')
+            0x2086 | 0x2076 => out.push_byte('6')
+            0x2087 | 0x2077 => out.push_byte('7')
+            0x2088 | 0x2078 => out.push_byte('8')
+            0x2089 | 0x2079 => out.push_byte('9')
+            0xfb00 => out.push_str("ff")
+            0xfb01 => out.push_str("fi")
+            0xfb02 => out.push_str("fl")
+            0xfb03 => out.push_str("ffi")
+            0xfb04 => out.push_str("ffl")
+            0xfb05 | 0xfb06 => out.push_str("st")
+            0x2122 => out.push_str("TM")
+            0x2103 => out.push_str("°C")
+            0x2109 => out.push_str("°F")
+            _ => { let _ = out.push_scalar(cp) }
+        }
+    }
+    // Separate glued ASCII double hyphens between word chars ("GENERALLY--SAVORY" -> "GENERALLY - SAVORY")
+    // while keeping leading CLI flags ("--version") untouched.
+    let s1 = std.bytes.Bytes.into_str_lossy(move out)
+    let b1: [u8] = s1
+    let n1 = b1.len()
+    let has_dd = for k in 1..n1 {
+        if b1[k] == '-' && k + 2 < n1 && b1[k + 1] == '-' && is_ascii_alnum(b1[k - 1]) && is_ascii_alnum(b1[k + 2]) {
+            break true
+        }
+    } else { false }
+    if !has_dd { return s1 }
+    let out2 = std.bytes.Bytes.with_capacity(n1 + 16)
+    let k: u64 = 0
+    while k < n1 {
+        if k > 0 && k + 2 < n1 && b1[k] == '-' && b1[k + 1] == '-' &&
+           is_ascii_alnum(b1[k - 1]) && is_ascii_alnum(b1[k + 2]) {
+            out2.push_str(" - ")
+            k += 2
+            continue
+        }
+        out2.push_byte(b1[k])
+        k += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out2)
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2: Read-aloud emails, web URLs, filenames/paths, keys, and Latin abbrevs
+// ---------------------------------------------------------------------------
+
+priv fn is_email_local(c: u8) -> bool { is_ascii_alnum(c) || c == '_' || c == '.' || c == '+' || c == '-' || c == '&' }
+priv fn is_email_host(c: u8) -> bool { is_ascii_alnum(c) || c == '-' }
+priv fn is_email_tld(c: u8) -> bool { is_ascii_alnum(c) || c == '.' || c == '-' }
+priv fn is_file_path_char(c: u8) -> bool { is_ascii_alnum(c) || c == '_' || c == '-' || c == '.' || c == '/' || c == '~' }
+
+priv fn trim_url_trail(b: [u8], i: u64, j: u64) -> u64 {
+    let trail = j
+    while trail > i && (b[trail - 1] == '.' || b[trail - 1] == ',' || b[trail - 1] == '!' ||
+                        b[trail - 1] == '?' || b[trail - 1] == ';' || b[trail - 1] == ')' ||
+                        b[trail - 1] == '"' || b[trail - 1] == '>' || b[trail - 1] == '`' || b[trail - 1] == '_') {
+        trail -= 1
+    }
+    trail
+}
+
+priv fn push_spoken_segment(mut out: std.bytes.Bytes, seg: [u8], is_ext_tail: bool, dash_as_word: bool) {
+    if seg.len() == 0 { return }
+    if is_ext_tail {
+        let ext = spoken_file_ext(seg)
+        if ext.len() > 0 { out.push_str(ext); return }
+    }
+    let dom = spoken_domain_part(seg)
+    if dom.len() > 0 { out.push_str(dom); return }
+    let n = seg.len()
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        while i < n && seg[i] != '-' && seg[i] != '_' && seg[i] != '+' && seg[i] != '.' && seg[i] != '&' { i += 1 }
+        if i > start {
+            let piece = seg[start..i]
+            let d = if i == n && is_ext_tail { spoken_file_ext(piece) } else { "" }
+            let d2 = if d.len() > 0 { d } else { spoken_domain_part(piece) }
+            if d2.len() > 0 {
+                out.push_str(d2)
+            } else if piece.len() == 1 && is_ascii_alpha(piece[0]) {
+                out.push_byte(if is_ascii_lower(piece[0]) { piece[0] - 32 } else { piece[0] })
+            } else if piece.len() >= 2 && piece[0] == '0' && scan_digits(piece, 0, piece.len()) == piece.len() {
+                out.push_str(spell_digits(piece))
+            } else if all_alpha_bytes(piece) && piece.len() >= 2 && piece.len() <= 5 && !has_vowel_bytes(piece) {
+                push_spaced_upper(mut out, piece)
+            } else {
+                out.push_bytes(piece)
+            }
+        }
+        if i < n {
+            match seg[i] {
+                '.' => out.push_str(" dot ")
+                '-' => out.push_str(if dash_as_word { " dash " } else { " " })
+                '_' => out.push_str(" underscore ")
+                '+' => out.push_str(" plus ")
+                '&' => out.push_str(" and ")
+                _ => {}
+            }
+            i += 1
+        }
+    }
+}
+
+priv fn push_spoken_dot_parts(mut out: std.bytes.Bytes, s: [u8], check_ext: bool) {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        while i < n && s[i] != '.' { i += 1 }
+        if start > 0 { out.push_str(" dot ") }
+        if i > start {
+            push_spoken_segment(mut out, s[start..i], i == n && start > 0 && check_ext, true)
+        }
+        if i < n { i += 1 }
+    }
+}
+
+priv fn push_spoken_url(mut out: std.bytes.Bytes, raw: [u8]) {
+    let start: u64 = if raw.len() >= 8 && ascii_eq_ci(raw[0..8], "https://") { 8 }
+        else if raw.len() >= 7 && ascii_eq_ci(raw[0..7], "http://") { 7 }
+        else { 0 }
+    let s = raw[start..raw.len()]
+    let n = s.len()
+    if n == 0 { return }
+    let slash: u64 = n
+    for k in 0..n { if s[k] == '/' || s[k] == '?' || s[k] == '#' { slash = k; break } }
+    let host = s[0..slash]
+    let colon: u64 = host.len()
+    for k in 0..host.len() { if host[k] == ':' { colon = k; break } }
+    push_spoken_dot_parts(mut out, host[0..colon], false)
+    if colon < host.len() {
+        out.push_str(" colon ")
+        out.push_bytes(host[colon + 1..host.len()])
+    }
+    let p = slash
+    while p < n {
+        if s[p] == '/' {
+            p += 1
+            if p >= n { break }
+            out.push_str(" slash ")
+        } else if s[p] == '?' || s[p] == '#' {
+            if n - p > 24 { break }
+            out.push_str(if s[p] == '?' { " question mark " } else { " hash " })
+            p += 1
+        }
+        let seg_s = p
+        while p < n && s[p] != '/' && s[p] != '?' && s[p] != '#' { p += 1 }
+        if p > seg_s { push_spoken_dot_parts(mut out, s[seg_s..p], true) }
+    }
+}
+
+priv fn norm_web_files_and_latin(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n + 64)
+    let i: u64 = 0
+    let email_fail_until: u64 = 0
+    let key_fail_until: u64 = 0
+    while i < n {
+        // 1. Explicit URLs: http://..., https://..., www.... (including angle-bracketed <https://...>)
+        let ang = b[i] == '<'
+        let us = if ang { i + 1 } else { i }
+        if (us + 7 < n && ascii_eq_ci(b[us..us + 7], "http://") && !is_space_byte(b[us + 7])) ||
+           (us + 8 < n && ascii_eq_ci(b[us..us + 8], "https://") && !is_space_byte(b[us + 8])) ||
+           (us + 4 < n && (ang || is_word_start(b, us)) && ascii_eq_ci(b[us..us + 4], "www.") && !is_space_byte(b[us + 4])) {
+            let j = us
+            while j < n && !is_space_byte(b[j]) && (!ang || b[j] != '>') { j += 1 }
+            let trail = trim_url_trail(b, us, j)
+            let end = if trail > us + 4 { trail } else { j }
+            let body_s = if us + 8 <= end && ascii_eq_ci(b[us..us + 8], "https://") { us + 8 }
+                else if us + 7 <= end && ascii_eq_ci(b[us..us + 7], "http://") { us + 7 }
+                else { us }
+            let has_body = for k in body_s..end { if is_ascii_alnum(b[k]) { break true } } else { false }
+            if has_body {
+                push_spoken_url(mut out, b[us..end])
+                i = if ang && j < n && b[j] == '>' { j + 1 } else { end }
+                continue
+            }
+        }
+
+        // 2. Emails (with optional trailing /path)
+        if i >= email_fail_until && is_word_start(b, i) && is_ascii_alnum(b[i]) {
+            let j = i
+            while j < n && is_email_local(b[j]) { j += 1 }
+            if j > i && j < n && b[j] == '@' {
+                let h = j + 1
+                while h < n && is_email_host(b[h]) { h += 1 }
+                if h > j + 1 && h < n && b[h] == '.' {
+                    let t = h + 1
+                    while t < n && is_email_tld(b[t]) { t += 1 }
+                    while t > h + 1 && b[t - 1] == '.' { t -= 1 }
+                    if t > h + 1 && is_word_end(b, t) {
+                        push_spoken_dot_parts(mut out, b[i..j], false)
+                        out.push_str(" at ")
+                        push_spoken_dot_parts(mut out, b[j + 1..t], false)
+                        if t + 1 < n && b[t] == '/' && is_file_path_char(b[t + 1]) {
+                            let pe = t
+                            while pe < n && is_file_path_char(b[pe]) { pe += 1 }
+                            let end = trim_url_trail(b, t, pe)
+                            if end > t + 1 {
+                                let p = t
+                                while p < end {
+                                    if b[p] == '/' { p += 1; if p >= end { break }; out.push_str(" slash ") }
+                                    let ss = p
+                                    while p < end && b[p] != '/' { p += 1 }
+                                    if p > ss { push_spoken_dot_parts(mut out, b[ss..p], true) }
+                                }
+                                i = end
+                                continue
+                            }
+                        }
+                        i = t
+                        continue
+                    }
+                }
+            }
+            email_fail_until = j
+        }
+
+        // 3. Bare domains, Unix paths, and filenames with known extensions
+        let path_start = (i == 0 || is_space_byte(b[i - 1]) || b[i - 1] == '(' || b[i - 1] == '"' || b[i - 1] == '\'') &&
+                         (is_ascii_alnum(b[i]) || b[i] == '/' || b[i] == '~' || b[i] == '.')
+        if path_start {
+            let j = i
+            while j < n && is_file_path_char(b[j]) { j += 1 }
+            let end = trim_url_trail(b, i, j)
+            if end > i + 2 {
+                let tok = b[i..end]
+                let first_slash: u64 = tok.len()
+                let slash_cnt: u64 = 0
+                let last_dot: u64 = tok.len()
+                let dot_cnt: u64 = 0
+                let has_alpha = false
+                for k in 0..tok.len() {
+                    if tok[k] == '/' { if first_slash == tok.len() { first_slash = k }; slash_cnt += 1 }
+                    if tok[k] == '.' { last_dot = k; dot_cnt += 1 }
+                    if is_ascii_alpha(tok[k]) { has_alpha = true }
+                }
+                if first_slash < tok.len() && first_slash > 2 && dot_cnt > 0 {
+                    let host = tok[0..first_slash]
+                    let hdot: u64 = host.len()
+                    for k in 0..host.len() { if host[k] == '.' { hdot = k } }
+                    if hdot < host.len() && is_known_tld(host[hdot + 1..host.len()]) {
+                        push_spoken_url(mut out, tok)
+                        i = end
+                        continue
+                    }
+                }
+                if first_slash == tok.len() && has_alpha && last_dot > 0 && last_dot + 1 < tok.len() &&
+                   is_ascii_alnum(tok[0]) && tok[last_dot - 1] != '.' {
+                    let tld = tok[last_dot + 1..tok.len()]
+                    if is_strong_tld(tld) || (dot_cnt >= 2 && is_known_tld(tld)) {
+                        push_spoken_url(mut out, tok)
+                        i = end
+                        continue
+                    }
+                }
+                let is_unix_path = (tok[0] == '~' && tok.len() >= 2 && tok[1] == '/') ||
+                                   (tok[0] == '/' && tok.len() >= 3 && is_ascii_alpha(tok[1])) ||
+                                   (slash_cnt >= 2 && !is_ascii_digit(tok[0]))
+                let has_known_ext = last_dot < tok.len() && last_dot + 1 < tok.len() &&
+                                    spoken_file_ext(tok[last_dot + 1..tok.len()]).len() > 0 &&
+                                    (last_dot > 0 || tok[0] == '.')
+                if is_unix_path || has_known_ext {
+                    let p: u64 = 0
+                    if tok[0] == '~' && tok.len() >= 2 && tok[1] == '/' { out.push_str("tilde slash "); p = 2 }
+                    else if tok[0] == '/' { out.push_str("slash "); p = 1 }
+                    while p < tok.len() {
+                        if tok[p] == '/' { out.push_str(" slash "); p += 1; if p >= tok.len() { break } }
+                        let seg_s = p
+                        while p < tok.len() && tok[p] != '/' { p += 1 }
+                        if p > seg_s {
+                            let seg = tok[seg_s..p]
+                            if seg[0] == '.' && seg.len() > 1 {
+                                out.push_str("dot ")
+                                push_spoken_segment(mut out, seg[1..seg.len()], true, false)
+                            } else {
+                                push_spoken_dot_parts(mut out, seg, true)
+                            }
+                        }
+                    }
+                    i = end
+                    continue
+                }
+            }
+        }
+
+        // 4. Keyboard shortcuts: Ctrl+C, Alt+F4, Ctrl+Alt+Del, standalone Ctrl/Esc
+        if is_word_start(b, i) && is_ascii_alpha(b[i]) {
+            let ke = i
+            while ke < n && is_ascii_alnum(b[ke]) { ke += 1 }
+            let kword = spoken_key_name(b[i..ke])
+            if kword.len() > 0 && ke < n && b[ke] == '+' {
+                if i >= key_fail_until {
+                    let p = ke
+                    let pieces: Vec<str> = [kword]
+                    let ok = true
+                    while p < n && b[p] == '+' {
+                        let ns = p + 1
+                        let ne = ns
+                        while ne < n && is_ascii_alnum(b[ne]) { ne += 1 }
+                        if ne == ns { ok = false; break }
+                        let kw = spoken_key_name(b[ns..ne])
+                        if kw.len() > 0 {
+                            pieces.push(kw)
+                        } else if ne - ns == 1 && is_ascii_alpha(b[ns]) {
+                            let s1 = std.bytes.Bytes.with_capacity(1)
+                            s1.push_byte(if is_ascii_lower(b[ns]) { b[ns] - 32 } else { b[ns] })
+                            pieces.push(std.bytes.Bytes.into_str_lossy(move s1))
+                        } else if ne - ns <= 3 && (b[ns] == 'F' || b[ns] == 'f') && ne > ns + 1 && is_ascii_digit(b[ns + 1]) {
+                            pieces.push("F ${cardinal_digits(b[ns + 1..ne])}")
+                        } else if ne - ns == 1 && is_ascii_digit(b[ns]) {
+                            pieces.push(small_word((b[ns] - '0').to_u64()))
+                        } else {
+                            ok = false; break
+                        }
+                        p = ne
+                    }
+                    if ok && pieces.len() >= 2 && is_word_end(b, p) {
+                        for pi in 0..pieces.len() {
+                            if pi > 0 { out.push_byte(' ') }
+                            out.push_str(pieces[pi])
+                        }
+                        i = p
+                        continue
+                    }
+                    key_fail_until = p
+                }
+            } else if (ascii_eq_cs(b[i..ke], "Ctrl") || ascii_eq_cs(b[i..ke], "Esc")) && is_word_end(b, ke) {
+                out.push_str(kword)
+                i = ke
+                continue
+            }
+        }
+
+        // 5. Latin & finance abbreviations (YoY/QoQ/MoM/WoW, e.g., i.e., etc., vs.)
+        if is_word_start(b, i) {
+            if i + 3 <= n && is_word_end(b, i + 3) {
+                let fin = lookup_cs(b[i..i + 3], [
+                    ("YoY", "year over year"), ("QoQ", "quarter over quarter"),
+                    ("MoM", "month over month"), ("WoW", "week over week"),
+                ])
+                if fin.len() > 0 { out.push_str(fin); i += 3; continue }
+            }
+            let (lat_len, lat_rep): (u64, str) = if i + 4 <= n && ascii_eq_ci(b[i..i + 4], "e.g.") { (4, "for example") }
+                else if i + 5 <= n && ascii_eq_ci(b[i..i + 5], "e. g.") { (5, "for example") }
+                else if i + 4 <= n && ascii_eq_ci(b[i..i + 4], "i.e.") { (4, "that is") }
+                else if i + 5 <= n && ascii_eq_ci(b[i..i + 5], "i. e.") { (5, "that is") }
+                else { (0, "") }
+            if lat_len > 0 {
+                out.push_str(lat_rep)
+                if !(i + lat_len < n && b[i + lat_len] == ',') { out.push_byte(',') }
+                i += lat_len; continue
+            }
+            if i + 4 <= n && ascii_eq_ci(b[i..i + 4], "etc.") {
+                out.push_str("etcetera")
+                if is_sentence_end_after(b, i + 4) { out.push_byte('.') }
+                i += 4; continue
+            }
+            if i + 3 <= n && ascii_eq_ci(b[i..i + 3], "vs.") {
+                out.push_str("versus"); i += 3; continue
+            }
+            if i + 2 <= n && ascii_eq_ci(b[i..i + 2], "vs") && is_word_end(b, i + 2) {
+                out.push_str("versus"); i += 2; continue
+            }
+        }
+
+        out.push_byte(b[i])
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Pass 9: Abbreviations, addresses (Dr./St./Ave./ZIP), Roman numerals, ordinals
+// ---------------------------------------------------------------------------
+
+priv fn consume_roman_chain(mut out: std.bytes.Bytes, b: [u8], start: u64) -> u64 {
+    let n = b.len()
+    let cur = start
+    while cur < n {
+        let sep_out = ""
+        let next_r = cur
+        if b[cur] == '-' {
+            sep_out = " to "; next_r = cur + 1
+        } else if b[cur] == ',' {
+            let q = cur + 1
+            while q < n && is_space_byte(b[q]) { q += 1 }
+            if q + 4 <= n && ascii_eq_ci(b[q..q + 3], "and") && is_space_byte(b[q + 3]) {
+                let r = q + 3; while r < n && is_space_byte(b[r]) { r += 1 }
+                sep_out = ", and "; next_r = r
+            } else if q + 3 <= n && ascii_eq_ci(b[q..q + 2], "or") && is_space_byte(b[q + 2]) {
+                let r = q + 2; while r < n && is_space_byte(b[r]) { r += 1 }
+                sep_out = ", or "; next_r = r
+            } else {
+                sep_out = ", "; next_r = q
+            }
+        } else if is_space_byte(b[cur]) {
+            let q = cur
+            while q < n && is_space_byte(b[q]) { q += 1 }
+            if q + 4 <= n && ascii_eq_ci(b[q..q + 3], "and") && is_space_byte(b[q + 3]) {
+                let r = q + 3; while r < n && is_space_byte(b[r]) { r += 1 }
+                sep_out = " and "; next_r = r
+            } else if q + 3 <= n && ascii_eq_ci(b[q..q + 2], "or") && is_space_byte(b[q + 2]) {
+                let r = q + 2; while r < n && is_space_byte(b[r]) { r += 1 }
+                sep_out = " or "; next_r = r
+            } else if q + 3 <= n && ascii_eq_ci(b[q..q + 2], "to") && is_space_byte(b[q + 2]) {
+                let r = q + 2; while r < n && is_space_byte(b[r]) { r += 1 }
+                sep_out = " to "; next_r = r
+            }
+        }
+        if sep_out.len() == 0 || next_r == cur || next_r >= n || !is_ascii_upper(b[next_r]) { break }
+        let r2 = next_r
+        while r2 < n && is_ascii_upper(b[r2]) && r2 - next_r < 8 { r2 += 1 }
+        if r2 == next_r || !is_word_end(b, r2) { break }
+        let rv2 = parse_roman_upper(b[next_r..r2])
+        if rv2 == 0 { break }
+        out.push_str(sep_out)
+        out.push_str(cardinal_u64(rv2))
+        cur = r2
+    }
+    cur
+}
+
+priv fn norm_abbrevs_romans_ords(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n + 64)
+    let i: u64 = 0
+    while i < n {
+        if is_word_start(b, i) && i + 5 <= n && ascii_eq_cs(b[i..i + 5], "Ph.D.") {
+            out.push_str("P H D")
+            if is_sentence_end_after(b, i + 5) { out.push_byte('.') }
+            i += 5
+            continue
+        }
+        // US State + 5-digit ZIP code
+        if is_word_start(b, i) && i + 8 <= n && is_ascii_upper(b[i]) && is_ascii_upper(b[i + 1]) &&
+           b[i + 2] == ' ' && is_ascii_digit(b[i + 3]) {
+            let zend = scan_digits(b, i + 3, 6)
+            if zend - (i + 3) == 5 && is_word_end(b, zend) {
+                let st = lookup_us_state(b[i..i + 2])
+                if st.len() > 0 {
+                    out.push_str(st)
+                    out.push_byte(' ')
+                    out.push_str(spell_digits(b[i + 3..zend]))
+                    i = zend
+                    continue
+                }
+            }
+        }
+        if is_word_start(b, i) && is_ascii_alpha(b[i]) {
+            // Contextual cardinal Roman numerals (singular & chained lists)
+            let ctx_end = match_roman_card_ctx(b, i)
+            if ctx_end > i {
+                let sp = ctx_end
+                while sp < n && is_space_byte(b[sp]) { sp += 1 }
+                if sp > ctx_end {
+                    let rend = sp
+                    while rend < n && is_ascii_upper(b[rend]) && rend - sp < 8 { rend += 1 }
+                    if rend > sp && is_word_end(b, rend) {
+                        let rv = parse_roman_upper(b[sp..rend])
+                        if rv > 0 {
+                            out.push_bytes(b[i..ctx_end])
+                            out.push_byte(' ')
+                            out.push_str(cardinal_u64(rv))
+                            i = consume_roman_chain(mut out, b, rend)
+                            continue
+                        }
+                    }
+                }
+            }
+            let wend = i
+            while wend < n && is_ascii_alpha(b[wend]) { wend += 1 }
+            let w = b[i..wend]
+            // Monarch / Pope ordinal Roman numerals: Henry VIII
+            if wend > i && is_monarch_name(w) {
+                let sp = wend
+                while sp < n && is_space_byte(b[sp]) { sp += 1 }
+                if sp > wend {
+                    let rend = sp
+                    while rend < n && is_ascii_upper(b[rend]) && rend - sp < 8 { rend += 1 }
+                    if rend > sp && is_word_end(b, rend) && !(rend < n && b[rend] == '.') {
+                        let rv = parse_roman_upper(b[sp..rend])
+                        if rv >= 2 {
+                            out.push_bytes(w)
+                            out.push_str(" the ")
+                            out.push_str(ordinal_u64(rv))
+                            i = rend
+                            continue
+                        }
+                    }
+                }
+            }
+            // General "Word II" / "Word III" (e.g. "Angiotensin II", "Collagen III"; monarchs handled above)
+            if wend > i + 2 && wend + 3 <= n && b[wend] == ' ' && b[wend + 1] == 'I' && b[wend + 2] == 'I' {
+                let re = if wend + 3 < n && b[wend + 3] == 'I' { wend + 4 } else { wend + 3 }
+                if is_word_end(b, re) && !(re < n && b[re] == '.') {
+                    out.push_bytes(w)
+                    out.push_str(if re - (wend + 1) == 2 { " two" } else { " three" })
+                    i = re
+                    continue
+                }
+            }
+            // Chemical oxidation states in parentheses: iron(II), copper(III)
+            if wend > i + 2 && wend + 3 <= n && b[wend] == '(' {
+                let re = wend + 1
+                while re < n && is_ascii_upper(b[re]) && re - (wend + 1) <= 4 { re += 1 }
+                if re > wend + 1 && re < n && b[re] == ')' {
+                    let rv = parse_roman_upper(b[wend + 1..re])
+                    if rv >= 1 && rv <= 8 {
+                        out.push_bytes(w)
+                        out.push_byte(' ')
+                        out.push_str(cardinal_u64(rv))
+                        i = re + 1
+                        continue
+                    }
+                }
+            }
+            // Dotted abbreviations
+            if wend > i && wend < n && b[wend] == '.' {
+                let after_dot = wend + 1
+                if ascii_eq_cs(w, "St") {
+                    let sp = after_dot
+                    while sp < n && is_space_byte(b[sp]) { sp += 1 }
+                    let nw = next_alpha_word(b, after_dot)
+                    let is_saint = sp > after_dot && sp < n && is_ascii_upper(b[sp]) &&
+                                   !is_addr_continuation(nw) && !is_street_landmark(nw)
+                    if is_saint {
+                        out.push_str("Saint "); i = sp; continue
+                    }
+                    out.push_str("Street")
+                    if is_sentence_end_after(b, after_dot) { out.push_byte('.') }
+                    i = after_dot; continue
+                }
+                if ascii_eq_cs(w, "Dr") {
+                    let sp = after_dot
+                    while sp < n && is_space_byte(b[sp]) { sp += 1 }
+                    let followed_by_name = sp > after_dot && sp < n && is_ascii_upper(b[sp]) &&
+                                           !(after_dot < n && b[after_dot] == ',')
+                    if followed_by_name && (!is_sentence_end_after(b, after_dot) || i == 0) {
+                        out.push_str("Doctor")
+                    } else if followed_by_name {
+                        let pw = prev_alpha_word(b, i)
+                        let prev_cap = pw.len() > 0 && is_ascii_upper(pw[0]) && !in_cs(pw, ["The", "Call", "Save", "Reach"])
+                        out.push_str(if prev_cap { "Drive." } else { "Doctor" })
+                    } else {
+                        out.push_str("Drive")
+                        if is_sentence_end_after(b, after_dot) { out.push_byte('.') }
+                    }
+                    i = after_dot; continue
+                }
+                let st_word = lookup_street_abbr(w)
+                if st_word.len() > 0 {
+                    out.push_str(st_word)
+                    if is_sentence_end_after(b, after_dot) { out.push_byte('.') }
+                    i = after_dot; continue
+                }
+                if ascii_eq_cs(w, "Ms") { out.push_str("Ms"); i = after_dot; continue }
+                if ascii_eq_ci(w, "no") || ascii_eq_ci(w, "nos") || ascii_eq_cs(w, "Op") ||
+                   ascii_eq_cs(w, "p") || ascii_eq_cs(w, "pp") {
+                    let sp = after_dot
+                    while sp < n && is_space_byte(b[sp]) { sp += 1 }
+                    if sp < n && is_ascii_digit(b[sp]) {
+                        let label = if ascii_eq_cs(w, "Op") { "opus " }
+                            else if ascii_eq_cs(w, "p") { "page " }
+                            else if ascii_eq_cs(w, "pp") { "pages " }
+                            else if w.len() == 2 { "number " } else { "numbers " }
+                        out.push_str(label); i = sp; continue
+                    }
+                }
+                let dm = lookup_day_month_abbr(w)
+                if dm.len() > 0 { out.push_str(dm); i = after_dot; continue }
+                let ab = lookup_abbrev_ci(w)
+                if ab.len() > 0 {
+                    out.push_str(ab)
+                    if in_ci(w, ["jr", "sr", "inc", "ltd", "corp"]) && is_sentence_end_after(b, after_dot) {
+                        out.push_byte('.')
+                    }
+                    i = after_dot; continue
+                }
+            } else if wend > i && is_word_end(b, wend) {
+                // Undotted street & title abbreviations in address/name context ("45 Park Ave",
+                // "5th St, near Main St and Elm", "St Paul", "Hwy 101", "14 Oak Dr", "Dr Smith")
+                let sp = wend
+                while sp < n && is_space_byte(b[sp]) { sp += 1 }
+                let nw = next_alpha_word(b, wend)
+                let next_cap_name = sp > wend && nw.len() >= 2 && is_ascii_upper(nw[0]) && !is_ascii_upper(nw[1]) &&
+                                    !is_addr_continuation(nw) && !is_street_landmark(nw)
+                let st_pfx = is_street_prefix(b, i)
+                if ascii_eq_cs(w, "St") {
+                    let saint_lead = in_cs(prev_alpha_word(b, i), [
+                        "Mount", "Fort", "Lake", "Port", "Cape", "Old", "New", "West", "East", "North", "South",
+                    ])
+                    if next_cap_name && (!st_pfx || saint_lead) {
+                        out.push_str("Saint"); i = wend; continue
+                    }
+                    if st_pfx {
+                        out.push_str("Street"); i = wend; continue
+                    }
+                } else if ascii_eq_cs(w, "Dr") {
+                    if st_pfx && !next_cap_name {
+                        out.push_str("Drive"); i = wend; continue
+                    }
+                    if next_cap_name && !st_pfx {
+                        out.push_str("Doctor"); i = wend; continue
+                    }
+                } else if (ascii_eq_cs(w, "Mr") || ascii_eq_cs(w, "Mrs")) && next_cap_name {
+                    out.push_str(if w.len() == 2 { "Mister" } else { "Missus" }); i = wend; continue
+                } else if next_cap_name && in_cs(w, ["Prof", "Rev", "Sgt", "Capt", "Lt", "Col", "Gov", "Sen"]) {
+                    out.push_str(lookup_abbrev_ci(w)); i = wend; continue
+                } else if ascii_eq_cs(w, "Jr") || ascii_eq_cs(w, "Sr") {
+                    // "Smith Jr was there", "Sr Developer"
+                    let pw = prev_alpha_word(b, i)
+                    if next_cap_name || (pw.len() >= 2 && is_ascii_upper(pw[0]) && is_ascii_lower(pw[1])) {
+                        out.push_str(lookup_abbrev_ci(w)); i = wend; continue
+                    }
+                } else {
+                    let st_word = lookup_street_abbr(w)
+                    if st_word.len() > 0 && (st_pfx || (ascii_eq_cs(w, "Hwy") && sp > wend && sp < n && is_ascii_digit(b[sp]))) {
+                        out.push_str(st_word); i = wend; continue
+                    }
+                }
+            }
+        }
+        // Ordinals (\d+(st|nd|rd|th))
+        if is_word_start(b, i) && is_ascii_digit(b[i]) {
+            let dend = i
+            while dend < n && is_ascii_digit(b[dend]) { dend += 1 }
+            if dend + 2 <= n && in_ci(b[dend..dend + 2], ["st", "nd", "rd", "th"]) && is_word_end(b, dend + 2) {
+                out.push_str(ordinal_digits(b[i..dend]))
+                i = dend + 2
+                continue
+            }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Pass 10: Chemical formulas, grades, and mathematical/Greek/structural symbols
+// ---------------------------------------------------------------------------
+
+priv fn match_chem_formula(w: [u8]) -> str {
+    let n = w.len()
+    if n < 2 || n > 20 || !is_ascii_upper(w[0]) { return "" }
+    let simple = lookup_simple_chem(w)
+    if simple.len() > 0 { return simple }
+    if in_cs(w, ["B2B", "B2C", "C2C", "P2P", "Y2K", "W2K"]) { return "" }
+
+    let out = std.bytes.Bytes.with_capacity(n * 3 + 8)
+    let p: u64 = 0
+    let elems: u64 = 0
+    let has_digit = false
+    while p < n {
+        if w[p] == '(' {
+            p += 1
+            let inner: u64 = 0
+            while p < n && w[p] != ')' {
+                if p + 1 < n && is_chem_elem2(w[p], w[p + 1]) {
+                    if out.len() > 0 { out.push_byte(' ') }
+                    out.push_byte(w[p]); out.push_byte(' '); out.push_byte(w[p + 1] - 32)
+                    p += 2; inner += 1; elems += 1
+                } else if is_chem_elem1(w[p]) {
+                    if out.len() > 0 { out.push_byte(' ') }
+                    out.push_byte(w[p])
+                    p += 1; inner += 1; elems += 1
+                } else { return "" }
+                if p < n && is_ascii_digit(w[p]) {
+                    let de = scan_digits(w, p, 2)
+                    let cv = parse_small_u64(w[p..de]) ?? 0
+                    if cv < 2 { return "" }
+                    out.push_byte(' '); out.push_str(cardinal_u64(cv))
+                    has_digit = true; p = de
+                }
+            }
+            if inner == 0 || p >= n || w[p] != ')' { return "" }
+            p += 1
+            if p >= n || !is_ascii_digit(w[p]) { return "" }
+            let de = scan_digits(w, p, 2)
+            let cv = parse_small_u64(w[p..de]) ?? 0
+            if cv < 2 { return "" }
+            out.push_byte(' '); out.push_str(cardinal_u64(cv))
+            has_digit = true; p = de
+            continue
+        }
+        if p + 1 < n && is_chem_elem2(w[p], w[p + 1]) {
+            if out.len() > 0 { out.push_byte(' ') }
+            out.push_byte(w[p]); out.push_byte(' '); out.push_byte(w[p + 1] - 32)
+            p += 2; elems += 1
+        } else if is_chem_elem1(w[p]) {
+            if out.len() > 0 { out.push_byte(' ') }
+            out.push_byte(w[p])
+            p += 1; elems += 1
+        } else { return "" }
+        if p < n && is_ascii_digit(w[p]) {
+            let de = scan_digits(w, p, 2)
+            let cv = parse_small_u64(w[p..de]) ?? 0
+            if cv < 2 { return "" }
+            out.push_byte(' '); out.push_str(cardinal_u64(cv))
+            has_digit = true; p = de
+        }
+    }
+    if !has_digit { return "" }
+    if elems == 1 && !in_cs(w, ["H2", "O2", "N2", "F2", "Cl2", "Br2", "I2", "O3", "P4", "S8"]) {
+        return ""
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn norm_chem_and_symbols(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let tmp = std.bytes.Bytes.with_capacity(n + 32)
+    let i: u64 = 0
+    while i < n {
+        if is_word_start(b, i) && i + 3 <= n && ascii_eq_cs(b[i..i + 3], "C++") &&
+           (i + 3 == n || !is_ascii_alnum(b[i + 3])) {
+            tmp.push_str("C plus plus"); i += 3; continue
+        }
+        if is_word_start(b, i) && i + 2 <= n && (b[i] == 'C' || b[i] == 'F') && b[i + 1] == '#' &&
+           (i + 2 == n || !is_ascii_alnum(b[i + 2])) {
+            tmp.push_byte(b[i]); tmp.push_str(" sharp"); i += 2; continue
+        }
+        // Chemical ions: Na+, Cl-, Ca2+, Fe3+, K+, H+, OH- (element + optional charge 2..4 + +/-)
+        if is_word_start(b, i) && is_ascii_upper(b[i]) {
+            let el_len: u64 = if i + 1 < n && is_chem_elem2(b[i], b[i + 1]) { 2 }
+                else if b[i] == 'H' || b[i] == 'K' || b[i] == 'O' || b[i] == 'I' || b[i] == 'N' || b[i] == 'S' || b[i] == 'P' { 1 }
+                else { 0 }
+            if el_len > 0 {
+                let cp = i + el_len
+                let chg: u64 = 0
+                if cp < n && b[cp] >= '2' && b[cp] <= '4' { chg = (b[cp] - '0').to_u64(); cp += 1 }
+                let sgn: u8 = if cp < n && (b[cp] == '+' || b[cp] == '-') { b[cp] } else { 0 }
+                let sgn_len: u64 = if sgn != 0 { 1 } else if is_minus_utf8(b, cp) { 3 } else { 0 }
+                if sgn_len > 0 {
+                    let end = cp + sgn_len
+                    let ok_after = end == n || (!is_ascii_alnum(b[end]) && b[end] != '-' && b[end] != '+')
+                    let safe_minus = sgn == '+' || chg > 0 || (el_len == 2 && !in_cs(b[i..i + 2], [
+                        "In", "As", "At", "Be", "He", "No", "So", "La", "Co", "Re", "Ho", "Er", "Am", "Al",
+                    ]))
+                    if ok_after && safe_minus {
+                        tmp.push_byte(b[i])
+                        if el_len == 2 { tmp.push_byte(' '); tmp.push_byte(b[i + 1] - 32) }
+                        if chg > 0 { tmp.push_byte(' '); tmp.push_str(small_word(chg)) }
+                        tmp.push_str(if sgn == '+' { " plus" } else { " minus" })
+                        i = end; continue
+                    }
+                }
+            }
+        }
+        // Letter grades: A+, A-, B+, B-, C+, C-, D+, D-, F+, F-
+        if is_word_start(b, i) && (b[i] == 'A' || b[i] == 'B' || b[i] == 'C' || b[i] == 'D' || b[i] == 'F') {
+            if i + 2 <= n && (b[i + 1] == '+' || b[i + 1] == '-') &&
+               (i + 2 == n || (!is_ascii_alnum(b[i + 2]) && b[i + 2] != '-' && b[i + 2] != '+')) {
+                tmp.push_byte(b[i])
+                tmp.push_str(if b[i + 1] == '+' { " plus" } else { " minus" })
+                i += 2; continue
+            }
+            if i + 4 <= n && is_minus_utf8(b, i + 1) && (i + 4 == n || !is_ascii_alnum(b[i + 4])) {
+                tmp.push_byte(b[i]); tmp.push_str(" minus"); i += 4; continue
+            }
+        }
+        if b[i] == '#' {
+            if tmp.len() > 0 && !is_space_byte(tmp.view_of()[tmp.len() - 1]) && tmp.view_of()[tmp.len() - 1] != '(' && tmp.view_of()[tmp.len() - 1] != '"' {
+                tmp.push_byte(' ')
+            }
+            if i + 1 < n && is_ascii_digit(b[i + 1]) { tmp.push_str("number ") }
+            else if i + 1 < n && is_ascii_alpha(b[i + 1]) { tmp.push_str("hash ") }
+            else { tmp.push_str("hash") }
+            i += 1; continue
+        }
+        if b[i] == '/' && i > 0 && is_space_byte(b[i - 1]) && i + 1 < n && is_space_byte(b[i + 1]) {
+            tmp.push_str("slash"); i += 1; continue
+        }
+        if b[i] == '*' {
+            if i + 1 < n && b[i + 1] == '*' { tmp.push_byte(' '); i += 2; continue }
+            if i > 0 && i + 1 < n &&
+               ((b[i - 1] == '"' && b[i + 1] == '"') || (b[i - 1] == '\'' && b[i + 1] == '\'') || (b[i - 1] == '(' && b[i + 1] == ')')) {
+                tmp.push_str("asterisk"); i += 1; continue
+            }
+            let lp = i
+            while lp > 0 && is_space_byte(b[lp - 1]) { lp -= 1 }
+            let rp = i + 1
+            while rp < n && is_space_byte(b[rp]) { rp += 1 }
+            if lp > 0 && is_ascii_digit(b[lp - 1]) && rp < n && is_ascii_digit(b[rp]) {
+                tmp.push_str(" times "); i += 1; continue
+            }
+            if i + 1 < n && (b[i + 1] == '(' || b[i + 1] == '[') &&
+               (i == 0 || is_space_byte(b[i - 1]) || is_ascii_digit(b[i - 1]) || b[i - 1] == '(' || b[i - 1] == '"') {
+                if tmp.len() > 0 && !is_space_byte(tmp.view_of()[tmp.len() - 1]) && tmp.view_of()[tmp.len() - 1] != '(' {
+                    tmp.push_byte(' ')
+                }
+                tmp.push_str("star "); i += 1; continue
+            }
+            if (i == 0 || is_space_byte(b[i - 1]) || b[i - 1] == '(' || b[i - 1] == '"') && i + 1 < n &&
+               (is_ascii_alpha(b[i + 1]) || b[i + 1] == '.') {
+                let q = i + 1
+                while q < n && !is_space_byte(b[q]) && b[q] != '*' { q += 1 }
+                if q == n || b[q] != '*' { tmp.push_str("star "); i += 1; continue }
+            }
+        }
+        // Stoichiometric coefficient or variable before chemical formula ("2H2O", "nH2O")
+        if is_word_start(b, i) && (is_ascii_digit(b[i]) || ((b[i] == 'n' || b[i] == 'x' || b[i] == 'm') && i + 2 < n && is_ascii_upper(b[i + 1]))) {
+            let is_var = is_ascii_lower(b[i])
+            let de = if is_var { i + 1 } else { scan_digits(b, i, 2) }
+            if de > i && de < n && is_ascii_upper(b[de]) {
+                let j = de
+                while j < n && is_ascii_alnum(b[j]) { j += 1 }
+                if j > de + 1 && is_word_end(b, j) {
+                    let cf = match_chem_formula(b[de..j])
+                    if cf.len() > 0 {
+                        if is_var { tmp.push_byte(b[i] - 32) } else { tmp.push_str(cardinal_digits(b[i..de])) }
+                        tmp.push_byte(' ')
+                        tmp.push_str(cf)
+                        i = j; continue
+                    }
+                }
+            }
+        }
+        // Chemical formulas (including parenthesized groups like Ca(OH)2; match_chem_formula caps at 20 bytes)
+        if is_word_start(b, i) && is_ascii_upper(b[i]) {
+            let j = i
+            while j < n && j - i <= 21 && (is_ascii_alnum(b[j]) || b[j] == '(' || b[j] == ')') {
+                if b[j] == '(' {
+                    let q = j + 1
+                    while q < n && q - i <= 21 && is_ascii_alnum(b[q]) { q += 1 }
+                    if q + 1 < n && q - i <= 20 && b[q] == ')' && is_ascii_digit(b[q + 1]) { j = q + 1; continue }
+                    break
+                }
+                if b[j] == ')' { break }
+                j += 1
+            }
+            if j > i + 1 && j - i <= 20 && is_word_end(b, j) {
+                let cf = match_chem_formula(b[i..j])
+                if cf.len() > 0 { tmp.push_str(cf); i = j; continue }
+            }
+        }
+        tmp.push_byte(b[i])
+        i += 1
+    }
+    let s2 = std.bytes.Bytes.into_str_lossy(move tmp)
+
+    let out = std.bytes.Bytes.with_capacity(s2.len() + 32)
+    for ch in s2.chars() {
+        let cp = ch.to_u64().to_u32()
+        match cp {
+            '$' => out.push_str(" dollars ")
+            '%' => out.push_str(" percent ")
+            '&' => out.push_str(" and ")
+            '@' => out.push_str(" at ")
+            '+' => out.push_str(" plus ")
+            '=' => out.push_str(" equals ")
+            '<' => out.push_str(" less than ")
+            '>' => out.push_str(" greater than ")
+            '~' => out.push_str(" about ")
+            0x00b2 => out.push_str(" squared ")
+            0x00b3 => out.push_str(" cubed ")
+            0x00b1 => out.push_str(" plus or minus ")
+            0x00b7 | 0x22c5 => out.push_str(" dot ")
+            0x00d7 | 0x2217 => out.push_str(" times ")
+            0x00f7 => out.push_str(" divided by ")
+            0x00b0 | 0x00ba => out.push_str(" degrees ")
+            0x20ac => out.push_str(" euros ")
+            0x00a3 => out.push_str(" pounds ")
+            0x00a5 => out.push_str(" yen ")
+            0x00a9 => out.push_str(" copyright ")
+            0x00a7 => out.push_str(" section ")
+            0x2030 => out.push_str(" per mille ")
+            0x2212 => out.push_str(" minus ")
+            0x2260 => out.push_str(" not equal to ")
+            0x2264 => out.push_str(" less than or equal to ")
+            0x2265 => out.push_str(" greater than or equal to ")
+            0x226a => out.push_str(" much less than ")
+            0x226b => out.push_str(" much greater than ")
+            0x2248 => out.push_str(" approximately ")
+            0x221d => out.push_str(" proportional to ")
+            0x221e => out.push_str(" infinity ")
+            0x221a => out.push_str(" square root of ")
+            0x222b => out.push_str(" integral ")
+            0x2211 => out.push_str(" sum ")
+            0x2202 => out.push_str(" partial ")
+            0x2208 => out.push_str(" in ")
+            0x2192 => out.push_str(" approaches ")
+            0x2190 => out.push_str(" from ")
+            0x2194 => out.push_str(" to ")
+            0x21d2 => out.push_str(" implies ")
+            0x21cc | 0x27f6 => out.push_str(" yields ")
+            0x03c0 => out.push_str(" pi ")
+            0x03b1 => out.push_str(" alpha ")
+            0x03b2 => out.push_str(" beta ")
+            0x03b3 => out.push_str(" gamma ")
+            0x0394 | 0x03b4 => out.push_str(" delta ")
+            0x03b8 => out.push_str(" theta ")
+            0x03bb => out.push_str(" lambda ")
+            0x03c3 => out.push_str(" sigma ")
+            0x03a9 | 0x2126 => out.push_str(" ohms ")
+            0x03c9 => out.push_str(" omega ")
+            0x00b5 | 0x03bc => out.push_str(" mu ")
+            _ => { let _ = out.push_scalar(cp) }
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Pass 12: Punctuation & whitespace cleanup + top-level pipeline
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn is_clause_punct(c: u8) -> bool {
+    c == '.' || c == ',' || c == '!' || c == '?' || c == ';'
+}
+
+priv fn norm_cleanup(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let tmp = std.bytes.Bytes.with_capacity(n + 16)
+    let k: u64 = 0
+    while k < n {
+        let c = b[k]
+        if c == ':' && k + 1 < n && b[k + 1] == ':' {
+            tmp.push_byte(' '); k += 2; continue
+        }
+        if c == ':' {
+            tmp.push_byte(',')
+        } else if c == '_' || c == '*' || c == '`' || c == '^' || c == '|' ||
+                  c == '\\' || c == '/' || c == '[' || c == ']' || c == '{' || c == '}' ||
+                  c == '<' || c == '>' || c == '\n' || c == '\r' || c == '\t' {
+            tmp.push_byte(' ')
+        } else {
+            tmp.push_byte(c)
+        }
+        k += 1
+    }
+
+    let v = tmp.view_of()
+    let m = v.len()
+    let out = std.bytes.Bytes.with_capacity(m + 16)
+    let i: u64 = 0
+    while i < m {
+        let c = v[i]
+        if c == ' ' {
+            let j = i
+            while j < m && v[j] == ' ' { j += 1 }
+            let after_open = out.len() > 0 && out.view_of()[out.len() - 1] == '('
+            if out.len() > 0 && !after_open && j < m && !is_clause_punct(v[j]) && v[j] != ')' {
+                out.push_byte(' ')
+            }
+            i = j; continue
+        }
+        if c == ',' && out.len() > 0 && out.view_of()[out.len() - 1] == ',' {
+            i += 1; continue
+        }
+        out.push_byte(c)
+        if is_clause_punct(c) && i + 1 < m {
+            let nxt = v[i + 1]
+            if nxt != ' ' && nxt != '"' && nxt != '\'' && !is_clause_punct(nxt) {
+                out.push_byte(' ')
+            }
+        }
+        i += 1
+    }
+    let rv = out.view_of()
+    let end = rv.len()
+    while end > 0 && rv[end - 1] == ' ' { end -= 1 }
+    std.text.from_utf8_lossy(rv[0..end])
+}
+
+/// Normalizes English text into spoken form while preserving sentence and clause punctuation.
+priv fn normalize(text: str) -> str {
+    let s = fold_unicode(text)
+    s = norm_web_files_and_latin(s)
+    s = norm_ips_versions_decades(s)
+    s = norm_spans_and_addresses(s)
+    s = norm_dates(s)
+    s = norm_times(s)
+    s = norm_phones(s)
+    s = norm_money_frac_mag_ranges(s)
+    s = norm_units(s)
+    s = norm_abbrevs_romans_ords(s)
+    s = norm_chem_and_symbols(s)
+    s = norm_numbers(s)
+    norm_cleanup(s)
+}

@@ -1,0 +1,253 @@
+/// SpeedASR, a small network that writes down English many times faster than Qwen3-ASR. It comes as a folder, as it is on Hugging Face.
+namespace bie.app
+
+/// A loaded folder. Nothing of its files is needed afterwards.
+pub struct Ear { priv front: bie.zipfront.Front, priv encoder: bie.zipasr.Encoder, priv id: str }
+
+priv const CHECKPOINT: str = "pretrained.pt"
+priv const CONVERTED: str = "speedasr.safetensors"
+
+/// Whether `path` is a folder with SpeedASR in it, or with some of it.
+fn is_speedasr(path: str) -> bool needs { std.sys.Fs } {
+    is_dir(path) && ["model_config.json", CHECKPOINT, CONVERTED].any({ f => std.sys.Fs.exists("$path/$f") ?? false })
+}
+
+fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    if path == "" { return false }
+    let .Ok(st) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) else { return false }
+    st.kind is .Dir
+}
+
+/// Fails if the listener `path` lacks the second file it needs, or has one it doesn't need.
+fn check_ears(path: str, encoder: str, complaint: str) needs { std.sys.Fs } fails { Usage, Failure } {
+    if path == "" { return }
+    if is_speedasr(path) || is_phonon(path) {
+        if encoder != "" { fail Usage { message: "$path has its own encoder: leave out --mmproj" } }
+        return
+    }
+    if is_kitten(path) { fail Failure { message: "$path is a Kitten model, which speaks and can't listen" } }
+    // A folder of something else is refused later, by name.
+    if encoder == "" && !is_dir(path) {
+        check_gguf(path)?
+        fail Usage { message: complaint.clone() }
+    }
+}
+
+/// The file with the weights of the folder `dir`: as published, or converted to safetensors.
+fn ear_weights(dir: str) -> str needs { std.sys.Fs } { if std.sys.Fs.exists("$dir/$CONVERTED") ?? false { "$dir/$CONVERTED" } else { "$dir/$CHECKPOINT" } }
+
+/// Maps one of its files.
+fn open_ear_part(path: str) -> std.ReadMap needs { std.sys.Fs } fails { Failure } {
+    open_model(path) catch { Failure { message } => fail Failure { message: "$message. SpeedASR needs its whole folder, see the README" } }
+}
+
+/// Loads the folder `dir`. The large weights are read one after the other, so that the file is never in memory as a whole.
+fn Ear.load(dir: str) -> Ear needs { std.tasks.Tasks, std.sys.Fs } fails { Failure } {
+    let config = open_ear_part("$dir/model_config.json")?
+    defer close_part(move config)
+    let tokens = open_ear_part("$dir/tokens.txt")?
+    let path = ear_weights(dir)
+    let (front, index) = {
+        defer close_part(move tokens)
+        let map = open_ear_part(path)?
+        defer close_part(move map)
+        let data = map.view_of()
+        let index = bie.safe.open(data) catch { bie.safe.Error { message } => fail Failure { message: "can't use $dir: $message" } }
+        let front = bie.zipfront.Front.load_indexed(config.view_of(), index, data, tokens.view_of()) catch {
+            bie.zipfront.Error { message } => fail Failure { message: "can't use $dir: $message" }
+        }
+        (move front, move index)
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "can't open $path: ${kind.message()}" }
+    }
+    defer std.sys.Fs.close(move fd) ?? ()
+    let encoder = bie.zipasr.Encoder.load_indexed(config.view_of(), index, fd) catch {
+        bie.zipasr.Error { message } => fail Failure { message: "can't use $dir: $message" }
+    }
+    Ear { front, encoder, id: folder_id(dir, "SpeedASR") }
+}
+
+/// Checks what a client wants to have heard. An empty language is the only one there is.
+fn check_heard(language: str, context: str) fails { Misread } {
+    let want = language.trim().lower()
+    if want != "" && want != "auto" && want != "en" && want != "english" && !want.starts_with("en-") {
+        fail Misread { param: "language", message: "SpeedASR doesn't know \"$language\", only English" }
+    }
+    if context.trim() != "" { fail Misread { param: "prompt", message: "SpeedASR can't be told what may come up" } }
+}
+
+/// `transcribe` with a folder.
+fn transcribe_fast(o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Usage, Failure } {
+    check_heard(o.language, o.context) catch {
+        Misread { param: "prompt", message } => fail Usage { message: "$message: leave out --context" }
+        Misread { message, .. } => fail Failure { message }
+    }
+    let samples = sound_at(o.text[0])?
+    let ear = Ear.load(o.model)?
+    let width = std.tasks.Tasks.width()
+    write_down(bie.zipfront.new_pool(width), move samples, o.format) { pool =>
+        bie.zipfront.run_pool(pool, ear.front, ear.encoder, [])
+    }?
+}
+
+/// Writes down one recording with a pool of its own, whose work is `run`.
+fn write_down(move pool: bie.hear.Pool, move samples: Vec<f32>, format: Option<bie.hear.Format>, run: (bie.hear.Pool) -> ()) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Failure } {
+    let long = heard_seconds(samples.len())
+    let start = std.perf.now_ns()
+    pool.submit(bie.zipfront.Request { id: 0, timed: format.is_some(), samples: move samples })
+    let out = Written {}
+    let err: Option<std.sys.IoError> = .None
+    scope {
+        let lanes = fork { run(pool) }
+        match try write_heard(pool, start, format, long) {
+            .Ok(w) => { out = w }
+            .Err(e) => { err = .Some(e) }
+        }
+        pool.close()
+        std.tasks.Task.join(move lanes)
+    }
+    pool.release()
+    if err is .Some(e) { fail e }
+    if out.failed != "" { fail Failure { message: "can't transcribe this recording: ${out.failed}" } }
+    let took = seconds(start)
+    let language = if out.first == 0.0 { "No speech. " } else if out.heard == "" { "" } else { "${out.heard}. " }
+    note("$language${fixed(long)} s of sound in ${std.text.fmt_f64_fixed(took, 2)} s (${fixed(long / took)} times real time), first text after ${fixed(out.first * 1000.0)} ms")
+}
+
+/// What came of `bie transcribe`.
+priv struct Written { heard: str = "", first: f64 = 0.0, failed: str = "" }
+
+/// Writes the words of recording 0 as they come to a terminal, and whole to anything else.
+priv fn write_heard(p: bie.hear.Pool, start: u64, format: Option<bie.hear.Format>, long: f64) -> Written needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let w = Written {}
+    let tty = std.sys.Stdio.is_tty(1)
+    loop {
+        for e in move p.events(100_000_000) {
+            match e {
+                .Text { text, .. } => {
+                    if w.first == 0.0 { w.first = seconds(start) }
+                    if tty && format.is_none() { std.sys.Stdio.write_out(harmless(text))? }
+                }
+                .Done { text, languages, words, .. } => {
+                    w.heard = std.text.join(languages, ", ")
+                    if format is .Some(f) {
+                        let body = f.render(text, w.heard, long, words)
+                        if tty { std.sys.Stdio.write_out(harmless(body.to_str() ?? ""))? }
+                        else { std.sys.Stdio.write_out(body.view_of())? }
+                        if f is .Verbose { .. } { std.sys.Stdio.write_out("\n")? }
+                    } else { say(if tty { "" } else { text })? }
+                    return w
+                }
+                .Failed { message, .. } => {
+                    w.failed = message
+                    return w
+                }
+            }
+        }
+    }
+}
+
+/// `inspect` with a folder.
+fn inspect_speedasr(o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Failure } {
+    let path = ear_weights(o.model)
+    let (f, data_len) = {
+        let map = open_ear_part(path)?
+        defer close_part(move map)
+        let data = map.view_of()
+        let parsed = bie.safe.open(data) catch { bie.safe.Error { message } => fail Failure { message: "can't use $path: $message" } }
+        (move parsed, data.len())
+    }
+    let out = "${o.model}: SpeedASR in a folder\n\n"
+    line(mut out, "weights", "${tensor_count(f)}, ${size_text(data_len)} in ${std.path.file_name(path) ?? path}")
+    line(mut out, "runs here", try {
+        let _ = Ear.load(o.model)?
+        "yes, to transcribe English"
+    } catch { Failure { message } => "no: $message" })
+    std.sys.Stdio.write_out(out)?
+    if o.all { std.sys.Stdio.write_out("\n${tensor_table(f)}")? }
+}
+
+/// What the server's thread keeps from turn to turn.
+struct Hearing {
+    /// The recordings that SpeedASR or Phonon has: their seconds, and those it has not written anything of yet.
+    priv lengths: Map<u64, f64> = Map.new()
+    priv unheard: Vec<u64> = []
+    /// Texts for the Kitten voices whose language is being loaded.
+    orders: Vec<Order> = []
+}
+
+fn Hearing.someone_waits(h: Hearing) -> bool { !h.unheard.is_empty() }
+
+priv fn Hearing.forget(mut h: Hearing, id: u64) -> f64 {
+    h.unheard.retain { x => x != id }
+    h.lengths.remove(id) ?? 0.0
+}
+
+/// Takes the recordings among the jobs of a round, and what is cancelled, to the pool that listens.
+fn Hearing.take_jobs(mut h: Hearing, hears: [bie.hear.Pool], mut t: bie.server.Turn) {
+    if hears.len() == 0 { return }
+    for id in t.cancels {
+        hears[0].cancel(id)
+        let _ = h.forget(id)
+    }
+    let rest: Vec<bie.server.Job> = []
+    for job in move std.mem.take(mut t.jobs) {
+        if !(job.work is .Listen { .. }) {
+            rest.push(job)
+            continue
+        }
+        let bie.server.Job { id, work, timed, .. } = move job
+        if move work is .Listen { samples, .. } {
+            h.lengths.insert(id, heard_seconds(samples.len()))
+            h.unheard.push(id)
+            hears[0].submit(bie.zipfront.Request { id, timed, samples: move samples })
+        }
+    }
+    t.jobs = rest
+}
+
+/// Passes on what was heard. If there is no news, waits for up to `wait_ns`.
+fn Hearing.pass(mut h: Hearing, hears: [bie.hear.Pool], wait_ns: u64, mut t: bie.server.Turn) {
+    if hears.len() == 0 { return }
+    for e in move hears[0].events(wait_ns) {
+        match e {
+            .Text { id, text } => {
+                h.unheard.retain { x => x != id }
+                t.replies.push(.Text { id, text })
+            }
+            .Done { id, text, languages, prompt_tokens, completion_tokens, words } => {
+                t.replies.push(.Heard { id, text, words, language: std.text.join(languages, ", "), seconds: h.forget(id) })
+                t.replies.push(.Done { id, finish: .Stop, prompt_tokens, completion_tokens })
+            }
+            .Failed { id, message } => {
+                let _ = h.forget(id)
+                t.replies.push(.Refused { id, why: .Failed(message) })
+            }
+        }
+    }
+}
+
+/// What the models that go in rounds do: nothing, some work, or work on a first sound that someone waits for.
+@derive(Copy)
+enum Others { Idle, AtWork, FirstSound }
+
+/// Gives the ears their part of `width` threads beside models that go in rounds: half, or a quarter while someone waits for a first
+/// sound and nobody for first words. A round itself is as wide as ever, so this is all that keeps a long recording out of its way.
+fn Hearing.share(h: Hearing, hears: [bie.hear.Pool], width: u64, others: Others) {
+    if hears.len() == 0 { return }
+    let part: u64 = match others {
+        .Idle => 1
+        .AtWork => 2
+        .FirstSound => if h.someone_waits() { 2 } else { 4 }
+    }
+    hears[0].allow(std.num.max(width / part, 1))
+}
+
+/// The end of a round of other models: shares the threads for the next one and passes on what was heard.
+fn Hearing.end_round(mut h: Hearing, hears: [bie.hear.Pool], width: u64, sound_waits: bool, mut t: bie.server.Turn) {
+    if hears.len() == 0 { return }
+    h.share(hears, width, if sound_waits { .FirstSound } else if t.busy { .AtWork } else { .Idle })
+    h.pass(hears, if t.busy || !t.replies.is_empty() { 0 } else { PATIENCE }, mut t)
+    t.busy = t.busy || hears[0].has_work()
+}

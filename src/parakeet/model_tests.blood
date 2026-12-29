@@ -1,0 +1,100 @@
+namespace bie.parakeet
+
+test "Phonon release, mixed lengths, second pass and identical projections" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        verify_model(false)?
+    }
+}
+
+test "NVIDIA Parakeet release, mixed lengths, second pass and identical projections" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        verify_model(true)?
+    }
+}
+
+/// Each directory holds one release and the five-second fixture in PARAKEET.md.
+priv fn verify_model(nvidia: bool) needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    let .Some(dir) = std.sys.Env.var(if nvidia { "BIE_PARAKEET_DIR" } else { "BIE_PHONON_DIR" }) else { return }
+    let file = if nvidia { "model.safetensors" } else { "model.fermion" }
+    let fd = std.sys.Fs.open("$dir/$file", .ReadNonBlock)?
+    defer std.sys.Fs.close(move fd) ?? ()
+    let config = std.sys.Fs.read("$dir/config.json")?
+    let (front, encoder) = if nvidia {
+        let tokens = std.sys.Fs.read("$dir/tokenizer.json")?
+        assert (try original(config.view_of()[..config.len()-1], fd, tokens)).is_err()
+        original(config, fd, tokens)?
+    } else {
+        assert (try load(config.view_of()[..config.len()-1], fd)).is_err()
+        load(config, fd)?
+    }
+    let sound = bie.audio.parse_wav(std.sys.Fs.read("$dir/short.wav")?) ?? fail Error { message: "fixture" }
+    let s = Scratch.new()
+    let lanes: Vec<Lane> = []
+    for n in [80000u64, 16160, 16000] {
+        let lane = Lane.new()
+        front.features(sound.samples.view_of()[..n], mut s, mut lane.features)?
+        lanes.push(move lane)
+    }
+    encoder.encode_many(mut lanes.view_of_mut())?
+    let w = Workspace.new()
+    let y: Vec<f32> = []
+    let ids: Vec<u32> = []
+    let frames: Vec<u32> = []
+    for count in [1u64, 2, 3, 8] {
+        provide { Workers(count) } {
+            for lane in lanes {
+                let t = encoder.encode(lane.features, mut w, mut y)?
+                assert t*640 == y.len() && y.len() == lane.rows.len()
+                for j in 0..y.len() { assert y[j].to_bits() == lane.rows[j].to_bits() }
+            }
+            front.decode(lanes[0].rows, mut s, mut ids, mut frames)?
+            assert ids.len() == frames.len()
+            assert front.text(ids)? == "What is your country, Olaf? Have you always been a thrall? The thrall's eyes flashed."
+        }
+    }
+    assert (try front.decode(y.view_of()[..639], mut s, mut ids, mut frames)).is_err()
+    assert ids.is_empty() && frames.is_empty()
+    lanes[0].features[0] = std.f32.INFINITY
+    assert (try encoder.encode(lanes[0].features, mut w, mut y)).is_err()
+    assert y.is_empty()
+
+    // One wave of the shortest and the longest parts widens the table of positions. Its rows are the
+    // same as one part alone, step by step with one worker and in tiles with more.
+    let mixed: Vec<Lane> = []
+    for frames in [104u64, 520, 1501, 2560] {
+        let lane = Lane.new()
+        lane.features = [((i % 97).to_f32() - 48.0) * 0.05 for i in 0..frames * 128]
+        mixed.push(move lane)
+    }
+    encoder.encode_many(mut mixed.view_of_mut())?
+    for count in [1u64, 2, 5, 8] {
+        provide { Workers(count) } {
+            for lane in mixed {
+                let _ = encoder.encode(lane.features, mut w, mut y)?
+                assert y.len() == lane.rows.len()
+                for j in 0..y.len() { assert y[j].to_bits() == lane.rows[j].to_bits() }
+            }
+        }
+    }
+    // Neither does a crowd change them, where a recording gets another number of workers at any time.
+    let asked = std.sync.Shared.new_atomic(0u64)
+    defer asked.release_atomic()
+    provide { Restless(asked) } {
+        for lane in mixed {
+            for _ in 0..3 {
+                let _ = encoder.encode(lane.features, mut w, mut y)?
+                assert y.len() == lane.rows.len()
+                for j in 0..y.len() { assert y[j].to_bits() == lane.rows[j].to_bits() }
+            }
+        }
+    }
+}
+
+/// Another width each time somebody asks, and one worker half of the time.
+priv layer Restless(asked: std.sync.Shared<std.sync.Atomic<u64>>): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 {
+        let dice = std.rand.splitmix_mix(asked.with { a => a.fetch_add(1, .Relaxed) })
+        if dice % 2 == 0 { 1 } else { std.num.min(2 + dice / 2 % 7, std.tasks.Tasks.width()) }
+    }
+    ..
+}

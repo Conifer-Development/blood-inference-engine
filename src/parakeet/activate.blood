@@ -1,0 +1,42 @@
+namespace bie.parakeet
+
+/// Split exp(x) at the nearest power of two. Only negative arguments are
+/// needed. Keep values below the normal range at zero, including -infinity.
+@inline(always)
+@overflow(wrap)
+priv fn power(x: f32) -> f32 { std.f32.from_bits((x.to_bits()+127) << 23) }
+
+@inline(always)
+priv fn negative_exp(x: simd<f32, 8>) -> simd<f32, 8> {
+    let shift = broadcast(12582912.0)
+    let rounded = madd(x, broadcast(1.4426950408889634), shift)
+    let bits = rounded.to_array()
+    let pow = std.simd.f32x8.from_array([
+        power(bits[0]), power(bits[1]), power(bits[2]), power(bits[3]),
+        power(bits[4]), power(bits[5]), power(bits[6]), power(bits[7]),
+    ])
+    let k = rounded-shift
+    let r = madd(k, broadcast(-0.0000014286068203094172), madd(k, broadcast(-0.693145751953125), x))
+    let p = madd(r, broadcast(1.0/5040.0), broadcast(1.0/720.0))
+    p = madd(r, p, broadcast(1.0/120.0))
+    p = madd(r, p, broadcast(1.0/24.0))
+    p = madd(r, p, broadcast(1.0/6.0))
+    p = madd(r, p, broadcast(0.5))
+    p = madd(r, p, broadcast(1.0))
+    p = madd(r, p, broadcast(1.0))
+    std.simd.f32x8.select(x < broadcast(-87.33654), broadcast(0.0), p*pow)
+}
+
+@inline(always)
+priv fn sigmoid(x: simd<f32, 8>) -> simd<f32, 8> {
+    let one = broadcast(1.0)
+    let e = negative_exp(-x.abs())
+    std.simd.f32x8.select(x < broadcast(0.0), e, one)/(one+e)
+}
+
+@inline(always)
+priv fn hyperbolic(x: simd<f32, 8>) -> simd<f32, 8> {
+    let e = negative_exp(broadcast(-2.0)*x.abs())
+    let a = (broadcast(1.0)-e)/(broadcast(1.0)+e)
+    std.simd.f32x8.select(x < broadcast(0.0), -a, a)
+}

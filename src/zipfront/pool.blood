@@ -1,0 +1,156 @@
+/// SpeedASR transcription pool, backed by the shared [[bie.hear.Pool]].
+namespace bie.zipfront
+
+/// One transcription request (mono 16 kHz samples), matching `bie.listen.Request`.
+pub struct Request { pub id: u64, pub samples: Vec<f32>, pub timed: bool = false }
+
+/// Events emitted by [[Pool.events]] and [[bie.hear.Pool.events]].
+@derive(Eq, Show)
+pub enum Event {
+    /// One finished part in order, prefixed with a single space after prior nonempty text.
+    Text { id: u64, text: str }
+    /// Final authoritative result for a request. `languages` is empty for empty or silent audio.
+    Done { id: u64, text: str, languages: Vec<str>, words: Vec<bie.hear.Word>, prompt_tokens: u64, completion_tokens: u64 }
+    /// One part failed; this recording ends and is forgotten while all others continue.
+    Failed { id: u64, message: str }
+}
+
+/// Shared pool configuration for SpeedASR.
+pub fn pool_config() -> bie.hear.Config {
+    bie.hear.Config { max_short: MAX_PART, first_urgent: false, urgent_threads: 5, spare: 6, language: "English" }
+}
+
+/// Creates a shared [[bie.hear.Pool]] configured for SpeedASR.
+pub fn new_pool(threads: u64) -> bie.hear.Pool { bie.hear.Pool.new(threads, threads, pool_config()) }
+
+/// Reusable encoder workspace plus feature/decoder scratch, sized together by `frames`.
+priv struct Space {
+    frames: u64
+    work: bie.zipasr.Workspace
+    scratch: Scratch
+    padded: Vec<f32> = []
+    features: Vec<f32> = []
+    rows: Vec<f32> = []
+    ids: Vec<u32> = []
+    frame_ids: Vec<u32> = []
+}
+
+priv fn Space.new(frames: u64) -> Space {
+    Space { frames, work: bie.zipasr.Workspace.new(), scratch: Scratch.new() }
+}
+
+priv struct Rack { lanes: u64, idle: Vec<Space> = [], spaces: u64 = 0 }
+
+priv fn Rack.checkout(mut r: Rack, frames: u64) -> Space {
+    let best: Option<u64> = .None
+    let largest: Option<u64> = .None
+    for i in 0..r.idle.len() {
+        if r.idle[i].frames >= frames && !(best is .Some(j) && r.idle[j].frames <= r.idle[i].frames) { best = .Some(i) }
+        if !(largest is .Some(j) && r.idle[j].frames >= r.idle[i].frames) { largest = .Some(i) }
+    }
+    if best is .Some(i) { return (try r.idle.swap_remove(i)).ok() ?? Space.new(frames) }
+    if r.spaces < r.lanes {
+        let too_small = match largest { .None => true, .Some(j) => r.idle[j].frames + 200 < frames }
+        if too_small { r.spaces += 1; return Space.new(frames) }
+    }
+    if largest is .Some(i) {
+        let s = (try r.idle.swap_remove(i)).ok() ?? Space.new(frames)
+        s.frames = std.num.max(s.frames, frames)
+        return move s
+    }
+    r.spaces += 1
+    Space.new(frames)
+}
+
+priv fn extract_raw(front: Front, raw: [f32], mut padded: Vec<f32>, mut scratch: Scratch, mut features: Vec<f32>) -> Option<str> {
+    let res = try {
+        if raw.len() < MIN_PART {
+            if padded.len() < MIN_PART { padded = Vec.filled<f32>(MIN_PART, 0.0) }
+            let _ = std.slice.copy_from(mut padded.slice_mut(0, raw.len()), raw)
+            for i in raw.len()..MIN_PART { padded[i] = 0.0 }
+            front.features(padded, mut scratch, mut features)?
+        } else {
+            front.features(raw, mut scratch, mut features)?
+        }
+    }
+    match move res { .Ok(_) => .None, .Err(Error { message }) => .Some(move message) }
+}
+
+priv fn encode_on_gate(
+    width: std.sync.Shared<std.sync.Atomic<u64>>,
+    front: Front,
+    encoder: bie.zipasr.Encoder,
+    weights: [u8],
+    mut space: Space,
+    clock: bie.hear.Clock,
+) -> Result<bie.hear.Transcript, str> needs { std.tasks.Tasks } {
+    provide { bie.hear.Gate(width) } {
+        let res = try {
+            let t_rows = encoder.encode(weights, space.features, mut space.work, mut space.rows) catch {
+                bie.zipasr.Error { message } => fail Error { message: move message }
+            }
+            if space.rows.len() != t_rows * JOINER_DIM {
+                fail Error { message: "encoder returned ${space.rows.len()} floats for $t_rows rows" }
+            }
+            space.scratch.scoring = clock.timed
+            front.decode(weights, space.rows, mut space.scratch, mut space.ids, mut space.frame_ids)?
+            let out = bie.hear.Transcript { text: front.text(space.ids)?, tokens: space.ids.len() }
+            if clock.timed {
+                out.words = timed_words(front, space.ids, space.frame_ids, clock)?
+                bie.hear.score(mut out.words, space.scratch.scores)
+            }
+            out
+        }
+        match move res { .Ok(pair) => .Ok(move pair), .Err(Error { message }) => .Err(move message) }
+    }
+}
+
+/// Runs SpeedASR across all hands of `p` until [[bie.hear.Pool.close]].
+pub fn run_pool(p: bie.hear.Pool, front: Front, encoder: bie.zipasr.Encoder, weights: [u8]) needs { std.tasks.Tasks } {
+    let rack = std.sync.Mutex.new(Rack { lanes: p.lanes() })
+    let hands: Vec<u64> = [i for i in 0..p.hands()]
+    let outer = std.sync.Shared.new_atomic(hands.len())
+    provide { bie.hear.Gate(outer) } {
+        std.tasks.par_for(hands) { hand =>
+            p.work(hand, { pcm, from => next_cut(pcm, from) }) { width, move part =>
+                let clock = part.clock()
+                let held: Option<Space> = .None
+                let feat_err: Option<str> = .None
+                part.consume { raw =>
+                    clock.listen(raw)
+                    if !silent(raw) {
+                        let est = fbank_frames(std.num.max(raw.len(), MIN_PART))
+                        let s = rack.with { mut r => r.checkout(est) }
+                        feat_err = extract_raw(front, raw, mut s.padded, mut s.scratch, mut s.features)
+                        held = .Some(move s)
+                    }
+                }
+                let .Some(space) = move held else { return .Ok(bie.hear.Transcript {}) }
+                let out: Result<bie.hear.Transcript, str> = if feat_err is .Some(msg) { .Err(msg.clone()) } else {
+                    encode_on_gate(width, front, encoder, weights, mut space, clock)
+                }
+                let n_frames = space.features.len() / FBANK_BINS
+                if n_frames > space.frames { space.frames = n_frames }
+                rack.with { mut r => r.idle.push(move space) }
+                out
+            }
+        }
+    }
+    outer.release_atomic()
+    let _ = std.sync.Mutex.into_inner(move rack)
+}
+
+/// Thin wrapper around [[bie.hear.Pool]] for standalone callers (`bench.blood`, unit tests).
+pub struct Pool { priv inner: bie.hear.Pool }
+
+pub fn Pool.new(threads: u64, lanes: u64) -> Pool { Pool { inner: bie.hear.Pool.new(threads, lanes, pool_config()) } }
+pub fn Pool.release(move p: Pool) { let Pool { inner } = move p; inner.release() }
+pub fn Pool.submit(p: Pool, move r: Request) { p.inner.submit(move r) }
+pub fn Pool.cancel(p: Pool, id: u64) { p.inner.cancel(id) }
+pub fn Pool.allow(p: Pool, threads: u64) { p.inner.allow(threads) }
+pub fn Pool.has_work(p: Pool) -> bool { p.inner.has_work() }
+pub fn Pool.events(p: Pool, wait_ns: u64) -> Vec<Event> { p.inner.events(wait_ns) }
+pub fn Pool.close(p: Pool) { p.inner.close() }
+pub fn Pool.run(p: Pool, front: Front, encoder: bie.zipasr.Encoder, weights: [u8]) needs { std.tasks.Tasks } {
+    run_pool(p.inner, front, encoder, weights)
+}

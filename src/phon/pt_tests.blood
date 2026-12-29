@@ -1,0 +1,38 @@
+namespace bie.phon
+
+test "Brazilian Portuguese stress, diphthongs, nasals and palatalization" {
+    for (word, phones) in [
+        ("casa", "kˈazæ"), ("praça", "prˈasæ"), ("café", "kafˈɛ"), ("mês", "mˈes"),
+        ("avó", "avˈɔ"), ("avô", "avˈo"), ("pais", "pˈIs"), ("país", "paˈis"),
+        ("pão", "pˈɐ̃ʊ̃"), ("mãe", "mˈɐ̃j"), ("ações", "asˈõjs"), ("cantam", "kˈɐ̃ŋtɐ̃ʊ̃"),
+        ("ninho", "nˈiɲʊ"), ("filho", "fˈiljʊ"), ("chuva", "ʃˈuvæ"), ("sol", "sˈɔʊ"),
+        ("dia", "ʤˈiæ"), ("noite", "nˈoɪʧy"), ("guerra", "ɡˈɛxæ"), ("carro", "kˈaxʊ"),
+        ("quilo", "kˈilʊ"), ("quatro", "kwˈatrʊ"), ("queijo", "kˈAʒʊ"), ("mesmo", "mˈezmʊ")
+    ] { assert romance_chunks(word, .Portuguese) == [phones.clone()] }
+    assert romance_chunks("VOCÊ, AÇÕES, PÃO.", .Portuguese) == romance_chunks("você, ações, pão.", .Portuguese)
+    assert romance_chunks("As casas", .Portuguese) == ["as kˈazæs"]
+    assert romance_chunks("Os amigos", .Portuguese) == ["ʊz ˌamˈiɡʊs"]
+    assert romance_chunks("John Smith.", .Portuguese) == ["ʤˈɔn smˈiθ."]
+}
+
+test "Brazilian Portuguese quantities, appointments and abbreviations" {
+    for (text, words) in [
+        ("Dr. João", "doutor joão"), ("Av. Brasil", "avenida brasil"), ("PDF", "pê dê efe"),
+        ("R$ 1.234,50", "mil duzentos e trinta e quatro reais e cinquenta centavos"),
+        ("R$1,01", "um real e um centavo"), ("2.000.000 BRL", "dois milhões de reais"),
+        ("1,5 kg", "um vírgula cinco quilos"), ("-8,2%", "menos oito vírgula dois por cento"),
+        ("2026-03-01", "primeiro de março de dois mil e vinte e seis"), ("30/04/1999", "trinta de abril de mil novecentos e noventa e nove"),
+        ("às 14h30", "às quatorze e trinta"), ("01:00", "uma hora"), ("2 h", "duas horas"),
+        ("1º lugar", "primeiro lugar"), ("2ª feira", "segunda feira"), ("100 km/h", "cem quilômetros por hora"),
+        ("222 casas", "duzentas e vinte e duas casas"), ("21 dias", "vinte e um dias"),
+        ("10-15 °C", "dez a quinze graus celsius"), ("+55 11 0123-4567", "mais cinco cinco um um zero um dois três quatro cinco seis sete"),
+        ("info@teste.com", "info arroba teste ponto com")
+    ] { assert romance_tokens(text, .Portuguese) == words.split(" ") }
+}
+
+test "Portuguese maps foreign ñ to in-vocabulary palatal nasal" {
+    let chunks = romance_chunks("España niño", .Portuguese)
+    assert chunks.len() == 1
+    assert !chunks[0].contains("N")
+    assert chunks[0].contains("ɲ")
+}

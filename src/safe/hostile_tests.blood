@@ -1,0 +1,247 @@
+/// Systematic hostile and fuzz tests for the safetensors index parser (`bie.safe`).
+/// Default run stays well under 10 seconds; set `BIE_FUZZ=1` for longer fuzzing.
+namespace bie.safe
+
+priv fn fuzz_long() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("BIE_FUZZ") ?? "") != ""
+}
+
+priv fn pack_st(header: [u8], payload: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8 + header.len() + payload.len())
+    b.push_u64_le(header.len())
+    b.push_bytes(header)
+    b.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Tiny valid safetensors with metadata, scalar, empty tensor, and F32/I16 tensors.
+priv fn tiny_valid() -> Vec<u8> {
+    let hdr = r#"{"__metadata__":{"format":"pt","note":"ok"},"w":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},"e":{"dtype":"U8","shape":[3,0],"data_offsets":[8,8]},"s":{"dtype":"I16","shape":[],"data_offsets":[8,10]}}  "#
+    let payload: Vec<u8> = [0, 0, 0x80, 0x3f, 0, 0, 0, 0x40, 1, 0]
+    pack_st(std.bytes.of_str(hdr), payload)
+}
+
+/// Checks every structural invariant of an accepted safetensors index.
+priv fn check_invariants(f: File, data: [u8]) -> bool {
+    if data.len() < 9 { return false }
+    let hdr_len = std.bytes.load_u64_le(data, 0)
+    if hdr_len > data.len() - 8 { return false }
+    let base = 8 + hdr_len
+    let ts = f.tensors()
+    let total_bytes: u64 = 0
+    for i in 0..ts.len() {
+        let t = ts[i]
+        if i > 0 && ts[i - 1].name >= t.name { return false }
+        if t.offset < base || t.offset > data.len() || t.len > data.len() - t.offset { return false }
+        let .Some(found) = f.find(t.name) else { return false }
+        if found.offset != t.offset || found.len != t.len || found.dtype != t.dtype || found.shape != t.shape { return false }
+        total_bytes += t.len
+    }
+    total_bytes == data.len() - base
+}
+
+test "hostile safetensors: every truncation and every header byte mutated" {
+    let valid = tiny_valid()
+    let f = parse(valid)?
+    assert check_invariants(f, valid)
+
+    let t0 = std.perf.now_ns()
+
+    // 1. Every truncation fails cleanly.
+    for i in 0..valid.len() {
+        let mem0 = std.perf.heap_bytes()
+        assert (try parse(valid.view_of()[0..i])).is_err()
+        let alloc = std.perf.heap_bytes() - mem0
+        assert alloc <= 65536 + valid.len() * 16
+    }
+
+    // 2. Every byte of the 8-byte prefix and JSON header mutated to several edge values.
+    let hdr_end = 8 + std.bytes.load_u64_le(valid, 0)
+    let probes: [u8; 10] = [0x00, 0x01, 0x20, 0x22, 0x5c, 0x7b, 0x7d, 0x7f, 0x80, 0xff]
+    for pos in 0..hdr_end {
+        for v in probes {
+            if valid[pos] == v { continue }
+            let m = valid.clone()
+            m[pos] = v
+            let mem0 = std.perf.heap_bytes()
+            match try parse(m) {
+                .Ok(parsed) => { assert check_invariants(parsed, m) }
+                .Err(_) => {}
+            }
+            let alloc = std.perf.heap_bytes() - mem0
+            assert alloc <= 65536 + m.len() * 16
+        }
+    }
+
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
+    assert elapsed_ms < 5000
+}
+
+test "hostile safetensors: lengths, offsets, duplicates, types, shapes, deep nesting, huge counts" {
+    let t0 = std.perf.now_ns()
+    let valid = tiny_valid()
+
+    // Header length field at 0, 1, max, just over edge.
+    let edge_lens: [u64; 8] = [
+        0, 1, 2,
+        valid.len() - 8 + 1,
+        100_000_000,
+        100_000_001,
+        std.u64.MAX - 8,
+        std.u64.MAX,
+    ]
+    for n in edge_lens {
+        let m = valid.clone()
+        let b = std.bytes.Bytes.new()
+        b.push_u64_le(n)
+        for i in 0..8u64 { m[i] = b.view_of()[i] }
+        let mem0 = std.perf.heap_bytes()
+        assert (try parse(m)).is_err()
+        assert std.perf.heap_bytes() - mem0 <= 65536
+    }
+
+    // Targeted malformed / hostile headers with 8 bytes of payload.
+    let pay8: Vec<u8> = Vec.filled<u8>(8, 0)
+    let bad_headers: [str; 31] = [
+        "",
+        "{",
+        "[]",
+        " {}",
+        r#"{"__metadata__":{"a":"1"},"__metadata__":{"b":"2"}}"#,
+        r#"{"__metadata__":123}"#,
+        r#"{"__metadata__":{"a":123}}"#,
+        r#"{"__metadata__":{"a":[]}}"#,
+        r#"{"__metadata__":{"a":{}}}"#,
+        r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8],"extra":1}}"#,
+        r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8],"shape":[2]}}"#,
+        r#"{"a":{"dtype":"F32","shape":[2]}}"#,
+        r#"{"a":{"dtype":"F32","data_offsets":[0,8]}}"#,
+        r#"{"a":{"shape":[2],"data_offsets":[0,8]}}"#,
+        r#"{"a":{"dtype":"F128","shape":[1],"data_offsets":[0,8]}}"#,
+        r#"{"a":{"dtype":"f32","shape":[2],"data_offsets":[0,8]}}"#,
+        r#"{"a":{"dtype":32,"shape":[2],"data_offsets":[0,8]}}"#,
+        r#"{"a":{"dtype":"F32","shape":[-2],"data_offsets":[0,8]}}"#,
+        r#"{"a":{"dtype":"F32","shape":[2.0],"data_offsets":[0,8]}}"#,
+        r#"{"a":{"dtype":"F32","shape":["2"],"data_offsets":[0,8]}}"#,
+        r#"{"a":{"dtype":"F32","shape":[18446744073709551615,2],"data_offsets":[0,8]}}"#,
+        r#"{"a":{"dtype":"F32","shape":[4294967296,4294967296],"data_offsets":[0,0]}}"#,
+        r#"{"a":{"dtype":"F32","shape":[18446744073709551615,0],"data_offsets":[0,0]}}"#,
+        r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0]}}"#,
+        r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8,8]}}"#,
+        r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[8,0]}}"#,
+        r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,9]}}"#,
+        r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[1,9]}}"#,
+        r#"{"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"b":{"dtype":"F32","shape":[1],"data_offsets":[2,6]}}"#,
+        r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},"e":{"dtype":"U8","shape":[0],"data_offsets":[4,4]}}"#,
+        r#"{"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"a":{"dtype":"F32","shape":[1],"data_offsets":[4,8]}}"#,
+    ]
+    for h in bad_headers {
+        let bytes = pack_st(std.bytes.of_str(h), pay8)
+        let mem0 = std.perf.heap_bytes()
+        assert (try parse(bytes)).is_err()
+        assert std.perf.heap_bytes() - mem0 <= 65536 + bytes.len() * 16
+    }
+
+    // 65-dimensional shape (> 64 rank cap).
+    let d65 = std.bytes.Bytes.new()
+    d65.push_str(r#"{"a":{"dtype":"U8","shape":["#)
+    for i in 0..65u64 {
+        if i > 0 { d65.push_byte(',') }
+        d65.push_byte('1')
+    }
+    d65.push_str(r#"],"data_offsets":[0,1]}}"#)
+    assert (try parse(pack_st(d65.view_of(), [0u8]))).is_err()
+
+    // Deep nesting in JSON (arrays and objects at depth 200 and 5000).
+    for depth in [200u64, 5000u64] {
+        let obj = std.bytes.Bytes.with_capacity(depth * 6 + 16)
+        for _ in 0..depth { obj.push_str("{\"a\":") }
+        obj.push_byte('1')
+        for _ in 0..depth { obj.push_byte('}') }
+        let mem0 = std.perf.heap_bytes()
+        assert (try parse(pack_st(obj.view_of(), []))).is_err()
+        assert std.perf.heap_bytes() - mem0 <= 65536 + obj.len() * 8
+
+        let arr = std.bytes.Bytes.with_capacity(depth * 2 + 64)
+        arr.push_str(r#"{"a":{"dtype":"U8","shape":"#)
+        for _ in 0..depth { arr.push_byte('[') }
+        arr.push_byte('1')
+        for _ in 0..depth { arr.push_byte(']') }
+        arr.push_str(r#","data_offsets":[0,1]}}"#)
+        let mem1 = std.perf.heap_bytes()
+        assert (try parse(pack_st(arr.view_of(), [0u8]))).is_err()
+        assert std.perf.heap_bytes() - mem1 <= 65536 + arr.len() * 8
+    }
+
+    // Invalid UTF-8 inside header keys and metadata.
+    let bad_utf8: Vec<u8> = [
+        '{', '"', 0xff, '"', ':', '{', '"', 'd', 't', 'y', 'p', 'e', '"', ':', '"', 'U', '8', '"',
+        ',', '"', 's', 'h', 'a', 'p', 'e', '"', ':', '[', '0', ']', ',', '"', 'd', 'a', 't', 'a',
+        '_', 'o', 'f', 'f', 's', 'e', 't', 's', '"', ':', '[', '0', ',', '0', ']', '}', '}',
+    ]
+    assert (try parse(pack_st(bad_utf8, []))).is_err()
+    let bad_meta_key: Vec<u8> = [
+        '{', '"', '_', '_', 'm', 'e', 't', 'a', 'd', 'a', 't', 'a', '_', '_', '"', ':',
+        '{', '"', 0xff, '"', ':', '"', 'x', '"', '}', '}',
+    ]
+    assert (try parse(pack_st(bad_meta_key, []))).is_err()
+
+    // Huge count of empty tensors (2,000 entries): parses cleanly, memory & time bounded.
+    let many = std.bytes.Bytes.new()
+    many.push_byte('{')
+    for i in 0..2000u64 {
+        if i > 0 { many.push_byte(',') }
+        many.push_str("\"t$i\":{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[0,0]}")
+    }
+    many.push_byte('}')
+    let many_bytes = pack_st(many.view_of(), [])
+    let mem2 = std.perf.heap_bytes()
+    let mf = parse(many_bytes)?
+    let alloc2 = std.perf.heap_bytes() - mem2
+    assert mf.tensors().len() == 2000 && check_invariants(mf, many_bytes)
+    assert alloc2 <= 65536 + many_bytes.len() * 12
+
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
+    assert elapsed_ms < 5000
+}
+
+test "hostile safetensors: randomized mutation fuzzing" {
+    provide { std.sys.SystemEnv } {
+        let rounds: u64 = if fuzz_long() { 15000 } else { 1500 }
+        let base = tiny_valid()
+        let rng = std.rand.seeded(0x5afe_7e57)
+        let edges: [u8; 8] = [0x00, 0x01, 0x22, 0x5c, 0x7b, 0x7d, 0x80, 0xff]
+        let t0 = std.perf.now_ns()
+        let accepted: u64 = 0
+        for _ in 0..rounds {
+            let b = base.clone()
+            for _ in 0..1 + rng.below(4) {
+                let at = rng.below(b.len())
+                match rng.below(4) {
+                    0 => { b[at] = rng.next().to_u8() }
+                    1 => { b[at] = edges[rng.below(8)] }
+                    2 => { b[at] = b[at] ^ (1u8 << rng.below(8).to_u8()) }
+                    _ => {
+                        let v = if rng.below(2) == 0 { std.u64.MAX - rng.below(32) } else { 1u64 << rng.below(64) }
+                        for k in 0..8u64 {
+                            if at + k < b.len() { b[at + k] = (v >> (8 * k)).to_u8() }
+                        }
+                    }
+                }
+            }
+            if rng.below(4) == 0 { b.truncate(rng.below(b.len() + 1)) }
+            let mem0 = std.perf.heap_bytes()
+            match try parse(b) {
+                .Ok(f) => {
+                    accepted += 1
+                    assert check_invariants(f, b)
+                }
+                .Err(_) => {}
+            }
+            assert std.perf.heap_bytes() - mem0 <= 65536 + b.len() * 16
+        }
+        assert accepted > 0
+        let limit_ms: u64 = if fuzz_long() { 60000 } else { 8000 }
+        assert (std.perf.now_ns() - t0) / 1_000_000 < limit_ms
+    }
+}

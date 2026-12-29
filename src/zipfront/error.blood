@@ -1,0 +1,5 @@
+/// Errors returned by the SpeedASR frontend, decoder, and listener.
+namespace bie.zipfront
+
+@derive(Show, Eq)
+pub struct Error { pub message: str }

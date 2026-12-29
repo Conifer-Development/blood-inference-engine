@@ -1,0 +1,331 @@
+/// Qwen reads the original spelling and punctuation. Give the number readers
+/// only the spans they own, and copy everything between them verbatim.
+namespace bie.phon
+
+/// An empty language or `auto` asks for a conservative guess from the text.
+pub fn spell_numbers(text: str, name: str) -> str {
+    let b: [u8] = text
+    if !b.any({ c => is_ascii_digit(c) }) { return text.clone() }
+    let l = if name == "" || name == "auto" { guess_numbers(text) ?? return text.clone() }
+            else { language(name) ?? return text.clone() }
+    if l != .English && l != .Spanish && l != .Italian && l != .Portuguese { return text.clone() }
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if i == 0 || text.byte(i - 1) <= ' ' {
+            let stop = past_address(text, i)
+            if stop > i { i = stop; continue }
+        }
+        let (end, words) = if l == .English { english_quantity(text, i) } else { romance_quantity(text, i, l) }
+        if end > i {
+            out.push(text[start..i])
+            out.push(words)
+            start = end
+            i = end
+        } else { i += std.text.decode_char(text, i).len }
+    }
+    out.push(text[start..])
+    out
+}
+
+/// The end of a web or mail address at `i`, or `i`. Its digits stay as they are.
+priv fn past_address(s: str, i: u64) -> u64 {
+    let end = i
+    while end < s.len() && s.byte(end) > ' ' { end += 1 }
+    let word = s[i..end]
+    if word.contains("://") || word.contains("@") || word.starts_with("www.") { end } else { i }
+}
+
+/// Skip a numeric separator only if more digits follow. In particular, never
+/// swallow the comma between list items, a sentence stop or a line break.
+priv fn numeric_end(s: str, first: u64) -> u64 {
+    let end = first
+    while end < s.len() {
+        let next = end + 1
+        match s.byte(end) {
+            ',' => { if digit_end(s, next) != next + 3 { break } }
+            '.' | '/' | ':' | '-' => {}
+            ' ' => { if s[end..].starts_with(" - ") { next += 2 } }
+            ')' if s[end..].starts_with(") ") => { next += 1 }
+            '\'' => {
+                let inches = scan_digits(s, next, 2)
+                if inches > next && letter(s, inches) == '"' { return inches + 1 }
+                break
+            }
+            _ if s[end..].starts_with("–") => { next += 2 }
+            _ => break
+        }
+        if !is_ascii_digit(letter(s, next)) { break }
+        end = digit_end(s, next)
+    }
+    end
+}
+
+/// The length of one space at `i` that may stand between groups of digits, or 0.
+priv fn group_space(s: str, i: u64) -> u64 {
+    if letter(s, i) == ' ' { 1 } else if s[i..].starts_with("\u{a0}") { 2 } else if s[i..].starts_with("\u{202f}") { 3 } else { 0 }
+}
+
+/// The end of "10 000" or "1 250 000", or `i`. An ordinary space between other
+/// groups may part two numbers, so there the last group has to be 000.
+priv fn thousands_end(s: str, i: u64) -> u64 {
+    let end = digit_end(s, i)
+    if end == i || end > i + 3 || s.byte(i) == '0' { return i }
+    let plain = false
+    loop {
+        let gap = group_space(s, end)
+        let size = digit_end(s, end + gap) - (end + gap)
+        if gap == 0 || size < 3 { break }
+        // No number has eight groups, and a long run must not be read again from each of its digits.
+        if size > 3 || end > i + 24 { return i }
+        if gap == 1 { plain = true }
+        end += gap + 3
+    }
+    if end <= i + 3 || !is_word_end(s, end) || plain && !s[i..end].ends_with("000") { i } else { end }
+}
+
+/// A telephone or card number in groups, such as "212 555 0199", digit by digit.
+priv fn spaced_phone(s: str, i: u64) -> (u64, str) {
+    let plus = s.byte(i) == '+'
+    let end = if plus { i + 1 } else { i }
+    let groups: Vec<str> = []
+    let total: u64 = 0
+    let (longest, shortest) = (0u64, 99u64)
+    let zero = false
+    loop {
+        let at = if groups.is_empty() { end } else { end + group_space(s, end) }
+        let stop = digit_end(s, at)
+        if at == end && !groups.is_empty() || stop == at || stop > at + 5 { break }
+        if s.byte(at) == '0' { zero = true }
+        groups.push(spell_digits(s[at..stop]))
+        total += stop - at
+        longest = std.num.max(longest, stop - at)
+        shortest = std.num.min(shortest, stop - at)
+        end = stop
+    }
+    let years = shortest == 4 && longest == 4 && groups.len() < 4
+    let yes = groups.len() >= 2 && total >= 7 && total <= 19 && longest >= 3 && is_word_end(s, end) &&
+              (plus || zero || groups.len() >= 3 && !years)
+    if !yes { return (i, "") }
+    let out = std.bytes.Bytes.with_capacity(total * 6)
+    if plus { out.push_str("plus ") }
+    push_groups(mut out, groups)
+    (end, std.text.from_utf8_lossy(out))
+}
+
+/// Include a unit or clock suffix, but leave the following prose alone.
+priv fn english_suffix(s: str, end: u64, money: bool) -> u64 {
+    let b: [u8] = s
+    let at = end + group_space(s, end)
+    if letter(s, at) == '%' { return at + 1 }
+    let (ampm, kind, _) = scan_ampm(b, at)
+    if kind != 0 { return ampm }
+    let j = at
+    if s[j..].starts_with("°") { j += 2 }
+    while j < b.len() && (is_ascii_alpha(b[j]) || b[j] == '/') { j += 1 }
+    if j == at { return end }
+    if money {
+        let (mag, _, _) = scan_magnitude(b, at, true)
+        if mag > at { return mag }
+    }
+    if at == end || lookup_unit(b[at..j], false) != "" || lookup_slash_unit(b[at..j]) != "" ||
+       match_currency_code(b, at).bytes > 0 || s[at..].starts_with("°") { return j }
+    end
+}
+
+priv fn english_quantity(s: str, i: u64) -> (u64, str) {
+    let b: [u8] = s
+    if !is_word_start(b, i) { return (i, "") }
+    let a = i
+    if b[i] == '-' || b[i] == '+' || b[i] == '#' || ascii_lower_byte(b[i]) == 'v' ||
+       b[i] == '(' && scan_digits(b, i + 1, 3) == i + 4 && letter(s, i + 4) == ')' && is_ascii_digit(letter(s, i + 6)) ||
+       b[i] == '\'' && letter(s, i + 2) == '0' && letter(s, i + 3) == 's' { a += 1 }
+    let money = match_currency_prefix(b, a).bytes
+    if money > 0 {
+        a += money
+        if letter(s, a) == ' ' { a += 1 }
+    }
+    if letter(s, a) == '.' { a += 1 }
+    if !is_ascii_digit(letter(s, a)) { return (i, "") }
+    let grouped = thousands_end(s, a)
+    if grouped == a && money == 0 && (i == a || b[i] == '+') {
+        let (end, words) = spaced_phone(s, i)
+        if end > i { return (end, move words) }
+    }
+    let first = if grouped > a { grouped } else { digit_end(s, a) }
+    let end = numeric_end(s, first)
+    if i == a && first == end {
+        if end + 2 <= b.len() && in_ci(b[end..end + 2], ["st", "nd", "rd", "th"]) && is_word_end(b, end + 2) {
+            return (end + 2, ordinal_digits(b[i..end]))
+        }
+        if end == i + 2 && b[i] != '0' && b[i + 1] == '0' {
+            let tail: u64 = if s[end..].starts_with("’s") { 4 } else if s[end..].starts_with("'s") { 2 } else { 0 }
+            if tail > 0 && is_word_end(b, end + tail) { return (end + tail, decade_plural((b[i] - '0').to_u64())) }
+        }
+        if end <= i + 2 && is_word_end(b, end) && is_month_word_ci(prev_alpha_word(b, i)) {
+            let day = parse_small_u64(b[i..end]) ?? 0
+            if day > 0 && day <= 31 { return (end, ordinal_u64(day)) }
+        }
+    }
+    if money > 0 && letter(s, end) == '-' {
+        let next = end + 1 + match_currency_prefix(b, end + 1).bytes
+        if is_ascii_digit(letter(s, next)) { end = scan_num(b, next) }
+    }
+    let bare = end
+    end = english_suffix(s, end, money > 0)
+    let raw = s[i..end].clone().replace("–", "-").replace("\u{a0}", " ").replace("\u{202f}", " ")
+    if grouped > a {
+        let number = s[a..grouped].clone().replace(" ", "").replace("\u{a0}", "").replace("\u{202f}", "")
+        let rest = s[grouped..end].clone().replace("–", "-").replace("\u{a0}", " ").replace("\u{202f}", " ")
+        raw = "${s[i..a]}$number$rest"
+    }
+    // The stop of "8 p.m." or "5 lbs." is no pause, unless a new sentence follows.
+    let stopped = raw.ends_with(".")
+    let after = if stopped { end } else { end + 1 }
+    let goes_on = letter(s, after) == ' ' && letter(s, after + 1) >= 'a' && letter(s, after + 1) <= 'z' ||
+                  stopped && (letter(s, after) > ' ' && letter(s, after) < 128 || is_timezone_word(next_alpha_word(b, after)))
+    if end > bare && goes_on && !stopped && letter(s, end) == '.' { end += 1 }
+    if raw.len() == 7 && first == i + 4 && raw.byte(4) == '-' {
+        let year = parse_small_u64(b[i..first]) ?? 0
+        if year >= 1500 && year <= 2099 && is_ascii_digit(raw.byte(5)) && is_ascii_digit(raw.byte(6)) {
+            let tail = if raw.byte(5) == '0' { spell_digits(raw[5..]) } else { cardinal_digits(raw[5..]) }
+            return (end, "${year_to_words(year)} to $tail")
+        }
+    }
+    // Supply the cues used by the English passes without letting those passes
+    // rewrite any of the surrounding text ("on 3/4" vs "3/4 of the pie").
+    let prev = prev_alpha_word(b, i)
+    let cue = if raw.contains(".") && is_version_product(prev) { "version " }
+              else if raw.contains("/") && is_date_cue_before(b, i) { "on " }
+              else if first == end && i == a && is_code_cue(prev) { "${std.text.from_utf8_lossy(prev)} " }
+              else if first == end && i == a && ascii_eq_ci(prev, "is") && is_code_cue(prev2_alpha_word(b, i)) { "code " }
+              else { "" }
+    let words = norm_ips_versions_decades("$cue$raw")
+    words = norm_dates(words)
+    words = norm_times(words)
+    words = norm_phones(words)
+    words = words[cue.len()..].clone()
+    words = norm_money_frac_mag_ranges(words)
+    words = norm_units(words)
+    words = norm_numbers(words)
+    if words.ends_with("%") { words = "${words[..words.len() - 1].trim()} percent" }
+    if stopped && goes_on && words.ends_with(".") { words = words[..words.len() - 1].clone() }
+    if words.starts_with("#") { words = "number ${words[1..]}" }
+    (end, move words)
+}
+
+/// Use the reader's end offset to preserve punctuation and original case.
+priv fn romance_quantity(text: str, i: u64, l: Language) -> (u64, str) {
+    let c = text.byte(i)
+    if c == '-' || text[i..].starts_with("–") || text[i..].starts_with("−") {
+        let next = i + std.text.decode_char(text, i).len
+        if is_ascii_digit(before(text, i)) && is_ascii_digit(letter(text, next)) { return (next, " a ") }
+    }
+    if !is_word_start(text, i) { return (i, "") }
+    let words: Vec<str> = []
+    if ascii_lower_byte(c) == 'v' && is_ascii_digit(letter(text, i + 1)) {
+        let end = i
+        words.push(text[i..i + 1].clone())
+        loop {
+            let start = end + 1
+            end = digit_end(text, start)
+            if end - start > 12 || text.byte(start) == '0' { say_digits(text[start..end], l, mut words) }
+            else { words.push(cardinal(std.num.parse_u64(text[start..end]) ?? 0, l, false)) }
+            if letter(text, end) != '.' || !is_ascii_digit(letter(text, end + 1)) { break }
+            words.push(if l == .Portuguese { "ponto" } else { "punto" })
+        }
+        if words.len() >= 4 && is_word_end(text, end) { return (end, std.text.join(words, " ")) }
+        return (i, "")
+    }
+    if c == '+' && is_ascii_digit(letter(text, i + 1)) {
+        let end = phone_end(text, i, l, mut words)
+        if end == i + 1 { return (i, "") }
+        while !is_ascii_digit(text.byte(end - 1)) { end -= 1 }
+        return (end, std.text.join(words, " "))
+    }
+    if !is_ascii_digit(c) && c != '-' && !text[i..].starts_with("−") && currency(text, i, l) == "" { return (i, "") }
+    let prev = std.text.from_utf8_lossy(prev_alpha_word(text, i)).lower()
+    let end = read_quantity(text, i, l, prev, mut words)
+    if end <= i || end > text.len() || !text.is_char_boundary(end) || words.is_empty() { return (i, "") }
+    // Reject a unit that is only part of the next word, such as the l in lápices.
+    if end < text.len() && latin_letter(std.text.decode_char(text, end).c.to_u64()) {
+        let stop = digit_end(text, i)
+        if stop == i || stop == end || stop - i > 12 { return (i, "") }
+        return (stop, counted(std.num.parse_u64(text[i..stop]) ?? 0, l, noun_after(text, stop)))
+    }
+    // Both ends of a range agree with the noun that follows it.
+    if (letter(text, end) == '-' || text[end..].starts_with("–")) && end == digit_end(text, i) && end - i <= 12 {
+        let next = end + std.text.decode_char(text, end).len
+        if is_ascii_digit(letter(text, next)) {
+            let noun = noun_after(text, digit_end(text, next))
+            if noun != "" { return (end, counted(std.num.parse_u64(text[i..end]) ?? 0, l, noun)) }
+        }
+    }
+    // The Italian phoneme reader joins the noun. Keep its original letters.
+    if l == .Italian && text[i..].starts_with("1 ") && words.len() == 1 && words[0].starts_with("un") &&
+       end > i + 2 && words[0].ends_with(text[i + 2..end].lower()) { return (i + 2, "un'") }
+    (end, std.text.join(words, " "))
+}
+
+/// Only infer a language from two different, characteristic words. Leave
+/// mixed scripts, conflicting evidence and short fragments to the model.
+priv fn guess_numbers(text: str) -> Option<Language> {
+    let first = ""
+    let l = Language.English
+    let found = false
+    let english = true
+    let weak = false
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        let c = d.c.to_u64()
+        if !latin_letter(c) {
+            if c >= 128 && !(c >= 0x2000 && c <= 0x206f || c >= 0x20a0 && c <= 0x20cf || c == 0xa3 || c == 0xb0) { return .None }
+            i += d.len
+            continue
+        }
+        let a = i
+        while i < text.len() {
+            let ch = std.text.decode_char(text, i)
+            if !latin_letter(ch.c.to_u64()) { break }
+            if ch.len > 1 { english = false }
+            i += ch.len
+        }
+        let word = text[a..i].lower()
+        let seen: Language = match word {
+            "la" | "le" | "il" | "de" | "da" | "una" | "un" | "con" | "que" | "je" | "en" | "das" | "sur" => { english = false; continue }
+            "les" | "des" | "du" | "une" | "est" | "et" | "avec" | "dans" | "pour" | "nous" | "vous" => return .None
+            // Other languages have these too, so they only count beside a word that is English for sure.
+            "was" | "on" | "at" | "he" | "as" | "will" | "out" | "all" | "last" => { weak = true; continue }
+            "the" | "this" | "that" | "these" | "those" | "my" | "your" | "his" | "her" | "their" | "our" |
+            "i" | "is" | "are" | "were" | "would" | "can" | "have" | "had" | "it" | "they" | "we" | "you" | "she" |
+            "and" | "for" | "with" | "from" | "to" | "of" | "by" | "please" | "there" | "only" |
+            "about" | "years" | "days" | "hours" | "minutes" | "dollars" |
+            "after" | "always" | "around" | "because" | "been" | "before" | "between" | "born" | "buy" | "call" | "called" |
+            "cost" | "costs" | "could" | "day" | "did" | "does" | "each" | "every" | "found" | "get" | "got" | "how" | "its" | "just" |
+            "know" | "least" | "less" | "make" | "many" | "miles" | "month" | "months" | "more" | "most" | "much" | "need" | "never" |
+            "new" | "not" | "now" | "other" | "over" | "people" | "pounds" | "price" | "said" | "should" | "since" | "some" |
+            "than" | "them" | "then" | "through" | "today" | "tomorrow" | "under" | "until" | "up" | "very" | "want" | "week" | "weeks" |
+            "went" | "when" | "where" | "which" | "while" | "who" | "without" | "year" | "yesterday" |
+            "january" | "february" | "march" | "june" | "july" | "october" | "december" => .English
+            "im" | "auf" | "zu" | "zum" | "zur" | "wenn" | "aber" | "auch" | "sich" | "sont" | "cette" => return .None
+            "der" | "den" | "dem" | "die" | "ist" | "sind" | "und" | "wir" | "sie" | "ich" |
+            "ein" | "eine" | "hat" | "haben" | "nicht" | "mit" | "für" | "von" | "bis" | "uhr" => return .None
+            "el" | "los" | "las" | "ellas" | "ellos" | "hay" | "tiene" | "tengo" | "tienes" | "usted" | "años" |
+            "cuesta" | "quiero" | "más" | "pero" | "mañana" | "hasta" | "hoy" | "y" => .Spanish
+            "gli" | "dei" | "della" | "delle" | "nella" | "alle" | "che" | "sono" | "ho" | "per" | "anni" |
+            "oggi" | "anche" | "questo" | "questa" | "ci" | "hai" | "più" | "minuti" => .Italian
+            "eu" | "meu" | "uma" | "não" | "tem" | "tenho" | "são" | "anos" | "meus" | "minha" | "ainda" |
+            "hoje" | "reais" | "você" | "ele" | "ela" | "em" | "na" | "pelo" | "às" => .Portuguese
+            _ => continue
+        }
+        if first == "" {
+            first = word.clone()
+            l = seen
+        } else if l != seen { return .None }
+        else if first != word { found = true }
+    }
+    if l == .English && (!english || first == "" || !found && !weak) || l != .English && !found { return .None }
+    .Some(l)
+}

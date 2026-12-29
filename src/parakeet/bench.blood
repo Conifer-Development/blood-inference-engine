@@ -1,0 +1,212 @@
+/// blood build bie.parakeet.main --release -o parakeet
+/// parakeet CONFIG MODEL THREADSxLANES RUNS WAV...
+namespace bie.parakeet
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        run(std.os.args()) catch {
+            Error { message } => { std.sys.Stdio.eprintln(message); return 1 }
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln(kind.message()); return 1 }
+            e => { std.sys.Stdio.eprintln("audio error $e"); return 1 }
+        }
+        0
+    }
+}
+
+priv struct Client { samples: Vec<f32>, cursor: u64 = 0, text: str = "" }
+priv struct Job {
+    scratch: Scratch = Scratch.new(), ids: Vec<u32> = [], frames: Vec<u32> = []
+    client: u64 = 0, start: u64 = 0, end: u64 = 0, text: str = ""
+    failed: bool = false
+}
+
+priv fn decode_part(f: Front, rows: [f32], mut job: Job, width: u64)
+    needs { std.tasks.Tasks } fails { Error }
+{
+    provide { Workers(width) } {
+        f.decode(rows, mut job.scratch, mut job.ids, mut job.frames)?
+    }
+    job.text = f.text(job.ids)?
+}
+
+priv fn feature_part(f: Front, clients: [Client], jobs: [Job], i: u64, mut lane: Lane) {
+    let job = jobs[i]
+    let pcm = clients[job.client].samples.view_of()[job.start..job.end]
+    lane.failed = (try f.features(pcm, mut lane.scratch, mut lane.features)).is_err()
+}
+
+priv fn wave(f: Front, e: Encoder, clients: [Client], mut jobs: [Job], mut lanes: [Lane])
+    -> (u64, u64, u64) needs { std.tasks.Tasks } fails { Error }
+{
+    let width = std.num.max(1u64, std.tasks.Tasks.width()/jobs.len())
+    let a = std.perf.now_ns()
+    std.tasks.par_for_chunks_mut(mut lanes, 1) { i, mut part =>
+        feature_part(f, clients, jobs, i, mut part[0])
+    }
+    for lane in lanes { if lane.failed { fail Error { message: "invalid audio" } } }
+    let b = std.perf.now_ns()
+    e.encode_many(mut lanes)?
+    let c = std.perf.now_ns()
+    std.tasks.par_for_chunks_mut(mut jobs, 1) { i, mut part =>
+        part[0].failed = (try decode_part(f, lanes[i].rows, mut part[0], width)).is_err()
+    }
+    for job in jobs { if job.failed { fail Error { message: "invalid TDT part" } } }
+    (b-a, c-b, std.perf.now_ns()-c)
+}
+
+priv fn execute(f: Front, e: Encoder, mut clients: [Client], mut jobs: [Job], mut lanes: [Lane])
+    needs { std.tasks.Tasks, std.sys.Stdio } fails { Error }
+{
+    let (features, encoder, decoder) = (0u64, 0u64, 0u64)
+    let first: u64 = 0
+    let before = std.perf.now_ns()
+    loop {
+        let count: u64 = 0
+        while count < jobs.len() {
+            let done = true
+            for i in 0..clients.len() {
+                let at = clients[i].cursor
+                let pcm = clients[i].samples.view_of()
+                if at == pcm.len() { continue }
+                done = false
+                let end = at+cut(pcm[at..pcm.len()])
+                let active = voiced(pcm[at..end])?
+                clients[i].cursor = end
+                if !active { continue }
+                jobs[count].client = i
+                jobs[count].start = at
+                jobs[count].end = end
+                count += 1
+                if count == jobs.len() { break }
+            }
+            if done { break }
+        }
+        if count == 0 { break }
+        let (a, b, c) = wave(f, e, clients, mut jobs[0..count], mut lanes[0..count])?
+        features += a
+        encoder += b
+        decoder += c
+        for j in 0..count {
+            let id = jobs[j].client
+            if !jobs[j].text.is_empty() {
+                if !clients[id].text.is_empty() { clients[id].text.push(" ") }
+                clients[id].text.push(jobs[j].text)
+                if first == 0 { first = std.perf.now_ns()-before }
+            }
+        }
+    }
+    let wall = std.perf.now_ns()-before
+    std.sys.Stdio.eprintln("wall_ns=$wall first_ns=$first features_ns=$features encoder_ns=$encoder decoder_ns=$decoder")
+}
+
+priv fn audio(path: str, remaining: u64) -> Client needs { std.sys.Fs } fails { Error, bie.audio.Error, std.sys.IoError } {
+    let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    defer std.ReadMap.close(move file) ?? ()
+    if file.view_of().len() > 64000000 { fail Error { message: "WAV over 64 MB" } }
+    let sound = bie.audio.parse_wav(file.view_of())?
+    // parse_wav has already bounded the frame count by actual file bytes.
+    // Keep the combined PCM for a wave under 128 MB, including upsampling.
+    if sound.samples.is_empty() || sound.samples.len()*16000 > remaining*sound.rate.to_u64() {
+        fail Error { message: "empty WAV or over 2000 seconds of sound in a batch" }
+    }
+    let samples = if sound.rate == 16000 { move sound.samples } else {
+        bie.audio.resample(sound.samples, sound.rate, 16000)?
+    }
+    Client { samples: move samples }
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Error, bie.audio.Error, std.sys.IoError } {
+    if args.len() < 5 { fail Error { message: "usage: parakeet CONFIG MODEL THREADSxLANES RUNS WAV..." } }
+    let size = args[2].split("x")
+    if size.len() != 2 { fail Error { message: "expected THREADSxLANES" } }
+    let threads = std.num.parse_u64(size[0]) ?? 0
+    let lanes = std.num.parse_u64(size[1]) ?? 0
+    let step = args[3] == "step"
+    let probe = args[3] == "products"
+    let runs = if step || probe { 1000u64 } else { std.num.parse_u64(args[3]) ?? 0 }
+    if threads < 1 || threads > std.tasks.Tasks.width() || lanes < 1 || lanes > 8 || runs < 1 || runs > 1000 {
+        fail Error { message: "invalid threads, lanes or runs" }
+    }
+    let cfg = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[0]))?
+    defer std.ReadMap.close(move cfg) ?? ()
+    let fd = std.sys.Fs.open(args[1], .ReadNonBlock)?
+    defer std.sys.Fs.close(move fd) ?? ()
+    provide { Workers(threads) } {
+        let start = std.perf.now_ns()
+        let (f, e) = if args[1].ends_with(".safetensors") {
+            let dir = std.path.parent(args[0]) ?? "."
+            let tokens = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$dir/tokenizer.json"))?
+            defer std.ReadMap.close(move tokens) ?? ()
+            original(cfg.view_of(), fd, tokens.view_of())?
+        } else {
+            load(cfg.view_of(), fd)?
+        }
+        std.sys.Stdio.eprintln("load_ns=${std.perf.now_ns()-start}")
+        if probe { return products(e, std.num.parse_u64(args[4]) ?? 0, lanes)? }
+        let jobs: Vec<Job> = []
+        let batch: Vec<Lane> = []
+        for _i in 0..lanes { jobs.push(Job {}); batch.push(Lane.new()) }
+        let input = std.bytes.Bytes.new()
+        let at: u64 = 4
+        while at < args.len() {
+            let clients: Vec<Client> = []
+            let count = std.num.min(8u64, args.len()-at)
+            let remaining = 32000000u64
+            for j in 0..count {
+                let client = audio(args[at+j], remaining)?
+                remaining -= client.samples.len()
+                clients.push(move client)
+            }
+            for _i in 0..runs {
+                if step {
+                    input.clear()
+                    if std.sys.Stdio.read_in(mut input)? == 0 { return }
+                }
+                for c in mut clients { c.cursor = 0; c.text = "" }
+                execute(f, e, mut clients.view_of_mut(), mut jobs.view_of_mut(), mut batch.view_of_mut())?
+            }
+            for client in clients { std.sys.Stdio.write_out("${std.json.encode(client.text)}\n")? }
+            at += count
+        }
+    }
+}
+
+/// Optimistic time for the 23 D² dense products in each encoder block,
+/// packed weights resident, synthetic nonzero input and no dependencies.
+/// Still pays for dynamic activation quantization and writing results.
+priv fn products(e: Encoder, n: u64, count: u64) needs { std.tasks.Tasks, std.sys.Stdio } fails { Error } {
+    if n < 13 || n > MAX_ROWS { fail Error { message: "expected 13 to 320 rows" } }
+    let lanes: Vec<Workspace> = []
+    for _i in 0..count {
+        let w = Workspace.new()
+        grow(mut w.x, n*4096)
+        grow(mut w.b, n*4096)
+        for j in 0..w.x.len() { w.x[j] = (j%253).to_f32()-126.0 }
+        lanes.push(move w)
+    }
+    let width = std.num.max(1u64, std.tasks.Tasks.width()/count)
+    for _i in 0..6u64 {
+        let start = std.perf.now_ns()
+        std.tasks.par_for_chunks_mut(mut lanes.view_of_mut(), 1) { _, mut lane =>
+            product_lane(e, n, width, mut lane[0])
+        }
+        let ns = std.perf.now_ns()-start
+        let mac = count*n*24*23*1024*1024
+        std.sys.Stdio.eprintln("products_ns=$ns gmac_s=${mac/ns}")
+    }
+}
+
+priv fn product_lane(e: Encoder, n: u64, width: u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    provide { Workers(width) } {
+        for b in e.blocks {
+            project(b.ff1.up, w.x, n, mut w.b, false, false)
+            project(b.ff1.down, w.x, n, mut w.b, false, false)
+            project(b.attention.qkv, w.x, n, mut w.b, false, false)
+            project(b.attention.out, w.x, n, mut w.b, false, false)
+            project(b.conv.up, w.x, n, mut w.b, false, false)
+            project(b.conv.down, w.x, n, mut w.b, false, false)
+            project(b.ff2.up, w.x, n, mut w.b, false, false)
+            project(b.ff2.down, w.x, n, mut w.b, false, false)
+        }
+    }
+}

@@ -1,0 +1,527 @@
+/// Index of a PyTorch checkpoint (`torch.save` of a state dictionary), read without running it.
+///
+/// The file is a zip archive of stored entries. `NAME/data.pkl` is a pickle, a program for a small stack machine
+/// that Python would execute. This reader is not such a machine: it knows the few operations that spell out
+/// dictionaries, tuples, numbers and names, and three callables it never calls, which stand for an ordered
+/// dictionary, a tensor and the type of its storage. Everything else is refused by name. Work and memory are bounded
+/// by the size of the pickle, and nothing is allocated from a number in the file.
+namespace bie.safe
+
+const MAX_PICKLE: u64 = 4194304
+const MAX_STACK: u64 = 4096
+const END_LEN: u64 = 22
+const CENTRAL_LEN: u64 = 46
+const LOCAL_LEN: u64 = 30
+
+/// Index of the tensors in `data`, a safetensors file or a PyTorch checkpoint, told apart by the first bytes.
+pub fn open(data: [u8]) -> File fails { Error } {
+    if is_torch(data) { parse_torch(data)? } else { parse(data)? }
+}
+
+/// Whether `data` starts like a zip archive, which is what `torch.save` writes.
+pub fn is_torch(data: [u8]) -> bool { data.len() >= 4 && std.bytes.load_u32_le(data, 0) == 0x04034b50 }
+
+/// Index of a checkpoint that holds one dictionary of plain tensors, at its top or under one name such as `model`.
+/// The tensors must be dense and must not share bytes. Offsets count from the start of the file.
+pub fn parse_torch(data: [u8]) -> File fails { Error } {
+    let zip = archive(data)?
+    let program = data[zip.pickle.from..zip.pickle.from + zip.pickle.len]
+    let machine = Machine { data, zip: zip.entries, program }
+    let root = machine.run()?
+    machine.tensors_of(root)?
+}
+
+/// A stored entry, its name as a range of the file, without the leading folder.
+@derive(Copy)
+priv struct Entry { name: u64, name_len: u64, from: u64, len: u64 }
+
+priv struct Archive { entries: Vec<Entry>, pickle: Entry }
+
+priv fn archive(data: [u8]) -> Archive fails { Error } {
+    if data.len() < END_LEN { fail Error { message: "the checkpoint is cut short" } }
+    let end = data.len() - END_LEN
+    if std.bytes.load_u32_le(data, end) != 0x06054b50 || std.bytes.load_u16_le(data, end + 20) != 0 {
+        fail Error { message: "the checkpoint has no zip directory at its end, the download may be incomplete" }
+    }
+    let count = std.bytes.load_u16_le(data, end + 10).to_u64()
+    let size = std.bytes.load_u32_le(data, end + 12).to_u64()
+    let at = std.bytes.load_u32_le(data, end + 16).to_u64()
+    if std.bytes.load_u32_le(data, end + 4) != 0 || std.bytes.load_u16_le(data, end + 8).to_u64() != count {
+        fail Error { message: "the checkpoint is one of several zip volumes" }
+    }
+    if count == 0xffff || at == 0xffffffff || size == 0xffffffff {
+        fail Error { message: "checkpoints of 4 GiB and more are not supported" }
+    }
+    if at > end || size > end - at || count > size / CENTRAL_LEN {
+        fail Error { message: "bad zip directory in the checkpoint" }
+    }
+    let directory_end = at + size
+    // PyTorch puts a zip64 record between the directory and the end, whatever the size. The numbers above decide.
+    let entries: Vec<Entry> = Vec.with_capacity(count)
+    // Where every entry's header starts and its bytes end, to find overlaps.
+    let spans: Vec<(u64, u64, u64, u64)> = Vec.with_capacity(count)
+    let p = at
+    for _ in 0..count {
+        if directory_end - p < CENTRAL_LEN || std.bytes.load_u32_le(data, p) != 0x02014b50 {
+            fail Error { message: "bad zip directory in the checkpoint" }
+        }
+        let flags = std.bytes.load_u16_le(data, p + 8)
+        let method = std.bytes.load_u16_le(data, p + 10)
+        let packed = std.bytes.load_u32_le(data, p + 20).to_u64()
+        let len = std.bytes.load_u32_le(data, p + 24).to_u64()
+        let name_len = std.bytes.load_u16_le(data, p + 28).to_u64()
+        let rest = name_len + std.bytes.load_u16_le(data, p + 30).to_u64() + std.bytes.load_u16_le(data, p + 32).to_u64()
+        let header = std.bytes.load_u32_le(data, p + 42).to_u64()
+        if rest > directory_end - p - CENTRAL_LEN { fail Error { message: "bad zip directory in the checkpoint" } }
+        let name = p + CENTRAL_LEN
+        p += CENTRAL_LEN + rest
+        if flags & 1 != 0 { fail Error { message: "the checkpoint is encrypted" } }
+        if packed == 0xffffffff || len == 0xffffffff || header == 0xffffffff {
+            fail Error { message: "checkpoints of 4 GiB and more are not supported" }
+        }
+        if method != 0 || packed != len { fail Error { message: "the checkpoint has compressed entries" } }
+        if header > at || at - header < LOCAL_LEN || std.bytes.load_u32_le(data, header) != 0x04034b50 {
+            fail Error { message: "bad zip entry in the checkpoint" }
+        }
+        let local_flags = std.bytes.load_u16_le(data, header + 6)
+        let local_method = std.bytes.load_u16_le(data, header + 8)
+        let local_name = std.bytes.load_u16_le(data, header + 26).to_u64()
+        if local_flags & 1 != 0 { fail Error { message: "the checkpoint is encrypted" } }
+        if local_method != 0 { fail Error { message: "the checkpoint has compressed entries" } }
+        let skip = LOCAL_LEN + local_name + std.bytes.load_u16_le(data, header + 28).to_u64()
+        if skip > at - header || len > at - header - skip { fail Error { message: "bad zip entry in the checkpoint" } }
+        let from = header + skip
+        entries.push(Entry { name, name_len, from, len })
+        spans.push((header, from + len, name, name_len))
+    }
+    if p != directory_end { fail Error { message: "bad zip directory in the checkpoint" } }
+    spans.sort_by { a, b => a.0.cmp(b.0) }
+    for i in 1..spans.len() {
+        if spans[i].0 < spans[i - 1].1 { fail Error { message: "overlapping zip entries in the checkpoint" } }
+    }
+    for (header, _, name, name_len) in spans {
+        let local_name = std.bytes.load_u16_le(data, header + 26).to_u64()
+        if local_name != name_len || !std.bytes.eq(data[header + LOCAL_LEN..header + LOCAL_LEN + local_name], data[name..name + name_len]) {
+            fail Error { message: "bad zip entry in the checkpoint" }
+        }
+    }
+    let pickle = strip_folder(data, mut entries)?
+    Archive { entries: move entries, pickle }
+}
+
+/// Every name starts with one folder, whatever it is called. Take it off, sort by name and find the pickle.
+priv fn strip_folder(data: [u8], mut entries: Vec<Entry>) -> Entry fails { Error } {
+    if entries.is_empty() { fail Error { message: "the checkpoint is empty" } }
+    let first = data[entries[0].name..entries[0].name + entries[0].name_len]
+    let folder: u64 = 0
+    while folder < first.len() && first[folder] != '/' { folder += 1 }
+    if folder == 0 || folder == first.len() { fail Error { message: "not a PyTorch checkpoint: ${shown(first)} is outside a folder" } }
+    folder += 1
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let name = data[e.name..e.name + e.name_len]
+        if name.len() <= folder || !std.bytes.eq(name[0..folder], first[0..folder]) {
+            fail Error { message: "not a PyTorch checkpoint: ${shown(name)} is outside its folder" }
+        }
+        entries[i] = Entry { name: e.name + folder, name_len: e.name_len - folder, from: e.from, len: e.len }
+    }
+    entries.sort_by { a, b => compare(data[a.name..a.name + a.name_len], data[b.name..b.name + b.name_len]) }
+    for i in 1..entries.len() {
+        let a = entries[i - 1]
+        let b = entries[i]
+        if std.bytes.eq(data[a.name..a.name + a.name_len], data[b.name..b.name + b.name_len]) {
+            fail Error { message: "duplicate zip entry in the checkpoint" }
+        }
+    }
+    if entry(data, entries, "byteorder", "") is .Some(i) {
+        let order = entries[i]
+        if !std.bytes.eq(data[order.from..order.from + order.len], "little") {
+            fail Error { message: "the checkpoint is not little-endian" }
+        }
+    }
+    let .Some(at) = entry(data, entries, "data.pkl", "") else {
+        fail Error { message: "not a PyTorch checkpoint: it has no data.pkl" }
+    }
+    let pickle = entries[at]
+    if pickle.len > MAX_PICKLE { fail Error { message: "the checkpoint describes too much: its data.pkl is over 4 MiB" } }
+    pickle
+}
+
+priv fn compare(a: [u8], b: [u8]) -> std.Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a[i] != b[i] { return a[i].cmp(b[i]) }
+    }
+    a.len().cmp(b.len())
+}
+
+/// Position of the entry called `head` followed by `tail`.
+priv fn entry(data: [u8], entries: [Entry], head: [u8], tail: [u8]) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = entries.len()
+    while lo < hi {
+        let i = (lo + hi) / 2
+        let e = entries[i]
+        let name = data[e.name..e.name + e.name_len]
+        let cut = std.num.min(head.len(), name.len())
+        let order = match compare(name[0..cut], head) {
+            .Equal => compare(name[cut..], tail)
+            other => other
+        }
+        match order {
+            .Less => { lo = i + 1 }
+            .Greater => { hi = i }
+            .Equal => { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Text of the file for a message: short, and nothing a terminal would act on.
+priv fn shown(bytes: [u8]) -> str {
+    let out = ""
+    for i in 0..std.num.min(bytes.len(), 60) {
+        let b = bytes[i]
+        out.push(if b > ' ' && b < 127 { std.text.from_utf8_slice(bytes[i..i + 1]) ?? "?" } else { "?" })
+    }
+    if bytes.len() > 60 { out.push("...") }
+    out
+}
+
+/// What the machine's stack holds. Texts and tuples are ranges, dictionaries and tensors are numbers in a table, so
+/// a value is small and copying one never copies what it stands for.
+@derive(Copy)
+priv enum Value {
+    Mark
+    Int(i64)
+    Bool
+    Text { from: u64, len: u64 }
+    Tuple { from: u64, len: u64 }
+    Dict(u64)
+    OrderedDict
+    RebuildTensor
+    Storage(Kind)
+    /// An entry of the archive.
+    Bytes { entry: u64, kind: Kind }
+    Tensor(u64)
+}
+
+@derive(Copy)
+priv enum Kind { F16, BF16, F32, F64, I32, I64 }
+
+priv fn Kind.size(k: Kind) -> u64 {
+    match k {
+        .F16 | .BF16 => 2
+        .F32 | .I32 => 4
+        .F64 | .I64 => 8
+    }
+}
+
+priv fn Kind.dtype(k: Kind) -> str {
+    match k {
+        .F16 => "F16"
+        .BF16 => "BF16"
+        .F32 => "F32"
+        .F64 => "F64"
+        .I32 => "I32"
+        .I64 => "I64"
+    }
+}
+
+/// One `dict[key] = value`.
+@derive(Copy)
+priv struct Item { dict: u64, key: Value, value: Value }
+
+priv struct Machine {
+    data: [u8]
+    zip: [Entry]
+    program: [u8]
+    at: u64 = 0
+    stack: Vec<Value> = []
+    memo: Vec<Value> = []
+    /// Elements of all tuples, one after the other.
+    parts: Vec<Value> = []
+    dicts: u64 = 0
+    items: Vec<Item> = []
+    tensors: Vec<Tensor> = []
+    shape_elems: u64 = 0
+}
+
+priv fn bad(what: str) -> Error { Error { message: "the checkpoint's data.pkl is damaged: $what" } }
+
+priv fn Machine.run(mut m: Machine) -> Value fails { Error } {
+    if m.program.len() < 2 || m.program[0] != 0x80 || m.program[1] != 2 {
+        fail bad("it is not pickle protocol 2")
+    }
+    m.at = 2
+    loop {
+        let op = m.take(1)?[0]
+        match op {
+            '}' => {
+                m.push(.Dict(m.dicts))?
+                m.dicts += 1
+            }
+            ')' => m.push(.Tuple { from: 0, len: 0 })?
+            '(' => m.push(.Mark)?
+            'K' => m.push(.Int(m.take(1)?[0].to_i64()))?
+            'M' => m.push(.Int(std.bytes.load_u16_le(m.take(2)?, 0).to_i64()))?
+            'J' => m.push(.Int(std.bytes.load_u32_le(m.take(4)?, 0).cast_signed().to_i64()))?
+            0x88 | 0x89 => m.push(.Bool)?
+            'X' => {
+                let len = std.bytes.load_u32_le(m.take(4)?, 0).to_u64()
+                let from = m.at
+                let _ = m.take(len)?
+                m.push(.Text { from, len })?
+            }
+            'q' => m.remember(m.take(1)?[0].to_u64())?
+            'r' => m.remember(std.bytes.load_u32_le(m.take(4)?, 0).to_u64())?
+            'h' => m.recall(m.take(1)?[0].to_u64())?
+            'j' => m.recall(std.bytes.load_u32_le(m.take(4)?, 0).to_u64())?
+            0x85 => m.tuple(m.stack.len(), 1)?
+            0x86 => m.tuple(m.stack.len(), 2)?
+            0x87 => m.tuple(m.stack.len(), 3)?
+            't' => {
+                let mark = m.mark()?
+                m.tuple(m.stack.len(), m.stack.len() - mark - 1)?
+                let made = m.pop()?
+                let _ = m.pop()?
+                m.push(made)?
+            }
+            's' => {
+                let from = m.stack.len()
+                if from < 3 { fail bad("a value is missing") }
+                m.set_items(from - 2, false)?
+            }
+            'u' => {
+                let mark = m.mark()?
+                m.set_items(mark + 1, true)?
+                let _ = m.pop()?
+            }
+            'c' => m.name()?
+            'R' => m.build()?
+            'Q' => m.storage()?
+            'b' => {
+                // The state dictionary's version numbers, which `torch` keeps as an attribute.
+                if !(m.pop()? is .Dict(_)) { fail bad("an attribute is not a dictionary") }
+                if !(m.top()? is .Dict(_)) { fail bad("attributes on something other than a dictionary") }
+            }
+            '.' => {
+                let root = m.pop()?
+                if !m.stack.is_empty() || m.at != m.program.len() { fail bad("something follows its end") }
+                return root
+            }
+            _ => fail Error { message: "refused the checkpoint: pickle operation $op at byte ${m.at - 1} is not one that tensors need" }
+        }
+    }
+}
+
+/// The next `n` bytes of the program.
+priv fn Machine.take(mut m: Machine, n: u64) -> [u8] fails { Error } {
+    if n > m.program.len() - m.at { fail bad("it ends early") }
+    let from = m.at
+    m.at += n
+    m.program[from..from + n]
+}
+
+priv fn Machine.push(mut m: Machine, v: Value) fails { Error } {
+    if m.stack.len() == MAX_STACK { fail bad("it nests too deep") }
+    m.stack.push(v)
+}
+
+/// Takes the top value. A mark is never one, only the operations that look for it remove it.
+priv fn Machine.pop(mut m: Machine) -> Value fails { Error } {
+    m.stack.pop() catch { _ => fail bad("a value is missing") }
+}
+
+priv fn Machine.top(m: Machine) -> Value fails { Error } {
+    if m.stack.is_empty() { fail bad("a value is missing") }
+    m.stack[m.stack.len() - 1]
+}
+
+/// Position of the last mark.
+priv fn Machine.mark(m: Machine) -> u64 fails { Error } {
+    let i = m.stack.len()
+    while i > 0 {
+        i -= 1
+        if m.stack[i] is .Mark { return i }
+    }
+    fail bad("a mark is missing")
+}
+
+/// Python numbers what it remembers one by one, so any other number is damage.
+priv fn Machine.remember(mut m: Machine, slot: u64) fails { Error } {
+    let v = m.top()?
+    if slot != m.memo.len() || v is .Mark { fail bad("it remembers a value out of turn") }
+    m.memo.push(v)
+}
+
+priv fn Machine.recall(mut m: Machine, slot: u64) fails { Error } {
+    if slot >= m.memo.len() { fail bad("it recalls a value it never had") }
+    m.push(m.memo[slot])?
+}
+
+/// Replaces the `n` values below `end`, the top of the stack, by a tuple of them.
+priv fn Machine.tuple(mut m: Machine, end: u64, n: u64) fails { Error } {
+    if n > end { fail bad("a value is missing") }
+    let from = m.parts.len()
+    for i in end - n..end {
+        if m.stack[i] is .Mark { fail bad("a mark inside a tuple") }
+        m.parts.push(m.stack[i])
+    }
+    m.stack.truncate(end - n)
+    m.push(.Tuple { from, len: n })?
+}
+
+/// Moves the keys and values from `from` on into the dictionary below them, or below the mark under them.
+priv fn Machine.set_items(mut m: Machine, from: u64, marked: bool) fails { Error } {
+    let n = m.stack.len() - from
+    let below = if marked { 2u64 } else { 1u64 }
+    if n % 2 != 0 || from < below { fail bad("a value is missing") }
+    let .Dict(dict) = m.stack[from - below] else { fail bad("items for something other than a dictionary") }
+    for i in 0..n / 2 {
+        let key = m.stack[from + 2 * i]
+        let value = m.stack[from + 2 * i + 1]
+        if key is .Mark || value is .Mark { fail bad("a mark inside a dictionary") }
+        m.items.push(Item { dict, key, value })
+    }
+    m.stack.truncate(from)
+}
+
+/// `module\nname\n`, looked up in a list and never imported.
+priv fn Machine.name(mut m: Machine) fails { Error } {
+    let from = m.at
+    for _ in 0..2u64 {
+        while m.take(1)?[0] != '\n' {}
+    }
+    let name = std.text.from_utf8_slice(m.program[from..m.at - 1]) ?? ""
+    m.push(match name {
+        "collections\nOrderedDict" => .OrderedDict
+        "torch._utils\n_rebuild_tensor_v2" => .RebuildTensor
+        "torch\nHalfStorage" => .Storage(.F16)
+        "torch\nBFloat16Storage" => .Storage(.BF16)
+        "torch\nFloatStorage" => .Storage(.F32)
+        "torch\nDoubleStorage" => .Storage(.F64)
+        "torch\nIntStorage" => .Storage(.I32)
+        "torch\nLongStorage" => .Storage(.I64)
+        _ => fail Error {
+            message: "refused the checkpoint: it asks for ${shown(m.program[from..m.at - 1])}, and only plain tensors are read"
+        }
+    })?
+}
+
+/// An empty ordered dictionary, or a tensor from its storage, offset, shape, strides, `requires_grad` and hooks.
+priv fn Machine.build(mut m: Machine) fails { Error } {
+    let args = m.pop()?
+    let callee = m.pop()?
+    let .Tuple { from, len } = args else { fail bad("arguments that are not a tuple") }
+    match callee {
+        .OrderedDict => {
+            if len != 0 { fail bad("an ordered dictionary with arguments") }
+            m.push(.Dict(m.dicts))?
+            m.dicts += 1
+        }
+        .RebuildTensor => {
+            if len != 6 { fail bad("a tensor with $len arguments") }
+            let .Bytes { entry: at, kind } = m.parts[from] else { fail bad("a tensor without storage") }
+            let entry = m.zip[at]
+            let .Int(offset) = m.parts[from + 1] else { fail bad("a tensor without offset") }
+            let .Tuple { from: shape_from, len: rank } = m.parts[from + 2] else { fail bad("a tensor without shape") }
+            let .Tuple { from: step_from, len: steps } = m.parts[from + 3] else { fail bad("a tensor without strides") }
+            if !(m.parts[from + 4] is .Bool) || !(m.parts[from + 5] is .Dict(_)) { fail bad("a tensor's arguments") }
+            if rank != steps || rank > 64 { fail bad("a tensor of rank $rank with $steps strides") }
+            if rank > m.program.len() - m.shape_elems { fail bad("too many tensor dimensions") }
+            m.shape_elems += rank
+            // Dense and row by row: each stride is the size of everything inside it.
+            let shape: Vec<u64> = Vec.filled(rank, 0)
+            let count: u64 = 1
+            for i in 0..rank {
+                let k = rank - 1 - i
+                let .Int(d) = m.parts[shape_from + k] else { fail bad("a shape that is not numbers") }
+                let .Int(step) = m.parts[step_from + k] else { fail bad("strides that are not numbers") }
+                if d < 0 || step < 0 { fail bad("a negative shape") }
+                if d > 1 && step.to_u64() != count {
+                    fail Error { message: "refused the checkpoint: a tensor is not stored row by row" }
+                }
+                shape[k] = d.to_u64()
+                // Counts stay below 2^32 and dimensions below 2^31.
+                count *= shape[k]
+                if count > entry.len { fail bad("a tensor larger than its storage") }
+            }
+            let size = kind.size()
+            if offset < 0 || offset.to_u64() > entry.len / size || count > entry.len / size - offset.to_u64() {
+                fail bad("a tensor larger than its storage")
+            }
+            m.push(.Tensor(m.tensors.len()))?
+            m.tensors.push(Tensor {
+                name: "", shape: move shape, dtype: kind.dtype(),
+                offset: entry.from + offset.to_u64() * size, len: count * size,
+            })
+        }
+        _ => fail bad("a call of something that is not a function")
+    }
+}
+
+/// `("storage", type, key, device, count)`: the archive entry `data/KEY`.
+priv fn Machine.storage(mut m: Machine) fails { Error } {
+    let .Tuple { from, len: 5 } = m.pop()? else { fail bad("a storage with the wrong fields") }
+    let .Text { from: tag, len: tag_len } = m.parts[from] else { fail bad("a storage with the wrong fields") }
+    let .Storage(kind) = m.parts[from + 1] else { fail bad("a storage without a type") }
+    let .Text { from: key, len: key_len } = m.parts[from + 2] else { fail bad("a storage without a key") }
+    let .Text { .. } = m.parts[from + 3] else { fail bad("a storage without a device") }
+    let .Int(count) = m.parts[from + 4] else { fail bad("a storage without a size") }
+    if !std.bytes.eq(m.program[tag..tag + tag_len], "storage") { fail bad("a storage with the wrong fields") }
+    let .Some(at) = entry(m.data, m.zip, "data/", m.program[key..key + key_len]) else {
+        fail Error { message: "the checkpoint has no entry data/${shown(m.program[key..key + key_len])}" }
+    }
+    // The count is at most 2^31, so the product fits.
+    if count < 0 || count.to_u64() * kind.size() != m.zip[at].len { fail bad("a storage of another size than its entry") }
+    m.push(.Bytes { entry: at, kind })?
+}
+
+/// The dictionary of tensors, which is the root or the only value in it.
+priv fn Machine.tensors_of(mut m: Machine, root: Value) -> File fails { Error } {
+    let .Dict(dict) = root else { fail Error { message: "the checkpoint holds something other than a dictionary" } }
+    let tensors = std.mem.take(mut m.tensors)
+    let inside: u64 = 0
+    for i in m.items {
+        if i.dict == dict { inside += 1 }
+    }
+    if inside == 1 {
+        for i in m.items {
+            if i.dict == dict && i.value is .Dict(d) {
+                dict = d
+                break
+            }
+        }
+    }
+    let name_bytes: u64 = 0
+    for i in m.items {
+        if i.dict != dict { continue }
+        let .Text { from, len } = i.key else { fail Error { message: "refused the checkpoint: a tensor's name is not text" } }
+        let .Tensor(t) = i.value else {
+            fail Error { message: "refused the checkpoint: ${shown(m.program[from..from + len])} is not a tensor" }
+        }
+        if len == 0 || !tensors[t].name.is_empty() {
+            fail Error { message: "refused the checkpoint: ${shown(m.program[from..from + len])} has no name of its own" }
+        }
+        if len > m.program.len() - name_bytes { fail Error { message: "duplicate tensor name in the checkpoint" } }
+        name_bytes += len
+        let name = std.text.from_utf8_slice(m.program[from..from + len]) catch { _ => fail bad("a name that is not UTF-8") }
+        tensors[t].name = move name
+    }
+    let entries: Vec<Tensor> = []
+    for t in move tensors {
+        if !t.name.is_empty() { entries.push(move t) }
+    }
+    if entries.is_empty() { fail Error { message: "the checkpoint holds no tensors" } }
+    entries.sort_by { a, b => if a.offset == b.offset { a.len.cmp(b.len) } else { a.offset.cmp(b.offset) } }
+    for i in 1..entries.len() {
+        if entries[i].offset < entries[i - 1].offset + entries[i - 1].len {
+            fail Error { message: "refused the checkpoint: ${entries[i].name} shares bytes with another tensor" }
+        }
+    }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for i in 1..entries.len() {
+        if entries[i - 1].name == entries[i].name { fail Error { message: "duplicate tensor name in the checkpoint" } }
+    }
+    File { entries: move entries }
+}

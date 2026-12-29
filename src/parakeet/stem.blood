@@ -1,0 +1,108 @@
+namespace bie.parakeet
+
+/// First stride-two convolution, writing a single 64 x 256 strip.
+/// The input has a one-cell border of zeros.
+@overflow(wrap)
+priv fn strip(f: Filter, x: [f32], mut dst: [f32]) {
+    for j in 0..64u64 {
+        for p in 0..32u64 {
+            let a = load8(f.bias, p*8)
+            for k in 0..9u64 {
+                let value = broadcast(x[2*j+k/3*130+k%3])
+                a = madd(load8(f.taps, k*256+p*8), value, a)
+            }
+            store8(mut dst, j*256+p*8, std.simd.f32x8.max(a, broadcast(0.0)))
+        }
+    }
+}
+
+/// Three source rows, one output row. Time padding is supplied by the caller.
+@overflow(wrap)
+priv fn spatial(f: Filter, x: [f32], width: u64, mut dst: [f32]) {
+    for j in 0..width/2 {
+        for k in 0..32u64 { store8(mut dst, j*256+k*8, load8(f.bias, k*8)) }
+        for tap in 0..9u64 {
+            let col = 2*j+tap%3
+            if col == 0 { continue }
+            let off = ((tap/3)*width+col-1)*256
+            for k in 0..32u64 {
+                let a = load8(x, off+k*8)
+                let b = load8(f.taps, tap*256+k*8)
+                store8(mut dst, j*256+k*8, madd(a, b, load8(dst, j*256+k*8)))
+            }
+        }
+    }
+}
+
+priv fn relu(mut x: [f32]) {
+    for k in 0..x.len()/8 {
+        store8(mut x, k*8, std.simd.f32x8.max(load8(x, k*8), broadcast(0.0)))
+    }
+}
+
+/// Both strided windows advance by two rows and retain their shared
+/// edge. This bounds the widest intermediates by three strips per task,
+/// independently of recording length.
+@inline(never)
+priv fn stem_tile(m: Stem, x: [f32], n: u64, start: u64, mut dst: [f32]) {
+    let strips: [f32; 49152] = [0.0; 49152]
+    let middle: [f32; 24576] = [0.0; 24576]
+    let work: [f32; 8192] = [0.0; 8192]
+    let tmp: [f32; 4096] = [0.0; 4096]
+    let out: [f32; 4096] = [0.0; 4096]
+    let warm = false
+    for i in 0..dst.len()/4096 {
+        if i > 0 {
+            for j in 0..8192u64 { middle[j] = middle[j+16384] }
+        }
+        for line in (if i == 0 { 0u64 } else { 1u64 })..3u64 {
+            let r = (start+i)*2+line
+            if r == 0 || r > (n+1)/2 {
+                for j in 0..8192u64 { middle[line*8192+j] = 0.0 }
+                continue
+            }
+            if warm {
+                for j in 0..16384u64 { strips[j] = strips[j+32768] }
+            }
+            for h in (if warm { 1u64 } else { 0u64 })..3u64 {
+                let y = 2*(r-1)+h
+                if y == 0 || y > n {
+                    for j in 0..16384u64 { strips[h*16384+j] = 0.0 }
+                } else {
+                    let at = (y-1)*260
+                    strip(m.first, x[at..at+390], mut strips[h*16384..h*16384+16384])
+                }
+            }
+            warm = true
+            spatial(m.depth, strips, 64, mut work)
+            run_int(m.point, work, mut middle[line*8192..line*8192+8192], false)
+            relu(mut middle[line*8192..line*8192+8192])
+        }
+        spatial(m.last, middle, 32, mut tmp)
+        run_int(m.mix, tmp, mut out, false)
+        relu(mut out)
+        // The trained projection flattens channel first, frequency last.
+        for j in 0..256u64 {
+            for k in 0..16u64 { dst[i*4096+j*16+k] = out[k*256+j] }
+        }
+    }
+}
+
+priv fn subsample(m: Stem, features: [f32], frames: u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    let n = (frames+1)/2
+    let u = (n+1)/2
+    let t = (u+1)/2
+    let width = std.tasks.Tasks.width()
+    grow(mut w.a, std.num.max((frames+2)*130, (t+8)*1024))
+    for j in 0..(frames+2)*130 { w.a[j] = 0.0 }
+    for i in 0..frames {
+        for j in 0..128u64 { w.a[131+130*i+j] = features[128*i+j] }
+    }
+    grow(mut w.b, t*4096)
+    let padded = w.a.view_of()
+    let tile = (t+width-1)/width
+    std.tasks.par_for_chunks_mut(mut w.b.slice_mut(0, t*4096), 4096*tile) { k, mut part =>
+        stem_tile(m, padded, n, k*tile, mut part)
+    }
+    project(m.out, w.b, t, mut w.x, false, false)
+}

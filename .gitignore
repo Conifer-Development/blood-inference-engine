@@ -8,3 +8,9 @@
 *.obj
 *.exe
 __pycache__/
+*.safetensors
+/kitten-tts-2-*/
+/SpeedASR-*/
+/Phonon-*/
+/Parakeet/
+/venv/

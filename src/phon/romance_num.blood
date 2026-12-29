@@ -1,0 +1,417 @@
+/// Quantities shared by the Romance languages. Read dates day first or in ISO
+/// order, and prefer a decimal comma and a grouping point. Keep leading zeroes
+/// and long identifiers as digits. Arithmetic never consumes more than 12 digits.
+namespace bie.phon
+
+priv const ES_SMALL: [str; 30] = [
+    "cero", "uno", "dos", "tres", "cuatro", "cinco", "seis", "siete", "ocho", "nueve",
+    "diez", "once", "doce", "trece", "catorce", "quince", "dieciséis", "diecisiete", "dieciocho", "diecinueve",
+    "veinte", "veintiuno", "veintidós", "veintitrés", "veinticuatro", "veinticinco", "veintiséis", "veintisiete", "veintiocho", "veintinueve"
+]
+priv const IT_SMALL: [str; 20] = [
+    "zero", "uno", "due", "tre", "quattro", "cinque", "sei", "sette", "otto", "nove",
+    "dieci", "undici", "dodici", "tredici", "quattordici", "quindici", "sedici", "diciassette", "diciotto", "diciannove"
+]
+
+/// Below a thousand. Spanish uno shortens before a masculine noun. Italian
+/// elides the last vowel of a ten before uno and otto.
+priv fn below_thousand(n: u64, es: bool, short: bool) -> str {
+    let r = n % 100
+    let ones = r % 10
+    if es {
+        let tens = ["", "", "", "treinta", "cuarenta", "cincuenta", "sesenta", "setenta", "ochenta", "noventa"]
+        let hundreds = ["", "ciento", "doscientos", "trescientos", "cuatrocientos", "quinientos", "seiscientos", "setecientos", "ochocientos", "novecientos"]
+        let low = if short && r == 1 { "un" } else if short && r == 21 { "veintiún" }
+                  else if r < 30 { ES_SMALL[r].clone() } else if ones == 0 { tens[r / 10].clone() }
+                  else {
+                      let unit = if short && ones == 1 { "un" } else { ES_SMALL[ones].clone() }
+                      "${tens[r / 10]} y $unit"
+                  }
+        if n < 100 { return low }
+        if n == 100 { return "cien" }
+        if r == 0 { return hundreds[n / 100].clone() }
+        return "${hundreds[n / 100]} $low"
+    }
+    if n == 0 { return "zero" }
+    let word = ""
+    if n >= 100 {
+        if n >= 200 { word.push(IT_SMALL[n / 100]) }
+        word.push(if r == 8 || r / 10 == 8 { "cent" } else { "cento" })
+    }
+    if r >= 20 {
+        let tens = ["", "", "venti", "trenta", "quaranta", "cinquanta", "sessanta", "settanta", "ottanta", "novanta"]
+        let t = tens[r / 10]
+        if ones == 1 || ones == 8 { word.push(t[..t.len() - 1]) } else { word.push(t) }
+        if ones != 0 { word.push(if ones == 3 { "tré" } else { IT_SMALL[ones].clone() }) }
+    } else if r > 0 {
+        word.push(if short && n == 1 { "un" } else if n > 100 && r == 3 { "tré" } else { IT_SMALL[r].clone() })
+    }
+    word
+}
+
+priv fn cardinal(n: u64, l: Language, short: bool) -> str {
+    let es = l == .Spanish
+    if l == .Portuguese { return pt_number(n, false) }
+    if n < 1000 { return below_thousand(n, es, short) }
+    let parts: Vec<str> = []
+    let high = n / 1000000000
+    let millions = n / 1000000 % 1000
+    let thousands = n / 1000 % 1000
+    if high > 0 {
+        if es { parts.push(if high == 1 { "mil" } else { "${below_thousand(high, true, true)} mil" }) }
+        else { parts.push(if high == 1 { "un miliardo" } else { "${below_thousand(high, false, false)} miliardi" }) }
+    }
+    if es && high > 0 {
+        if millions > 0 { parts.push(below_thousand(millions, true, true)) }
+        parts.push("millones")
+    } else if millions > 0 {
+        if es { parts.push(if millions == 1 { "un millón" } else { "${below_thousand(millions, true, true)} millones" }) }
+        else { parts.push(if millions == 1 { "un milione" } else { "${below_thousand(millions, false, false)} milioni" }) }
+    }
+    if thousands > 0 {
+        if es { parts.push(if thousands == 1 { "mil" } else { "${below_thousand(thousands, true, true)} mil" }) }
+        else { parts.push(if thousands == 1 { "mille" } else { "${below_thousand(thousands, false, false)}mila" }) }
+    }
+    if n % 1000 > 0 { parts.push(below_thousand(n % 1000, es, short)) }
+    std.text.join(parts, " ")
+}
+
+priv fn say_digits(digits: str, l: Language, mut out: Vec<str>) {
+    for i in 0..digits.len() { out.push(cardinal((digits.byte(i) - '0').to_u64(), l, false)) }
+}
+
+priv fn digit_end(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() && is_ascii_digit(text.byte(i)) { i += 1 }
+    i
+}
+
+priv fn day_or_time(text: str, start: u64, a: u64, l: Language, prev: str, mut out: Vec<str>) -> u64 {
+    let es = l == .Spanish
+    let pt = l == .Portuguese
+    let sep = letter(text, a)
+    if sep != ':' && sep != '/' && sep != '-' && sep != '.' && !(pt && sep == 'h') { return start }
+    let b = digit_end(text, a + 1)
+    if b <= a + 1 || b > a + 3 { return start }
+    let x = std.num.parse_u64(text[start..a]) ?? 0
+    let y = std.num.parse_u64(text[a + 1..b]) ?? 0
+    let range = start > 0 && (text.byte(start - 1) == '-' || text[..start].ends_with("–"))
+    let clock = sep == '.' && (in_cs(prev, ["las", "la", "alle", "dalle", "ore", "all"]) || range && prev == "a")
+    if sep == ':' || sep == 'h' || clock && !(letter(text, b) == '.' && is_ascii_digit(letter(text, b + 1))) {
+        if a - start > 2 || x >= 24 || y >= 60 || b - a != 3 { return start }
+        out.push(if pt { pt_number(x, true) } else if x == 1 { "una" } else if es && x == 21 { "veintiuna" } else { cardinal(x, l, false) })
+        if y == 0 { out.push(if pt { if x == 1 { "hora" } else { "horas" } } else if es { "en punto" } else { "in punto" }) }
+        else {
+            out.push(if es { "y" } else { "e" })
+            out.push(cardinal(y, l, false))
+        }
+        let h = if letter(text, b) == ' ' { b + 1 } else { b }
+        return if letter(text, h) == 'h' && !is_ascii_alpha(letter(text, h + 1)) { h + 1 } else { b }
+    }
+    let short_date = sep == '/' && letter(text, b) != '/' && (if pt { in_cs(prev, ["dia", "em"]) } else { in_cs(prev, ["el", "del", "al", "il", "dal"]) })
+    if (!short_date && letter(text, b) != sep) || y == 0 || y > 12 { return start }
+    let end = if short_date { b } else { digit_end(text, b + 1) }
+    let iso = a - start == 4
+    if iso {
+        if end <= b + 1 || end > b + 3 { return start }
+    } else if a - start > 2 || (!short_date && end != b + 5) { return start }
+    let z = if short_date { 0 } else { std.num.parse_u64(text[b + 1..end]) ?? 0 }
+    let day = if iso { z } else { x }
+    let year = if iso { x } else { z }
+    if day == 0 || day > 31 { return start }
+    let months = if pt { ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"] }
+                 else if es { ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"] }
+                 else { ["gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto", "settembre", "ottobre", "novembre", "dicembre"] }
+    out.push(if day == 1 && pt { "primeiro" } else if day == 1 && !es { "primo" } else { cardinal(day, l, false) })
+    if es || pt { out.push("de") }
+    out.push(months[y - 1].clone())
+    if short_date { return end }
+    if es || pt { out.push("de") }
+    out.push(cardinal(year, l, false))
+    end
+}
+
+priv fn currency(text: str, i: u64, l: Language) -> str {
+    if l == .Portuguese && ascii_lower_byte(letter(text, i)) == 'r' && letter(text, i + 1) == 36 { return "r$" }
+    if letter(text, i) == 36 { return "$" }
+    if text[i..].starts_with("€") { return "€" }
+    ""
+}
+
+/// Regular plurals only need a stem. The units with their own forms are separate.
+priv fn quantity_unit(word: str, l: Language, one: bool) -> str {
+    let es = l == .Spanish
+    if l == .Portuguese { return pt_unit(word, one) }
+    if word == "km/h" {
+        if one { return if es { "kilómetro por hora" } else { "chilometro orario" } }
+        return if es { "kilómetros por hora" } else { "chilometri orari" }
+    }
+    if word == "°c" || word == "°f" {
+        let degrees = if one { "grado" } else if es { "grados" } else { "gradi" }
+        return if word == "°c" { "$degrees celsius" } else { "$degrees fahrenheit" }
+    }
+    if word == "h" { return if one { if es { "hora" } else { "ora" } } else if es { "horas" } else { "ore" } }
+    if word == "$" || word == "usd" {
+        if es { return if one { "dólar" } else { "dólares" } }
+        return if one { "dollaro" } else { "dollari" }
+    }
+    let stem = match word {
+        "€" | "eur" => "euro"
+        "kg" => if es { "kil" } else { "chil" }
+        "km" => if es { "kilómetr" } else { "chilometr" }
+        "m" => "metr"
+        "cm" => if es { "centímetr" } else { "centimetr" }
+        "mm" => if es { "milímetr" } else { "millimetr" }
+        "l" => "litr"
+        "ml" => if es { "mililitr" } else { "millilitr" }
+        "mg" => if es { "miligram" } else { "milligramm" }
+        "g" => if es { "gram" } else { "gramm" }
+        "min" => "minut"
+        "mb" => "megabyte"
+        "gb" => "gigabyte"
+        "tb" => "terabyte"
+        _ => return ""
+    }
+    if stem == "euro" || stem.ends_with("byte") { return if es && !one { "${stem}s" } else { stem } }
+    if one { "${stem}o" } else if es { "${stem}os" } else { "${stem}i" }
+}
+
+/// One following word is enough for common noun agreement. Stop on punctuation
+/// or a connective rather than guessing a noun across a phrase boundary.
+priv fn following_word(text: str, end: u64) -> str {
+    if letter(text, end) != ' ' { return "" }
+    let start = end + 1
+    let i = start
+    while i < text.len() && i - start < 32 {
+        let ch = std.text.decode_char(text, i)
+        if !latin_letter(ch.c.to_u64()) { break }
+        i += ch.len
+    }
+    text[start..i].lower()
+}
+
+priv fn noun_after(text: str, end: u64) -> str {
+    let noun = following_word(text, end)
+    if noun.len() < 2 || in_cs(noun, ["de", "del", "en", "con", "sin", "por", "al", "el", "es", "para", "que", "di", "in", "da", "per", "su", "il", "alla", "enero", "gennaio"]) { return "" }
+    noun
+}
+
+priv fn feminine(noun: str, l: Language) -> bool {
+    if in_cs(noun, ["parte", "partes", "clase", "clases", "llave", "llaves", "noche", "noches", "vez", "veces", "mujer", "mujeres",
+                    "notte", "chiave", "classe", "luce", "voce", "volte", "ora", "stazione", "città", "mano",
+                    "colher", "colheres", "noite", "noites", "vezes", "mulher", "mulheres", "chave", "chaves"]) { return true }
+    if in_cs(noun, ["día", "días", "dia", "dias", "mapa", "mapas", "problema", "problemas", "agua", "tema", "sistema", "da", "das"]) { return false }
+    if noun.ends_with("a") { return true }
+    if l == .Italian { return noun.ends_with("zione") || noun.ends_with("sione") }
+    noun.ends_with("as") || noun.ends_with("ción") || noun.ends_with("ciones") || noun.ends_with("ção") || noun.ends_with("ções") ||
+        noun.ends_with("dad") || noun.ends_with("dade") || noun.ends_with("dades")
+}
+
+priv fn counted(n: u64, l: Language, noun: str) -> str {
+    let es = l == .Spanish
+    if l == .Portuguese { return pt_number(n, feminine(noun, l)) }
+    if noun.is_empty() { return cardinal(n, l, false) }
+    if es {
+        if !feminine(noun, l) { return cardinal(n, .Spanish, true) }
+        let word = cardinal(n, .Spanish, false).replace("ientos", "ientas")
+        if word.ends_with("uno") { return "${word[..word.len() - 1]}a" }
+        return word
+    }
+    if n != 1 { return cardinal(n, .Italian, false) }
+    let c = noun.byte(0)
+    if feminine(noun, l) { return if vowel(c) { "un" } else { "una" } }
+    if c == 'z' || noun.starts_with("gn") || noun.starts_with("ps") || (c == 's' && !vowel(letter(noun, 1))) { return "uno" }
+    "un"
+}
+
+priv fn ordinal_stem(n: u64, l: Language) -> str {
+    let stems = if l == .Portuguese { ["", "primeir", "segund", "terceir", "quart", "quint", "sext", "sétim", "oitav", "non", "décim", "vigésim"] }
+        else if l == .Spanish { ["", "primer", "segund", "tercer", "cuart", "quint", "sext", "séptim", "octav", "noven", "décim", "vigésim"] }
+        else { ["", "prim", "second", "terz", "quart", "quint", "sest", "settim", "ottav", "non", "decim", "ventesim"] }
+    stems[if n == 20 { 11 } else { n }].clone()
+}
+
+/// Conventional modern numerals for titles and centuries. Restrict the
+/// range to two decimal places so acronyms and words like DI stay intact.
+priv fn roman_value(word: str) -> u64 {
+    if word.is_empty() || word.len() > 8 || word == "LI" { return 0 }
+    let c = word.byte(0)
+    if c != 'I' && c != 'V' && c != 'X' && c != 'L' { return 0 }
+    let tens = ["", "X", "XX", "XXX", "XL", "L", "LX", "LXX", "LXXX", "XC"]
+    let units = ["", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX"]
+    let t = tens.len()
+    while t > 0 {
+        t -= 1
+        if !word.starts_with(tens[t]) { continue }
+        let rest = word[tens[t].len()..]
+        for u in 0..units.len() {
+            if rest != units[u] { continue }
+            return 10 * t + u
+        }
+    }
+    0
+}
+
+priv fn roman(word: str, prev: str, l: Language, titled: bool) -> str {
+    let n = roman_value(word)
+    if n == 0 { return "" }
+    let queen = in_cs(prev, ["reina", "regina", "rainha", "isabel", "isabella", "isabelita", "elisabetta", "elizabeth",
+                             "elisa", "maria", "maría", "ana", "anna", "beatriz", "beatrice", "juana", "joana", "giovanna",
+                             "catalina", "caterina", "catarina", "cristina", "victoria", "vittoria", "vitória", "margarita",
+                             "margherita", "margarida", "leonor", "eleonora", "sofia", "sofía", "leopoldina"])
+    // Prefer the clothing size unless the context calls for a numeral.
+    if (word.len() == 1 && !queen || word == "XL") && !titled &&
+        !in_cs(prev, ["siglo", "secolo", "século", "capítulo", "capitolo"]) { return "" }
+    let ending = if queen { "a" } else { "o" }
+    if n <= 10 { return "${ordinal_stem(n, l)}$ending" }
+    let num = cardinal(n, l, false)
+    if l != .Italian { return num }
+    if n % 10 == 3 && n > 20 { return "${num[..num.len() - 2]}eesim$ending" }
+    if n % 10 == 6 && n > 20 { return "${num}esim$ending" }
+    return "${num[..num.len() - 1]}esim$ending"
+}
+
+/// A phone subscriber number has a long final group. A dotted personal
+/// identifier ends in a short check group. Keep year ranges and dates separate.
+priv fn identifier_end(text: str, start: u64, first: u64, l: Language, mut out: Vec<str>) -> u64 {
+    let width = first - start
+    if width > 9 { return start }
+    let i = first
+    if width == 3 {
+        while i - start <= 7 && letter(text, i) == '.' && digit_end(text, i + 1) == i + 4 { i += 4 }
+    }
+    let sep = letter(text, i)
+    if sep != '-' && sep != ' ' { return start }
+    let stop = digit_end(text, i + 1)
+    let tail = stop - i - 1
+    let id = i - start == 11 && sep == '-' && tail == 2
+    let phone = i == first && (sep == '-' && (width == 5 || width == 4 && text.byte(start) != '1' && text.byte(start) != '2') && tail == 4 ||
+                               sep == ' ' && (text.byte(start) == '0' || l == .Italian && text.byte(start) == '3') &&
+                               width >= 2 && width <= 4 && tail >= 6 && tail <= 9)
+    if !id && !phone { return start }
+    say_digits(text[start..i].clone().replace(".", ""), l, mut out)
+    say_digits(text[i + 1..stop], l, mut out)
+    stop
+}
+
+priv fn ordinal(text: str, end: u64, n: u64, l: Language, mut out: Vec<str>) -> u64 {
+    let es = l == .Spanish
+    if n < 1 || n > 10 && n != 20 { return end }
+    let start = if letter(text, end) == '.' { end + 1 } else { end }
+    let rest = text[start..]
+    let female = rest.starts_with("ª")
+    let short = rest.starts_with("er") && (n == 1 || n == 3)
+    if !(female || rest.starts_with("º") || rest.starts_with("°") || (es && (short || rest.starts_with("do") && n == 2 || rest.starts_with("ro") && (n == 1 || n == 3)))) { return end }
+    let at = start + 2
+    if is_ascii_alpha(letter(text, at)) { return end }
+    let stem = ordinal_stem(n, l)
+    if female { out.push("${stem}a") }
+    else if es && (short || (n == 1 || n == 3) && noun_after(text, at) != "") { out.push(stem.clone()) }
+    else { out.push("${stem}o") }
+    at
+}
+
+priv fn read_quantity(text: str, i: u64, l: Language, prev: str, mut out: Vec<str>) -> u64 {
+    let es = l == .Spanish
+    let pt = l == .Portuguese
+    let neg = text.byte(i) == '-' || text[i..].starts_with("−")
+    let start = if neg { i + std.text.decode_char(text, i).len } else { i }
+    let unit = currency(text, start, l)
+    start += unit.len()
+    if unit != "" && letter(text, start) == ' ' { start += 1 }
+    let end = digit_end(text, start)
+    if end == start { return i }
+    if !neg && unit == "" {
+        let stop = identifier_end(text, start, end, l, mut out)
+        if stop > start { return stop }
+    }
+    if neg { out.push(if es || pt { "menos" } else { "meno" }) }
+    if unit == "" && end - start <= 4 {
+        let until = day_or_time(text, start, end, l, prev, mut out)
+        if until != start { return until }
+        let ord = ordinal(text, end, std.num.parse_u64(text[start..end]) ?? 0, l, mut out)
+        if ord != end { return ord }
+        if text[start..].starts_with("1/2 ") {
+            let female = feminine(noun_after(text, start + 3), l)
+            if pt { out.push(if female { "meia" } else { "meio" }) }
+            else if es { out.push(if female { "media" } else { "medio" }) }
+            else { out.push(if female { "mezza" } else { "mezzo" }) }
+            return start + 3
+        }
+    }
+    if end - start > 12 || (end - start > 1 && text.byte(start) == '0') {
+        say_digits(text[start..end], l, mut out)
+        return end
+    }
+    let n = std.num.parse_u64(text[start..end]) ?? 0
+    if end - start <= 3 && n > 0 {
+        let sep = letter(text, end)
+        let us = sep == ',' && (unit == "$" || letter(text, end + 4) == '.' || letter(text, end + 4) == ',')
+        while (sep == '.' || us) && letter(text, end) == sep && n < 1000000000 && digit_end(text, end + 1) == end + 4 {
+            n = n * 1000 + (std.num.parse_u64(text[end + 1..end + 4]) ?? 0)
+            end += 4
+        }
+    }
+    let fraction = ""
+    if (letter(text, end) == ',' || letter(text, end) == '.') && is_ascii_digit(letter(text, end + 1)) {
+        let from = end + 1
+        end = digit_end(text, from)
+        fraction = text[from..end].clone()
+    }
+    let at = if letter(text, end) == ' ' { end + 1 } else { end }
+    let percent = unit == "" && letter(text, at) == '%'
+    if unit == "" && !percent {
+        unit = currency(text, at, l)
+        if unit == "" {
+            let right = at
+            if text[at..].starts_with("km/h") { right += 4 }
+            else {
+                if text[at..].starts_with("°") { right += 2 }
+                while right < at + 4 && is_ascii_alpha(letter(text, right)) { right += 1 }
+            }
+            let suffix = text[at..right].lower()
+            if quantity_unit(suffix, l, false) != "" { unit = move suffix }
+        }
+        if unit != "" { end = at + unit.len() }
+    }
+    let money = unit == "r$" || unit == "brl" || unit == "$" || unit == "€" || unit == "usd" || unit == "eur"
+    let cents = money && fraction.len() > 0 && fraction.len() <= 2
+    let decimal = !cents && !fraction.is_empty()
+    if unit == "" && !percent && !decimal {
+        let noun = noun_after(text, end)
+        if l == .Italian && n == 1 && noun != "" && feminine(noun, l) && vowel(noun.byte(0)) {
+            out.push("un$noun")
+            return end + 1 + noun.len()
+        }
+        out.push(counted(n, l, noun))
+    } else if unit == "h" && pt && !decimal { out.push(pt_number(n, true)) }
+    else if unit == "h" && n == 1 && !decimal {
+        if !es { out.push("unora")
+            return end }
+        out.push("una")
+    }
+    else { out.push(cardinal(n, l, unit != "" && !decimal)) }
+    if decimal {
+        out.push(if pt { "vírgula" } else if es { "coma" } else { "virgola" })
+        say_digits(fraction, l, mut out)
+    }
+    if unit != "" {
+        if n > 0 && n % 1000000 == 0 && !decimal { out.push(if es || pt { "de" } else { "di" }) }
+        out.push(quantity_unit(unit, l, n == 1 && !decimal))
+    }
+    if cents {
+        let small = (std.num.parse_u64(fraction) ?? 0) * (if fraction.len() == 1 { 10 } else { 1 })
+        if small > 0 {
+            out.push(if es { "con" } else { "e" })
+            out.push(cardinal(small, l, true))
+            if pt { out.push(if small == 1 { "centavo" } else { "centavos" }) }
+            else if es { out.push(if small == 1 { "céntimo" } else { "céntimos" }) }
+            else { out.push(if small == 1 { "centesimo" } else { "centesimi" }) }
+        }
+    }
+    if percent {
+        out.push(if pt { "por cento" } else if es { "por ciento" } else { "per cento" })
+        return at + 1
+    }
+    end
+}

@@ -90,12 +90,12 @@ pub fn matmul(t: DType, w: [u8], rows: u64, cols: u64, x: [f32], n: u64, mut y: 
         .Q5_0 | .Q4_K | .Q5_K | .Q6_K => {
             // K packing only understands the original two layouts.
             let unit = s.unit
-            if unit is .Sdot { s.unit = .Madd }
+            if unit is .Sdot || unit is .Pairs { s.unit = .Madd }
             matmul_k(t, w, rows, cols, x, n, mut y, mut s, threads)
             s.unit = unit
         }
         .Q4_0 | .Q8_0 => matmul_quant(t is .Q4_0, w, rows, cols, x, n, mut y, mut s, threads)
-        .Q8_0x16 | .Q8_0x16s | .Q4_0x16 => matmul_stored(t, w, rows, cols, x, n, mut y, mut s, threads)
+        .Q8_0x16 | .Q8_0x16s | .Q4_0x16 | .Q4_Kx16 | .Q5_Kx16 | .Q6_Kx16 => matmul_stored(t, w, rows, cols, x, n, mut y, mut s, threads)
     }
 }
 
@@ -128,7 +128,7 @@ priv fn chunk_items(n: u64, threads: u64, per_thread: u64) -> u64 {
 }
 
 /// What a kernel's weights have added to them: Q4_0 stores values plus 8, and `u8` needs signed weights plus 128.
-priv fn weight_offset(u: Unit, q4: bool) -> i32 { if u is .Sdot { 0 } else if q4 { 8 } else if u is .Dot { 128 } else { 0 } }
+priv fn weight_offset(u: Unit, q4: bool) -> i32 { if u is .Sdot { 0 } else if q4 { 8 } else if u is .Dot || u is .Pairs { 128 } else { 0 } }
 
 priv fn matmul_quant(q4: bool, w: [u8], rows: u64, cols: u64, x: [f32], n: u64, mut y: [f32], mut s: Scratch, threads: u64) needs { std.tasks.Tasks } {
     let u = if n == 1 { s.unit } else { tile_unit(s.unit, q4) }

@@ -1,0 +1,135 @@
+namespace bie.app
+
+/// Hears the length of each step. A step whose first sample is loud fails.
+priv layer HearsLengths(slow_ms: u64): Hears needs { std.sys.Clock } {
+    fn step(mut live: bie.zipfront.Live, sound: [f32], last: bool, mut scratch: bie.zipfront.LiveScratch) -> Result<bie.zipfront.LiveUpdate, str> {
+        let _ = live
+        let _ = scratch
+        if slow_ms > 0 { std.time.sleep(std.time.millis(slow_ms.to_i64())) }
+        if sound.len() > 0 && sound[0] > 0.3 { return .Err("too loud") }
+        .Ok(bie.zipfront.LiveUpdate { settled: " ${sound.len()}", tentative: if last { "" } else { " and on" } })
+    }
+}
+
+priv fn sound_of(ms: u64, byte: u8) -> Vec<u8> { Vec.filled<u8>(ms * MS_BYTES, byte) }
+
+/// The news of `p` until `n` streams have ended, or for 5 seconds.
+priv fn news_until(p: LivePool, n: u64) -> Vec<bie.server.LiveNews> needs { std.sys.Clock } {
+    let all: Vec<bie.server.LiveNews> = []
+    let ends: u64 = 0
+    for _ in 0..5000 {
+        for x in move p.news() {
+            if !(x.end is .Not) { ends += 1 }
+            all.push(x)
+        }
+        if ends >= n { break }
+        std.time.sleep(std.time.millis(1))
+    }
+    all
+}
+
+/// Waits until a worker has a step, for a second at most.
+priv fn wait_for_step(p: LivePool) needs { std.sys.Clock } {
+    for _ in 0..1000 {
+        if p.with({ mut b => b.running > 0 }) { return }
+        std.time.sleep(std.time.millis(1))
+    }
+}
+
+priv fn settled_of(all: Vec<bie.server.LiveNews>, id: u64) -> str { std.text.join([n.settled.clone() for n in all.filter({ n => n.id == id })], "") }
+
+test "steps come one by one, a stream that fell behind gets one long one, and the end counts every sample" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, HearsLengths(0) } {
+        let p = LivePool.new(2)
+        p.open(1, 200)
+        p.open(2, 200)
+        p.open(3, 200)
+        p.open(4, 200)
+        // All of it is there before anybody listens, so 1 and 2 are behind.
+        for _ in 0..50 { p.hear(1, sound_of(100, 0)) }
+        p.hear(2, sound_of(30_000, 0))
+        p.hear(2, sound_of(130, 0))
+        p.hear(3, sound_of(199, 0))
+        p.end(1)
+        p.end(2)
+        scope {
+            let hands = fork { p.run_all() }
+            let all = news_until(p, 2)
+            // 16 samples a millisecond.
+            assert settled_of(all, 1) == " 80000"
+            let parts = [std.num.parse_u64(x) ?? 0 for x in settled_of(all, 2).trim().split(" ")]
+            assert parts.len() == 3 && parts[0] + parts[1] + parts[2] == 30_130 * 16 && parts[0] <= 192_000
+            for n in all { if n.id == 2 && n.end is .Done { assert n.taken == 30_130 * MS_BYTES && n.tentative == "" } }
+            assert settled_of(all, 3) == ""
+            p.hear(3, sound_of(1, 0))
+            p.end(4)
+            // The last samples wait for those that follow.
+            let more = news_until(p, 1)
+            assert settled_of(more, 4) == " 0"
+            p.hear(3, sound_of(1, 0))
+            p.end(3)
+            let rest = more
+            rest.append_move(news_until(p, 1))
+            let lengths = [std.num.parse_u64(x) ?? 0 for x in settled_of(rest, 3).trim().split(" ")]
+            assert lengths.len() == 2 && lengths[0] < 3200 && lengths[0] + lengths[1] == 200 * 16 + 16
+            p.close()
+            std.tasks.Task.join(move hands)
+        }
+        assert p.with({ mut b => b.streams.is_empty() && b.running == 0 })
+        p.release()
+    }
+}
+
+test "whoever leaves is forgotten at once, also during a step, and a failure ends one stream only" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, HearsLengths(30) } {
+        let p = LivePool.new(2)
+        scope {
+            let hands = fork { p.run_all() }
+            for id in 1..4 { p.open(id, 100) }
+            p.hear(1, sound_of(100, 0))
+            wait_for_step(p)
+            p.forget(1)
+            assert p.with({ mut b => b.streams.len() == 2 })
+            // 0x7f7f is nearly as loud as it gets.
+            p.hear(2, sound_of(100, 0x7f))
+            p.hear(3, sound_of(100, 0))
+            p.end(3)
+            p.hear(9, sound_of(100, 0))
+            p.end(9)
+            let all = news_until(p, 2)
+            assert all.all({ n => n.id != 1 && n.id != 9 }) && all.any({ n => n.id == 2 && n.end == .Failed("too loud") }) && settled_of(all, 3) == " 1600"
+            p.close()
+            std.tasks.Task.join(move hands)
+        }
+        assert p.with({ mut b => b.streams.is_empty() && b.running == 0 })
+        p.release()
+    }
+}
+
+test "the end of a sound goes first, then whoever waited longest, and the threads are shared" {
+    let p = LivePool.new(8)
+    for id in 1..5 { p.open(id, 100) }
+    for id in [3u64, 1, 2] { p.hear(id, sound_of(100, 0)) }
+    p.end(4)
+    assert p.share(8, true) == 8
+    let order: Vec<u64> = []
+    for left in [4u64, 3, 2, 1] {
+        let (step, more) = p.take()
+        assert more == (left > 1)
+        assert step is .Some(s) && s.last == (s.id == 4) && { order.push(s.id); true }
+    }
+    assert order == [4, 3, 1, 2]
+    p.open(5, 100)
+    p.hear(5, sound_of(100, 0))
+    // Four of eight threads are taken, which is all that streams get beside other work.
+    assert p.take().0 is .None
+    let _ = p.share(8, false)
+    assert p.take().0 is .Some(s) && s.id == 5
+    p.release()
+}
+
+test "samples are read as they are" {
+    let out: Vec<f32> = [9.0]
+    read_samples([0, 0, 0, 0x80, 0xff, 0x7f, 0xff, 0xff], mut out)
+    assert out == [0.0, -1.0, 32_767.0 / 32_768.0, -1.0 / 32_768.0]
+}

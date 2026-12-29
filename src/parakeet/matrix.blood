@@ -1,0 +1,668 @@
+namespace bie.parakeet
+
+priv struct Matrix {
+    // The original encoder uses the full input range. Its offset is -sum(w)
+    // multiplied by the input zero point at run time.
+    dynamic: bool = false
+    unit: bie.kernel.Unit = .Dot
+    codes: Vec<u8> = [], c: u64, d: u64, bytes: Vec<u8>, scale: Vec<f32>, offset: Vec<i32>, bias: Vec<f32>
+}
+
+priv fn matrix(c: u64, d: u64, move bias: Vec<f32>) -> Matrix {
+    Matrix { c, d, bytes: Vec.filled<u8>(c*d, 0), scale: Vec.filled<f32>(d, 0.0),
+        offset: Vec.filled<i32>(d, 0), bias: move bias }
+}
+
+@overflow(wrap)
+priv fn linear(f: Index, data: [u8], name: str, c: u64, d: u64) -> Matrix fails { Error } {
+    let rec = record(f, "$name.weight")?
+    let b = data[rec.at..rec.end]
+    let body = c*d/4*3
+    if c % 4 != 0 || b.len() != body+2*d { fail Error { message: "invalid int6 $name" } }
+    let m = matrix(c, d, vector(f, data, "$name.bias", d)?)
+    m.unit = f.unit
+    let tile = panel_width(f.unit)
+    let col_step = tile * 4
+    let groups = c / 4
+    let dst = m.bytes.view_of_mut()
+    for r in 0..d {
+        let sum: i32 = 0
+        let row_base = (r / tile) * tile * c + (r % tile) * 4
+        let src_row = r * groups * 3
+        for g in 0..groups {
+            let (packed, s) = six4(b, src_row + g * 3)
+            sum += s
+            std.bytes.store_u32_le_slice(mut dst, row_base + g * col_step, packed)
+        }
+        m.scale[r] = half(b, body+2*r)
+        m.offset[r] = -128*sum
+    }
+    m
+}
+
+/// Use three shared outer codes across the four channels of a SIMD byte
+/// lookup table. The inner magnitude is learned per channel. For the
+/// chosen integer ratio minimize the sum of both squared errors.
+priv fn levels(lo: f32, hi: f32) -> (i32, i32, f32) {
+    let peak = std.num.max(lo.abs(), hi.abs())
+    if peak == 0.0 { return (0, 0, 0.0) }
+    let (a, b, scale) = (0i32, 0i32, 0.0f32)
+    let best: f32 = 1e20
+    for i in 125..128u64 {
+        let l = (lo*(i.to_f32()/peak)+ROUND)-ROUND
+        let h = (hi*(i.to_f32()/peak)+ROUND)-ROUND
+        let s = (l*lo+h*hi)/(l*l+h*h)
+        let x = lo-s*l
+        let y = hi-s*h
+        if x*x+y*y < best {
+            best = x*x+y*y
+            a = l.to_i32()
+            b = h.to_i32()
+            scale = s
+        }
+    }
+    (a, b, scale)
+}
+
+// For five-value weights the two halves of this panel share each byte.
+priv fn panel_width(unit: bie.kernel.Unit) -> u64 { if unit is .Dot { 32 } else { 8 } }
+
+/// Lookup tables for five-value unpacking.
+/// `trits[t]` (for `t < 243`) packs 5 state bytes in bits `0..40` (`0` = zero, `2` = `-`, `4` = `+`),
+/// the 5-bit non-zero mask in bits `40..45`, and the non-zero count in bits `48..51`.
+/// `mags[(nz_mask << 5) | mag5]` spreads the active magnitude bits into bit 0 of each non-zero byte,
+/// so `trits[t] | mags[...]` yields 5 final state bytes in `{0, 2=-lo, 3=-hi, 4=+lo, 5=+hi}`.
+priv struct FiveLuts {
+    trits: [u64; 256]
+    mags: [u64; 1024]
+}
+
+priv fn trit_lut() -> [u64; 256] {
+    let lut: [u64; 256] = [0; 256]
+    for t in 0..243u64 {
+        let v = t
+        let word: u64 = 0
+        let mask: u64 = 0
+        let nz: u64 = 0
+        for k in 0..5u64 {
+            let rem = v % 3
+            v /= 3
+            let s: u64 = if rem == 1 { 0 } else if rem == 0 { 2 } else { 4 }
+            if rem != 1 {
+                mask |= 1u64 << k.to_u32()
+                nz += 1
+            }
+            word |= s << (k * 8).to_u32()
+        }
+        lut[t] = word | (mask << 40) | (nz << 48)
+    }
+    lut
+}
+
+priv fn mag_lut() -> [u64; 1024] {
+    let lut: [u64; 1024] = [0; 1024]
+    for mask in 0..32u64 {
+        for mag5 in 0..32u64 {
+            let word: u64 = 0
+            let pos: u64 = 0
+            for k in 0..5u64 {
+                if (mask >> k.to_u32()) & 1 != 0 {
+                    if (mag5 >> pos.to_u32()) & 1 != 0 {
+                        word |= 1u64 << (k * 8).to_u32()
+                    }
+                    pos += 1
+                }
+            }
+            lut[(mask << 5) | mag5] = word
+        }
+    }
+    lut
+}
+
+priv fn five_luts() -> FiveLuts { FiveLuts { trits: trit_lut(), mags: mag_lut() } }
+
+@inline(always)
+@overflow(wrap)
+priv fn five_code(q: i32, slot: u64) -> u8 {
+    let a = if q < 0 { -q } else { q }
+    (if a >= 125 { (1 + 2 * (a - 125)).to_u8() } else { slot.to_u8() }) + (if q < 0 { 1u8 } else { 0u8 })
+}
+
+@inline(always)
+priv fn check_trit_row(trow: [u8]) fails { Error } {
+    let n = trow.len()
+    let limit = std.simd.u8x32.splat(242)
+    let i: u64 = 0
+    while i + 32 <= n {
+        if (std.simd.u8x32.load(trow, i) > limit).any() {
+            fail Error { message: "invalid sign trits" }
+        }
+        i += 32
+    }
+    while i < n {
+        if trow[i] >= 243 { fail Error { message: "invalid sign trits" } }
+        i += 1
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn decode_chunk8(t: [u8], mag_in: u64, luts: FiveLuts, mut s: [u8]) -> u64 {
+    let mag = mag_in
+    let used: u64 = 0
+    for k in 0..8u64 {
+        let info = luts.trits[t[k].to_u64()]
+        let nz = info >> 48
+        let spread = luts.mags[((info >> 35) & 0x3e0) | (mag & 31)]
+        std.bytes.store_u64_le_slice(mut s, k * 5, info | spread)
+        mag >>= nz.to_u32()
+        used += nz
+    }
+    used
+}
+
+/// Decodes one validated row of sign trits and magnitude bits into state bytes (`0, 2, 3, 4, 5`).
+/// Caller guarantees `mag` has at least 8 readable bytes past any bit offset reached by this row.
+@inline(never)
+@overflow(wrap)
+priv fn decode_row(
+    mag: [u8],
+    trow: [u8],
+    full_groups: u64,
+    tail_count: u64,
+    tail_mask: u64,
+    luts: FiveLuts,
+    bit_in: u64,
+    mut states: [u8],
+) -> u64 {
+    let bit = bit_in
+    let n8 = full_groups / 8
+    for chunk in 0..n8 {
+        let g = chunk * 8
+        let bits = std.bytes.load_u64_le(mag, bit >> 3) >> (bit & 7).to_u32()
+        bit += decode_chunk8(trow[g..g + 8], bits, luts, mut states[chunk * 40..chunk * 40 + 48])
+    }
+    let j = n8 * 8
+    if j < full_groups {
+        let bits = std.bytes.load_u64_le(mag, bit >> 3) >> (bit & 7).to_u32()
+        let used: u64 = 0
+        while j < full_groups {
+            let info = luts.trits[trow[j].to_u64()]
+            let nz = info >> 48
+            let spread = luts.mags[((info >> 35) & 0x3e0) | (bits & 31)]
+            std.bytes.store_u64_le_slice(mut states, j * 5, info | spread)
+            bits >>= nz.to_u32()
+            used += nz
+            j += 1
+        }
+        bit += used
+    }
+    if tail_count > 0 {
+        let info = luts.trits[trow[full_groups].to_u64()]
+        let nz_mask = ((info >> 40) & 31) & tail_mask
+        let nz = nz_mask.popcount()
+        let mag5 = (std.bytes.load_u64_le(mag, bit >> 3) >> (bit & 7).to_u32()) & 31
+        let word = info | luts.mags[(nz_mask << 5) | mag5]
+        bit += nz
+        let base = full_groups * 5
+        for k in 0..tail_count {
+            states[base + k] = ((word >> (k * 8).to_u32()) & 0xff).to_u8()
+        }
+    }
+    bit
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn store8_groups(hi_nibble: bool, step: u64, tmp: [u8], mut sub: [u8]) {
+    for q in 0..8u64 {
+        let at = q * step
+        let v = std.bytes.load_u32_le(tmp, q * 4)
+        std.bytes.store_u32_le_slice(mut sub, at, if hi_nibble { std.bytes.load_u32_le(sub, at) | v } else { v })
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn scatter_loop(
+    col64: bool,
+    hi_nibble: bool,
+    states: [u8],
+    c: u64,
+    col_step: u64,
+    in_panel_off: u64,
+    tbl: simd<u8, 32>,
+    codes6: [u8; 6],
+    lo: i32,
+    hi: i32,
+    mut dst: [u8],
+) -> i32 {
+    let step = if col64 { 64u64 } else { col_step }
+    let (s2, s3, s4, s5) = (std.simd.u8x32.splat(2), std.simd.u8x32.splat(3), std.simd.u8x32.splat(4), std.simd.u8x32.splat(5))
+    let (c_mlo, c_mhi, c_plo, c_phi) = (0u64, 0u64, 0u64, 0u64)
+    let groups = c / 4
+    let g: u64 = 0
+    let tmp: [u8; 32] = [0; 32]
+    while g + 8 <= groups {
+        let st = std.simd.u8x32.load(states, g * 4)
+        c_mlo += (st == s2).bitmask().to_u64().popcount()
+        c_mhi += (st == s3).bitmask().to_u64().popcount()
+        c_plo += (st == s4).bitmask().to_u64().popcount()
+        c_phi += (st == s5).bitmask().to_u64().popcount()
+        std.simd.u8x32.store(std.simd.u8x32.swizzle(tbl, st), mut tmp, 0)
+        let base = g * step + in_panel_off
+        store8_groups(hi_nibble, step, tmp, mut dst[base..base + 7 * step + 4])
+        g += 8
+    }
+    while g < groups {
+        let base = g * step + in_panel_off
+        for k in 0..4u64 {
+            let st = states[g * 4 + k].to_u64()
+            if st == 2 { c_mlo += 1 }
+            else if st == 3 { c_mhi += 1 }
+            else if st == 4 { c_plo += 1 }
+            else if st == 5 { c_phi += 1 }
+            if !hi_nibble { dst[base + k] = codes6[st] }
+            else { dst[base + k] |= codes6[st] }
+        }
+        g += 1
+    }
+    (c_plo.to_i32() - c_mlo.to_i32()) * lo + (c_phi.to_i32() - c_mhi.to_i32()) * hi
+}
+
+/// Maps `states[0..c]` to 4-bit codes with `u8x32.swizzle`, counts signs for `offset`,
+/// and writes 32-bit column groups into `dst`. Constant flags let LLVM emit one branchless loop per case.
+@inline(never)
+@overflow(wrap)
+priv fn scatter_row(
+    states: [u8], c: u64, col_step: u64, in_panel_off: u64,
+    tbl: simd<u8, 32>, codes6: [u8; 6], lo: i32, hi: i32, hi_nibble: bool, mut dst: [u8],
+) -> i32 {
+    if col_step == 64 {
+        if hi_nibble { scatter_loop(true, true, states, c, 64, in_panel_off, tbl, codes6, lo, hi, mut dst) }
+        else { scatter_loop(true, false, states, c, 64, in_panel_off, tbl, codes6, lo, hi, mut dst) }
+    } else if hi_nibble {
+        scatter_loop(false, true, states, c, col_step, in_panel_off, tbl, codes6, lo, hi, mut dst)
+    } else {
+        scatter_loop(false, false, states, c, col_step, in_panel_off, tbl, codes6, lo, hi, mut dst)
+    }
+}
+
+/// Five-value unpacker writing `d` rows into `m` starting at `row_offset` using prebuilt `luts`.
+@overflow(wrap)
+priv fn five_into(
+    b: [u8], c: u64, d: u64, factor: f32, row_offset: u64, luts: FiveLuts, mut m: Matrix,
+) fails { Error } {
+    let panel = panel_width(m.unit) / 2
+    if c == 0 || d == 0 || c % 4 != 0 || d % (2 * panel) != 0 || row_offset % (2 * panel) != 0 ||
+        c != m.c || row_offset + d > m.d
+    {
+        fail Error { message: "invalid five-value shape" }
+    }
+    let stride = (c + 4) / 5
+    let start = stride * d
+    if b.len() < start + 4 * d { fail Error { message: "short five-value table" } }
+    let end = b.len() - 4 * d
+    let max_bits = (end - start) * 8
+    let bit: u64 = 0
+    let col_step = panel * 4
+    let full_groups = c / 5
+    let tail_count = c - full_groups * 5
+    let tail_mask = if tail_count > 0 { (1u64 << tail_count.to_u32()) - 1 } else { 0u64 }
+    let states = Vec.filled<u8>(c + 8, 0)
+    let pad: Vec<u8> = []
+    let mag = b[start..b.len()]
+
+    for r in 0..d {
+        let dst_r = row_offset + r
+        let lo_f = half(b, end + 2 * r)
+        let hi_f = half(b, end + 2 * (d + r))
+        if !lo_f.is_finite() || !hi_f.is_finite() { fail Error { message: "non-finite five-value scale" } }
+        let (lo, hi, s) = levels(lo_f, hi_f)
+        m.scale[dst_r] = s * factor
+        let base = dst_r / 4 * 16
+        // Index 0 is zero, 1..6 hold the three signed outer pairs,
+        // 7..14 are four independent signed inner pairs.
+        let inner = std.num.min(if lo < 0 { -lo } else { lo }, if hi < 0 { -hi } else { hi })
+        let slot = 7 + 2 * (dst_r % 4)
+        if dst_r % 4 == 0 {
+            for j in 0..3u64 {
+                m.codes[base + 1 + 2 * j] = (125 + j).to_u8()
+                m.codes[base + 2 + 2 * j] = (131 - j).to_u8()
+            }
+        }
+        m.codes[base + slot] = inner.to_u8()
+        m.codes[base + slot + 1] = (-inner).to_u8()
+
+        let trow = b[r * stride..(r + 1) * stride]
+        check_trit_row(trow)?
+        if bit + c <= max_bits {
+            bit = decode_row(mag, trow, full_groups, tail_count, tail_mask, luts, bit, mut states.slice_mut(0, c + 8))
+        } else {
+            let need = (c + 7) / 8 + 16
+            if pad.len() < need { pad = Vec.filled<u8>(need, 0) }
+            else { for p in 0..need { pad[p] = 0 } }
+            let rem_start = start + (bit >> 3)
+            let rem_bytes = end - rem_start
+            if rem_bytes > 0 {
+                let _ = std.slice.copy_from(mut pad.slice_mut(0, rem_bytes), b[rem_start..end])
+            }
+            let end_bit = decode_row(pad, trow, full_groups, tail_count, tail_mask, luts, bit & 7, mut states.slice_mut(0, c + 8))
+            bit += end_bit - (bit & 7)
+            if bit > max_bits { fail Error { message: "short magnitude plane" } }
+        }
+
+        let hi_nibble = (dst_r / panel) % 2 != 0
+        let shift: u8 = if hi_nibble { 4 } else { 0 }
+        let c_mlo = five_code(-lo, slot) << shift
+        let c_mhi = five_code(-hi, slot) << shift
+        let c_plo = five_code(lo, slot) << shift
+        let c_phi = five_code(hi, slot) << shift
+        let codes6: [u8; 6] = [0, 0, c_mlo, c_mhi, c_plo, c_phi]
+        let tbl = std.simd.u8x32.from_array([
+            0, 0, c_mlo, c_mhi, c_plo, c_phi, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, c_mlo, c_mhi, c_plo, c_phi, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ])
+        let panel_base = (dst_r / (2 * panel)) * panel * c
+        let in_panel_off = (dst_r % panel) * 4
+        let sum = scatter_row(
+            states, c, col_step, in_panel_off, tbl, codes6, lo, hi, hi_nibble,
+            mut m.bytes.slice_mut(panel_base, panel_base + panel * c),
+        )
+        m.offset[dst_r] = -128 * sum
+    }
+    if start + (bit + 7) / 8 != end { fail Error { message: "trailing magnitudes" } }
+}
+
+priv fn five(b: [u8], c: u64, d: u64, factor: f32, unit: bie.kernel.Unit, luts: FiveLuts) -> Matrix fails { Error } {
+    let m = Matrix {
+        unit, c, d,
+        bytes: Vec.filled<u8>(c * d / 2, 0),
+        codes: Vec.filled<u8>(d * 4, 0),
+        offset: Vec.filled<i32>(d, 0),
+        scale: Vec.filled<f32>(d, 0.0),
+        bias: Vec.filled<f32>(d, 0.0),
+    }
+    five_into(b, c, d, factor, 0, luts, mut m)?
+    m
+}
+priv fn grow(mut v: Vec<f32>, n: u64) {
+    if v.len() < n { v = Vec.filled<f32>(n, 0.0) }
+}
+
+@inline(always)
+priv fn load8(x: [f32], i: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(x, i) }
+@inline(always)
+priv fn store8(mut x: [f32], i: u64, v: simd<f32, 8>) { std.simd.f32x8.store_slice(v, mut x, i) }
+@inline(always)
+priv fn broadcast(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always)
+priv fn madd(x: simd<f32, 8>, y: simd<f32, 8>, z: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.fma(x, y, z) }
+
+@inline(always)
+priv fn write8(mut y: [f32], at: u64, z: simd<f32, 8>, add: bool) {
+    store8(mut y, at, if add { load8(y, at)+z } else { z })
+}
+
+/// Signed symmetric quantization, independently per output channel and
+/// per time step. Round to nearest even with a float whose ulp is one.
+/// Except on the signed path, offset input bytes by 128 and correct by -128 sum(w).
+/// The largest dot including correction fits i32 (4096 * 255 * 127).
+priv const ROUND: f32 = 12582912.0
+
+@overflow(wrap)
+priv fn encode_row(x: [f32], mut out: [u8], signed: bool) -> f32 {
+    let peak = broadcast(0.0)
+    for j in 0..x.len()/8 {
+        let v = load8(x, j*8).abs()
+        if !(v <= broadcast(std.f32.MAX)).all() { return std.f32.NAN }
+        peak = std.simd.f32x8.max(peak, v)
+    }
+    let top = peak.reduce_max()
+    let mul = broadcast(if top > 1e-35 { 127.0/top } else { 0.0 })
+    let shift = broadcast(if signed { ROUND } else { ROUND+128.0 })
+    for j in 0..x.len()/16 {
+        let a = (load8(x, 16*j)*mul+shift).to_array()
+        let b = (load8(x, 16*j+8)*mul+shift).to_array()
+        pack_row(mut out, j, a, b)
+    }
+    top/127.0
+}
+
+/// Include zero so silence is represented exactly. The row offset is applied
+/// to the dot product once per output, using the precomputed weight sums.
+priv fn encode_input(m: Matrix, x: [f32], mut out: [u8], signed: bool, mut zero: i32) -> f32 {
+    if !m.dynamic { return encode_row(x, mut out, signed) }
+    let hi = broadcast(0.0)
+    let lo = broadcast(0.0)
+    for j in 0..x.len()/8 {
+        let v = load8(x, 8*j)
+        if !(v.abs() <= broadcast(std.f32.MAX)).all() { return std.f32.NAN }
+        hi = std.simd.f32x8.max(hi, v)
+        lo = std.simd.f32x8.min(lo, v)
+    }
+    let minval = lo.reduce_min()
+    let range = hi.reduce_max()-minval
+    let mul = if range > 1e-35 { 255.0/range } else { 0.0 }
+    let z = ((ROUND-minval*mul)-ROUND).to_i32()
+    zero = if signed { z-128 } else { z }
+    let shift = broadcast(ROUND+zero.to_f32())
+    // At a half-way tie the rounded zero can put one endpoint just outside a byte.
+    let low = broadcast(if signed { ROUND-128.0 } else { ROUND })
+    let high = low+broadcast(255.0)
+    for j in 0..x.len()/16 {
+        let a = std.simd.f32x8.max(low, std.simd.f32x8.min(high, load8(x,16*j)*broadcast(mul)+shift))
+        let b = std.simd.f32x8.max(low, std.simd.f32x8.min(high, load8(x,16*j+8)*broadcast(mul)+shift))
+        pack_row(mut out, j, a.to_array(), b.to_array())
+    }
+    range/255.0
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pack_row(mut out: [u8], j: u64, a: [f32; 8], b: [f32; 8]) {
+    std.simd.u8x16.store(std.simd.u8x16.from_array([
+        a[0].to_bits().to_u8(), a[1].to_bits().to_u8(), a[2].to_bits().to_u8(), a[3].to_bits().to_u8(), a[4].to_bits().to_u8(), a[5].to_bits().to_u8(), a[6].to_bits().to_u8(), a[7].to_bits().to_u8(),
+        b[0].to_bits().to_u8(), b[1].to_bits().to_u8(), b[2].to_bits().to_u8(), b[3].to_bits().to_u8(), b[4].to_bits().to_u8(), b[5].to_bits().to_u8(), b[6].to_bits().to_u8(), b[7].to_bits().to_u8(),
+    ]), mut out, j*16)
+}
+
+/// Four input bytes repeated across the vector, as one number: put together from bytes, the compiler made shuffles of it in some builds,
+/// and those were up to a tenth slower.
+@inline(always)
+@overflow(wrap)
+priv fn word(x: [u8], i: u64) -> simd<u8, 64> {
+    let n = x[i].to_u32() | x[i+1].to_u32() << 8 | x[i+2].to_u32() << 16 | x[i+3].to_u32() << 24
+    let tmp: [u8; 64] = [0; 64]
+    std.simd.i32x16.store(std.simd.i32x16.splat(n.to_i32()), mut tmp, 0)
+    std.simd.u8x64.load(tmp, 0)
+}
+
+@inline(always)
+priv fn finish(m: Matrix, o: u64, sum: simd<i32, 16>, scale: f32, zero: i32, mut y: [f32], at: u64, add: bool) {
+    let s = if m.dynamic { sum + std.simd.i32x16.load_slice(m.offset, o)*std.simd.i32x16.splat(zero) } else { sum }
+    let a = s.to_array()
+    let lo = std.simd.i32x8.from_array([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]).to_f32()
+    let hi = std.simd.i32x8.from_array([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]]).to_f32()
+    write8(mut y, at, madd(lo, load8(m.scale, o)*broadcast(scale), load8(m.bias, o)), add)
+    write8(mut y, at+8, madd(hi, load8(m.scale, o+8)*broadcast(scale), load8(m.bias, o+8)), add)
+}
+
+/// A panel contains whole groups of eight rows.
+/// Use a smaller buffer for the common narrow projections.
+priv fn run_int(m: Matrix, x: [f32], mut y: [f32], add: bool) {
+    if !(m.unit is .Dot) {
+        narrow(m, x, mut y, add)
+    } else if m.c <= 384 {
+        let small: [u8; 8192] = [0; 8192]
+        int_tile(m, x, mut y, add, mut small)
+    } else if y.len()/m.d <= 8 {
+        let short: [u8; 32832] = [0; 32832]
+        int_tile(m, x, mut y, add, mut short)
+    } else {
+        let large: [u8; 263168] = [0; 263168]
+        int_tile(m, x, mut y, add, mut large)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn unpack(v: simd<u8, 64>, table: simd<u8, 64>) -> simd<i8, 64> {
+    let idx = v & std.simd.u8x64.splat(15)
+    let tmp: [u8; 64] = [0; 64]
+    std.simd.u8x64.store(std.simd.u8x64.swizzle(table, idx), mut tmp, 0)
+    std.simd.i8x64.load(tmp, 0)
+}
+
+/// Eight times by 32 outputs. Transpose groups of four activation bytes
+/// so the inner product streams one input panel and one weight panel.
+@inline(never)
+@overflow(wrap)
+priv fn int_tile(m: Matrix, x: [f32], mut y: [f32], add: bool, mut q: [u8]) {
+    let (c, d) = (m.c, m.d)
+    let count = y.len()/d
+    let stride = pitch(c)
+    let batch = std.num.min(q.len()/stride, 16)*8
+    for b in 0..(count+batch-1)/batch {
+        let start = b*batch
+        let n = std.num.min(count-start, batch)
+        for a in 0..(n+7)/8 {
+            let t = a*8
+            pack_eight(m, x[(start+t)*c..(start+std.num.min(n,t+8))*c], mut q[a*stride..(a+1)*stride])
+        }
+        if m.codes.is_empty() { panels(m, false, 0, n, q, mut y[start*d..(start+n)*d], add) }
+        else { panels(m, true, 0, n, q, mut y[start*d..(start+n)*d], add) }
+    }
+}
+
+@inline(always)
+@overflow(trap)
+priv fn pitch(c: u64) -> u64 { 8*c+64 }
+
+/// A panel holds the scales and zero points for eight frames, followed by
+/// groups of four input bytes from each frame in turn.
+@inline(always)
+@overflow(wrap)
+priv fn pack_eight(m: Matrix, x: [f32], mut q: [u8]) {
+    let row: [u8; 4096] = [0; 4096]
+    let scales: [f32; 8] = [0.0; 8]
+    let zeros: [i32; 8] = [0; 8]
+    for t in 0..x.len()/m.c {
+        scales[t] = encode_input(m, x[t*m.c..(t+1)*m.c], mut row, false, mut zeros[t])
+        for j in 0..m.c/4 {
+            for k in 0..4u64 { q[64+j*32+t*4+k] = row[j*4+k] }
+        }
+    }
+    std.simd.f32x8.store(std.simd.f32x8.from_array(scales), mut q, 0)
+    std.simd.i32x8.store(std.simd.i32x8.from_array(zeros), mut q, 32)
+}
+
+/// One output range across all time rows. The same loop as int_tile, with
+/// inputs quantized once for all workers. Only used by the byte matrices.
+@inline(never)
+priv fn stripe(m: Matrix, q: [u8], n: u64, first: u64, mut y: [f32]) {
+    panels(m, false, first, n, q, mut y, false)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn panels(m: Matrix, packed: bool, first: u64, n: u64, q: [u8], mut y: [f32], add: bool) {
+    let c = m.c
+    let d = y.len()/n
+    for p in 0..d/32 {
+        let o = first+32*p
+        let other = o+16
+        let init = if m.dynamic { std.simd.i32x16.splat(0) } else { std.simd.i32x16.load_slice(m.offset, other) }
+        let stride = if packed { c/2 } else { c }
+        let w = m.bytes.view_of()[o*stride..(o+32)*stride]
+        let tab0 = if packed { std.simd.u8x64.load(m.codes, o*4) } else { std.simd.u8x64.splat(0) }
+        let tab1 = if packed { std.simd.u8x64.load(m.codes, other*4) } else { std.simd.u8x64.splat(0) }
+        let zero = if m.dynamic { std.simd.i32x16.splat(0) } else { std.simd.i32x16.load_slice(m.offset, o) }
+        for a in 0..(n+7)/8 {
+            let t = a*8
+            let at_q = a*pitch(c)
+            let scales = std.simd.f32x8.load(q, at_q).to_array()
+            let zeros = std.simd.i32x8.load(q, at_q+32).to_array()
+            let panel = q[at_q+64..at_q+64+8*c]
+            let (s0, v0) = (zero, init)
+            let (s1, v1) = (zero, init)
+            let (s2, v2) = (zero, init)
+            let (s3, v3) = (zero, init)
+            let (s4, v4) = (zero, init)
+            let (s5, v5) = (zero, init)
+            let (s6, v6) = (zero, init)
+            let (s7, v7) = (zero, init)
+            // Bound four input groups at once. Each checked subview has
+            // a fixed extent throughout the four inner products.
+            for block in 0..c/16 {
+                let inputs = panel[block*128..block*128+128]
+                let step = if packed { 256u64 } else { 512u64 }
+                let weights = w[block*step..block*step+step]
+                for j in 0..4u64 {
+                    let (weight, right) = if packed {
+                        let code = std.simd.u8x64.load(weights, j*64)
+                        (unpack(code, tab0), unpack(code >> std.simd.u8x64.splat(4), tab1))
+                    } else {
+                        (std.simd.i8x64.load(weights, j*128), std.simd.i8x64.load(weights, j*128+64))
+                    }
+                    let a0 = word(inputs, j*32)
+                    s0 = std.simd.u8x64.usdot(s0, a0, weight)
+                    v0 = std.simd.u8x64.usdot(v0, a0, right)
+                    let a1 = word(inputs, j*32+4)
+                    s1 = std.simd.u8x64.usdot(s1, a1, weight)
+                    v1 = std.simd.u8x64.usdot(v1, a1, right)
+                    let a2 = word(inputs, j*32+8)
+                    s2 = std.simd.u8x64.usdot(s2, a2, weight)
+                    v2 = std.simd.u8x64.usdot(v2, a2, right)
+                    let a3 = word(inputs, j*32+12)
+                    s3 = std.simd.u8x64.usdot(s3, a3, weight)
+                    v3 = std.simd.u8x64.usdot(v3, a3, right)
+                    let a4 = word(inputs, j*32+16)
+                    s4 = std.simd.u8x64.usdot(s4, a4, weight)
+                    v4 = std.simd.u8x64.usdot(v4, a4, right)
+                    let a5 = word(inputs, j*32+20)
+                    s5 = std.simd.u8x64.usdot(s5, a5, weight)
+                    v5 = std.simd.u8x64.usdot(v5, a5, right)
+                    let a6 = word(inputs, j*32+24)
+                    s6 = std.simd.u8x64.usdot(s6, a6, weight)
+                    v6 = std.simd.u8x64.usdot(v6, a6, right)
+                    let a7 = word(inputs, j*32+28)
+                    s7 = std.simd.u8x64.usdot(s7, a7, weight)
+                    v7 = std.simd.u8x64.usdot(v7, a7, right)
+                }
+            }
+            let at = t*d+32*p
+            if t+0 < n { finish(m, o, s0, scales[0], zeros[0], mut y, at+0*d, add) }
+            if t+1 < n { finish(m, o, s1, scales[1], zeros[1], mut y, at+1*d, add) }
+            if t+2 < n { finish(m, o, s2, scales[2], zeros[2], mut y, at+2*d, add) }
+            if t+3 < n { finish(m, o, s3, scales[3], zeros[3], mut y, at+3*d, add) }
+            if t+4 < n { finish(m, o, s4, scales[4], zeros[4], mut y, at+4*d, add) }
+            if t+5 < n { finish(m, o, s5, scales[5], zeros[5], mut y, at+5*d, add) }
+            if t+6 < n { finish(m, o, s6, scales[6], zeros[6], mut y, at+6*d, add) }
+            if t+7 < n { finish(m, o, s7, scales[7], zeros[7], mut y, at+7*d, add) }
+            if t+0 < n { finish(m, other, v0, scales[0], zeros[0], mut y, at+0*d+16, add) }
+            if t+1 < n { finish(m, other, v1, scales[1], zeros[1], mut y, at+1*d+16, add) }
+            if t+2 < n { finish(m, other, v2, scales[2], zeros[2], mut y, at+2*d+16, add) }
+            if t+3 < n { finish(m, other, v3, scales[3], zeros[3], mut y, at+3*d+16, add) }
+            if t+4 < n { finish(m, other, v4, scales[4], zeros[4], mut y, at+4*d+16, add) }
+            if t+5 < n { finish(m, other, v5, scales[5], zeros[5], mut y, at+5*d+16, add) }
+            if t+6 < n { finish(m, other, v6, scales[6], zeros[6], mut y, at+6*d+16, add) }
+            if t+7 < n { finish(m, other, v7, scales[7], zeros[7], mut y, at+7*d+16, add) }
+        }
+    }
+}
+
+priv fn project(m: Matrix, x: [f32], n: u64, mut y: Vec<f32>, add: bool, silu: bool) needs { std.tasks.Tasks } {
+    grow(mut y, n*m.d)
+    let width = std.tasks.Tasks.width()
+    let tile = (n+width*8-1)/(width*8)*8
+    std.tasks.par_for_chunks_mut(mut y.slice_mut(0, n*m.d), tile*m.d) { b, mut part =>
+        run_int(m, x[b*tile*m.c..n*m.c], mut part, add)
+        if silu {
+            for j in 0..part.len()/8 {
+                let v = load8(part, j*8)
+                store8(mut part, j*8, v*sigmoid(v))
+            }
+        }
+    }
+}

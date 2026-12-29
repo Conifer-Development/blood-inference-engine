@@ -1,0 +1,117 @@
+namespace bie.kitten
+
+priv layer Workers(limit: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { std.num.min(limit, std.tasks.Tasks.width()) }
+    ..
+}
+
+/// Build with blood build bie.kitten.main --release -o kitten
+/// Usage: kitten CONFIG WEIGHTS VOICES KEY THREADS RUNS OUT.wav [--fast-voice] ID ID ...
+/// --fast-voice converts selected filters to 8 bits before the first call.
+/// THREADSxCALLERS shares one model and times all callers together.
+/// Prints iteration, elapsed ns, samples, times real time and (one caller) allocations.
+/// With RUNS=step, send one byte per iteration on stdin, then EOF to save the WAV.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        run(std.os.args()) catch {
+            Error { message } => { std.sys.Stdio.eprintln(message)
+                return 1 }
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln(kind.message())
+                return 1 }
+        }
+        0
+    }
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    if args.len() < 8 { fail Error { message: "usage: kitten CONFIG WEIGHTS VOICES KEY THREADS RUNS OUT.wav [--fast-voice] ID ID ..." } }
+    let split = args[4].split("x")
+    let threads = if split.is_empty() { 0u64 } else { std.num.parse_u64(split[0]) ?? 0 }
+    let callers = if split.len() == 2 { std.num.parse_u64(split[1]) ?? 0 } else { 1u64 }
+    if split.len() > 2 || callers == 0 || callers > 16 { fail Error { message: "expected THREADS or THREADSxCALLERS (up to 16)" } }
+    let step = args[5] == "step"
+    let runs = if step { std.u64.MAX } else { std.num.parse_u64(args[5]) ?? 0 }
+    if threads < 1 || threads > std.tasks.Tasks.width() || runs < 1 { fail Error { message: "bad threads or runs" } }
+    let ids: Vec<u32> = []
+    let fast = args[7] == "--fast-voice"
+    let first: u64 = if fast { 8 } else { 7 }
+    if first == args.len() { fail Error { message: "expected phoneme ids after --fast-voice" } }
+    for i in first..args.len() {
+        let id = std.num.parse_u64(args[i]) ?? 999
+        if id >= 178 { fail Error { message: "bad phoneme id" } }
+        ids.push(id.to_u32())
+    }
+    provide { Workers(if callers == 1 { threads } else { std.tasks.Tasks.width() }) } {
+        let start = std.perf.now_ns()
+        let v = Voices.load(std.sys.Fs.read(args[2])?)?
+        let .Some(voice) = v.find(args[3]) else { fail Error { message: "unknown voice, try ${v.names()[0]}" } }
+        let k = scope {
+            let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[1]))?
+            defer std.ReadMap.close(move map) ?? ()
+            Kitten.load(std.sys.Fs.read(args[0])?, map.view_of())?
+        }
+        if fast { k.quantize() }
+        std.sys.Stdio.eprintln("load_ns ${std.perf.now_ns() - start} dim ${k.dim} voice $voice")
+        if callers > 1 {
+            run_many(k, ids, v, voice, callers, threads, runs, step, args[6])?
+            return
+        }
+        let w = Workspace.new()
+        let out: Vec<f32> = []
+        let input = std.bytes.Bytes.new()
+        for i in 0..runs {
+            if step {
+                input.clear()
+                if std.sys.Stdio.read_in(mut input)? == 0 { break }
+            }
+            out.clear()
+            let allocs = std.perf.heap_allocs()
+            let before = std.perf.now_ns()
+            k.speak(mut w, ids, v, voice, 1.0, mut out)?
+            let ns = std.perf.now_ns() - before
+            let used = std.perf.heap_allocs() - allocs
+            let rate = out.len().to_f64() * 1e9 / (24000.0 * ns.to_f64())
+            std.sys.Stdio.write_out("$i $ns ${out.len()} $rate $used\n")?
+        }
+        std.sys.Fs.write(args[6], bie.audio.write_wav(out, 24000))?
+    }
+}
+
+priv struct Client {
+    w: Workspace, out: Vec<f32>, failed: bool = false
+}
+
+priv fn render(k: Kitten, ids: [u32], v: Voices, voice: u64, threads: u64, mut c: Client) needs { std.tasks.Tasks } {
+    provide { Workers(threads) } {
+        c.out.clear()
+        c.failed = (try k.speak(mut c.w, ids, v, voice, 1.0, mut c.out)).is_err()
+    }
+}
+
+priv fn run_many(k: Kitten, ids: [u32], v: Voices, voice: u64, callers: u64, threads: u64, runs: u64, step: bool, path: str) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let clients: Vec<Client> = []
+    for _i in 0..callers { clients.push(Client { w: Workspace.new(), out: [] }) }
+    let input = std.bytes.Bytes.new()
+    for i in 0..runs {
+        if step {
+            input.clear()
+            if std.sys.Stdio.read_in(mut input)? == 0 { break }
+        }
+        let before = std.perf.now_ns()
+        std.tasks.par_for_chunks_mut(mut clients.view_of_mut(), 1) { _, mut c =>
+            render(k, ids, v, voice, threads, mut c[0])
+        }
+        let ns = std.perf.now_ns() - before
+        let samples: u64 = 0
+        for c in clients {
+            if c.failed { fail Error { message: "failed benchmark utterance" } }
+            samples += c.out.len()
+        }
+        let rate = samples.to_f64() * 1e9 / (24000.0 * ns.to_f64())
+        std.sys.Stdio.write_out("$i $ns $samples $rate\n")?
+    }
+    for c in clients {
+        if c.out != clients[0].out { fail Error { message: "callers disagree" } }
+    }
+    std.sys.Fs.write(path, bie.audio.write_wav(clients[0].out, 24000))?
+}

@@ -1,0 +1,172 @@
+namespace bie.server
+
+/// A frame as a client sends it.
+priv fn frame(fin: bool, opcode: u8, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut out, fin, opcode, payload, .Some([1, 2, 3, 4]))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn glue(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for p in parts { all.append_copy(p) }
+    all
+}
+
+priv fn text_frame(text: str) -> Vec<u8> { frame(true, 1, text) }
+
+/// Everything `bytes` say to a new connection, and that connection.
+priv fn says(bytes: [u8]) -> (Vec<str>, Wire) {
+    let w = Wire {}
+    w.rx.push_bytes(bytes)
+    let all: Vec<str> = []
+    while w.next() is .Some(m) { all.push(std.text.from_utf8_lossy(m)) }
+    (all, w)
+}
+
+/// The code the connection was closed with, 0 if it wasn't.
+priv fn close_code(w: Wire) -> u64 {
+    if !w.over { return 0 }
+    let tx: [u8] = w.tx.view_of()
+    let at: u64 = 0
+    // The last frame is short.
+    while at + 2 < tx.len() {
+        let n = (tx[at + 1] & 0x7f).to_u64()
+        if tx[at] == 0x88 && at + 2 + n == tx.len() { return tx[at + 2].to_u64() << 8 | tx[at + 3].to_u64() }
+        at += 2 + n
+    }
+    1
+}
+
+test "messages come out whole, however the bytes and the frames are cut" {
+    let bytes = text_frame("one")
+    bytes.append_copy(frame(false, 1, "tw"))
+    // Controls may come between the pieces of a message.
+    bytes.append_copy(frame(true, 9, "are you there"))
+    bytes.append_copy(frame(false, 0, ""))
+    bytes.append_copy(frame(true, 0, "o"))
+    bytes.append_copy(frame(true, 10, "whatever"))
+    bytes.append_copy(text_frame("x".repeat(70_000)))
+    bytes.append_copy(text_frame("d".repeat(200)))
+    for piece in [1u64, 7, 1000, bytes.len()] {
+        let w = Wire {}
+        let all: Vec<str> = []
+        let at: u64 = 0
+        while at < bytes.len() {
+            let end = std.num.min(at + piece, bytes.len())
+            w.rx.push_bytes(bytes[at..end])
+            while w.next() is .Some(m) { all.push(std.text.from_utf8_lossy(m)) }
+            at = end
+        }
+        assert all.len() == 4 && all[0] == "one" && all[1] == "two" && all[2].len() == 70_000 && all[3].len() == 200
+        assert !w.over && w.rx.is_empty()
+        w.answer_ping()
+        let want = std.bytes.Bytes.new()
+        http.ws_encode_frame_into(mut want, true, 10, "are you there", .None)
+        assert w.tx.view_of() == want.view_of()
+    }
+}
+
+test "a character may be cut between two frames, but not left in half" {
+    let e = std.bytes.of_str("é")
+    let (all, w) = says(glue([frame(false, 1, e[..1]), frame(true, 0, e[1..])]))
+    assert all == ["é"] && !w.over
+    let (none, w) = says(glue([frame(false, 1, e[..1]), frame(true, 0, "e")]))
+    assert none.is_empty() && close_code(w) == 1007
+    assert close_code(says(frame(true, 1, [0xff])).1) == 1007
+}
+
+test "frames that break the rules end the connection with the right code" {
+    let plain = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut plain, true, 1, "hi", .None)
+    let reserved = text_frame("hi")
+    reserved[0] = reserved[0] | 0x40
+    let long_ping: Vec<u8> = [0x89, 0xfe, 0, 126]
+    let cases: Vec<(Vec<u8>, u64)> = [
+        // Without a mask, known after two bytes.
+        (plain.view_of().to_vec(), 1002)
+        ([0x81, 5], 1002)
+        (reserved, 1002)
+        // An unknown opcode, a ping in pieces and one that is too long.
+        (frame(true, 3, "hi"), 1002)
+        (frame(false, 9, "hi"), 1002)
+        (long_ping, 1002)
+        // A piece of nothing, and a message inside another.
+        (frame(true, 0, "hi"), 1002)
+        (glue([frame(false, 1, "a"), frame(true, 1, "b")]), 1002)
+        (frame(true, 2, "hi"), 1003)
+        // The size is known before the payload comes.
+        ([0x81, 0xff, 0, 0, 0, 0, 0, 0x10, 0, 1], 1009)
+        ([0x81, 0xff, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], 1009)
+        ([0x81, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], 1002)
+        ([0x81, 0xfe, 0, 125], 1002)
+        ([0x81, 0xff, 0, 0, 0, 0, 0, 0, 0xff, 0xff], 1002)
+    ]
+    for (bytes, code) in cases {
+        let (all, w) = says(glue([bytes.clone(), text_frame("after")]))
+        assert all.is_empty()
+        assert close_code(w) == code
+        assert w.rx.is_empty() && w.next() is .None
+    }
+}
+
+test "pieces of a message add up to its limit" {
+    let w = Wire {}
+    let piece = frame(false, 0, "x".repeat(65_536))
+    w.rx.push_bytes(frame(false, 1, ""))
+    for _ in 0..16 { w.rx.push_bytes(piece) }
+    assert w.next() is .None && !w.over && w.parts.len() == MAX_MESSAGE
+    w.rx.push_bytes(frame(true, 0, "x"))
+    assert w.next() is .None && close_code(w) == 1009 && w.parts.is_empty()
+}
+
+test "a goodbye is answered with its own code, and nothing after it counts" {
+    let bye = frame(true, 8, [0x0f, 0xa1, 'b', 'y', 'e'])
+    let (all, w) = says(glue([text_frame("a"), bye, text_frame("b")]))
+    assert all == ["a"] && close_code(w) == 4001
+    w.send("late")
+    w.send_ping()
+    w.close(1002, "again")
+    assert close_code(w) == 4001
+    assert close_code(says(frame(true, 8, [])).1) == 1000
+}
+
+priv fn bye(code: u16) -> Vec<u8> { frame(true, 8, [(code >> 8).to_u8(), (code & 0xff).to_u8()]) }
+
+test "a goodbye that may not be said counts as a broken rule" {
+    for code in [1000u16, 1001, 1002, 1003, 1007, 1008, 1011, 1012, 1014, 3000, 4999] { assert close_code(says(bye(code)).1) == code.to_u64() }
+    // Codes that mean "none came", those that mean nothing yet, and half a code.
+    for code in [0u16, 999, 1004, 1005, 1006, 1015, 1016, 2999, 5000, 65_535] { assert close_code(says(bye(code)).1) == 1002 }
+    assert close_code(says(frame(true, 8, [3])).1) == 1002
+    assert close_code(says(frame(true, 8, [3, 232, 0xff])).1) == 1002
+}
+
+test "a flood of pings makes one answer, and none while nobody reads" {
+    let w = Wire {}
+    for i in 0..1000 { w.rx.push_bytes(frame(true, 9, "$i")) }
+    assert w.next() is .None
+    w.answer_ping()
+    w.answer_ping()
+    assert w.tx.view_of() == [0x8a, 3, '9', '9', '9']
+    w.count_sent(5)
+    assert w.unsent() == 0
+    w.send("x".repeat(TX_HIGH + 1))
+    w.rx.push_bytes(frame(true, 9, "z"))
+    assert w.next() is .None
+    let before = w.unsent()
+    w.answer_ping()
+    assert w.unsent() == before && w.ping is .Some(_)
+}
+
+test "random bytes never do more than end the connection" {
+    verify.property(seed: 7, trials: 3000) { mut t =>
+        let bytes: Vec<u8> = [t.uint_span(0, 255).to_u8() for _ in 0..t.uint_span(0, 60)]
+        // Half of them begin like something sensible.
+        if t.bool() && bytes.len() > 1 {
+            bytes[0] = [0x81u8, 0x01, 0x80, 0x88, 0x89][t.pick(5)]
+            bytes[1] = 0x80 | (bytes[1] & 31)
+        }
+        let (_, w) = says(bytes)
+        w.unsent() < 300 && (w.over || w.rx.len() <= bytes.len())
+    }
+}

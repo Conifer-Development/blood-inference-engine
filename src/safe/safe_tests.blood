@@ -1,0 +1,37 @@
+namespace bie.safe
+
+priv fn example(header: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(header.len())
+    b.push_str(header)
+    b.push_u32_le(0)
+    b
+}
+
+test "absolute offsets, scalar and empty, out of order" {
+    let b = example(r#"{"z":{"dtype":"F32","shape":[],"data_offsets":[0,4]},"__metadata__":{"format":"pt"},"a":{"shape":[2,0],"dtype":"I8","data_offsets":[0,0]}}   "#)
+    let f = parse(b)?
+    assert f.tensors().len() == 2
+    let .Some(z) = f.find("z") else { fail NotFound {} }
+    assert z.offset == b.len() - 4 && z.len == 4 && z.dtype == "F32" && z.shape.is_empty()
+    assert f.find("b").is_none()
+    for i in 0..b.len() { assert (try parse(b.view_of()[0..i])).is_err() }
+}
+
+test "hostile safetensors" {
+    let b = example("{}")
+    b.put_u64_le(0, std.u64.MAX)
+    assert (try parse(b)).is_err()
+    let cases = [
+        r#"{"a":{"shape":[18446744073709551615,2],"dtype":"F32","data_offsets":[0,4]}}"#,
+        r#"{"a":{"shape":[1],"dtype":"F32","data_offsets":[4,0]}}"#,
+        r#"{"a":{"shape":[1],"dtype":"F32","data_offsets":[0,4,9]}}"#,
+        r#"{"a":{"shape":[1],"dtype":"F32","dtype":"F32","data_offsets":[0,4]}}"#,
+        r#"{"a":{"shape":[2],"dtype":"F32","data_offsets":[0,4]}}"#,
+        r#"{"a":{"shape":[1],"dtype":"F32","data_offsets":[0,4]},"b":{"shape":[],"dtype":"F32","data_offsets":[0,4]}}"#,
+        r#"{"a":{"shape":[1],"dtype":"U16","data_offsets":[0,2]},"\u0061":{"shape":[],"dtype":"U16","data_offsets":[2,4]}}"#,
+        r#"{"a":{"shape":[],"dtype":"U16","data_offsets":[2,4]}}"#,
+        r#"{"a":{"shape":[],"dtype":"F32","data_offsets":[0,4]}}x"#,
+    ]
+    for h in cases { assert (try parse(example(h))).is_err() }
+}

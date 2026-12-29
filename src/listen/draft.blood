@@ -1,0 +1,85 @@
+/// Check likely continuations in the same model pass as the preceding token. Only the
+/// scheduler can commit a token. On a miss, the next input overwrites the first wrong
+/// KV entry and causal attention cannot see any of the later ones.
+namespace bie.listen
+
+/// A slot's suggestions. The first audio row of every new part
+/// resets the slot, even when it reuses the prompt prefix of a cancelled request.
+struct Draft {
+    key: u64 = NO_KEY
+    start: u64 = 0
+    forced: bool = false
+    history: Vec<u32> = []
+    guesses: Vec<u32> = []
+}
+
+fn Draft.begin(mut d: Draft, part: Rows) {
+    d.key = part.key
+    d.start = part.start
+    d.forced = part.forced
+    d.history.clear()
+    d.history.append_copy(part.recent)
+    d.guesses.clear()
+}
+
+/// Continue the most recent occurrence of the last five tokens. A suffix that
+/// overlaps its earlier occurrence predicts a repeating phrase.
+priv fn repeat_from(history: [u32]) -> u64 {
+    let n = history.len()
+    let end = n
+    while end > 5 {
+        end -= 1
+        let i: u64 = 0
+        while i < 5 && history[end - 1 - i] == history[n - 1 - i] { i += 1 }
+        if i == 5 { return end }
+    }
+    n
+}
+
+/// The first suggestion is a common language tag. A different language, silence,
+/// and a tag split into different tokens all take the normal path on a miss.
+fn Draft.predict(mut d: Draft, s: bie.model.Step, header: [u32], room: u64) {
+    let pos = s.pos.to_u64()
+    if pos >= d.start { d.history.push(s.token) }
+    d.guesses.clear()
+    let count = std.num.min(room, CTX - pos - 1)
+    if count == 0 { return }
+    if pos + 1 == d.start {
+        if !d.forced {
+            for t in header[0..std.num.min(count, header.len())] { d.guesses.push(t) }
+        }
+        return
+    }
+    if pos < d.start + 4 { return }
+    let n = d.history.len()
+    let from = repeat_from(d.history)
+    if from < n {
+        for i in 0..count { d.guesses.push(d.history[from + i % (n - from)]) }
+    }
+}
+
+@derive(Copy)
+struct Guess { key: u64, step: bie.model.Step, row: u64 }
+
+/// Keep the logits the scheduler requested first, in their original order.
+fn Net.predict(mut n: Net) {
+    let count = n.steps.len()
+    let row = n.steps.count({ s => s.logits })
+    if row == 0 { return }
+    let width = n.logit_limit / row
+    let limit = if width > 1 { std.num.min(width - 1, 15) } else { 0 }
+    for i in 0..count {
+        let s = n.steps[i]
+        if !s.logits { continue }
+        let slot = s.slot.to_u64()
+        n.drafts[slot].predict(s, n.header, std.num.min(limit, n.max_batch - n.steps.len()))
+        let pos = s.pos
+        for token in n.drafts[slot].guesses {
+            pos += 1
+            let step = bie.model.Step { slot: s.slot, pos, token, logits: true }
+            n.steps.push(step)
+            n.extra.push(Guess { key: n.drafts[slot].key, step, row })
+            row += 1
+        }
+    }
+}

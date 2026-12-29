@@ -1,0 +1,66 @@
+/// Tests for telling audio files apart by their content.
+namespace bie.audio
+
+test "M4A, Ogg/Opus and WebM are refused by name and WAV comes out as resample makes it" {
+    let m4a: Vec<u8> = [0, 0, 0, 0x18, 'f', 't', 'y', 'p', 'M', '4', 'A', ' ', 0, 0, 0, 0]
+    let opus: Vec<u8> = [
+        'O', 'g', 'g', 'S', 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 19,
+        'O', 'p', 'u', 's', 'H', 'e', 'a', 'd', 1, 1, 0, 0, 0x80, 0xbb, 0, 0, 0, 0, 0,
+    ]
+    let ogg: Vec<u8> = ['O', 'g', 'g', 'S', 0, 2, 0, 0, 0, 0, 0, 0]
+    let webm: Vec<u8> = [0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01, 'w', 'e', 'b', 'm']
+    let adts: Vec<u8> = [0xff, 0xf1, 0x50, 0x80, 0x02, 0x1f, 0xfc]
+
+    for (blob, expected_name) in [
+        (m4a, "M4A"),
+        (opus, "Ogg/Opus"),
+        (ogg, "Ogg"),
+        (webm, "WebM"),
+        (adts, "M4A/AAC"),
+    ] {
+        let .Err(.BadFormat { message }) = try decode_recording(blob, 16000, 1200) else {
+            assert false
+            return
+        }
+        assert message.contains(expected_name)
+    }
+
+    // WAV bit-for-bit parity through decode_recording regardless of extension.
+    let samples: Vec<f32> = [0.25, -0.5, 0.125, -0.75, 0.5, 0.0, -0.25, 0.375]
+    let wav = write_wav(samples, 24000)
+    let want = resample(parse_wav(wav)?.samples, 24000, 16000)?
+    let got = decode_recording(wav, 16000, 1200)?
+    assert got.len() == want.len()
+    for i in 0..want.len() { assert got[i].to_bits() == want[i].to_bits() }
+}
+
+test "no file unpacks to more samples than its size allows" {
+    // A second of the thinnest WAV: 8 bits at 4 kHz.
+    let wav = write_wav(Vec.filled<f32>(2000, 0.25), 4000)
+    wav[28] = 0xa0
+    wav[29] = 0x0f
+    wav[32] = 1
+    wav[34] = 8
+    // The thinnest MP3 at each of the low rates: 8 kbit/s.
+    let mp3s: Vec<Vec<u8>> = []
+    for (ver, rate) in [(2u8, 0u8), (2, 1), (2, 2), (0, 0), (0, 1), (0, 2)] {
+        let all: Vec<u8> = []
+        for _ in 0..40 { all.append_copy(make_mp3_frame(ver, 1, rate, 3, false)) }
+        mp3s.push(move all)
+    }
+    mp3s.push(wav)
+    for file in mp3s {
+        let n = decode_recording(file, 16000, 1200)?.len()
+        let most = most_samples(file, 16000) ?? 0
+        assert n > 8000 && n <= most && most < n + n / 8 + 1000
+        // One that ends in the middle of a frame.
+        let cut = file[..file.len() - 10]
+        assert decode_recording(cut, 16000, 1200)?.len() <= (most_samples(cut, 16000) ?? 0)
+        let tagged: Vec<u8> = ['I', 'D', '3', 3, 0, 0, 0, 0, 0, 2, 0, 0]
+        tagged.append_copy(file)
+        assert most_samples(tagged, 16000) == .Some(most)
+    }
+    let flac = b"fLaC".to_vec()
+    flac.append_copy(Vec.filled<u8>(100, 0))
+    assert most_samples(flac, 16000) is .None && most_samples([], 16000) == .Some(0)
+}

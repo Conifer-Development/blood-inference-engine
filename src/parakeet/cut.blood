@@ -1,0 +1,29 @@
+/// Where long recordings are cut, and which parts have sound in them.
+namespace bie.parakeet
+
+/// Choose a quiet 400 ms pause near a balanced split, aiming for 16 s per lane.
+priv fn cut(x: [f32]) -> u64 {
+    if x.len() <= 409600 { return x.len() }
+    let parts = (x.len()+255999)/256000
+    let center = x.len()/parts
+    let start = center-16000
+    let sum: f64 = 0.0
+    for i in start..start+6400 { sum += x[i].abs().to_f64() }
+    let least = sum
+    let at: u64 = start+3200
+    for i in start+6400..center+16000 {
+        sum += x[i].abs().to_f64()-x[i-6400].abs().to_f64()
+        if sum < least { least = sum; at = i-3199 }
+    }
+    at
+}
+
+/// Whether any sample is louder than 16 steps of 16-bit sound. Fails for samples that are no sound at all.
+priv fn voiced(pcm: [f32]) -> bool fails { Error } {
+    let sound = false
+    for v in pcm {
+        if !(v.abs() <= 16.0) { fail Error { message: "its samples go far beyond full scale" } }
+        if v.abs() > 0.0005 { sound = true }
+    }
+    sound
+}

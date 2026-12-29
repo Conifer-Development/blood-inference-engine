@@ -1,0 +1,240 @@
+/// The exact CC BY 4.0 Phonon-2.5 release in PARAKEET.md. Every byte of the
+/// 177,593,644-byte file is pinned by a contiguous partition of 27 SHA-256 digests:
+/// header `[0..68186)`, 24 layer weight blocks, stem/norms/projector (`Tail A`),
+/// and decoder/joint (`Tail B`). The header digest is checked before parsing any length,
+/// and all 26 payload pieces must pass before any loaded model is returned.
+namespace bie.parakeet
+
+@derive(Show, Eq)
+pub struct Error { pub message: str }
+
+priv const BYTES: u64 = 177593644
+priv const HEADER_LEN: u64 = 68186
+priv const CONFIG: str = "b8ee2310784b2ffb62200bc9d2301cdc0576141ee9c53f7a41a5a2d181910cc9"
+priv const TAIL_A_PIECE: u64 = 25
+priv const TAIL_B_PIECE: u64 = 26
+
+/// Contiguous byte boundaries partitioning `[0..BYTES)` into 27 verified pieces:
+/// `0` = header, `1..=24` = encoder layers `0..23` five-value records,
+/// `25` = stem + layer norms/depthwise + encoder_projector, `26` = decoder + joint.
+priv const PIECE_OFFSETS: [u64; 28] = [
+    0, 68186,
+    6718492, 13341960, 19983929, 26615085, 33244827, 39883608,
+    46526328, 53170839, 59821874, 66473627, 73123241, 79769547,
+    86412410, 93050534, 99688253, 106325892, 112973061, 119633331,
+    126299265, 132974417, 139651301, 146325625, 152983589, 159649730,
+    164410866, 177593644,
+]
+
+priv const PIECE_HASHES: [str; 27] = [
+    "54f2a81dfb0c1635927ec26a6a2346e62b8f025a2441dd3319d3ff8ede8ad83b",
+    "fd15ab249ae25b72ec9d33ee40f14def71a4d6c3db481d6254772be09344669e",
+    "45c8dc95fafd00ab49e6b40231c45b03be89a51efb26cc07ad1f0a4974b08e6b",
+    "f4c1cd5c011a4174a2eeb13bc784a257bdb3b364cce2465aa1a43bc8e39cc8f8",
+    "264e806f7af2dd9a0ddab8b88d11a289b04da5955f5bc60b287e1333b50dec1a",
+    "30a8e4c4c71ebb52282be471f10b42c5b6f9490e7e04e593c4c9d304bc0bfe85",
+    "5fe9bed00b55db7a67352a4d13af85df1dbf903a8f69076555049e3d5f99154e",
+    "983b2106ea8269dc54c5085c7faf11a5463ed736049f1177b58e7772dc62ede9",
+    "5ba68b1b4dc4135a40ad03d81372ede5143703e7a2292f3ef2d2d676f419f1b5",
+    "4414d4c7f2e359249b8426e99f4fc6ae79eea83c903ff9a1b8d98892748a8779",
+    "da88df365c9392c2dba86cdacee89bba7b46a517279a463da3b3aba68d941ab0",
+    "7912f3eb085fa1e201319368c56f20da13e5263bd8f7dd0c824b67c342413686",
+    "3dc9e7ca2c3f8e2434d1f159389703403745e9e9342b6876b133414595e79de8",
+    "af4c02f7c7f7bc5ca1d55d6664548ff494493e0aa2af408f9a337d3907101acc",
+    "8b16db1f40ec5208e5f902fe12581fef22ff4a440b92f309ae181113ce092438",
+    "322179fab69f553157d4a963f53383da3c2f629db5d37fa4166f2fb9a0148d52",
+    "36af27880b8ffb5e662e8b514745b3fa27a2134d51ae51ba63569acfd88dbd76",
+    "aaed65d4b71b11fe9db2c87ecc0bc500032a994bcbf247bd9d483b4966562ba2",
+    "1c4c40e7c161cfcb9f1f0c30241ad2cae86fcd62f19c403098f68a392bf73fe6",
+    "199104766ccff990f260e7ca6d8e0a878050d0ed21cc85013880461bbda26962",
+    "53e85150a3b1246b7d64e852c056fb00095539a4b4c1f59b1a8149642a66059c",
+    "c7069672c130b761f8cc4ac13e204591034a31d0794db9e1692f3411b776d09c",
+    "0c5f72d3723d5933e2dcbfdcba8a6e41c6a3525182b6a280f6514c48d63f405e",
+    "02b571fe5460d20c35c7e85846b437abbe3f7e75bf6b100f0ad47c35e9c4b1eb",
+    "caa8a5342f62b82e6b9a83cfe7340d60d2bcee6bac1cb90f61c43d34e3e67c1a",
+    "3ece04c58d66ed64b9e39f9166dbad3bd60bbd91c54963afbc320439bc7c9bf4",
+    "a83697a03dcd4ec5a50d8960a44d532e1331236ccb1bf28b7136b1f2a60aea7e",
+]
+
+@derive(Copy)
+priv struct Record { at: u64, end: u64 }
+priv struct Index { unit: bie.kernel.Unit, records: Map<str, Record> }
+
+priv fn parse_index(header: [u8], total_len: u64) -> Index fails { std.json.Bad, Error } {
+    if header.len() < HEADER_LEN || total_len < HEADER_LEN { fail Error { message: "truncated Phonon container" } }
+    let root = std.json.Cursor.new(header[8..HEADER_LEN])
+    let list = root.field("index")?
+    let at: u64 = HEADER_LEN
+    let records = Map.new<str, Record>()
+    while list.next_elem()? is .Some(obj) {
+        let size = obj.field("b")?.as_u64()?
+        let name = obj.field("n")?.as_str()?
+        if size > total_len - at || records.contains(name) {
+            fail Error { message: "invalid Phonon record" }
+        }
+        records.insert(move name, Record { at, end: at + size })
+        at += size
+    }
+    if at != total_len || records.len() != 723 { fail Error { message: "incomplete Phonon index" } }
+    // Blood exposes the host CPU, but only the kernel probe also distinguishes
+    // a v3 binary running on a VNNI host. Choose once, before packing any weights.
+    Index { unit: bie.kernel.Scratch.new().unit(), records: move records }
+}
+
+priv fn check_config(config: [u8]) fails { Error } {
+    if config.len() != 277495 || std.enc.hex_32(std.crypto.sha256(config)) != CONFIG {
+        fail Error { message: "expected the config.json inside the Phonon-2.5 archive" }
+    }
+}
+
+priv fn check_piece(piece: u64, bytes: [u8]) fails { Error } {
+    let want_len = PIECE_OFFSETS[piece + 1] - PIECE_OFFSETS[piece]
+    if bytes.len() != want_len || std.enc.hex_32(std.crypto.sha256(bytes)) != PIECE_HASHES[piece] {
+        fail Error { message: "unsupported or damaged Phonon-2.5 model.fermion" }
+    }
+}
+
+priv fn open_header(config: [u8], fd: std.os.Fd) -> Index needs { std.sys.Fs } fails { Error } {
+    check_config(config)?
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "checking Phonon-2.5 model.fermion: ${kind.message()}" }
+    }
+    if !(st.kind is .File) || st.len != BYTES {
+        fail Error { message: "unsupported or damaged Phonon-2.5 model.fermion" }
+    }
+    let hdr = std.bytes.Bytes.with_capacity(HEADER_LEN)
+    read_fd_exact(fd, 0, HEADER_LEN, mut hdr)?
+    check_piece(0, hdr.view_of())?
+    parse_index(hdr.view_of(), st.len) catch {
+        std.json.Bad { .. } => fail Error { message: "invalid Phonon index" }
+        _ => ?
+    }
+}
+
+/// Builds a sub-index whose record offsets are rebased to `[base..end)` so existing
+/// slice-based readers (`front`, `vector`, `linear`, `depthwise`) read a streamed chunk directly.
+priv fn rebase_index(f: Index, base: u64, end: u64) -> Index {
+    let records = Map.new<str, Record>()
+    f.records.for_each { name, r =>
+        if r.at >= base && r.end <= end {
+            records.insert(name.clone(), Record { at: r.at - base, end: r.end - base })
+        }
+    }
+    Index { unit: f.unit, records: move records }
+}
+
+priv fn read_fd_exact(fd: std.os.Fd, at: u64, size: u64, mut dst: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let got: u64 = 0
+    while got < size {
+        let n = std.sys.Fs.read_at(fd, at + got, size - got, mut dst) catch {
+            std.sys.IoError { kind, .. } => fail Error { message: "reading model weights: ${kind.message()}" }
+        }
+        if n == 0 { fail Error { message: "unsupported or damaged model weights" } }
+        got += n
+    }
+}
+
+/// Streams contiguous bytes from `fd` into a reusable L2-hot buffer while feeding SHA-256
+/// so unpacked/quantized bytes are always the exact bytes hashed.
+struct StreamReader { cursor: u64, h: std.crypto.Sha256, buf: std.bytes.Bytes }
+
+fn StreamReader.new(at: u64, cap: u64) -> StreamReader {
+    StreamReader { cursor: at, h: std.crypto.Sha256.new(), buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+fn StreamReader.read_raw(mut r: StreamReader, fd: std.os.Fd, size: u64) needs { std.sys.Fs } fails { Error } {
+    r.buf.clear()
+    read_fd_exact(fd, r.cursor, size, mut r.buf)?
+    r.h.update(r.buf.view_of())
+    r.cursor += size
+}
+
+fn StreamReader.read_rec(mut r: StreamReader, f: Index, fd: std.os.Fd, name: str) needs { std.sys.Fs } fails { Error } {
+    let rec = record(f, name)?
+    if rec.at != r.cursor { fail Error { message: "unsupported or damaged model weights" } }
+    r.read_raw(fd, rec.end - rec.at)?
+}
+
+fn StreamReader.finish(mut r: StreamReader, end: u64, sha: str) fails { Error } {
+    if r.cursor != end || std.enc.hex_32(r.h.finish()) != sha {
+        fail Error { message: "unsupported or damaged model weights" }
+    }
+}
+
+priv fn read_piece_fd(fd: std.os.Fd, piece: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Error } {
+    let at = PIECE_OFFSETS[piece]
+    let size = PIECE_OFFSETS[piece + 1] - at
+    let buf = std.bytes.Bytes.with_capacity(size)
+    read_fd_exact(fd, at, size, mut buf)?
+    check_piece(piece, buf.view_of())?
+    buf
+}
+
+/// The names and bytes of what is in the weights, in the order of the file.
+pub fn contents(config: [u8], fd: std.os.Fd) -> Vec<(str, u64)> needs { std.sys.Fs } fails { Error } {
+    let f = open_header(config, fd)?
+    let buf = std.bytes.Bytes.with_capacity(PIECE_OFFSETS[TAIL_B_PIECE + 1] - PIECE_OFFSETS[TAIL_B_PIECE])
+    for p in 1..27u64 {
+        let at = PIECE_OFFSETS[p]
+        buf.clear()
+        read_fd_exact(fd, at, PIECE_OFFSETS[p + 1] - at, mut buf)?
+        check_piece(p, buf.view_of())?
+    }
+    let all: Vec<(u64, str, u64)> = []
+    f.records.for_each { name, r => all.push((r.at, name.clone(), r.end - r.at)) }
+    all.sort_by({ a, b => a.0.cmp(b.0) })
+    [(name.clone(), size) for (_, name, size) in all]
+}
+
+priv fn record(f: Index, name: str) -> Record fails { Error } {
+    let .Some(r) = f.records.lookup(name) else { fail Error { message: "missing $name" } }
+    r
+}
+
+@inline(always)
+priv fn half(bytes: [u8], at: u64) -> f32 {
+    std.f16.from_bits(std.bytes.load_u16_le(bytes, at)).to_f32()
+}
+
+priv fn vector(f: Index, data: [u8], name: str, n: u64) -> Vec<f32> fails { Error } {
+    let rec = record(f, name)?
+    let b = data[rec.at..rec.end]
+    if b.len() != 2*n { fail Error { message: "invalid length of $name" } }
+    let v = Vec.filled<f32>(n, 0.0)
+    for i in 0..n { v[i] = half(b, i*2) }
+    v
+}
+
+@inline(always)
+priv fn six(data: [u8], i: u64) -> i32 {
+    let j = (i * 3) >> 2
+    let word = std.bytes.load_u16_le(data, j)
+    ((word >> (((i & 3) * 6) & 7).to_u16()) & 63).to_i32() - 32
+}
+
+/// Unpacks 4 offset-binary int6 weights from 3 bytes at `b[at..at+3]` into a packed u32 and their sum.
+@inline(always)
+@overflow(wrap)
+priv fn six4(b: [u8], at: u64) -> (u32, i32) {
+    let w = b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16)
+    let q0 = (w & 63).to_i32() - 32
+    let q1 = ((w >> 6) & 63).to_i32() - 32
+    let q2 = ((w >> 12) & 63).to_i32() - 32
+    let q3 = ((w >> 18) & 63).to_i32() - 32
+    let packed = q0.to_u8().to_u32() | (q1.to_u8().to_u32() << 8) | (q2.to_u8().to_u32() << 16) | (q3.to_u8().to_u32() << 24)
+    (packed, q0 + q1 + q2 + q3)
+}
+
+priv fn dense(f: Index, data: [u8], name: str, c: u64, d: u64) -> Vec<f32> fails { Error } {
+    let rec = record(f, name)?
+    let b = data[rec.at..rec.end]
+    let body = c*d/4*3
+    if (c*d)%4 != 0 || b.len() != body+2*d { fail Error { message: "invalid int6 $name" } }
+    let v = Vec.filled<f32>(c*d, 0.0)
+    for r in 0..d {
+        let scale = half(b, body+2*r)
+        let base = r * c
+        for i in 0..c { v[base + i] = six(b, base + i).to_f32() * scale }
+    }
+    v
+}

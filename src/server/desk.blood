@@ -6,6 +6,8 @@ priv enum Command {
     /// The jobs of one request. They get their prompt from `input`.
     Submit { input: Input, jobs: Vec<Job> }
     Cancel(u64)
+    /// The engine is done with this recording.
+    Forget(u64)
 }
 
 /// What the engine is asked for.
@@ -28,6 +30,8 @@ priv struct Report {
 /// jobs in them, and the context bounds each job's text.
 priv struct Pipes {
     commands: std.sync.Channel<Command>
+    /// The same for recordings, which have a reader of their own.
+    sounds: std.sync.Channel<Command>
     orders: std.sync.Channel<Order>
     reports: std.sync.Channel<Report>
     /// Carries the bound server to the reactor's task, which can't take ownership of a local.
@@ -40,6 +44,7 @@ fn Link.new(move server: http.BoundServer) -> Link {
     Link {
         pipes: std.sync.Shared.new(Pipes {
             commands: std.sync.Channel.unbounded()
+            sounds: std.sync.Channel.unbounded()
             orders: std.sync.Channel.unbounded()
             reports: std.sync.Channel.unbounded()
             server: std.sync.Mutex.new(Option.Some(move server))
@@ -54,10 +59,14 @@ priv fn send_from<T: std.Portable + std.Storable>(ch: std.sync.Channel<T>, mut s
     ch.try_send(move x) is .Ok(_)
 }
 
-/// Answers whether the reader is still there to take it.
-fn Link.ask(link: Link, move c: Command) -> bool {
+priv fn take_from<T: std.Portable + std.Storable>(ch: std.sync.Channel<T>, wait: bool) -> Option<T> {
+    if wait { (try ch.recv()).ok() } else { ch.try_recv().ok() }
+}
+
+/// Answers whether the reader, that of recordings if `sound`, is still there to take it.
+fn Link.ask(link: Link, sound: bool, move c: Command) -> bool {
     let slot = Option.Some(move c)
-    std.sync.Shared.with(link.pipes, { p => send_from(p.commands, mut slot) })
+    std.sync.Shared.with(link.pipes, { p => if sound { send_from(p.sounds, mut slot) } else { send_from(p.commands, mut slot) } })
 }
 
 /// Passes an order on to the engine, which outlives the reader.
@@ -76,25 +85,31 @@ fn Link.next_report(link: Link) -> Option<Report> {
     std.sync.Shared.with(link.pipes, { p => p.reports.try_recv() }).ok()
 }
 
-/// The next command. With `wait`, blocks until there is one, or until the reactor is gone.
-fn Link.next_command(link: Link, wait: bool) -> Option<Command> {
-    std.sync.Shared.with(link.pipes, { p =>
-        if wait { (try p.commands.recv()).ok() } else { p.commands.try_recv().ok() }
-    })
+/// The next command for the reader of recordings if `sound`, or for the other one.
+fn Link.next_command(link: Link, sound: bool) -> Option<Command> {
+    std.sync.Shared.with(link.pipes, { p => if sound { take_from(p.sounds, false) } else { take_from(p.commands, false) } })
+}
+
+/// The same, but blocks until there is one, or until the reactor is gone.
+fn Link.wait_command(link: Link, sound: bool) -> Option<Command> {
+    std.sync.Shared.with(link.pipes, { p => if sound { take_from(p.sounds, true) } else { take_from(p.commands, true) } })
 }
 
 /// The next order. With `wait`, blocks until there is one, or until the reader is gone.
 fn Link.next_order(link: Link, wait: bool) -> Option<Order> {
-    std.sync.Shared.with(link.pipes, { p =>
-        if wait { (try p.orders.recv()).ok() } else { p.orders.try_recv().ok() }
-    })
+    std.sync.Shared.with(link.pipes, { p => take_from(p.orders, wait) })
 }
 
-/// The reader is done, so an idle engine should wake up and stop.
+/// A reader is done, so an idle engine should wake up and stop.
 fn Link.end_orders(link: Link) { std.sync.Shared.with(link.pipes, { p => p.orders.close() }) }
 
-/// The reactor is done, so the reader and the engine should stop.
-fn Link.hang_up(link: Link) { std.sync.Shared.with(link.pipes, { p => p.commands.close() }) }
+/// The reactor is done, so the readers and the engine should stop.
+fn Link.hang_up(link: Link) {
+    std.sync.Shared.with(link.pipes) { p =>
+        p.commands.close()
+        p.sounds.close()
+    }
+}
 
 fn Link.is_down(link: Link) -> bool {
     std.sync.Shared.with(link.pipes, { p => p.commands.is_closed() })
@@ -110,8 +125,9 @@ fn Link.take_server(link: Link) -> Option<http.BoundServer> {
 fn Link.release(move link: Link) needs { std.sys.Net } {
     let Link { pipes } = move link
     std.sync.Shared.release_with(move pipes) { move p =>
-        let Pipes { commands, orders, reports, server } = move p
+        let Pipes { commands, sounds, orders, reports, server } = move p
         commands.release()
+        sounds.release()
         orders.release()
         reports.release()
         if std.sync.Mutex.into_inner(move server) is .Some(s) { s.close() }
@@ -132,7 +148,7 @@ struct Desk {
     /// Jobs sent off and not yet finished, counted against `slots + max_queue`. A
     /// cancelled job stays until the engine lets go, so clients that hang up can't flood it.
     held: Map<u64, Seat> = Map.new()
-    /// Bytes of the recordings among them. A recording grows a few times when its samples are unpacked.
+    /// Bytes of the recordings among them, as they came. [[MOST_SOUND]] bounds what they unpack to.
     loud: u64 = 0
     next_job: u64 = 1
     /// By request.
@@ -155,9 +171,10 @@ fn Desk.answer(mut d: Desk, conn: http.ConnId, move r: http.Response) {
 }
 
 /// Forgets a job the engine is done with.
-fn Desk.let_go(mut d: Desk, job: u64) -> Option<Seat> {
+fn Desk.let_go(mut d: Desk, link: Link, job: u64) -> Option<Seat> {
     let seat = d.held.remove(job) ?? return .None
     d.loud -= seat.bytes
+    if seat.bytes > 0 { let _ = link.ask(true, .Forget(job)) }
     .Some(seat)
 }
 
@@ -217,7 +234,7 @@ fn Desk.submit(mut d: Desk, link: Link, o: Options, kind: Kind, media: str, body
         d.loud += bytes
         jobs.push(move one)
     }
-    if !link.ask(.Submit { input, jobs }) {
+    if !link.ask(kind is .Listen, .Submit { input, jobs }) {
         // The engine stopped, which only happens while the server shuts down.
         d.fail_request(link, id, .Failed("The server is shutting down."))
     }
@@ -226,7 +243,7 @@ fn Desk.submit(mut d: Desk, link: Link, o: Options, kind: Kind, media: str, body
 /// Stops what still runs for `f`.
 fn Desk.cancel_jobs(d: Desk, link: Link, f: Flight) {
     for c in f.choices {
-        if c.finish is .None && d.held.contains(c.job) { let _ = link.ask(.Cancel(c.job)) }
+        if c.finish is .None && d.held.contains(c.job) { let _ = link.ask(f.kind is .Listen, .Cancel(c.job)) }
     }
 }
 
@@ -291,17 +308,18 @@ fn Desk.hear(mut d: Desk, link: Link, reply: Reply, now_ns: u64) {
             }
             if first is .Some(born) { d.stats.first_text.add(std.u64.saturating_sub(now_ns, born)) }
         }
-        .Heard { id, text, language, seconds } => {
+        .Heard { id, text, language, seconds, words } => {
             d.stats.heard += seconds
             let .Some(seat) = d.held.lookup(id) else { return }
             let _ = d.flights.modify(seat.flight) { mut f =>
                 f.choices[seat.choice].text = text.clone()
                 f.language = language.clone()
+                f.words = words.clone()
                 f.seconds = seconds
             }
         }
         .Done { id, finish, prompt_tokens, completion_tokens } => {
-            let .Some(seat) = d.let_go(id) else { return }
+            let .Some(seat) = d.let_go(link, id) else { return }
             let speech = false
             d.flights.modify(seat.flight) { mut f => speech = f.kind is .Speak }
             // The tokens of a speech are frames of sound.
@@ -314,7 +332,7 @@ fn Desk.hear(mut d: Desk, link: Link, reply: Reply, now_ns: u64) {
             if last { d.stats.duration.add(std.u64.saturating_sub(now_ns, f.born_ns)) }
             if last && !f.stream { d.answer(f.conn, http.Response { status: 200, content_type: f.media(), headers: "", body: .Bytes(std.bytes.Bytes.into_vec(f.body())) }) } else { d.flights.insert(seat.flight, move f) }
         }
-        .Refused { id, why } => if d.let_go(id) is .Some(seat) { d.fail_request(link, seat.flight, why) }
+        .Refused { id, why } => if d.let_go(link, id) is .Some(seat) { d.fail_request(link, seat.flight, why) }
     }
 }
 
@@ -322,7 +340,7 @@ fn Desk.hear(mut d: Desk, link: Link, reply: Reply, now_ns: u64) {
 fn Desk.catch_up(mut d: Desk, link: Link) {
     while link.next_report() is .Some(r) {
         let now_ns = std.perf.now_ns()
-        for id in r.gone { let _ = d.let_go(id) }
+        for id in r.gone { let _ = d.let_go(link, id) }
         for id in r.admitted { d.open_stream(id) }
         for reply in r.replies { d.hear(link, reply, now_ns) }
     }

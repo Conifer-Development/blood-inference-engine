@@ -1,0 +1,110 @@
+/// Runs the network on the sound of one stream.
+namespace bie.vad
+
+/// The network hears sound at this rate, in Hz.
+pub const RATE: u32 = 16_000
+
+/// Samples that get one answer: 32 ms.
+pub const STEP: u64 = 512
+
+/// Samples of the step before that it sees again.
+priv const PAST: u64 = 64
+
+/// It looks at windows of this many samples, this far apart, and takes these many frequencies from each.
+priv const WINDOW: u64 = 256
+priv const HOP: u64 = 128
+priv const BINS: u64 = 129
+
+/// Windows in a step.
+priv const FRAMES: u64 = 4
+
+/// The width of its memory.
+priv const WIDTH: u64 = 128
+
+/// What the network remembers of a stream, under 10 kB.
+pub struct Voice {
+    priv resampler: bie.audio.Resampler
+    /// The end of the last step, and the sound that no step has taken yet.
+    priv sound: Vec<f32>
+    priv said: Vec<f32>
+    priv cell: Vec<f32>
+    /// How likely the last whole step had speech in it, 0 to 1.
+    pub chance: f32 = 0.0
+}
+
+/// A stream whose sound comes at `rate` Hz.
+pub fn Voice.new(rate: u32) -> Voice fails { bie.audio.Error } {
+    Voice { resampler: bie.audio.Resampler.new(rate, RATE)?, sound: Vec.filled(PAST, 0.0), said: Vec.filled(WIDTH, 0.0), cell: Vec.filled(WIDTH, 0.0) }
+}
+
+/// Hears more of the stream.
+pub fn Voice.hear(mut v: Voice, net: Net, x: [f32]) {
+    v.resampler.push(x, mut v.sound)
+    let at: u64 = 0
+    while v.sound.len() - at >= PAST + STEP {
+        v.chance = net.step(v.sound[at..at + PAST + STEP], mut v.said, mut v.cell)
+        at += STEP
+    }
+    if at > 0 { v.sound = v.sound[at..].to_vec() }
+}
+
+/// How likely the new samples of `x`, all but its first `PAST`, have speech in them.
+fn Net.step(n: Net, x: [f32], mut said: Vec<f32>, mut cell: Vec<f32>) -> f32 requires x.len() == PAST + STEP {
+    // The end is mirrored, so that the last window is full.
+    let sound: Vec<f32> = Vec.with_capacity(PAST + STEP + PAST)
+    for v in x { sound.push(v) }
+    for i in 0..PAST { sound.push(x[x.len() - 2 - i]) }
+    let frames = FRAMES
+    let rows = Vec.filled<f32>((frames + 2) * BINS, 0.0)
+    for t in 0..frames {
+        let window = sound[t * HOP..t * HOP + WINDOW]
+        for k in 0..BINS {
+            let a = bie.kernel.dot(n.waves[k * WINDOW..(k + 1) * WINDOW], window)
+            let b = bie.kernel.dot(n.waves[(BINS + k) * WINDOW..(BINS + k + 1) * WINDOW], window)
+            rows[(t + 1) * BINS + k] = std.f32.sqrt(a * a + b * b)
+        }
+    }
+    for l in n.layers {
+        rows = l.run(rows, frames)
+        frames = (frames - 1) / l.stride + 1
+    }
+    n.remember(rows[WIDTH..2 * WIDTH], mut said, mut cell)
+    let sum = n.last_bias
+    for i in 0..WIDTH { sum += std.f32.max(said[i], 0.0) * n.last[i] }
+    sigmoid(sum)
+}
+
+/// `x` and the answer have a row for each of the `frames`, and one of zeros at either end.
+priv fn Layer.run(l: Layer, x: [f32], frames: u64) -> Vec<f32> {
+    let many = (frames - 1) / l.stride + 1
+    let y = Vec.filled<f32>((many + 2) * l.to, 0.0)
+    let size = 3 * l.from
+    for t in 0..many {
+        let near = x[t * l.stride * l.from..t * l.stride * l.from + size]
+        for o in 0..l.to {
+            y[(t + 1) * l.to + o] = std.f32.max(bie.kernel.dot(l.weight[o * size..(o + 1) * size], near) + l.bias[o], 0.0)
+        }
+    }
+    y
+}
+
+/// One step of an LSTM.
+priv fn Net.remember(n: Net, x: [f32], mut said: Vec<f32>, mut cell: Vec<f32>) {
+    let both: Vec<f32> = Vec.with_capacity(2 * WIDTH)
+    for v in x { both.push(v) }
+    for v in said { both.push(v) }
+    for i in 0..WIDTH {
+        let take = sigmoid(n.gate(0, i, both))
+        let keep = sigmoid(n.gate(1, i, both))
+        let new = std.f32.tanh(n.gate(2, i, both))
+        cell[i] = keep * cell[i] + take * new
+        said[i] = sigmoid(n.gate(3, i, both)) * std.f32.tanh(cell[i])
+    }
+}
+
+priv fn Net.gate(n: Net, which: u64, i: u64, both: [f32]) -> f32 {
+    let r = which * WIDTH + i
+    bie.kernel.dot(n.gates[r * 2 * WIDTH..(r + 1) * 2 * WIDTH], both) + n.gate_bias[r]
+}
+
+priv fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + std.f32.exp(-x)) }

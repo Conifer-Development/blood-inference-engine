@@ -1,0 +1,240 @@
+namespace bie.server
+
+priv fn b64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .Standard) }
+
+/// The event of a client that brings `ms` of sound whose samples are `v`.
+priv fn append_event(ms: u64, v: u16) -> str {
+    let sound: Vec<u8> = []
+    for _ in 0..ms * 24 {
+        sound.push((v & 0xff).to_u8())
+        sound.push((v >> 8).to_u8())
+    }
+    "{\"type\":\"input_audio_buffer.append\",\"audio\":\"${b64(sound)}\"}"
+}
+
+priv const COMMIT: str = "{\"type\":\"input_audio_buffer.commit\"}"
+priv const CLEAR: str = "{\"type\":\"input_audio_buffer.clear\"}"
+
+priv fn update(settings: str) -> str { "{\"type\":\"session.update\",\"event_id\":\"mine\",\"session\":{\"type\":\"transcription\",$settings}}" }
+
+priv fn ears_options() -> Options { Options { listener_id: "ears" } }
+
+/// A client that says itself when a turn is over.
+priv fn who_commits() -> Session { Session { caller: 7, salt: 5, wishes: Wishes { turns: .None } } }
+
+/// Turns the server's own search for the end of a turn off.
+priv const BY_HAND: str = "{\"type\":\"session.update\",\"session\":{\"type\":\"transcription\",\"audio\":{\"input\":{\"turn_detection\":null}}}}"
+
+/// The events in `w`, which are then gone.
+priv fn told(mut w: Wire) -> Vec<str> {
+    let all: Vec<str> = []
+    let tx: [u8] = w.tx.view_of()
+    let at = w.sent
+    while at < tx.len() {
+        let n = (tx[at + 1] & 0x7f).to_u64()
+        at += 2
+        if n == 126 {
+            n = tx[at].to_u64() << 8 | tx[at + 1].to_u64()
+            at += 2
+        } else if n == 127 {
+            n = 0
+            for i in 0..8 { n = n << 8 | tx[at + i].to_u64() }
+            at += 8
+        }
+        all.push(std.text.from_utf8_lossy(tx[at..at + n]))
+        at += n
+    }
+    w.count_sent(w.unsent())
+    all
+}
+
+/// A value in an event by its path, as JSON. Empty if it isn't there.
+priv fn pick(event: str, path: str) -> str {
+    let doc = std.json.Doc.parse_bytes(event) ?? return "not JSON"
+    dig(doc.root(), path.split("."), 0)
+}
+
+priv fn dig(v: std.json.DocNode, keys: Vec<str>, at: u64) -> str {
+    if at < keys.len() { return if v.get(keys[at]) is .Some(x) { dig(x, keys, at + 1) } else { "" } }
+    if v.is_null() { return "null" }
+    v.as_str() ?? (if v.as_u64() is .Some(n) { "$n" } else if v.as_f64() is .Some(x) { "$x" } else { "?" })
+}
+
+/// Lets a session take `events`, and passes on what the ears have heard after each. The answers.
+priv fn talk(mut s: Session, events: Vec<str>) -> Vec<str> needs { LiveEars } { talk_with(mut s, ears_options(), events) }
+
+priv fn talk_with(mut s: Session, o: Options, events: Vec<str>) -> Vec<str> needs { LiveEars } {
+    let w = Wire {}
+    let all: Vec<str> = []
+    for e in events {
+        s.take(e, o, mut w)
+        while s.has_rest() { s.go_on(o, mut w) }
+        for n in LiveEars.news() { let _ = s.pass(n, mut w) }
+        all.append_move(told(mut w))
+    }
+    all
+}
+
+test "sound is settled piece by piece, and the end brings the whole text" {
+    let ears = bie.server.fake.Ears.new()
+    defer ears.release()
+    provide { bie.server.fake.LiveFake(ears) } {
+        let s = who_commits()
+        let got = talk(mut s, [append_event(150, 1), append_event(150, 1), append_event(120, 1), COMMIT, append_event(10, 1), COMMIT])
+        let kinds = [pick(e, "type") for e in got]
+        let base = "conversation.item.input_audio_transcription"
+        assert kinds == ["$base.delta", "$base.delta", "input_audio_buffer.committed", "$base.delta", "$base.completed", "input_audio_buffer.committed", "$base.delta", "$base.completed"]
+        assert pick(got[0], "delta") == " 1" && pick(got[1], "delta") == " 2" && pick(got[0], "content_index") == "0"
+        let item = pick(got[0], "item_id")
+        assert item.starts_with("item_") && pick(got[2], "item_id") == item && pick(got[2], "previous_item_id") == "null"
+        assert pick(got[4], "transcript") == " 1 2 of 20160" && pick(got[4], "usage.type") == "duration" && pick(got[4], "usage.seconds") == "0.42"
+        assert pick(got[5], "previous_item_id") == item && pick(got[7], "transcript") == " of 480" && pick(got[7], "item_id") != item
+        let names = Set.new<str>()
+        for e in got { assert names.insert(pick(e, "event_id")) }
+        assert ears.open_streams() == 0 && s.ending.is_empty()
+    }
+}
+
+test "text that may still change is sent to those who ask" {
+    let ears = bie.server.fake.Ears.new()
+    defer ears.release()
+    provide { bie.server.fake.LiveFake(ears) } {
+        let s = who_commits()
+        let got = talk(mut s, [update("\"include\":[\"$TENTATIVE\"],\"audio\":{\"input\":{\"transcription\":{\"model\":\"ears\",\"delay\":\"minimal\"}}}"), append_event(100, 1)])
+        assert got.len() == 3 && caller_of(s.caller << 32 | 5) == 7 && pick(got[0], "type") == "session.updated" && pick(got[0], "session.audio.input.transcription.delay") == "minimal"
+        assert pick(got[2], "type") == "conversation.item.input_audio_transcription.tentative" && pick(got[2], "text") == " maybe 2"
+        // A delta stands for what was tentative too, so that comes again even if it's the same.
+        let stream = if s.now is .Some(i) { i.stream } else { 0 }
+        let w = Wire {}
+        let _ = s.pass(LiveNews { id: stream, tentative: " maybe 2" }, mut w)
+        assert told(mut w).is_empty()
+        let _ = s.pass(LiveNews { id: stream, settled: " x", tentative: " maybe 2" }, mut w)
+        assert told(mut w).len() == 2
+    }
+}
+
+test "a clear drops the sound, and a failure is told" {
+    let ears = bie.server.fake.Ears.new()
+    defer ears.release()
+    provide { bie.server.fake.LiveFake(ears) } {
+        let s = who_commits()
+        let got = talk(mut s, [append_event(100, 1), CLEAR, COMMIT, CLEAR])
+        assert [pick(e, "type") for e in got] == ["input_audio_buffer.cleared", "error", "input_audio_buffer.cleared"]
+        assert pick(got[1], "error.code") == "input_audio_buffer_commit_empty" && ears.open_streams() == 0
+        let got = talk(mut s, [append_event(100, bie.server.fake.FAILS), COMMIT])
+        assert pick(got[0], "type") == "conversation.item.input_audio_transcription.failed" && pick(got[0], "error.message") == "The fake ears broke."
+        // The item is over, so there is nothing to commit.
+        assert pick(got[1], "error.code") == "input_audio_buffer_commit_empty"
+    }
+}
+
+test "a client is made to wait while too much of its sound does" {
+    let ears = bie.server.fake.Ears.new()
+    defer ears.release()
+    provide { bie.server.fake.LiveFake(ears) } {
+        let s = who_commits()
+        for _ in 0..19 { assert talk(mut s, [append_event(1000, bie.server.fake.STUCK)]).is_empty() }
+        assert !s.is_full()
+        let _ = talk(mut s, [append_event(1000, bie.server.fake.STUCK)])
+        assert s.is_full() && ears.open_streams() == 1
+        s.leave()
+        assert !s.is_full() && ears.open_streams() == 0
+        let w = Wire {}
+        for _ in 0..4 {
+            assert !s.is_full()
+            // Nobody passes on the news, so the turns don't end.
+            s.take(append_event(10, 1), ears_options(), mut w)
+            s.take(COMMIT, ears_options(), mut w)
+        }
+        assert s.is_full() && w.unsent() > 0
+        s.leave()
+        assert LiveEars.news().is_empty() && !s.is_full()
+    }
+}
+
+test "what isn't supported is refused by name, and changes nothing" {
+    let ears = bie.server.fake.Ears.new()
+    defer ears.release()
+    let input = "session.audio.input"
+    let cases: Vec<(str, str, str)> = [
+        ("{", "invalid_json", "null"), ("[]", "invalid_event", "null"), ("{}", "invalid_event", "type"), ("{\"type\":5}", "invalid_value", "type")
+        ("{\"type\":\"response.create\"}", "unsupported_event", "type"), ("{\"type\":\"transcription_session.update\"}", "unsupported_event", "type")
+        ("{\"type\":\"input_audio_buffer.append\"}", "missing_required_parameter", "audio")
+        ("{\"type\":\"input_audio_buffer.append\",\"audio\":\"?\"}", "invalid_value", "audio")
+        ("{\"type\":\"input_audio_buffer.append\",\"audio\":\"${b64([1, 2, 3])}\"}", "invalid_value", "audio")
+        ("{\"type\":\"input_audio_buffer.append\",\"audio\":7}", "invalid_value", "audio")
+        ("{\"type\":\"session.update\"}", "missing_required_parameter", "session")
+        ("{\"type\":\"session.update\",\"session\":{}}", "missing_required_parameter", "session.type")
+        ("{\"type\":\"session.update\",\"session\":{\"type\":\"realtime\"}}", "invalid_value", "session.type")
+        ("{\"type\":\"input_audio_buffer.commit\",\"event_id\":\"${"x".repeat(513)}\"}", "invalid_value", "event_id")
+        (update("\"audio\":{\"output\":{}}"), "unsupported_parameter", "session.audio.output")
+        (update("\"instructions\":\"be brief\""), "unsupported_parameter", "session.instructions")
+        (update("\"include\":[\"item.input_audio_transcription.logprobs\"]"), "invalid_value", "session.include")
+        (update("\"audio\":{\"input\":{\"format\":{\"type\":\"audio/pcmu\"}}}"), "invalid_value", "$input.format")
+        (update("\"audio\":{\"input\":{\"format\":{\"type\":\"audio/pcm\",\"rate\":16000}}}"), "invalid_value", "$input.format")
+        (update("\"audio\":{\"input\":{\"format\":5}}"), "invalid_value", "$input.format")
+        (update("\"audio\":{\"input\":{\"turn_detection\":{}}}"), "missing_required_parameter", "$input.turn_detection.type")
+        (update("\"audio\":{\"input\":{\"turn_detection\":\"server_vad\"}}"), "invalid_value", "$input.turn_detection")
+        (update("\"audio\":{\"input\":{\"turn_detection\":{\"type\":\"semantic_vad\"}}}"), "unsupported_parameter", "$input.turn_detection.type")
+        (update("\"audio\":{\"input\":{\"turn_detection\":{\"type\":\"server_vad\",\"threshold\":1.5}}}"), "invalid_value", "$input.turn_detection.threshold")
+        (update("\"audio\":{\"input\":{\"turn_detection\":{\"type\":\"server_vad\",\"threshold\":\"0.5\"}}}"), "invalid_value", "$input.turn_detection.threshold")
+        (update("\"audio\":{\"input\":{\"turn_detection\":{\"type\":\"server_vad\",\"silence_duration_ms\":0}}}"), "invalid_value", "$input.turn_detection.silence_duration_ms")
+        (update("\"audio\":{\"input\":{\"turn_detection\":{\"type\":\"server_vad\",\"prefix_padding_ms\":-1}}}"), "invalid_value", "$input.turn_detection.prefix_padding_ms")
+        (update("\"audio\":{\"input\":{\"turn_detection\":{\"type\":\"server_vad\",\"prefix_padding_ms\":99999999999999999999}}}"), "invalid_value", "$input.turn_detection.prefix_padding_ms")
+        (update("\"audio\":{\"input\":{\"turn_detection\":{\"type\":\"server_vad\",\"idle_timeout_ms\":6000}}}"), "unsupported_parameter", "$input.turn_detection.idle_timeout_ms")
+        (update("\"audio\":{\"input\":{\"noise_reduction\":{\"type\":\"near_field\"}}}"), "unsupported_parameter", "$input.noise_reduction")
+        (update("\"audio\":{\"input\":{\"transcription\":{\"model\":\"whisper-1\"}}}"), "model_not_found", "model")
+        (update("\"audio\":{\"input\":{\"transcription\":{\"language\":\"fr\"}}}"), "invalid_value", "$input.transcription.language")
+        (update("\"audio\":{\"input\":{\"transcription\":{\"languages\":[\"en\",\"fr\"]}}}"), "invalid_value", "$input.transcription.languages")
+        (update("\"audio\":{\"input\":{\"transcription\":{\"language\":\"en\",\"languages\":[\"en\"]}}}"), "invalid_value", "$input.transcription.languages")
+        (update("\"audio\":{\"input\":{\"transcription\":{\"prompt\":\"Olaf\"}}}"), "invalid_value", "$input.transcription.prompt")
+        (update("\"audio\":{\"input\":{\"transcription\":{\"delay\":\"none\"}}}"), "invalid_value", "$input.transcription.delay")
+        // The first part is fine, and still nothing of it holds.
+        (update("\"audio\":{\"input\":{\"transcription\":{\"delay\":\"high\",\"speed\":2}}}"), "unsupported_parameter", "$input.transcription.speed")
+    ]
+    provide { bie.server.fake.LiveFake(ears) } {
+        let s = who_commits()
+        for (event, code, param) in cases {
+            let got = talk(mut s, [event.clone()])
+            assert got.len() == 1 && pick(got[0], "type") == "error"
+            assert pick(got[0], "error.code") == code && pick(got[0], "error.param") == param
+            assert pick(got[0], "error.event_id") == (if event.contains("\"mine\"") { "mine" } else { "null" })
+        }
+        assert s.wishes.delay == 1 && s.now is .None && ears.open_streams() == 0
+    }
+}
+
+test "what OpenAI's clients send by default is taken" {
+    let ears = bie.server.fake.Ears.new()
+    defer ears.release()
+    provide { bie.server.fake.LiveFake(ears) } {
+        let s = who_commits()
+        let got = talk(mut s, [update("\"include\":null,\"audio\":{\"input\":{\"format\":{\"type\":\"audio/pcm\",\"rate\":24000},\"transcription\":{\"model\":\"ears\",\"language\":\"en\",\"prompt\":\"\",\"delay\":\"high\"},\"turn_detection\":null,\"noise_reduction\":null}}")])
+        assert got.len() == 1 && pick(got[0], "type") == "session.updated"
+        assert pick(got[0], "session.audio.input.transcription.language") == "en" && pick(got[0], "session.audio.input.format.rate") == "24000"
+        assert pick(got[0], "session.type") == "transcription" && pick(got[0], "session.id").starts_with("sess_")
+        // What an update leaves out stays, and null takes a language back.
+        let got = talk(mut s, [update("\"audio\":{\"input\":{\"transcription\":{\"language\":null}}}")])
+        assert pick(got[0], "session.audio.input.transcription.delay") == "high" && pick(got[0], "session.audio.input.transcription.language") == ""
+    }
+}
+
+test "random events are answered with valid JSON and never fatal" {
+    let ears = bie.server.fake.Ears.new()
+    defer ears.release()
+    let keys: [str; 14] = ["type", "event_id", "audio", "session", "input", "format", "transcription", "delay", "language", "languages", "include", "\\ud800", "turn_detection", "silence_duration_ms"]
+    let values: [str; 17] = [
+        "{\"type\":\"transcription\",\"audio\":{\"input\":{\"turn_detection\":{\"type\":\"server_vad\",\"silence_duration_ms\":200}}}}"
+        "1", "null", "\"\"", "\"transcription\"", "\"session.update\"", "\"input_audio_buffer.append\"", "\"input_audio_buffer.commit\"", "\"AAAA\"", "[\"en\"]"
+        "[]", "{}", "{\"type\":\"transcription\"}", "{\"type\":\"transcription\",\"audio\":{\"input\":{\"transcription\":{\"delay\":\"low\"}}}}", "true", "1e999", "\"\\u0000\""
+    ]
+    provide { bie.server.fake.LiveFake(ears) } {
+        let s = who_commits()
+        verify.property(seed: 3, trials: 5000) { mut t =>
+            let event = "{\"type\":${values[t.pick(17)]}"
+            for _ in 0..t.uint_span(0, 3) { event.push(",\"${keys[t.pick(14)]}\":${values[t.pick(17)]}") }
+            if t.pick(10) > 0 { event.push("}") }
+            talk(mut s, [event]).all({ e => pick(e, "type") != "" && pick(e, "type") != "not JSON" }) && s.ending.is_empty()
+        }
+    }
+}

@@ -152,3 +152,23 @@ test "Q5_0 each bitmap bit selects exactly one signed weight" {
         }
     }
 }
+
+test "Pairs uses the same unpacked K layout in ready_rows and matmul" {
+    provide { std.tasks.PoolTasks } {
+        let (rows, cols, n) = (17u64, 256u64, 5u64)
+        let x = values(42, n * cols, 0.3)
+        let s = scratch_for(.Pairs)
+        for t in [DType.Q4_K, DType.Q5_K, DType.Q6_K, DType.Q5_0] {
+            let w = Vec.filled<u8>(rows * t.row_bytes(cols), 0x35)
+            let size = ready_bytes(t, .Pairs, cols, n)
+            let bytes = Vec.filled<u8>(n * size, 0)
+            for i in 0..n { ready(t, .Pairs, x[i * cols..(i + 1) * cols], n, mut bytes.slice_mut(i * size, (i + 1) * size)) }
+            let y = Vec.filled<f32>(n * rows, 0.0)
+            let z = Vec.filled<f32>(n * rows, 0.0)
+            ready_rows(t, .Pairs, w, 0, rows, x, bytes, cols, n, mut Pack.new(), mut y)
+            matmul(t, w, rows, cols, x, n, mut z, mut s)
+            assert same_bits(y, z)
+            assert s.unit() is .Pairs
+        }
+    }
+}

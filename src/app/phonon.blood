@@ -1,0 +1,140 @@
+/// Two releases of the same multilingual network share the transcription pool.
+namespace bie.app
+
+pub struct Phonon { priv front: bie.parakeet.Front, priv encoder: bie.parakeet.Encoder, priv id: str }
+
+priv const FERMION: str = "model.fermion"
+priv const NVIDIA: str = "model.safetensors"
+/// What Phonon's two files are downloaded in.
+const PHONON_ARCHIVE: str = "phonon-2.5.bps.tar.zst"
+
+/// The two model files select the loader. Keep Phonon first in a mixed folder.
+fn is_phonon(path: str) -> bool needs { std.sys.Fs } {
+    if !is_dir(path) { return false }
+    if std.sys.Fs.exists("$path/$FERMION") ?? false { return true }
+    if std.sys.Fs.exists("$path/vocab.json") ?? false { return false }
+    if std.sys.Fs.exists("$path/$NVIDIA") ?? false { return true }
+    // Also name the missing checkpoint when only the two JSON files arrived.
+    if !(std.sys.Fs.exists("$path/tokenizer.json") ?? false) { return false }
+    let .Ok(config) = try std.sys.Fs.read_regular_bounded("$path/config.json", 4096) else { return false }
+    try {
+        std.json.Cursor.new(config.view_of()).field("model_type")?.as_str()? == "parakeet_tdt"
+    } catch { std.json.Bad { .. } => false }
+}
+
+fn is_original(dir: str) -> bool needs { std.sys.Fs } { !(std.sys.Fs.exists("$dir/$FERMION") ?? false) }
+
+priv fn need_text(original: bool) -> str {
+    if original { "Parakeet needs config.json, tokenizer.json and $NVIDIA" } else { "Phonon needs its config.json and $FERMION" }
+}
+
+/// A JSON file of the folder. Its hash is checked before it is parsed, so this keeps the bytes: a mapped file can change
+/// in between, and one that gets shorter would end the process.
+priv fn read_phonon_part(path: str, original: bool) -> std.bytes.Bytes needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.read_regular_bounded(path, 4_000_000) catch { std.sys.IoError { kind, .. } => {
+        let what = if kind is .NotFound { "there is no file $path" } else { "can't read $path: ${kind.message()}" }
+        fail Failure { message: "$what. ${need_text(original)}, see the README" }
+    } }
+}
+
+priv fn open_phonon_fd(dir: str, original: bool) -> std.os.Fd needs { std.sys.Fs } fails { Failure } {
+    let path = if original { "$dir/$NVIDIA" } else { "$dir/$FERMION" }
+    std.sys.Fs.open(path, .ReadNonBlock) catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "can't open $path: ${kind.message()}. ${need_text(original)}, see the README" }
+    }
+}
+
+fn Phonon.load(dir: str) -> Phonon needs { std.tasks.Tasks, std.sys.Fs } fails { Failure } {
+    let original = is_original(dir)
+    let config = read_phonon_part("$dir/config.json", original)?
+    let fd = open_phonon_fd(dir, original)?
+    defer std.sys.Fs.close(move fd) ?? ()
+    let (front, encoder) = try {
+        if original {
+            let tokens = read_phonon_part("$dir/tokenizer.json", true)?
+            bie.parakeet.original(config.view_of(), fd, tokens.view_of())?
+        } else { bie.parakeet.load(config.view_of(), fd)? }
+    } catch {
+        bie.parakeet.Error { message } => fail Failure { message: "can't use $dir: $message" }
+        _ => ?
+    }
+    Phonon { front: move front, encoder: move encoder, id: folder_id(dir, if original { "Parakeet" } else { "Phonon" }) }
+}
+
+/// Its languages, by name and by code.
+priv const SPOKEN: [(str, str); 25] = [
+    ("Bulgarian", "bg"), ("Croatian", "hr"), ("Czech", "cs"), ("Danish", "da"), ("Dutch", "nl")
+    ("English", "en"), ("Estonian", "et"), ("Finnish", "fi"), ("French", "fr"), ("German", "de")
+    ("Greek", "el"), ("Hungarian", "hu"), ("Italian", "it"), ("Latvian", "lv"), ("Lithuanian", "lt")
+    ("Maltese", "mt"), ("Polish", "pl"), ("Portuguese", "pt"), ("Romanian", "ro"), ("Russian", "ru")
+    ("Slovak", "sk"), ("Slovenian", "sl"), ("Spanish", "es"), ("Swedish", "sv"), ("Ukrainian", "uk")
+]
+
+priv fn spoken() -> str { std.text.join([name.clone() for (name, _) in SPOKEN], ", ") }
+
+/// Checks what a client wants to have heard. The network takes no hint, so one of its languages changes nothing.
+fn check_spoken(model: str, language: str, context: str) fails { Misread } {
+    let want = language.trim().lower()
+    let code = want.split("-")[0].clone()
+    if want != "" && want != "auto" && !SPOKEN.any({ l => l.0.lower() == want || l.1 == code }) {
+        fail Misread { param: "language", message: "$model doesn't know \"$language\", only ${spoken()}. It finds the language itself, so you can leave this out" }
+    }
+    if context.trim() != "" { fail Misread { param: "prompt", message: "$model can't be told what may come up" } }
+}
+
+/// `transcribe` with a folder.
+fn transcribe_spoken(o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Usage, Failure } {
+    let model = if is_original(o.model) { "Parakeet" } else { "Phonon" }
+    check_spoken(model, o.language, o.context) catch {
+        Misread { param: "prompt", message } => fail Usage { message: "$message: leave out --context" }
+        Misread { message, .. } => fail Failure { message }
+    }
+    let samples = sound_at(o.text[0])?
+    let x = Phonon.load(o.model)?
+    if o.language != "" { note("$model finds the language itself: --language changes nothing") }
+    let width = std.tasks.Tasks.width()
+    write_down(bie.parakeet.new_pool(width), move samples, o.format) { pool =>
+        bie.parakeet.run_pool(pool, x.front, x.encoder)
+    }?
+}
+
+/// `inspect` with a folder.
+fn inspect_phonon(o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Failure } {
+    let original = is_original(o.model)
+    let fd = open_phonon_fd(o.model, original)?
+    defer std.sys.Fs.close(move fd) ?? ()
+    let file = if original { NVIDIA } else { FERMION }
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "can't inspect ${o.model}/$file: ${kind.message()}" }
+    }
+    let model = if original { "NVIDIA Parakeet TDT 0.6B v3 (8 bits on load)" } else { "Phonon-2.5" }
+    let out = "${o.model}: $model in a folder\n\n"
+    line(mut out, "weights", "${size_text(st.len)} in $file")
+    let status = try {
+        let _ = Phonon.load(o.model)?
+        "yes, to transcribe ${SPOKEN.len()} languages"
+    } catch { Failure { message } => {
+        if o.all { fail Failure { message } }
+        "no: $message"
+    } }
+    line(mut out, "runs here", status)
+    line(mut out, "languages", spoken())
+    line(mut out, "made by", if original { "NVIDIA Corporation" } else { "Fermion Research (© 2026), who retrained and compressed NVIDIA Corporation's Parakeet TDT 0.6B v3" })
+    line(mut out, "licence", "CC BY 4.0, https://creativecommons.org/licenses/by/4.0/")
+    let source = "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3"
+    line(mut out, "sources", if original { source } else { "https://huggingface.co/FermionResearch/Phonon-2.5, $source" })
+    std.sys.Stdio.write_out(out)?
+    if o.all {
+        let config = read_phonon_part("${o.model}/config.json", original)?
+        let parts = try {
+            if original {
+                let tokens = read_phonon_part("${o.model}/tokenizer.json", true)?
+                bie.parakeet.original_contents(config.view_of(), fd, tokens.view_of())?
+            } else { bie.parakeet.contents(config.view_of(), fd)? }
+        } catch {
+            bie.parakeet.Error { message } => fail Failure { message: "can't use ${o.model}: $message" }
+            _ => ?
+        }
+        std.sys.Stdio.write_out("\n${table([[one_line(name), size_text(size)] for (name, size) in parts])}")?
+    }
+}

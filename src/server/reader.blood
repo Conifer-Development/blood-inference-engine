@@ -1,15 +1,55 @@
 /// The reader's side: turns text into tokens, and sound files into samples, before the engine sees them.
 namespace bie.server
 
-/// A request that still has to be read.
-priv struct Unread { input: Input, jobs: Vec<Job> }
+/// A request that still has to be read. `size` is the bytes of a text, or the most bytes of samples that a recording can unpack to,
+/// as far as its file's size tells.
+priv struct Unread { input: Input, jobs: Vec<Job>, size: u64 }
 
-struct Pile { unread: Vec<Unread> = [] }
+/// Bytes of samples of the longest recording.
+priv const LONGEST: u64 = 1200 * 16_000 * 4
+
+/// Bytes of unpacked samples that may wait for the engine, four of the longest recordings. A small file can
+/// unpack to 700 times its size, so the size of the uploads says little.
+priv const MOST_SOUND: u64 = 4 * LONGEST
+
+/// More of them for recordings that are sure to be short, so that a sentence doesn't wait for the hours of others.
+priv const MOST_SHORT: u64 = LONGEST
+
+struct Pile {
+    unread: Vec<Unread> = []
+    /// Bytes of samples by job, for those that the engine has, and their sum.
+    sounds: Map<u64, u64> = Map.new()
+    sound: u64 = 0
+    /// The same for short ones that went ahead while there was no room for others.
+    shorts: Map<u64, u64> = Map.new()
+    short: u64 = 0
+    /// How many went ahead of the oldest since it was last its turn.
+    passed: u64 = 0
+}
+
+/// Counts what job `id`, the last from [[Pile.next]], takes until the engine is done with it.
+fn Pile.hold(mut p: Pile, id: u64, bytes: u64) {
+    if p.is_full() {
+        p.shorts.insert(id, bytes)
+        p.short += bytes
+    } else {
+        p.sounds.insert(id, bytes)
+        p.sound += bytes
+    }
+}
+
+/// Whether the engine should finish a recording before another long one is unpacked.
+fn Pile.is_full(p: Pile) -> bool { p.sound >= MOST_SOUND }
 
 /// Takes in `c`, or answers what the engine has to hear.
 fn Pile.take(mut p: Pile, link: Link, move c: Command) {
     match move c {
-        .Submit { input, jobs } => p.unread.push(Unread { input, jobs })
+        .Submit { input, jobs } => {
+            let size = if input is .Recording { file, .. } {
+                if bie.audio.most_samples(file, 16_000) is .Some(n) { n * 4 } else { std.u64.MAX }
+            } else { input.bytes() }
+            p.unread.push(Unread { input, jobs, size })
+        }
         .Cancel(id) => {
             let waiting = p.unread.any({ u => u.jobs.any({ j => j.id == id }) })
             if waiting {
@@ -20,35 +60,59 @@ fn Pile.take(mut p: Pile, link: Link, move c: Command) {
                 link.order(.Cancel(id))
             }
         }
+        .Forget(id) => {
+            p.sound -= p.sounds.remove(id) ?? 0
+            p.short -= p.shorts.remove(id) ?? 0
+        }
     }
 }
 
+/// How many recordings may go ahead of the oldest.
+priv const MOST_PASSED: u64 = 3
+
 /// The shortest of what waits, the oldest among equals. A few long prompts then can't keep the many short
-/// ones waiting.
+/// ones waiting. A FLAC of 4 KB can unpack to 20 minutes, so recordings go by what they can become, and every fourth time at the latest
+/// the oldest is next: otherwise short ones that keep coming would keep it out for good.
+///
+/// Nothing if there is no room for any of them.
 fn Pile.next(mut p: Pile) -> Option<Unread> {
-    let best: u64 = 0
-    for i in 1..p.unread.len() {
-        if p.unread[i].input.bytes() < p.unread[best].input.bytes() { best = i }
+    if p.is_full() {
+        // What was unpacked is counted as it came out, in case a size promised too little.
+        for i in 0..p.unread.len() {
+            if p.unread[i].size <= std.u64.saturating_sub(MOST_SHORT, p.short) { return p.unread.try_remove(i) }
+        }
+        return .None
     }
+    let best: u64 = 0
+    if p.passed < MOST_PASSED || !p.unread.any({ u => u.input is .Recording { .. } }) {
+        for i in 1..p.unread.len() {
+            if p.unread[i].size < p.unread[best].size { best = i }
+        }
+    }
+    p.passed = if best == 0 { 0 } else { p.passed + 1 }
     p.unread.try_remove(best)
 }
 
-/// Runs `read` on every request until the reactor closes the command channel. Waits only while there
-/// is nothing to read.
-priv fn run_reader(link: Link, wake: () -> (), read: (Input) -> Result<Work, Refusal>) {
+/// Runs `read` on every request, the recordings if `sound` and all others if not, until the reactor closes the
+/// command channel. Waits only while there is nothing to read, or no room for it.
+priv fn run_reader(link: Link, sound: bool, wake: () -> (), read: (Input) -> Result<Work, Refusal>) {
     defer link.end_orders()
     let pile = Pile {}
+    let idle = true
     loop {
-        if pile.unread.is_empty() {
-            let .Some(first) = link.next_command(true) else { return }
+        if idle {
+            let .Some(first) = link.wait_command(sound) else { return }
             pile.take(link, move first)
         }
-        while link.next_command(false) is .Some(c) { pile.take(link, move c) }
+        while link.next_command(sound) is .Some(c) { pile.take(link, move c) }
         if link.is_down() { return }
-        let .Some(u) = pile.next() else { continue }
+        let next = pile.next()
+        idle = next is .None
+        let .Some(u) = move next else { continue }
         let Unread { input, jobs } = move u
         match move read(input) {
             .Ok(work) => {
+                if work is .Listen { samples, .. } { pile.hold(jobs[0].id, samples.len() * 4) }
                 // The last one needs no copy, and a recording has just one.
                 for i in 1..jobs.len() {
                     let job = jobs[i - 1].clone()

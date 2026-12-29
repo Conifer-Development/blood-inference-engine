@@ -1,0 +1,99 @@
+{"about": {"machine": "virtual machine with 8 vCPUs, AMD EPYC, family 26, model 68, native build with --lto full; clients on the same machine", "script": "bench/turns.py --bie ./bie --asr SpeedASR-v1-65M --set SET ARGUMENTS", "times": "ms, by percentile; shares in per cent"},
+ "runs": [
+  {"arguments": "--split last --clients 8 --silence 500", "results": [
+    {"kind": "meeting", "minutes": 55.0, "word_errors": 18.1, "turns": 543, "cut": 15.7, "missed": 2.6, "lost_speech": 0.7, "no_end": 3.7, "empty_per_minute": 1.0, "end_ms": {"50": 520, "95": 1260, "99": 6320}},
+    {"kind": "clean", "minutes": 16.9, "word_errors": 1.8, "turns": 195, "cut": 5.1, "missed": 0.0, "lost_speech": 0.0, "no_end": 2.3, "empty_per_minute": 0.0, "end_ms": {"50": 540, "95": 880, "99": 1280}},
+    {"kind": "20 dB", "minutes": 16.9, "word_errors": 3.5, "turns": 195, "cut": 4.6, "missed": 0.0, "lost_speech": 0.1, "no_end": 25.3, "empty_per_minute": 0.18, "end_ms": {"50": 540, "95": 1500, "99": 2520}},
+    {"kind": "10 dB", "minutes": 16.9, "word_errors": 7.6, "turns": 195, "cut": 4.1, "missed": 0.0, "lost_speech": 0.4, "no_end": 45.9, "empty_per_minute": 0.24, "end_ms": {"50": 540, "95": 1640, "99": 2180}},
+    {"kind": "5 dB", "minutes": 16.9, "word_errors": 11.2, "turns": 195, "cut": 6.7, "missed": 0.0, "lost_speech": 1.0, "no_end": 56.5, "empty_per_minute": 0.12, "end_ms": {"50": 540, "95": 2040, "99": 2200}},
+    {"kind": "all", "minutes": 122.5, "word_errors": 11.3, "turns": 1323, "cut": 9.4, "missed": 1.1, "lost_speech": 0.5, "no_end": 23.1, "empty_per_minute": 0.52, "end_ms": {"50": 540, "95": 1520, "99": 2520}},
+    {"clients": 8, "seconds": 9.9, "cpus": 7.05, "stolen_cpus": 0.0, "cpu_per_minute_of_sound": 0.568}]},
+  {"arguments": "--split last --clients 8 --silence 300", "results": [
+    {"kind": "meeting", "minutes": 55.0, "word_errors": 19.5, "turns": 543, "cut": 57.8, "missed": 2.8, "lost_speech": 1.1, "no_end": 3.1, "empty_per_minute": 1.35, "end_ms": {"50": 320, "95": 760, "99": 6120}},
+    {"kind": "clean", "minutes": 16.9, "word_errors": 2.6, "turns": 195, "cut": 24.1, "missed": 0.0, "lost_speech": 0.2, "no_end": 3.5, "empty_per_minute": 0.0, "end_ms": {"50": 340, "95": 700, "99": 840}},
+    {"kind": "20 dB", "minutes": 16.9, "word_errors": 6.0, "turns": 195, "cut": 27.2, "missed": 0.0, "lost_speech": 0.5, "no_end": 9.3, "empty_per_minute": 1.13, "end_ms": {"50": 360, "95": 1840, "99": 2420}},
+    {"kind": "10 dB", "minutes": 16.9, "word_errors": 10.2, "turns": 195, "cut": 27.7, "missed": 0.0, "lost_speech": 0.9, "no_end": 26.2, "empty_per_minute": 0.95, "end_ms": {"50": 400, "95": 2120, "99": 2820}},
+    {"kind": "5 dB", "minutes": 16.9, "word_errors": 14.3, "turns": 195, "cut": 29.2, "missed": 0.5, "lost_speech": 1.7, "no_end": 32.1, "empty_per_minute": 0.89, "end_ms": {"50": 540, "95": 2340, "99": 2840}},
+    {"kind": "all", "minutes": 122.5, "word_errors": 13.2, "turns": 1323, "cut": 39.7, "missed": 1.2, "lost_speech": 0.9, "no_end": 13.0, "empty_per_minute": 1.01, "end_ms": {"50": 340, "95": 1440, "99": 2420}},
+    {"clients": 8, "seconds": 7.7, "cpus": 7.5, "stolen_cpus": 0.0, "cpu_per_minute_of_sound": 0.473}]},
+  {"arguments": "--split last --clients 8 --silence 800", "results": [
+    {"kind": "meeting", "minutes": 55.0, "word_errors": 17.7, "turns": 543, "cut": 5.3, "missed": 2.0, "lost_speech": 0.5, "no_end": 3.7, "empty_per_minute": 0.75, "end_ms": {"50": 820, "95": 1820, "99": 7300}},
+    {"kind": "clean", "minutes": 16.9, "word_errors": 1.4, "turns": 195, "cut": 0.5, "missed": 0.0, "lost_speech": 0.0, "no_end": 3.4, "empty_per_minute": 0.0, "end_ms": {"50": 840, "95": 1120, "99": 1580}},
+    {"kind": "20 dB", "minutes": 16.9, "word_errors": 3.5, "turns": 195, "cut": 0.5, "missed": 0.0, "lost_speech": 0.0, "no_end": 40.2, "empty_per_minute": 0.0, "end_ms": {"50": 840, "95": 1740, "99": 2820}},
+    {"kind": "10 dB", "minutes": 16.9, "word_errors": 7.5, "turns": 195, "cut": 1.0, "missed": 0.0, "lost_speech": 0.2, "no_end": 58.1, "empty_per_minute": 0.06, "end_ms": {"50": 820, "95": 1720, "99": 1800}},
+    {"kind": "5 dB", "minutes": 16.9, "word_errors": 10.5, "turns": 195, "cut": 2.6, "missed": 0.0, "lost_speech": 0.4, "no_end": 68.2, "empty_per_minute": 0.0, "end_ms": {"50": 820, "95": 2340, "99": 2460}},
+    {"kind": "all", "minutes": 122.5, "word_errors": 11.0, "turns": 1323, "cut": 2.9, "missed": 0.8, "lost_speech": 0.3, "no_end": 29.9, "empty_per_minute": 0.34, "end_ms": {"50": 820, "95": 1680, "99": 2820}},
+    {"clients": 8, "seconds": 10.8, "cpus": 7.36, "stolen_cpus": 0.0, "cpu_per_minute_of_sound": 0.65}]},
+  {"arguments": "--split last --clients 8 --silence 1200", "results": [
+    {"kind": "meeting", "minutes": 55.0, "word_errors": 18.5, "turns": 543, "cut": 1.7, "missed": 1.5, "lost_speech": 0.2, "no_end": 8.5, "empty_per_minute": 0.55, "end_ms": {"50": 1220, "95": 2060, "99": 7700}},
+    {"kind": "clean", "minutes": 16.9, "word_errors": 1.5, "turns": 195, "cut": 0.0, "missed": 0.0, "lost_speech": 0.0, "no_end": 6.9, "empty_per_minute": 0.0, "end_ms": {"50": 1240, "95": 1380, "99": 1580}},
+    {"kind": "20 dB", "minutes": 16.9, "word_errors": 4.1, "turns": 195, "cut": 0.0, "missed": 0.0, "lost_speech": 0.0, "no_end": 59.8, "empty_per_minute": 0.0, "end_ms": {"50": 1240, "95": 1800, "99": 2540}},
+    {"kind": "10 dB", "minutes": 16.9, "word_errors": 6.6, "turns": 195, "cut": 0.5, "missed": 0.0, "lost_speech": 0.1, "no_end": 69.8, "empty_per_minute": 0.0, "end_ms": {"50": 1220, "95": 2120, "99": 2260}},
+    {"kind": "5 dB", "minutes": 16.9, "word_errors": 10.9, "turns": 195, "cut": 1.0, "missed": 0.0, "lost_speech": 0.2, "no_end": 75.3, "empty_per_minute": 0.0, "end_ms": {"50": 1220, "95": 1800, "99": 2280}},
+    {"kind": "all", "minutes": 122.5, "word_errors": 11.4, "turns": 1323, "cut": 0.9, "missed": 0.6, "lost_speech": 0.2, "no_end": 38.4, "empty_per_minute": 0.24, "end_ms": {"50": 1220, "95": 1800, "99": 5100}},
+    {"clients": 8, "seconds": 14.3, "cpus": 7.49, "stolen_cpus": 0.02, "cpu_per_minute_of_sound": 0.874}]},
+  {"arguments": "--split eval --clients 8", "results": [
+    {"kind": "meeting", "minutes": 55.0, "word_errors": 54.6, "turns": 447, "cut": 13.6, "missed": 9.2, "lost_speech": 2.4, "no_end": 10.4, "empty_per_minute": 2.22, "end_ms": {"50": 520, "95": 2640, "99": 7940}},
+    {"kind": "clean", "minutes": 16.7, "word_errors": 1.8, "turns": 194, "cut": 5.2, "missed": 0.0, "lost_speech": 0.0, "no_end": 2.5, "empty_per_minute": 0.0, "end_ms": {"50": 540, "95": 880, "99": 1040}},
+    {"kind": "20 dB", "minutes": 16.7, "word_errors": 4.5, "turns": 194, "cut": 8.8, "missed": 0.0, "lost_speech": 0.0, "no_end": 11.4, "empty_per_minute": 0.72, "end_ms": {"50": 540, "95": 1760, "99": 2560}},
+    {"kind": "10 dB", "minutes": 16.7, "word_errors": 8.9, "turns": 194, "cut": 9.3, "missed": 0.0, "lost_speech": 0.6, "no_end": 30.4, "empty_per_minute": 0.42, "end_ms": {"50": 540, "95": 1980, "99": 2580}},
+    {"kind": "5 dB", "minutes": 16.7, "word_errors": 15.2, "turns": 194, "cut": 12.4, "missed": 1.5, "lost_speech": 2.4, "no_end": 40.3, "empty_per_minute": 0.42, "end_ms": {"50": 540, "95": 1820, "99": 2580}},
+    {"kind": "all", "minutes": 121.7, "word_errors": 21.9, "turns": 1223, "cut": 10.6, "missed": 3.6, "lost_speech": 1.3, "no_end": 17.1, "empty_per_minute": 1.22, "end_ms": {"50": 540, "95": 1980, "99": 4120}},
+    {"clients": 8, "seconds": 9.8, "cpus": 7.58, "stolen_cpus": 0.05, "cpu_per_minute_of_sound": 0.61}]},
+  {"arguments": "--split last --clients 59 --real-time --seconds 60", "results": [
+    {"kind": "meeting", "minutes": 11.0, "word_errors": 17.5, "turns": 114, "cut": 12.3, "missed": 0.0, "lost_speech": 0.4, "no_end": 4.2, "empty_per_minute": 1.82, "end_ms": {"50": 520, "95": 960, "99": 1260}, "told_ms": {"50": 562, "95": 982, "99": 1262}, "text_ms": {"50": 595, "95": 1037, "99": 1295}},
+    {"kind": "clean", "minutes": 12.0, "word_errors": 2.8, "turns": 146, "cut": 4.1, "missed": 0.0, "lost_speech": 0.0, "no_end": 1.6, "empty_per_minute": 0.08, "end_ms": {"50": 540, "95": 700, "99": 1000}, "told_ms": {"50": 563, "95": 762, "99": 1062}, "text_ms": {"50": 614, "95": 816, "99": 1102}},
+    {"kind": "20 dB", "minutes": 12.0, "word_errors": 5.1, "turns": 146, "cut": 4.8, "missed": 0.0, "lost_speech": 0.2, "no_end": 25.4, "empty_per_minute": 0.33, "end_ms": {"50": 560, "95": 1720, "99": 2520}, "told_ms": {"50": 580, "95": 1741, "99": 2522}, "text_ms": {"50": 626, "95": 1776, "99": 2557}},
+    {"kind": "10 dB", "minutes": 12.0, "word_errors": 10.4, "turns": 146, "cut": 3.4, "missed": 0.0, "lost_speech": 0.4, "no_end": 46.8, "empty_per_minute": 0.33, "end_ms": {"50": 540, "95": 2160, "99": 2180}, "told_ms": {"50": 582, "95": 2182, "99": 2262}, "text_ms": {"50": 648, "95": 2219, "99": 2298}},
+    {"kind": "5 dB", "minutes": 12.0, "word_errors": 16.5, "turns": 146, "cut": 4.8, "missed": 0.0, "lost_speech": 0.9, "no_end": 58.1, "empty_per_minute": 0.17, "end_ms": {"50": 520, "95": 2040, "99": 2200}, "told_ms": {"50": 582, "95": 2043, "99": 2261}, "text_ms": {"50": 621, "95": 2091, "99": 2297}},
+    {"kind": "all", "minutes": 59.0, "word_errors": 10.3, "turns": 698, "cut": 5.6, "missed": 0.0, "lost_speech": 0.4, "no_end": 30.3, "empty_per_minute": 0.53, "end_ms": {"50": 540, "95": 1640, "99": 2200}, "told_ms": {"50": 580, "95": 1662, "99": 2262}, "text_ms": {"50": 614, "95": 1722, "99": 2298}},
+    {"clients": 59, "seconds": 60.5, "cpus": 7.2, "stolen_cpus": 0.01, "cpu_per_minute_of_sound": 7.391}]},
+  {"arguments": "--split last --clients 24 --real-time --seconds 75 --only \"ami|clean\" --by-hand", "results": [
+    {"kind": "meeting", "minutes": 15.0, "word_errors": 29.2},
+    {"kind": "clean", "minutes": 15.0, "word_errors": 2.8},
+    {"kind": "all", "minutes": 30.0, "word_errors": 16.1},
+    {"clients": 24, "seconds": 75.5, "cpus": 3.63, "stolen_cpus": 0.01, "cpu_per_minute_of_sound": 9.128}]},
+  {"arguments": "--split last --clients 24 --real-time --seconds 75 --only \"ami|clean\"", "results": [
+    {"kind": "meeting", "minutes": 15.0, "word_errors": 15.4, "turns": 155, "cut": 12.9, "missed": 0.0, "lost_speech": 0.3, "no_end": 2.7, "empty_per_minute": 1.4, "end_ms": {"50": 520, "95": 1260, "99": 1260}, "told_ms": {"50": 581, "95": 1261, "99": 1261}, "text_ms": {"50": 594, "95": 1286, "99": 1288}},
+    {"kind": "clean", "minutes": 15.0, "word_errors": 2.8, "turns": 182, "cut": 4.4, "missed": 0.0, "lost_speech": 0.0, "no_end": 2.6, "empty_per_minute": 0.0, "end_ms": {"50": 540, "95": 880, "99": 1280}, "told_ms": {"50": 562, "95": 881, "99": 1301}, "text_ms": {"50": 605, "95": 912, "99": 1331}},
+    {"kind": "all", "minutes": 30.0, "word_errors": 9.2, "turns": 337, "cut": 8.3, "missed": 0.0, "lost_speech": 0.2, "no_end": 2.6, "empty_per_minute": 0.7, "end_ms": {"50": 540, "95": 920, "99": 1260}, "told_ms": {"50": 562, "95": 961, "99": 1261}, "text_ms": {"50": 603, "95": 980, "99": 1288}},
+    {"clients": 24, "seconds": 75.5, "cpus": 2.44, "stolen_cpus": 0.01, "cpu_per_minute_of_sound": 6.141}]},
+  {"arguments": "--split last,eval,dev --only ami --real-time --clients 64 --seconds 40 --by-hand", "results": [
+    {"kind": "meeting", "minutes": 31.3, "word_errors": 69.9},
+    {"kind": "all", "minutes": 31.3, "word_errors": 69.9},
+    {"clients": 64, "seconds": 40.5, "cpus": 7.56, "stolen_cpus": 0.01, "cpu_per_minute_of_sound": 9.781}]},
+  {"arguments": "--split last,eval,dev --only ami --real-time --clients 64 --seconds 40", "results": [
+    {"kind": "meeting", "minutes": 31.3, "word_errors": 46.2, "turns": 256, "cut": 18.8, "missed": 2.7, "lost_speech": 1.4, "no_end": 4.6, "empty_per_minute": 2.55, "end_ms": {"50": 500, "95": 1180, "99": 2300}, "told_ms": {"50": 561, "95": 1221, "99": 2342}, "text_ms": {"50": 578, "95": 1239, "99": 2400}},
+    {"kind": "all", "minutes": 31.3, "word_errors": 46.2, "turns": 256, "cut": 18.8, "missed": 2.7, "lost_speech": 1.4, "no_end": 4.6, "empty_per_minute": 2.55, "end_ms": {"50": 500, "95": 1180, "99": 2300}, "told_ms": {"50": 561, "95": 1221, "99": 2342}, "text_ms": {"50": 578, "95": 1239, "99": 2400}},
+    {"clients": 64, "seconds": 40.5, "cpus": 5.96, "stolen_cpus": 0.05, "cpu_per_minute_of_sound": 7.701}]},
+  {"arguments": "--split last,eval,dev --only ami --real-time --clients 96 --seconds 40", "results": [
+    {"kind": "meeting", "minutes": 41.3, "word_errors": 43.0, "turns": 345, "cut": 16.8, "missed": 2.9, "lost_speech": 1.3, "no_end": 4.4, "empty_per_minute": 2.71, "end_ms": {"50": 500, "95": 1180, "99": 2300}, "told_ms": {"50": 561, "95": 1222, "99": 2343}, "text_ms": {"50": 580, "95": 1251, "99": 2383}},
+    {"kind": "all", "minutes": 41.3, "word_errors": 43.0, "turns": 345, "cut": 16.8, "missed": 2.9, "lost_speech": 1.3, "no_end": 4.4, "empty_per_minute": 2.71, "end_ms": {"50": 500, "95": 1180, "99": 2300}, "told_ms": {"50": 561, "95": 1222, "99": 2343}, "text_ms": {"50": 580, "95": 1251, "99": 2383}},
+    {"clients": 96, "seconds": 40.5, "cpus": 7.26, "stolen_cpus": 0.02, "cpu_per_minute_of_sound": 7.113}]},
+  {"arguments": "--split last,eval,dev --only ami --real-time --clients 30 --seconds 50 --by-hand", "results": [
+    {"kind": "all", "minutes": 25.0, "word_errors": 61.0},
+    {"clients": 30, "seconds": 50.6, "cpus": 5.92, "stolen_cpus": 0.01, "cpu_per_minute_of_sound": 11.974}]},
+  {"arguments": "--split last,eval,dev --only ami --real-time --clients 30 --seconds 50", "results": [
+    {"kind": "all", "minutes": 25.0, "word_errors": 38.8, "turns": 205, "cut": 16.6, "missed": 2.0, "lost_speech": 1.0, "no_end": 4.8, "empty_per_minute": 2.44, "end_ms": {"50": 520, "95": 1360, "99": 2300}, "told_ms": {"50": 560, "95": 1365, "99": 2342}, "text_ms": {"50": 579, "95": 1400, "99": 2397}},
+    {"clients": 30, "seconds": 50.5, "cpus": 3.02, "stolen_cpus": 0.06, "cpu_per_minute_of_sound": 6.095}]},
+  {"arguments": "--split last,eval,dev --only ami --real-time --clients 30 --seconds 50 --by-hand", "results": [
+    {"kind": "all", "minutes": 25.0, "word_errors": 61.0},
+    {"clients": 30, "seconds": 50.5, "cpus": 5.76, "stolen_cpus": 0.02, "cpu_per_minute_of_sound": 11.63}]},
+  {"arguments": "--split last,eval,dev --only ami --real-time --clients 30 --seconds 50", "results": [
+    {"kind": "all", "minutes": 25.0, "word_errors": 38.8, "turns": 205, "cut": 16.6, "missed": 2.0, "lost_speech": 1.0, "no_end": 4.8, "empty_per_minute": 2.44, "end_ms": {"50": 520, "95": 1360, "99": 2300}, "told_ms": {"50": 561, "95": 1361, "99": 2341}, "text_ms": {"50": 576, "95": 1391, "99": 2378}},
+    {"clients": 30, "seconds": 50.5, "cpus": 2.15, "stolen_cpus": 0.01, "cpu_per_minute_of_sound": 4.346}]},
+  {"arguments": "--split last --fixed -46", "results": [
+    {"kind": "meeting", "minutes": 55.0, "turns": 543, "cut": 33.0, "missed": 3.9, "lost_speech": 2.5, "no_end": 3.3, "empty_per_minute": 0.62, "end_ms": {"50": 480, "95": 1480, "99": 6980}},
+    {"kind": "clean", "minutes": 16.9, "turns": 195, "cut": 4.6, "missed": 0.0, "lost_speech": 0.0, "no_end": 0.0, "empty_per_minute": 0.0, "end_ms": {"50": 480, "95": 760, "99": 1740}},
+    {"kind": "20 dB", "minutes": 16.9, "turns": 195, "cut": 0.5, "missed": 0.0, "lost_speech": -0.0, "no_end": 50.6, "empty_per_minute": 0.59, "end_ms": {"50": 840, "95": 2220, "99": 2500}},
+    {"kind": "10 dB", "minutes": 16.9, "turns": 195, "cut": 0.0, "missed": 0.0, "lost_speech": 0.0, "no_end": 97.7, "empty_per_minute": 0.0, "end_ms": {"50": 2260, "95": 2260, "99": 2260}},
+    {"kind": "5 dB", "minutes": 16.9, "turns": 195, "cut": 0.0, "missed": 0.0, "lost_speech": 0.0, "no_end": 100.0, "empty_per_minute": 0.0, "end_ms": {}},
+    {"kind": "all", "minutes": 122.5, "turns": 1323, "cut": 14.3, "missed": 1.6, "lost_speech": 1.1, "no_end": 44.1, "empty_per_minute": 0.36, "end_ms": {"50": 480, "95": 1660, "99": 5400}}]},
+  {"arguments": "--split last --fixed -52", "results": [
+    {"kind": "meeting", "minutes": 55.0, "turns": 543, "cut": 19.7, "missed": 0.2, "lost_speech": 0.1, "no_end": 24.4, "empty_per_minute": 1.02, "end_ms": {"50": 480, "95": 780, "99": 1800}},
+    {"kind": "clean", "minutes": 16.9, "turns": 195, "cut": 0.0, "missed": 0.0, "lost_speech": 0.0, "no_end": 0.0, "empty_per_minute": 0.0, "end_ms": {"50": 500, "95": 880, "99": 1780}},
+    {"kind": "20 dB", "minutes": 16.9, "turns": 195, "cut": 0.0, "missed": 0.0, "lost_speech": 0.0, "no_end": 95.4, "empty_per_minute": 0.12, "end_ms": {"50": 1160, "95": 2140, "99": 2140}},
+    {"kind": "10 dB", "minutes": 16.9, "turns": 195, "cut": 0.0, "missed": 0.0, "lost_speech": 0.0, "no_end": 100.0, "empty_per_minute": 0.0, "end_ms": {}},
+    {"kind": "5 dB", "minutes": 16.9, "turns": 195, "cut": 0.0, "missed": 0.0, "lost_speech": 0.0, "no_end": 100.0, "empty_per_minute": 0.0, "end_ms": {}},
+    {"kind": "all", "minutes": 122.5, "turns": 1323, "cut": 8.1, "missed": 0.1, "lost_speech": 0.0, "no_end": 57.5, "empty_per_minute": 0.47, "end_ms": {"50": 500, "95": 920, "99": 1800}}]}
+]}

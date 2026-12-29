@@ -1,7 +1,7 @@
 /// Stored tiles against the scalar twin that the other kernels answer to.
 namespace bie.kernel
 
-const STORED: [(DType, Unit); 6] = [(.Q8_0, .Dot), (.Q8_0, .Madd), (.Q8_0, .Sdot), (.Q4_0, .Dot), (.Q4_0, .Madd), (.Q4_0, .Sdot)]
+const STORED: [(DType, Unit); 8] = [(.Q8_0, .Pairs), (.Q4_0, .Pairs), (.Q8_0, .Dot), (.Q8_0, .Madd), (.Q8_0, .Sdot), (.Q4_0, .Dot), (.Q4_0, .Madd), (.Q4_0, .Sdot)]
 
 fn tiles_of(t: DType, w: [u8], cols: u64) -> Vec<u8> {
     let out: Vec<u8> = Vec.filled(w.len(), 0)
@@ -66,6 +66,108 @@ test "extreme weights and inputs don't overflow in stored tiles" {
                     }
                     let x: Vec<f32> = Vec.filled(n * cols, sign * 3.0)
                     assert stored_matches(t, u, w, rows, cols, x, n)
+                }
+            }
+        }
+    }
+}
+
+const STORED_K: [(DType, Unit); 9] = [
+    (.Q4_K, .Dot), (.Q4_K, .Madd), (.Q4_K, .Sdot),
+    (.Q5_K, .Dot), (.Q5_K, .Madd), (.Q5_K, .Sdot),
+    (.Q6_K, .Dot), (.Q6_K, .Madd), (.Q6_K, .Sdot),
+]
+
+fn random_k_weights(mut r: std.rand.Rng, t: DType, rows: u64, cols: u64) -> Vec<u8> {
+    let size = t.block_bytes()
+    let w: Vec<u8> = Vec.filled(rows * t.row_bytes(cols), 0)
+    for i in 0..w.len() { w[i] = r.below(256).to_u8() }
+    for b in 0..w.len() / size {
+        let p = b * size
+        // Normal finite f16 scales.
+        let s0 = (r.below(8) + 6 << 10) + r.below(1024) + (r.below(2) << 15)
+        let s1 = (r.below(8) + 6 << 10) + r.below(1024) + (r.below(2) << 15)
+        if t is .Q6_K {
+            w[p + 208] = s0.to_u8()
+            w[p + 209] = (s0 >> 8).to_u8()
+        } else {
+            w[p] = s0.to_u8()
+            w[p + 1] = (s0 >> 8).to_u8()
+            w[p + 2] = s1.to_u8()
+            w[p + 3] = (s1 >> 8).to_u8()
+        }
+    }
+    w
+}
+
+fn stored_k_matches(t: DType, u: Unit, w: [u8], rows: u64, cols: u64, x: [f32], n: u64) -> bool needs { std.tasks.Tasks } {
+    let row = t.row_bytes(cols)
+    let want: Vec<f32> = Vec.with_capacity(rows * n)
+    for i in 0..n {
+        for r in 0..rows { want.push(scalar_k_dot(t, w[r * row..(r + 1) * row], x[i * cols..(i + 1) * cols])) }
+    }
+    let .Some(form) = t.tiled(u) else { return false }
+    let tiles = tiles_of(form, w, cols)
+    let s = scratch_for(u)
+    for threads in [1u64, 2, 7] {
+        let y: Vec<f32> = Vec.filled(rows * n, 7.0)
+        matmul_stored(form, tiles, rows, cols, x, n, mut y, mut s, threads)
+        if !same_bits(y, want) { return false }
+    }
+    let size = ready_bytes(form, u, cols, n)
+    let bytes: Vec<u8> = Vec.filled(n * size, 0)
+    for i in 0..n { ready(form, u, x[i * cols..(i + 1) * cols], n, mut bytes.slice_mut(i * size, (i + 1) * size)) }
+    let y: Vec<f32> = Vec.filled(rows * n, 7.0)
+    ready_rows(form, u, tiles, 0, rows, x, bytes, cols, n, mut Pack.new(), mut y)
+    same_bits(y, want)
+}
+
+test "stored K-quant tiles equal scalar_k_dot for all units, shapes and thread counts" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        for (t, u) in STORED_K {
+            for (rows, cols, n) in [(16u64, 256u64, 1u64), (32, 512, 2), (16, 768, 4), (48, 1024, 5)] {
+                let w = random_k_weights(mut r, t, rows, cols)
+                let x = random_floats(mut r, n * cols)
+                assert stored_k_matches(t, u, w, rows, cols, x, n)
+            }
+        }
+    }
+}
+
+test "stored K-quant tiles equal scalar_k_dot when many inputs share a pass" {
+    provide { std.tasks.PoolTasks } {
+        let r = std.rand.seeded(9)
+        for (t, u) in STORED_K {
+            let w = random_k_weights(mut r, t, 368, 512)
+            let x = random_floats(mut r, 113 * 512)
+            assert stored_k_matches(t, u, w, 368, 512, x, 113)
+        }
+    }
+}
+
+test "extreme K-quant weights and inputs don't overflow in stored tiles" {
+    provide { std.tasks.PoolTasks } {
+        for (t, u) in STORED_K {
+            for fill in [0x00u8, 0xFF, 0x5A, 0xA5] {
+                for sign in [1.0f32, -1.0] {
+                    let (rows, cols, n) = (16u64, 768u64, 5u64)
+                    let size = t.block_bytes()
+                    let w: Vec<u8> = Vec.filled(rows * t.row_bytes(cols), fill)
+                    for b in 0..w.len() / size {
+                        let p = b * size
+                        if t is .Q6_K {
+                            w[p + 208] = 0
+                            w[p + 209] = 0x3C
+                        } else {
+                            w[p] = 0
+                            w[p + 1] = 0x3C
+                            w[p + 2] = 0
+                            w[p + 3] = 0x38
+                        }
+                    }
+                    let x: Vec<f32> = Vec.filled(n * cols, sign * 3.0)
+                    assert stored_k_matches(t, u, w, rows, cols, x, n)
                 }
             }
         }

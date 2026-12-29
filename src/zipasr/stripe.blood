@@ -1,0 +1,298 @@
+namespace bie.zipasr
+
+priv const STRIPE_MAX_N: u64 = 64
+
+priv fn grow_bytes(mut v: Vec<u8>, n: u64) {
+    if v.len() < n { v = Vec.filled<u8>(n, 0) }
+}
+
+priv fn stripe_step(d: u64, width: u64, cap: u64) -> u64 {
+    let w = std.num.max(1u64, width)
+    if d % w == 0 {
+        let s = d / w
+        if s >= 16 && s <= cap && s % 16 == 0 { return s }
+    }
+    for step in [64u64, 48u64, 32u64, 16u64] {
+        if step <= cap && d % step == 0 && d / step >= w { return step }
+    }
+    if cap >= 32 && d % 32 == 0 { 32 } else { 16 }
+}
+
+/// Quantize `n` row-major rows of length `c` into `w.q` and `w.scales`.
+@overflow(wrap)
+priv fn pack_q(x: [f32], n: u64, c: u64, unit: bie.kernel.Unit, mut w: Workspace) {
+    let stride = q_stride(c, unit)
+    let pitch = stride + 16
+    grow_bytes(mut w.q, ((n + 7) / 8 * 8) * pitch)
+    grow(mut w.scales, n)
+    for t in 0..n {
+        w.scales[t] = encode_row(x[t * c..(t + 1) * c], mut w.q.slice_mut(t * pitch, t * pitch + stride), unit)
+    }
+}
+
+@overflow(wrap)
+priv fn gather_row(src: [f32], n: u64, c: u64, step: u64, t: u64, unit: bie.kernel.Unit, mut row: [f32], mut dst: [u8]) -> f32 {
+    for k in 0..c / step {
+        let s_off = (k * n + t) * step
+        let d_off = k * step
+        for j in 0..step / 8 { store8(mut row, d_off + j * 8, load8(src, s_off + j * 8)) }
+    }
+    encode_row(row[0..c], mut dst, unit)
+}
+
+/// Gather channel-striped `[c/step, n, step]` floats into row-major quantized rows in `w.q`.
+@overflow(wrap)
+priv fn gather_pack_q(src: [f32], n: u64, c: u64, step: u64, unit: bie.kernel.Unit, mut w: Workspace) needs { std.tasks.Tasks } {
+    let stride = q_stride(c, unit)
+    let pitch = stride + 16
+    grow_bytes(mut w.q, ((n + 7) / 8 * 8) * pitch)
+    grow(mut w.scales, n)
+    let width = std.tasks.Tasks.width()
+    if width <= 1 || n * c < 32768 {
+        let row: [f32; 2048] = [0.0; 2048]
+        for t in 0..n {
+            w.scales[t] = gather_row(src, n, c, step, t, unit, mut row, mut w.q.slice_mut(t * pitch, t * pitch + stride))
+        }
+        return
+    }
+    let tile = std.num.max(1u64, (n + width - 1) / width)
+    std.tasks.par_for_chunks_mut(mut w.q.slice_mut(0, n * pitch), tile * pitch) { part, mut dst =>
+        let row: [f32; 2048] = [0.0; 2048]
+        let r0 = part * tile
+        for r in 0..dst.len() / pitch {
+            let s = gather_row(src, n, c, step, r0 + r, unit, mut row, mut dst[r * pitch..r * pitch + stride])
+            std.bytes.store_u32_le_slice(mut dst, r * pitch + stride, s.to_bits())
+        }
+    }
+    let qv = w.q.view_of()
+    for t in 0..n { w.scales[t] = std.f32.from_bits(std.bytes.load_u32_le(qv, t * pitch + stride)) }
+}
+
+/// Add channel-striped `w.a` into row-major `w.x`, apply an optional bypass gate,
+/// and optionally quantize each hot row immediately into `w.q` for the next step.
+@overflow(wrap)
+priv fn add_pack_q(n: u64, d: u64, step: u64, gate: [f32], unit: bie.kernel.Unit, repack: bool, mut w: Workspace) {
+    let stripes = d / step
+    let stride = q_stride(d, unit)
+    let pitch = stride + 16
+    if repack {
+        grow_bytes(mut w.q, ((n + 7) / 8 * 8) * pitch)
+        grow(mut w.scales, n)
+    }
+    let src = w.a.view_of()
+    let orig = w.original.view_of()
+    let xv = w.x.view_of_mut()
+    let qv = w.q.view_of_mut()
+    let sv = w.scales.view_of_mut()
+    for t in 0..n {
+        let row_off = t * d
+        for k in 0..stripes {
+            let s_off = (k * n + t) * step
+            let d_off = row_off + k * step
+            for j in 0..step / 8 { store8(mut xv, d_off + j * 8, load8(xv, d_off + j * 8) + load8(src, s_off + j * 8)) }
+        }
+        if !gate.is_empty() { mix(orig[row_off..row_off + d], gate, mut xv[row_off..row_off + d]) }
+        if repack {
+            sv[t] = encode_row(xv[row_off..row_off + d], mut qv[t * pitch..t * pitch + stride], unit)
+        }
+    }
+}
+
+priv fn unstripe(src: [f32], n: u64, d: u64, step: u64, mut dst: Vec<f32>) {
+    grow(mut dst, n * d)
+    let stripes = d / step
+    for t in 0..n {
+        for k in 0..stripes {
+            let _ = std.slice.copy_from(mut dst.slice_mut(t * d + k * step, t * d + (k + 1) * step), src[(k * n + t) * step..(k * n + t + 1) * step])
+        }
+    }
+}
+
+priv fn stripe_down(m: Matrix, n: u64, gate: [f32], repack: bool, mut w: Workspace) needs { std.tasks.Tasks } {
+    let d = m.d
+    let sd = stripe_step(d, std.tasks.Tasks.width(), 256)
+    let pitch = q_stride(m.c, m.unit) + 16
+    grow(mut w.a, n * d)
+    let qv = w.q.view_of()
+    let sv = w.scales.view_of()
+    std.tasks.par_for_chunks_mut(mut w.a.slice_mut(0, n * d), n * sd) { part, mut dst =>
+        stripe_int(m, qv, pitch, sv, n, part * sd, sd, mut dst)
+    }
+    add_pack_q(n, d, sd, gate, m.unit, repack, mut w)
+}
+
+priv fn striped_feed(m: Pair, n: u64, gate: [f32], repack: bool, mut w: Workspace) needs { std.tasks.Tasks } {
+    let hidden = m.up.d
+    let sh = stripe_step(hidden, std.tasks.Tasks.width(), 512)
+    let pitch = q_stride(m.up.c, m.up.unit) + 16
+    grow(mut w.b, n * hidden)
+    let qv = w.q.view_of()
+    let sv = w.scales.view_of()
+    std.tasks.par_for_chunks_mut(mut w.b.slice_mut(0, n * hidden), n * sh) { part, mut dst =>
+        stripe_int(m.up, qv, pitch, sv, n, part * sh, sh, mut dst)
+        activate(mut dst, true)
+    }
+    gather_pack_q(w.b, n, hidden, sh, m.down.unit, mut w)
+    stripe_down(m.down, n, gate, repack, mut w)
+}
+
+/// Fuses `nonlinear.up` (a, b, g), `tanh(a) * b`, head-0 attention, and `* g`
+/// per channel stripe so each worker keeps its `n * sn` slice in L1.
+@overflow(wrap)
+priv fn striped_nonlinear(m: Pair, heads: u64, n: u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    let d_nl = m.down.c
+    let sn = stripe_step(d_nl, std.tasks.Tasks.width(), 48)
+    let pitch = q_stride(m.up.c, m.up.unit) + 16
+    grow(mut w.a, n * d_nl)
+    let qv = w.q.view_of()
+    let sv = w.scales.view_of()
+    let scores = w.scores.view_of()
+    let one = broadcast(1.0)
+    std.tasks.par_for_chunks_mut(mut w.a.slice_mut(0, n * d_nl), n * sn) { part, mut dst =>
+        let tmp: [f32; 3072] = [0.0; 3072]
+        let aux: [f32; 3072] = [0.0; 3072]
+        let o = part * sn
+        let len = n * sn
+        stripe_int(m.up, qv, pitch, sv, n, o, sn, mut tmp[0..len])
+        stripe_int(m.up, qv, pitch, sv, n, d_nl + o, sn, mut aux[0..len])
+        for p in 0..len / 8 {
+            let k = p * 8
+            let a = load8(tmp, k)
+            let b = load8(aux, k)
+            let e = negative_exp(broadcast(-2.0) * a.abs())
+            let v = (one - e) / (one + e)
+            store8(mut tmp, k, b * std.simd.f32x8.select(a < broadcast(0.0), -v, v))
+        }
+        let stride = heads * n
+        let tiled = n / 4
+        for q in 0..tiled {
+            let i0 = q * 4
+            let a0 = scores[(i0 + 0) * stride..(i0 + 0) * stride + n]
+            let a1 = scores[(i0 + 1) * stride..(i0 + 1) * stride + n]
+            let a2 = scores[(i0 + 2) * stride..(i0 + 2) * stride + n]
+            let a3 = scores[(i0 + 3) * stride..(i0 + 3) * stride + n]
+            for p in 0..sn / 8 {
+                let k = p * 8
+                let (s0, s1) = (broadcast(0.0), broadcast(0.0))
+                let (s2, s3) = (broadcast(0.0), broadcast(0.0))
+                for j in 0..n {
+                    let v = load8(tmp, j * sn + k)
+                    s0 = madd(broadcast(a0[j]), v, s0)
+                    s1 = madd(broadcast(a1[j]), v, s1)
+                    s2 = madd(broadcast(a2[j]), v, s2)
+                    s3 = madd(broadcast(a3[j]), v, s3)
+                }
+                store8(mut dst, (i0 + 0) * sn + k, s0)
+                store8(mut dst, (i0 + 1) * sn + k, s1)
+                store8(mut dst, (i0 + 2) * sn + k, s2)
+                store8(mut dst, (i0 + 3) * sn + k, s3)
+            }
+        }
+        for i in tiled * 4..n {
+            for p in 0..sn / 8 {
+                let k = p * 8
+                let s = broadcast(0.0)
+                for j in 0..n { s = madd(broadcast(scores[i * stride + j]), load8(tmp, j * sn + k), s) }
+                store8(mut dst, i * sn + k, s)
+            }
+        }
+        stripe_int(m.up, qv, pitch, sv, n, 2 * d_nl + o, sn, mut aux[0..len])
+        for p in 0..len / 8 {
+            let k = p * 8
+            store8(mut dst, k, load8(dst, k) * load8(aux, k))
+        }
+    }
+    gather_pack_q(w.a, n, d_nl, sn, m.down.unit, mut w)
+    stripe_down(m.down, n, [], true, mut w)
+}
+
+/// Fuses `conv.up` (a, b), GLU, and channel-independent depthwise conv + Swoosh
+/// into one parallel pass with no halo exchange.
+@overflow(wrap)
+priv fn striped_convolve(m: Pair, f: Depth, n: u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    let d = m.down.c
+    let sd = stripe_step(d, std.tasks.Tasks.width(), 64)
+    let pitch = q_stride(m.up.c, m.up.unit) + 16
+    let taps = f.taps.len() / d
+    let half = taps / 2
+    grow(mut w.a, n * d)
+    let qv = w.q.view_of()
+    let sv = w.scales.view_of()
+    let one = broadcast(1.0)
+    std.tasks.par_for_chunks_mut(mut w.a.slice_mut(0, n * d), n * sd) { part, mut dst =>
+        let tmp: [f32; 4096] = [0.0; 4096]
+        let o = part * sd
+        let len = n * sd
+        stripe_int(m.up, qv, pitch, sv, n, o, sd, mut tmp[0..len])
+        stripe_int(m.up, qv, pitch, sv, n, d + o, sd, mut dst)
+        for p in 0..len / 8 {
+            let k = p * 8
+            let a = load8(tmp, k)
+            let b = load8(dst, k)
+            let e = negative_exp(-b.abs())
+            store8(mut tmp, k, a * (std.simd.f32x8.select(b < broadcast(0.0), e, one) / (one + e)))
+        }
+        for i in 0..n {
+            let lo = if i < half { half - i } else { 0u64 }
+            let hi = std.num.min(taps, n + half - i)
+            for p in 0..sd / 8 {
+                let k = p * 8
+                let s = load8(f.bias, o + k)
+                for t in lo..hi {
+                    s = madd(load8(tmp, (i + t - half) * sd + k), load8(f.taps, t * d + o + k), s)
+                }
+                store8(mut dst, i * sd + k, swoosh8(s, false))
+            }
+        }
+    }
+    gather_pack_q(w.a, n, d, sd, m.down.unit, mut w)
+    stripe_down(m.down, n, [], true, mut w)
+}
+
+priv fn striped_attention(m: Pair, heads: u64, n: u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    let d_at = m.down.c
+    let sa = stripe_step(d_at, std.tasks.Tasks.width(), 64)
+    let pitch = q_stride(m.up.c, m.up.unit) + 16
+    grow(mut w.b, n * d_at)
+    let qv = w.q.view_of()
+    let sv = w.scales.view_of()
+    std.tasks.par_for_chunks_mut(mut w.b.slice_mut(0, n * d_at), n * sa) { part, mut dst =>
+        stripe_int(m.up, qv, pitch, sv, n, part * sa, sa, mut dst)
+    }
+    unstripe(w.b, n, d_at, sa, mut w.a)
+    attend(w.a, w.scores, heads, n, d_at, false, mut w.b)
+    pack_q(w.b, n, d_at, m.down.unit, mut w)
+    stripe_down(m.down, n, [], true, mut w)
+}
+
+/// Channel-striped INT8 Zipformer block for small `n`. Splits every large matrix
+/// across output channels so workers stream disjoint weights once for all `n` rows.
+priv fn forward_striped(m: Block, n: u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    let d = m.qkp.c
+    grow(mut w.original, n * d)
+    let _ = std.slice.copy_from(mut w.original.slice_mut(0, n * d), w.x.view_of()[0..n * d])
+    pack_q(w.x, n, d, m.qkp.unit, mut w)
+
+    let qd = m.qkp.d
+    let sq = stripe_step(qd, std.tasks.Tasks.width(), 64)
+    let pitch = q_stride(d, m.qkp.unit) + 16
+    grow(mut w.b, n * qd)
+    let qv = w.q.view_of()
+    let sv = w.scales.view_of()
+    std.tasks.par_for_chunks_mut(mut w.b.slice_mut(0, n * qd), n * sq) { part, mut dst =>
+        stripe_int(m.qkp, qv, pitch, sv, n, part * sq, sq, mut dst)
+    }
+    unstripe(w.b, n, qd, sq, mut w.a)
+    probabilities(w.a, m.positions, n, m.heads, mut w.b, mut w.scores)
+
+    striped_feed(m.ff[0], n, [], true, mut w)
+    striped_nonlinear(m.nonlinear, m.heads, n, mut w)
+    striped_attention(m.attention[0], m.heads, n, mut w)
+    striped_convolve(m.conv[0], m.depth[0], n, mut w)
+    striped_feed(m.ff[1], n, m.mid, true, mut w)
+    striped_attention(m.attention[1], m.heads, n, mut w)
+    striped_convolve(m.conv[1], m.depth[1], n, mut w)
+    striped_feed(m.ff[2], n, [], false, mut w)
+    normalize(m.norm, n, mut w.x)
+    bypass(m.end, n, mut w)
+}

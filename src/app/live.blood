@@ -1,0 +1,326 @@
+/// Transcribes with SpeedASR while people are still talking. [[LivePool]] has the streams, and a few workers go from one to the next.
+namespace bie.app
+
+/// Bytes of a millisecond of sound as it comes: 16-bit samples at 24 kHz.
+priv const MS_BYTES: u64 = 48
+
+/// The most sound of a step, 12 seconds. A step looks at 20 at most, and some of those have to be older.
+priv const STEP_MOST: u64 = 12_000 * MS_BYTES
+
+/// How much earlier the end of a sound has its turn than a step in the middle: then somebody waits for the whole text.
+priv const END_FIRST_NS: u64 = 1_000_000_000
+
+/// How many streams there may be for each thread. In real time with steps of 200 ms, 8 threads can do 39. With more, steps get longer.
+priv const STREAMS_EACH: u64 = 12
+
+/// What a step works with.
+struct Voice { live: bie.zipfront.Live, resampler: bie.audio.Resampler }
+
+struct Stream {
+    /// Bytes of a step.
+    step: u64
+    /// Sound that no step has taken yet.
+    waiting: Vec<u8> = []
+    taken: u64 = 0
+    ended: bool = false
+    /// When there was enough for a step.
+    since: u64 = 0
+    /// Not here while a worker has it.
+    voice: Option<Voice>
+}
+
+priv fn Stream.is_due(s: Stream) -> bool { s.voice is .Some(_) && (s.ended || s.waiting.len() >= s.step) }
+
+struct Benches {
+    streams: Map<u64, Stream> = Map.new()
+    news: Vec<bie.server.LiveNews> = []
+    /// Steps under way, and how many there may be.
+    running: u64 = 0
+    limit: u64
+    closed: bool = false
+    /// Time spent on steps since `marked`, and how many threads that kept busy lately.
+    worked_ns: u64 = 0
+    marked: u64 = 0
+    load: f64 = 0.0
+}
+
+/// All live streams of a server. Each has its own state, and each worker its own scratch memory, which is much larger.
+///
+/// Run [[LivePool.run]] on a task. Call [[LivePool.close]] before joining it, and then [[LivePool.release]].
+struct LivePool { priv workers: u64, priv hall: std.sync.Shared<Hall> }
+
+/// What the workers and the server share.
+priv struct Hall {
+    benches: std.sync.Mutex<Benches>
+    /// Wakes idle workers.
+    bell: std.sync.Channel<bool>
+    /// Whom to wake when there is news.
+    wake: std.sync.Mutex<Option<std.sys.Waker>>
+}
+
+fn LivePool.new(width: u64) -> LivePool {
+    let workers = std.num.clamp(width, 1, 64)
+    LivePool {
+        workers
+        hall: std.sync.Shared.new(Hall {
+            benches: std.sync.Mutex.new(Benches { limit: workers, marked: std.perf.now_ns() })
+            bell: std.sync.Channel.new<bool>(workers)
+            wake: std.sync.Mutex.new(Option<std.sys.Waker>.None)
+        })
+    }
+}
+
+fn LivePool.release(move p: LivePool) {
+    let LivePool { hall, .. } = move p
+    std.sync.Shared.release_with(move hall) { move h =>
+        let Hall { benches, bell, wake } = move h
+        let _ = std.sync.Mutex.into_inner(move benches)
+        bell.release()
+        if std.sync.Mutex.into_inner(move wake) is .Some(w) { w.release() }
+    }
+}
+
+fn LivePool.with<R>(p: LivePool, f: (mut Benches) -> R) -> R { p.hall.with { h => h.benches.with(f) } }
+
+/// Wakes one worker, unless enough of them are about to look anyway.
+priv fn LivePool.ring(p: LivePool) { let _ = p.hall.with { h => h.bell.try_send(true) is .Ok(_) } }
+
+/// Lets the workers go after the step they are at.
+fn LivePool.close(p: LivePool) {
+    p.with { mut b => b.closed = true }
+    p.hall.with { h => h.bell.close() }
+}
+
+/// How many streams there may be.
+fn LivePool.room(p: LivePool) -> u64 { std.num.max(16, STREAMS_EACH * p.workers) }
+
+/// Sets how many of `width` threads the streams may use: half if other models have work, or else all. Answers how many are left for
+/// those, going by what the streams used lately.
+fn LivePool.share(p: LivePool, width: u64, others: bool) -> u64 {
+    let now = std.perf.now_ns()
+    let limit = std.num.clamp(if others { width / 2 } else { width }, 1, p.workers)
+    let (left, more) = p.with { mut b =>
+        let past = now - std.num.min(b.marked, now)
+        if past >= 100_000_000 {
+            let used = b.worked_ns.to_f64() / past.to_f64()
+            // Someone who begins to talk counts within a few of these, and so does silence.
+            b.load = if past >= 1_000_000_000 { used } else { 0.7 * b.load + 0.3 * used }
+            b.worked_ns = 0
+            b.marked = now
+        }
+        let more = limit > b.limit
+        b.limit = limit
+        let used = std.num.min(std.f64.round(b.load).to_u64(), limit)
+        (if width > used { width - used } else { 1u64 }, more)
+    }
+    if more { for _ in 0..limit { p.ring() } }
+    left
+}
+
+priv fn LivePool.tell(p: LivePool) {
+    let w = p.hall.with { h => h.wake.with { mut w => if w is .Some(x) { Option.Some(x.share()) } else { Option<std.sys.Waker>.None } } }
+    if move w is .Some(w) {
+        w.wake()
+        w.release()
+    }
+}
+
+fn LivePool.claim(p: LivePool, move wake: std.sys.Waker) {
+    // A closure can't give away what it captured, but it can swap it.
+    let slot = Option.Some(move wake)
+    p.hall.with { h => h.wake.with { mut w => std.mem.swap(mut w, mut slot) } }
+    if move slot is .Some(w) { w.release() }
+}
+
+fn LivePool.open(p: LivePool, id: u64, step_ms: u64) {
+    // It can't fail: both rates are constants, and they fit.
+    let .Ok(resampler) = try bie.audio.Resampler.new((bie.server.SOUND_BYTES / 2).to_u32(), bie.zipfront.RATE) else { return }
+    let step = std.num.clamp(step_ms, 20, 10_000) * MS_BYTES
+    let s = Option.Some(Stream { step, voice: .Some(Voice { live: bie.zipfront.Live.new(), resampler }) })
+    p.with { mut b => if std.mem.replace(mut s, .None) is .Some(s) { b.streams.insert(id, s) } }
+}
+
+/// Changes a stream and wakes a worker if that makes it due.
+priv fn LivePool.change(p: LivePool, id: u64, f: (mut Stream) -> ()) {
+    let now = std.perf.now_ns()
+    let due = p.with { mut b =>
+        let due = false
+        let _ = b.streams.modify(id) { mut s =>
+            let was = s.ended || s.waiting.len() >= s.step
+            f(mut s)
+            due = !was && (s.ended || s.waiting.len() >= s.step)
+            if due { s.since = now }
+        }
+        due
+    }
+    if due { p.ring() }
+}
+
+fn LivePool.hear(p: LivePool, id: u64, sound: [u8]) {
+    p.change(id, { mut s => if !s.ended { s.waiting.push_bytes(sound) } })
+}
+
+fn LivePool.end(p: LivePool, id: u64) { p.change(id, { mut s => s.ended = true }) }
+
+/// Drops a stream. A step under way still comes to its end, a few hundredths of a second later, and is lost.
+fn LivePool.forget(p: LivePool, id: u64) {
+    // Its memory goes after the lock.
+    let _ = p.with { mut b =>
+        b.news.retain { n => n.id != id }
+        b.streams.remove(id)
+    }
+}
+
+fn LivePool.news(p: LivePool) -> Vec<bie.server.LiveNews> { p.with { mut b => std.mem.take(mut b.news) } }
+
+/// A step for a worker.
+struct Step {
+    id: u64
+    voice: Voice
+    sound: Vec<u8>
+    /// Nothing follows.
+    last: bool
+}
+
+/// The step that has waited longest, and whether another one could run as well.
+fn LivePool.take(p: LivePool) -> (Option<Step>, bool) {
+    p.with { mut b =>
+        if b.closed || b.running >= b.limit { return (.None, false) }
+        let first: Option<(u64, u64)> = .None
+        let due: u64 = 0
+        for id in b.streams.keys() {
+            let _ = b.streams.modify(id) { mut s =>
+                if s.is_due() {
+                    due += 1
+                    let since = if s.ended { std.u64.saturating_sub(s.since, END_FIRST_NS) } else { s.since }
+                    if !(first is .Some((_, best)) && best <= since) { first = .Some((id, since)) }
+                }
+            }
+        }
+        let .Some((id, _)) = first else { return (.None, false) }
+        let .Some(s) = b.streams.remove(id) else { return (.None, false) }
+        // Whoever fell behind gets one long step instead of several short ones.
+        let whole = if s.ended { s.waiting.len() } else { s.waiting.len() / s.step * s.step }
+        let most = std.num.max(STEP_MOST / s.step * s.step, s.step)
+        let sound: Vec<u8> = if whole <= most && whole == s.waiting.len() { std.mem.take(mut s.waiting) } else {
+            let n = std.num.min(whole, most)
+            let rest = s.waiting[n..].to_vec()
+            s.waiting.truncate(n)
+            std.mem.replace(mut s.waiting, rest)
+        }
+        s.taken += sound.len()
+        s.since = std.perf.now_ns()
+        let last = s.ended && s.waiting.is_empty()
+        let voice = std.mem.replace(mut s.voice, .None)
+        b.streams.insert(id, s)
+        b.running += 1
+        let .Some(voice) = voice else { return (.None, false) }
+        (.Some(Step { id, voice, sound, last }), due > 1 && b.running < b.limit)
+    }
+}
+
+/// Takes back the voice of a stream with what it heard, unless nobody listens any more.
+priv fn LivePool.put_back(p: LivePool, id: u64, move voice: Voice, ns: u64, heard: Result<bie.zipfront.LiveUpdate, str>, last: bool) {
+    let back = Option.Some(move voice)
+    let told = p.with { mut b =>
+        b.running -= 1
+        b.worked_ns += ns
+        let .Some(s) = b.streams.remove(id) else { return false }
+        let n = bie.server.LiveNews { id, taken: s.taken }
+        match heard {
+            .Ok(u) => {
+                n.settled = u.settled.clone()
+                n.tentative = u.tentative.clone()
+                if last {
+                    n.tentative = ""
+                    n.end = .Done
+                }
+            }
+            .Err(why) => n.end = .Failed(why.clone())
+        }
+        if n.end is .Not {
+            std.mem.swap(mut s.voice, mut back)
+            b.streams.insert(id, s)
+        }
+        b.news.push(n)
+        true
+    }
+    if told { p.tell() }
+}
+
+/// What the workers do with sound.
+shareable service Hears {
+    /// Hears more of a stream. It may be the last of it.
+    fn step(mut live: bie.zipfront.Live, sound: [f32], last: bool, mut scratch: bie.zipfront.LiveScratch) -> Result<bie.zipfront.LiveUpdate, str>
+}
+
+priv layer HearsWith(ear: Ear): Hears needs { std.tasks.Tasks } {
+    fn step(mut live: bie.zipfront.Live, sound: [f32], last: bool, mut scratch: bie.zipfront.LiveScratch) -> Result<bie.zipfront.LiveUpdate, str> {
+        provide { Threads(1) } {
+            try {
+                let u = live.push(ear.front, ear.encoder, sound, mut scratch)?
+                if last { u.settled.push(live.finish(ear.front, ear.encoder, mut scratch)?.settled) }
+                .Ok(u)
+            } catch { bie.zipfront.Error { message } => .Err(message) }
+        }
+    }
+}
+
+/// Runs all workers until [[LivePool.close]]. Each does a step alone: what a step looks at is so short that eight threads take
+/// between a quarter less and a quarter more time for it than one, and several times the work.
+fn LivePool.run(p: LivePool, ear: Ear) needs { std.tasks.Tasks } { provide { HearsWith(ear) } { p.run_all() } }
+
+fn LivePool.run_all(p: LivePool) needs { std.tasks.Tasks, Hears } {
+    let seats: Vec<u64> = [i for i in 0..p.workers]
+    provide { Threads(p.workers) } {
+        std.tasks.par_for(seats) { _ => p.work() }
+    }
+}
+
+priv fn LivePool.work(p: LivePool) needs { Hears } {
+    let scratch = bie.zipfront.LiveScratch.new()
+    let samples: Vec<f32> = []
+    let sound: Vec<f32> = []
+    loop {
+        let (step, more) = p.take()
+        let .Some(step) = step else {
+            if p.hall.with({ h => (try h.bell.recv()) is .Err(_) }) { return }
+            continue
+        }
+        if more { p.ring() }
+        let Step { id, voice, sound: bytes, last } = step
+        let start = std.perf.now_ns()
+        read_samples(bytes, mut samples)
+        sound.clear()
+        voice.resampler.push(samples, mut sound)
+        if last { voice.resampler.finish(mut sound) }
+        let heard = Hears.step(mut voice.live, sound, last, mut scratch)
+        p.put_back(id, move voice, std.perf.now_ns() - start, heard, last)
+    }
+}
+
+/// The samples of `bytes`, an even number of them.
+fn read_samples(bytes: [u8], mut out: Vec<f32>) {
+    out.clear()
+    let n = bytes.len() / 2
+    out.reserve(n)
+    for i in 0..n {
+        let raw = bytes[2 * i].to_u16() | bytes[2 * i + 1].to_u16() << 8
+        out.push((if raw >= 32_768 { raw.to_f32() - 65_536.0 } else { raw.to_f32() }) / 32_768.0)
+    }
+}
+
+/// The way from the server to the streams. Without `on`, there is no model for them.
+layer LiveLane(p: LivePool, on: bool): bie.server.LiveEars {
+    fn room() -> u64 { if on { p.room() } else { 0 } }
+    fn check(language: str, hint: str) -> Option<bie.server.Refusal> {
+        check_heard(language, hint) catch { Misread { param, message } => return .Some(.Bad { param, message: sentence(message) }) }
+        .None
+    }
+    fn claim(move wake: std.sys.Waker) { p.claim(move wake) }
+    fn open(id: u64, step_ms: u64) { p.open(id, step_ms) }
+    fn hear(id: u64, sound: [u8]) { p.hear(id, sound) }
+    fn end(id: u64) { p.end(id) }
+    fn forget(id: u64) { p.forget(id) }
+    fn news() -> Vec<bie.server.LiveNews> { p.news() }
+}

@@ -1,0 +1,330 @@
+/// The threads that decode sound beside the networks, and how the CPUs are divided between the two.
+///
+/// Decoding a burst on one thread takes two thirds of the CPU time it takes on eight. So with several voices every burst gets a
+/// thread of its own, and as many are decoded at once as it takes to keep up with the networks, which run on the other CPUs. A burst
+/// is decoded a few frames at a time. In between, the worker lets go of it if someone waits for a first sound or the networks want the
+/// CPU back.
+namespace bie.app
+
+/// The sound of one burst, back from a worker. It is empty if the request was cancelled.
+struct Decoded { id: u64, piece: u64, samples: Vec<f32> }
+
+/// Frames that are decoded in one go.
+const BITE: u64 = bie.speech.SHORT_BURST
+
+/// Rounds of the networks in which the workers should catch up with what they have. A voice sends a burst every 4 rounds.
+priv const CATCH_UP: u64 = 3
+
+/// CPUs that the networks keep while they have work.
+const LEAST_NETS: u64 = 3
+
+/// What a frame costs on one thread, in nanoseconds, until one was measured.
+priv const USUAL_FRAME: u64 = 40_000_000
+
+/// The most ids of cancelled requests that are kept.
+priv const FORGOTTEN: u64 = 64
+
+/// A burst that waits, or that a worker has right now.
+priv struct Chore {
+    burst: bie.speech.Burst
+    /// Bursts of the same chain are decoded one after the other, on one [[bie.codec.Voice]]. A piece of a text is a chain.
+    chain: u64
+    /// Later ones have higher numbers.
+    order: u64
+    taken: bool = false
+    /// Codes that are sound already.
+    at: u64 = 0
+    samples: Vec<f32> = []
+}
+
+priv struct Kept { chain: u64, voice: bie.codec.Voice }
+
+/// What the workers and the networks' thread share. It is only locked for a moment.
+priv struct Pile {
+    /// Oldest first.
+    chores: Vec<Chore> = []
+    /// The chain that each seat is in, or 0.
+    chains: Vec<u64>
+    voices: Vec<Kept> = []
+    /// Requests whose sound nobody wants any more.
+    cancelled: Vec<u64> = []
+    /// The last order and the last chain that were given out.
+    order: u64 = 0
+    chain: u64 = 0
+    /// CPUs that decoding was allowed, those of them that it still wants, and those it uses.
+    given: u64
+    most: u64
+    used: u64 = 0
+    urgent_only: bool = false
+    /// CPU time of a frame.
+    cost: u64 = USUAL_FRAME
+    closed: bool = false
+}
+
+/// Some frames for a worker to decode.
+struct Bite { order: u64, codes: Vec<u16>, threads: u64, voice: Option<bie.codec.Voice> }
+
+/// What the networks' thread and the workers share. Whoever makes one forks [[Workers.run]], and calls [[Workers.close]] before it
+/// joins that.
+struct Workers {
+    priv pile: std.sync.Mutex<Pile>
+    /// Wakes a worker that found nothing to do.
+    priv bell: std.sync.Channel<bool>
+    back: std.sync.Channel<Decoded>
+    /// The most workers, and CPUs in all.
+    count: u64
+    width: u64
+}
+
+/// Room for `seats` voices, on `width` CPUs.
+fn Workers.new(seats: u64, width: u64) -> Workers {
+    let count = std.num.max(std.num.min(seats, width), 1)
+    Workers {
+        pile: std.sync.Mutex.new(Pile { chains: [0 for _ in 0..seats], given: width, most: width })
+        bell: std.sync.Channel.new<bool>(count)
+        back: std.sync.Channel.unbounded<Decoded>()
+        count, width
+    }
+}
+
+/// Lets the workers go. Sound that is still queued isn't made.
+fn Workers.close(w: Workers) {
+    std.sync.Mutex.with(w.pile) { mut p =>
+        p.closed = true
+        p.chores.clear()
+    }
+    w.bell.close()
+    w.back.close()
+}
+
+fn Workers.release(move w: Workers) {
+    let Workers { pile, bell, back, .. } = move w
+    bell.release()
+    back.release()
+    let _ = std.sync.Mutex.into_inner(move pile)
+}
+
+/// Wakes one worker. If all have a call to answer already, that is enough.
+priv fn Workers.ring(w: Workers) { let _ = w.bell.try_send(true) }
+
+/// Queues `b`. Exactly one [[Decoded]] comes back for it, in the order of its seat.
+fn Workers.send(w: Workers, move b: bie.speech.Burst) {
+    std.sync.Mutex.with(w.pile) { mut p => p.add(b) }
+    w.ring()
+}
+
+// The burst is a copy, since a closure can't give away what it borrows.
+priv fn Pile.add(mut p: Pile, b: bie.speech.Burst) {
+    if !p.urgent_only { p.most = p.given }
+    if b.fresh || p.chains[b.seat] == 0 {
+        p.chain += 1
+        p.chains[b.seat] = p.chain
+    }
+    p.order += 1
+    let burst = bie.speech.Burst { id: b.id, seat: b.seat, piece: b.piece, fresh: b.fresh, urgent: b.urgent, codes: b.codes.clone() }
+    p.chores.push(Chore { burst, chain: p.chains[b.seat], order: p.order })
+}
+
+/// Lets decoding use `most` CPUs, and answers how many are left. Workers keep those they have until the frames they are at are done.
+fn Workers.allow(w: Workers, most: u64) -> u64 {
+    let more = std.sync.Mutex.with(w.pile) { mut p =>
+        p.urgent_only = false
+        p.given = most
+        p.most = most
+        p.next().is_some()
+    }
+    if more { w.ring() }
+    w.left()
+}
+
+/// Lets urgent first-sound bursts use all idle CPUs while keeping other bursts within `given`.
+fn Workers.allow_urgent(w: Workers) {
+    let more = std.sync.Mutex.with(w.pile) { mut p =>
+        if p.chores.any({ c => !c.taken && c.burst.urgent }) {
+            p.urgent_only = true
+            p.most = w.width
+        }
+        p.next().is_some()
+    }
+    if more { w.ring() }
+}
+
+/// CPUs that are neither used by a worker nor kept for one. It doesn't fall until something is sent or allowed.
+fn Workers.left(w: Workers) -> u64 {
+    std.sync.Mutex.with(w.pile) { mut p => std.num.max(w.width - std.num.min(std.num.max(p.used, p.most), w.width), 1) }
+}
+
+/// Keeps an id that was cancelled, so that the workers skip what is left of it. An id that falls out costs only the work.
+fn Workers.forget(w: Workers, id: u64) {
+    std.sync.Mutex.with(w.pile) { mut p =>
+        if p.cancelled.contains(id) { return }
+        if p.cancelled.len() >= FORGOTTEN { let _ = p.cancelled.try_remove(0) }
+        p.cancelled.push(id)
+    }
+}
+
+/// A new piece resets the voice, but on the server it still follows the same text's earlier sound.
+/// A different text reusing the seat needn't wait. Files can decode ahead on other seats.
+priv fn Pile.ready(p: Pile, i: u64) -> bool {
+    if p.chores[i].taken { return false }
+    let next = p.chores[i]
+    for c in p.chores[0..i] {
+        if c.chain == next.chain || (c.burst.id == next.burst.id && c.burst.seat == next.burst.seat) { return false }
+    }
+    true
+}
+
+/// The chore to do next, if there is a CPU for it: the first sound of a text, or else what waits longest.
+priv fn Pile.next(p: Pile) -> Option<u64> {
+    if p.used >= p.most { return .None }
+    let best: Option<u64> = .None
+    let non_urgent_cap = std.num.max(p.given, if p.most > LEAST_NETS { p.most - LEAST_NETS } else { 1 })
+    let busy_other = p.chores.count({ c => c.taken && !c.burst.urgent })
+    for i in 0..p.chores.len() {
+        if !p.ready(i) { continue }
+        if p.chores[i].burst.urgent { return .Some(i) }
+        if best is .None && (!p.urgent_only || busy_other < non_urgent_cap) { best = .Some(i) }
+    }
+    best
+}
+
+/// How many chores could be done side by side, with those that are.
+priv fn Pile.lanes(p: Pile) -> u64 {
+    let n: u64 = 0
+    for i in 0..p.chores.len() { if p.chores[i].taken || p.ready(i) { n += 1 } }
+    n
+}
+
+/// Work for the worker who asks, and whether there is some for another one.
+fn Workers.take(w: Workers) -> (Option<Bite>, bool) {
+    std.sync.Mutex.with(w.pile) { mut p =>
+        // A cancelled burst has no sound, but whoever sent it counts on an answer.
+        let i: u64 = 0
+        while i < p.chores.len() {
+            if p.cancelled.contains(p.chores[i].burst.id) && p.ready(i) {
+                let _ = p.chores.try_remove(i)
+                    .map({ move c => w.back.try_send(Decoded { id: c.burst.id, piece: c.burst.piece, samples: [] }) is .Ok(_) })
+                i = 0
+            } else {
+                i += 1
+            }
+        }
+        let .Some(i) = p.next() else {
+            // The networks get what isn't needed, until something new is sent.
+            p.most = std.num.min(p.most, p.used)
+            return (.None, false)
+        }
+        let threads = if p.urgent_only && p.chores[i].burst.urgent {
+            let left = w.width - std.num.min(p.used, w.width)
+            let urgent: u64 = 0
+            let other: u64 = 0
+            for k in 0..p.chores.len() {
+                if !p.ready(k) { continue }
+                if p.chores[k].burst.urgent { urgent += 1 } else { other += 1 }
+            }
+            let non_urgent_cap = std.num.max(p.given, if w.width > LEAST_NETS { w.width - LEAST_NETS } else { 1 })
+            let busy_other = p.chores.count({ c => c.taken && !c.burst.urgent })
+            let other_room = std.num.min(other, if non_urgent_cap > busy_other { non_urgent_cap - busy_other } else { 0 })
+            let pool = if left > other_room { left - other_room } else { 1 }
+            std.num.clamp(pool / std.num.max(urgent, 1), 1, std.num.max(left, 1))
+        } else if p.urgent_only {
+            1
+        } else {
+            std.num.clamp(p.most / std.num.max(p.lanes(), 1), 1, p.most - p.used)
+        }
+        p.used += threads
+        p.chores[i].taken = true
+        let c = p.chores[i]
+        let codes = c.burst.codes.slice(c.at, std.num.min(c.at + BITE * bie.codec.BOOKS, c.burst.codes.len()))
+        let chain = c.chain
+        let order = c.order
+        let voice: Option<bie.codec.Voice> = .None
+        if p.voices.find_index({ k => k.chain == chain }) is .Some(k) { voice = p.voices.try_remove(k).map({ move k => k.voice }) }
+        (.Some(Bite { order, codes, threads, voice }), p.next().is_some())
+    }
+}
+
+/// Takes back what a worker decoded in `took` nanoseconds.
+fn Workers.finish(w: Workers, move done: Bite, samples: Vec<f32>, took: u64) {
+    std.sync.Mutex.with(w.pile) { mut p =>
+        let Bite { order, codes, threads, voice } = done
+        p.used -= threads
+        let frames = codes.len() / bie.codec.BOOKS
+        // More threads on a burst waste some of their time, so those don't tell what a frame costs.
+        if threads == 1 && frames == BITE { p.cost = (3 * p.cost + took / frames) / 4 }
+        // It is gone if the workers were let go.
+        let .Some(i) = p.chores.find_index({ c => c.order == order }) else { return }
+        p.chores[i].taken = false
+        p.chores[i].at += codes.len()
+        p.chores[i].samples.append_copy(samples)
+        let chain = p.chores[i].chain
+        if p.chores[i].at >= p.chores[i].burst.codes.len() {
+            // Under the lock, so that no one else can answer the chain's next burst before this.
+            let _ = p.chores.try_remove(i).map({ move c => w.back.try_send(Decoded { id: c.burst.id, piece: c.burst.piece, samples: c.samples }) is .Ok(_) })
+        }
+        if voice is .Some(v) { p.voices.push(Kept { chain, voice: v }) }
+        // A chain is over when its seat is in another one.
+        let chains = p.chains.clone()
+        for c in p.chores { chains.push(c.chain) }
+        p.voices.retain { k => chains.contains(k.chain) }
+    }
+}
+
+/// Does chores until the workers are let go. `decode` turns some codes into sound with a number of threads, and keeps the voice of
+/// their chain, of which there is none at first.
+fn Workers.answer(w: Workers, decode: ([u16], u64, mut Option<bie.codec.Voice>, mut Vec<f32>) -> ()) {
+    let samples: Vec<f32> = []
+    loop {
+        let (bite, more) = w.take()
+        if more { w.ring() }
+        if bite is .Some(b) {
+            samples.clear()
+            let start = std.perf.now_ns()
+            decode(b.codes, b.threads, mut b.voice, mut samples)
+            w.finish(move b, samples, std.perf.now_ns() - start)
+            continue
+        }
+        if (try w.bell.recv()) is .Err(_) { return }
+    }
+}
+
+/// The work of all workers.
+fn Workers.run(w: Workers, codec: bie.codec.Codec, sound: [u8]) needs { std.tasks.Tasks } {
+    let desks: Vec<bie.codec.Workspace> = [bie.codec.Workspace.new() for _ in 0..w.count]
+    std.tasks.par_for_chunks_mut(mut desks.view_of_mut(), 1) { _, mut desk =>
+        w.answer { codes, threads, mut voice, mut out =>
+            let v = std.mem.replace(mut voice, .None) ?? codec.voice()
+            decode_on(threads, codec, sound, mut v, mut desk[0], codes, mut out)
+            voice = .Some(v)
+        }
+    }
+}
+
+// Apart from `run`, since a parallel closure can't provide a layer itself.
+priv fn decode_on(threads: u64, codec: bie.codec.Codec, sound: [u8], mut voice: bie.codec.Voice, mut work: bie.codec.Workspace, codes: [u16], mut out: Vec<f32>)
+    needs { std.tasks.Tasks }
+{
+    provide { Threads(threads) } { codec.decode(sound, mut voice, mut work, codes, mut out) }
+}
+
+/// How many CPUs decoding should get beside a round of the networks that takes `round` nanoseconds.
+fn Workers.share(w: Workers, round: u64) -> u64 {
+    std.sync.Mutex.with(w.pile) { mut p =>
+        if p.chores.is_empty() { return 0 }
+        let codes: u64 = 0
+        let urgent: u64 = 0
+        let waiting_urgent: u64 = 0
+        for i in 0..p.chores.len() {
+            codes += p.chores[i].burst.codes.len() - p.chores[i].at
+            if p.chores[i].burst.urgent {
+                urgent += 1
+                if p.ready(i) { waiting_urgent += 1 }
+            }
+        }
+        let work = codes / bie.codec.BOOKS * p.cost
+        let extra = if waiting_urgent > 0 { p.used + waiting_urgent } else { 0 }
+        let need = std.num.max(std.num.max(work / std.num.max(CATCH_UP * round, 1) + 1, urgent), extra)
+        // A burst alone gets a second thread, but more would mostly wait for each other.
+        std.num.min(std.num.min(need, std.num.max(p.lanes(), w.width / 4)), std.num.max(w.width - std.num.min(LEAST_NETS, w.width), 1))
+    }
+}

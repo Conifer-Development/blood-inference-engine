@@ -1,0 +1,1641 @@
+/// Numeric normalization passes for `bie.phon`: versions/IPs/decades, dates, times,
+/// phone numbers, currency/fractions/ranges, measurement units, and bare numbers.
+namespace bie.phon
+
+// ---------------------------------------------------------------------------
+// Pass 3: CVEs, resolutions, decades, software versions, and IPv4 addresses
+// ---------------------------------------------------------------------------
+
+priv fn push_version_prerelease(mut out: std.bytes.Bytes, b: [u8], at: u64) -> u64 {
+    let n = b.len()
+    if at >= n || b[at] != '-' { return at }
+    let tag_s = at + 1
+    let tag_e = tag_s
+    while tag_e < n && is_ascii_alpha(b[tag_e]) { tag_e += 1 }
+    if tag_e == tag_s { return at }
+    let tag = b[tag_s..tag_e]
+    out.push_byte(' ')
+    if ascii_eq_ci(tag, "rc") { out.push_str("R C") } else { out.push_bytes(tag) }
+    let ns = if tag_e < n && b[tag_e] == '.' { tag_e + 1 } else { tag_e }
+    let ne = scan_digits(b, ns, 4)
+    if ne > ns {
+        out.push_byte(' ')
+        out.push_str(cardinal_digits(b[ns..ne]))
+        return ne
+    }
+    tag_e
+}
+
+priv fn norm_ips_versions_decades(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n + 64)
+    let i: u64 = 0
+    while i < n {
+        // 0. CVE identifiers: CVE-2026-6042
+        if is_word_start(b, i) && i + 10 <= n && ascii_eq_cs(b[i..i + 4], "CVE-") &&
+           is_ascii_digit(b[i + 4]) && is_ascii_digit(b[i + 5]) &&
+           is_ascii_digit(b[i + 6]) && is_ascii_digit(b[i + 7]) && b[i + 8] == '-' {
+            let id_end = scan_digits(b, i + 9, 8)
+            if id_end > i + 9 && is_word_end(b, id_end) {
+                let y = parse_small_u64(b[i + 4..i + 8]) ?? 0
+                out.push_str("C V E ")
+                out.push_str(year_to_words(y))
+                out.push_str(" dash ")
+                out.push_str(spell_digits(b[i + 9..id_end]))
+                i = id_end
+                continue
+            }
+        }
+
+        // 0b. Video resolutions: 1080p, 720p, 480p, 2160p, 1080i
+        if is_word_start(b, i) && is_ascii_digit(b[i]) {
+            let r_end = scan_digits(b, i, 4)
+            if r_end > i && r_end < n && (b[r_end] == 'p' || b[r_end] == 'i') && is_word_end(b, r_end + 1) {
+                let lead = lookup_cs(b[i..r_end], [
+                    ("1080", "ten eighty "), ("720", "seven twenty "),
+                    ("480", "four eighty "), ("2160", "twenty-one sixty "),
+                ])
+                if lead.len() > 0 && !(b[r_end] == 'i' && ascii_eq_cs(b[i..r_end], "2160")) {
+                    out.push_str(lead)
+                    out.push_str(if b[r_end] == 'p' { "P" } else { "I" })
+                    i = r_end + 1
+                    continue
+                }
+            }
+        }
+
+        // 1. Apostrophe decades: '90s, '20s, '00s
+        if b[i] == '\'' && (i == 0 || !is_word_byte(b[i - 1])) &&
+           i + 4 <= n && is_ascii_digit(b[i + 1]) && b[i + 2] == '0' &&
+           ascii_lower_byte(b[i + 3]) == 's' && is_word_end(b, i + 4) {
+            let t = (b[i + 1] - '0').to_u64()
+            out.push_str(if t == 0 { "two thousands" } else { decade_plural(t) })
+            i += 4
+            continue
+        }
+
+        // 2. Full 4-digit decades (1990s, 1800s, 2000s), 3-digit decades (270s, 800s), and 2-digit decades (30s..90s, "the 10s")
+        if is_word_start(b, i) && is_ascii_digit(b[i]) {
+            if i + 5 <= n && is_ascii_digit(b[i + 1]) && is_ascii_digit(b[i + 2]) && b[i + 3] == '0' {
+                let s_pos = if b[i + 4] == '\'' && i + 5 < n { i + 5 } else { i + 4 }
+                if s_pos < n && ascii_lower_byte(b[s_pos]) == 's' && is_word_end(b, s_pos + 1) {
+                    let y = parse_small_u64(b[i..i + 4]) ?? 0
+                    if y >= 1100 && y <= 2090 {
+                        out.push_str(decade_to_words(y))
+                        i = s_pos + 1
+                        continue
+                    }
+                }
+            }
+            if i + 4 <= n && b[i] >= '1' && b[i] <= '9' && is_ascii_digit(b[i + 1]) && b[i + 2] == '0' &&
+               ascii_lower_byte(b[i + 3]) == 's' && is_word_end(b, i + 4) {
+                let y = parse_small_u64(b[i..i + 3]) ?? 0
+                out.push_str(decade_to_words(y))
+                i += 4
+                continue
+            }
+            if i + 3 <= n && b[i] >= '1' && b[i] <= '9' && b[i + 1] == '0' &&
+               ascii_lower_byte(b[i + 2]) == 's' && is_word_end(b, i + 3) {
+                if b[i] >= '2' || ascii_eq_ci(prev_alpha_word(b, i), "the") {
+                    out.push_str(decade_plural((b[i] - '0').to_u64()))
+                    i += 3
+                    continue
+                }
+            }
+        }
+
+        // 3. Prefixed software versions: v1.2.3, v0.3.0, v1.2.3-rc1, v2.4
+        if is_word_start(b, i) && (b[i] == 'v' || b[i] == 'V') && i + 3 < n && is_ascii_digit(b[i + 1]) {
+            let p1 = scan_digits(b, i + 1, 6)
+            if p1 > i + 1 && p1 < n && b[p1] == '.' {
+                let p2 = scan_digits(b, p1 + 1, 6)
+                if p2 > p1 + 1 {
+                    let end = p2
+                    let p3_s: u64 = 0
+                    let p3_e: u64 = 0
+                    if p2 < n && b[p2] == '.' {
+                        let p3 = scan_digits(b, p2 + 1, 6)
+                        if p3 > p2 + 1 { p3_s = p2 + 1; p3_e = p3; end = p3 }
+                    }
+                    let more_dot_dig = end + 1 < n && b[end] == '.' && is_ascii_digit(b[end + 1])
+                    if (is_word_end(b, end) || (end < n && b[end] == '-')) && !more_dot_dig {
+                        out.push_str("V ")
+                        out.push_str(cardinal_digits(b[i + 1..p1]))
+                        out.push_str(" point ")
+                        out.push_str(cardinal_digits(b[p1 + 1..p2]))
+                        if p3_e > p3_s {
+                            out.push_str(" point ")
+                            out.push_str(cardinal_digits(b[p3_s..p3_e]))
+                        }
+                        i = push_version_prerelease(mut out, b, end)
+                        continue
+                    }
+                }
+            }
+        }
+
+        // 4. Bare IPv4 addresses (a.b.c.d), 3-part versions (a.b.c[-tag]), and 2-part product versions ("Python 3.12")
+        if is_word_start(b, i) && is_ascii_digit(b[i]) {
+            let p1 = scan_digits(b, i, 8)
+            if p1 > i && p1 < n && b[p1] == '.' {
+                let p2 = scan_digits(b, p1 + 1, 8)
+                if p2 > p1 + 1 && p2 + 1 < n && b[p2] == '.' && is_ascii_digit(b[p2 + 1]) {
+                    let p3 = scan_digits(b, p2 + 1, 8)
+                    if p3 > p2 + 1 {
+                        if p3 + 1 < n && b[p3] == '.' && is_ascii_digit(b[p3 + 1]) {
+                            let p4 = scan_digits(b, p3 + 1, 8)
+                            let more_dot_dig = p4 + 1 < n && b[p4] == '.' && is_ascii_digit(b[p4 + 1])
+                            if p4 > p3 + 1 && is_word_end(b, p4) && !more_dot_dig {
+                                let pw = prev_alpha_word(b, i)
+                                let sep = if ascii_eq_ci(pw, "section") || ascii_eq_ci(pw, "version") { " point " } else { " dot " }
+                                out.push_str(cardinal_digits(b[i..p1]))
+                                out.push_str(sep)
+                                out.push_str(cardinal_digits(b[p1 + 1..p2]))
+                                out.push_str(sep)
+                                out.push_str(cardinal_digits(b[p2 + 1..p3]))
+                                out.push_str(sep)
+                                out.push_str(cardinal_digits(b[p3 + 1..p4]))
+                                i = p4
+                                continue
+                            }
+                        } else if is_word_end(b, p3) || (p3 < n && b[p3] == '-') {
+                            let is_dot_phone = (p1 - i == 3) && (p2 - (p1 + 1) == 3) && (p3 - (p2 + 1) == 4)
+                            if !is_dot_phone {
+                                out.push_str(cardinal_digits(b[i..p1]))
+                                out.push_str(" point ")
+                                out.push_str(cardinal_digits(b[p1 + 1..p2]))
+                                out.push_str(" point ")
+                                out.push_str(cardinal_digits(b[p2 + 1..p3]))
+                                i = push_version_prerelease(mut out, b, p3)
+                                continue
+                            }
+                        }
+                    }
+                } else if p2 - (p1 + 1) == 2 && b[p1 + 1] != '0' && is_word_end(b, p2) &&
+                          (p2 == n || b[p2] != '%') && !(p2 + 1 < n && b[p2] == '.' && is_ascii_digit(b[p2 + 1])) &&
+                          is_version_product(prev_alpha_word(b, i)) {
+                    out.push_str(cardinal_digits(b[i..p1]))
+                    out.push_str(" point ")
+                    out.push_str(cardinal_digits(b[p1 + 1..p2]))
+                    i = p2
+                    continue
+                }
+            }
+        }
+
+        out.push_byte(b[i])
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Pass 4: Dates (ISO, M/D/Y, M/D without year, D Month [YYYY], Month D [YYYY], eras)
+// ---------------------------------------------------------------------------
+
+priv fn is_date_cue_before(b: [u8], at: u64) -> bool {
+    let pw = prev_alpha_word(b, at)
+    if in_ci(pw, [
+        "on", "by", "until", "through", "thru", "since", "before", "after", "due",
+        "dated", "effective", "expires", "ending", "starting", "beginning", "deadline", "date",
+    ]) {
+        return true
+    }
+    if ascii_eq_ci(pw, "of") {
+        return in_ci(prev2_alpha_word(b, at), ["as", "date", "week", "end"])
+    }
+    false
+}
+
+priv fn is_non_date_slash_ctx(b: [u8], at: u64, end: u64) -> bool {
+    let pw = prev_alpha_word(b, at)
+    if in_ci(pw, [
+        "score", "scored", "rating", "rated", "grade", "graded", "got",
+        "pressure", "vision", "ratio", "scale", "aspect", "resolution", "odds",
+    ]) {
+        return true
+    }
+    in_ci(next_alpha_word(b, end), [
+        "inch", "inches", "in", "cup", "cups", "tsp", "tbsp", "teaspoon", "tablespoon",
+        "oz", "ounce", "ounces", "lb", "lbs", "pound", "pounds", "mm", "cm", "ft",
+        "points", "stars", "votes", "mmhg",
+    ])
+}
+
+/// The dash at `at` joins two times or two months ("9AM-5PM", "June–September"): the byte after it, or `at`.
+priv fn span_dash_end(b: [u8], at: u64) -> u64 {
+    let n = b.len()
+    let end = if b[at] == '-' { at + 1 } else if at + 3 <= n && b[at] == 226 && b[at + 1] == 128 && b[at + 2] == 147 { at + 3 } else { return at }
+    if end >= n { return at }
+    let before = prev_alpha_word(b, at)
+    let touches = at > 0 && is_ascii_alpha(b[at - 1])
+    let times = in_ci(before, ["am", "pm"]) && is_ascii_digit(b[end])
+    let after = next_alpha_word(b, end)
+    // Short names ("Jan-Mar") are left to the rule that also writes them out.
+    let months = is_month_word_ci(before) && is_month_word_ci(after) &&
+                 lookup_month_abbr(before, false) == "" && lookup_month_abbr(after, false) == ""
+    if touches && (times || months) { end } else { at }
+}
+
+// Before the dates and units: spans with a dash, compass points in addresses ("115 W Mercer", "4210 NE 8th")
+// and suite numbers. Leaves the numbers for the later passes.
+priv fn norm_spans_and_addresses(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n + 32)
+    let i: u64 = 0
+    while i < n {
+        let dash = span_dash_end(b, i)
+        if dash > i { out.push_str(" to "); i = dash; continue }
+        if is_word_start(b, i) && is_ascii_upper(b[i]) && i >= 1 && b[i - 1] == ' ' {
+            let wend = i
+            while wend < n && is_ascii_alpha(b[wend]) { wend += 1 }
+            if wend + 1 < n && b[wend] == ' ' {
+                let next = b[wend + 1]
+                if ascii_eq_cs(b[i..wend], "Ste") && is_ascii_digit(next) { out.push_str("Suite"); i = wend; continue }
+                let way = lookup_cs(b[i..wend], [
+                    ("N", "North"), ("S", "South"), ("E", "East"), ("W", "West"),
+                    ("NE", "Northeast"), ("NW", "Northwest"), ("SE", "Southeast"), ("SW", "Southwest"),
+                ])
+                let house = i - 1
+                while house > 0 && is_ascii_digit(b[house - 1]) { house -= 1 }
+                let is_house = house < i - 1 && (house == 0 || b[house - 1] == ' ') && !in_ci(prev_alpha_word(b, house), ["a", "an"])
+                let street = is_ascii_digit(next) || (is_ascii_upper(next) && wend + 2 < n && is_ascii_lower(b[wend + 2]))
+                if way.len() > 0 && is_house && street { out.push_str(way); i = wend; continue }
+            }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn norm_dates(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n + 32)
+    let i: u64 = 0
+    while i < n {
+        if is_word_start(b, i) && is_ascii_digit(b[i]) {
+            // ISO YYYY-M-D
+            if i + 8 <= n && is_ascii_digit(b[i + 1]) && is_ascii_digit(b[i + 2]) && is_ascii_digit(b[i + 3]) && b[i + 4] == '-' {
+                let m_end = scan_digits(b, i + 5, 2)
+                if m_end > i + 5 && m_end < n && b[m_end] == '-' {
+                    let d_end = scan_digits(b, m_end + 1, 2)
+                    if d_end > m_end + 1 && is_word_end(b, d_end) {
+                        let y = parse_small_u64(b[i..i + 4]) ?? 0
+                        let mo = parse_small_u64(b[i + 5..m_end]) ?? 0
+                        let d = parse_small_u64(b[m_end + 1..d_end]) ?? 0
+                        if mo >= 1 && mo <= 12 && d >= 1 && d <= max_days_in_month(mo) {
+                            out.push_str(month_name(mo))
+                            out.push_byte(' ')
+                            out.push_str(ordinal_u64(d))
+                            out.push_str(", ")
+                            out.push_str(year_to_words(y))
+                            i = d_end
+                            continue
+                        }
+                    }
+                }
+            }
+            // Slash M/D/YY[YY] or M/D without year (after date cue or non-fraction day)
+            let m_end = scan_digits(b, i, 2)
+            if m_end > i && m_end < n && b[m_end] == '/' {
+                let d_end = scan_digits(b, m_end + 1, 2)
+                if d_end > m_end + 1 && d_end < n && b[d_end] == '/' {
+                    let y_end = scan_digits(b, d_end + 1, 4)
+                    let ylen = y_end - (d_end + 1)
+                    if (ylen == 2 || ylen == 4) && is_word_end(b, y_end) {
+                        let mo = parse_small_u64(b[i..m_end]) ?? 0
+                        let d = parse_small_u64(b[m_end + 1..d_end]) ?? 0
+                        let y = parse_small_u64(b[d_end + 1..y_end]) ?? 0
+                        if mo >= 1 && mo <= 12 && d >= 1 && d <= max_days_in_month(mo) {
+                            if y < 100 { y += if y < 50 { 2000 } else { 1900 } }
+                            out.push_str(month_name(mo))
+                            out.push_byte(' ')
+                            out.push_str(ordinal_u64(d))
+                            out.push_str(", ")
+                            out.push_str(year_to_words(y))
+                            i = y_end
+                            continue
+                        }
+                    }
+                } else if d_end > m_end + 1 && is_word_end(b, d_end) && (d_end == n || b[d_end] != '/') {
+                    let mo = parse_small_u64(b[i..m_end]) ?? 0
+                    let d = parse_small_u64(b[m_end + 1..d_end]) ?? 0
+                    if mo >= 1 && mo <= 12 && d >= 1 && d <= max_days_in_month(mo) && !is_non_date_slash_ctx(b, i, d_end) {
+                        if is_date_cue_before(b, i) || (d >= 13 && d != 16 && d != 20 && d != 25) {
+                            out.push_str(month_name(mo))
+                            out.push_byte(' ')
+                            out.push_str(ordinal_u64(d))
+                            i = d_end
+                            continue
+                        }
+                    }
+                }
+            }
+            // European D[st/nd/rd/th] Month [YYYY]
+            let d_end = scan_digits(b, i, 2)
+            let d_ord_end = d_end
+            if d_end > i && d_end + 2 <= n && in_ci(b[d_end..d_end + 2], ["st", "nd", "rd", "th"]) {
+                d_ord_end = d_end + 2
+            }
+            if d_end > i && d_ord_end < n && is_space_byte(b[d_ord_end]) {
+                let sp = d_ord_end
+                while sp < n && is_space_byte(b[sp]) { sp += 1 }
+                let (m_end, mname) = match_month_any(b, sp)
+                if m_end > sp {
+                    let d = parse_small_u64(b[i..d_end]) ?? 0
+                    if d >= 1 && d <= 31 {
+                        let has_the = ascii_eq_ci(prev_alpha_word(b, i), "the")
+                        let sp2 = m_end
+                        while sp2 < n && is_space_byte(b[sp2]) { sp2 += 1 }
+                        if sp2 > m_end && sp2 + 4 <= n &&
+                           is_ascii_digit(b[sp2]) && is_ascii_digit(b[sp2 + 1]) &&
+                           is_ascii_digit(b[sp2 + 2]) && is_ascii_digit(b[sp2 + 3]) &&
+                           is_word_end(b, sp2 + 4) {
+                            let y = parse_small_u64(b[sp2..sp2 + 4]) ?? 0
+                            if !has_the { out.push_str("the ") }
+                            out.push_str(ordinal_u64(d))
+                            out.push_str(" of ")
+                            out.push_str(mname)
+                            out.push_str(", ")
+                            out.push_str(year_to_words(y))
+                            i = sp2 + 4
+                            continue
+                        }
+                        if is_word_end(b, m_end) {
+                            if !has_the { out.push_str("the ") }
+                            out.push_str(ordinal_u64(d))
+                            out.push_str(" of ")
+                            out.push_str(mname)
+                            i = m_end
+                            continue
+                        }
+                    }
+                }
+            }
+            // Era suffix after a year/number: "1000 AD", "500 BC", "200 BCE", "100 CE"
+            let num_e = scan_digits(b, i, 5)
+            if num_e > i && num_e < n && is_space_byte(b[num_e]) {
+                let sp = num_e
+                while sp < n && is_space_byte(b[sp]) { sp += 1 }
+                let era = ""
+                let era_end = sp
+                if sp + 3 <= n && ascii_eq_cs(b[sp..sp + 3], "BCE") && is_word_end(b, sp + 3) {
+                    era = "B C E"; era_end = sp + 3
+                } else if sp + 2 <= n && is_word_end(b, sp + 2) {
+                    era = lookup_cs(b[sp..sp + 2], [("AD", "A D"), ("BC", "B C"), ("CE", "C E")])
+                    if era.len() > 0 { era_end = sp + 2 }
+                }
+                if era.len() > 0 {
+                    let yv = parse_small_u64(b[i..num_e]) ?? 0
+                    out.push_str(if num_e - i == 4 && yv >= 1100 && yv <= 2099 { year_to_words(yv) } else { cardinal_digits(b[i..num_e]) })
+                    out.push_byte(' ')
+                    out.push_str(era)
+                    i = era_end
+                    continue
+                }
+            }
+        }
+        // Era before year ("AD 54") or after century ("third century AD/BC/CE/BCE")
+        if is_word_start(b, i) && is_ascii_upper(b[i]) {
+            let ee = i
+            while ee < n && is_ascii_upper(b[ee]) && ee - i < 4 { ee += 1 }
+            if ee > i + 1 && is_word_end(b, ee) {
+                let era = lookup_cs(b[i..ee], [("AD", "A D"), ("BC", "B C"), ("CE", "C E"), ("BCE", "B C E")])
+                if era.len() > 0 {
+                    let pw = prev_alpha_word(b, i)
+                    if ascii_eq_ci(pw, "century") || ascii_eq_ci(pw, "centuries") {
+                        out.push_str(era)
+                        i = ee
+                        continue
+                    }
+                    if ascii_eq_cs(b[i..ee], "AD") && ee + 1 < n && b[ee] == ' ' && is_ascii_digit(b[ee + 1]) {
+                        let ye = scan_digits(b, ee + 1, 4)
+                        if ye > ee + 1 && is_word_end(b, ye) {
+                            let yv = parse_small_u64(b[ee + 1..ye]) ?? 0
+                            out.push_str("A D ")
+                            out.push_str(if ye - (ee + 1) == 4 && yv >= 1100 && yv <= 2099 { year_to_words(yv) } else { cardinal_u64(yv) })
+                            i = ye
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        // Weekday/month ranges ("Mon-Fri", "Mon.-Fri.", "Jan-Mar") and weekday-before-date ("Sat, 29 Oct")
+        if is_word_start(b, i) && is_ascii_upper(b[i]) {
+            let we = i
+            while we < n && is_ascii_alpha(b[we]) { we += 1 }
+            if we > i + 1 {
+                let w1 = b[i..we]
+                let wd1 = lookup_weekday_abbr(w1)
+                let mo1 = if wd1.len() == 0 {
+                    if ascii_eq_cs(w1, "May") { "May" } else { lookup_month_abbr(w1, true) }
+                } else { "" }
+                if wd1.len() > 0 || mo1.len() > 0 {
+                    let p = if we < n && b[we] == '.' { we + 1 } else { we }
+                    let q = if p < n && b[p] == ' ' { p + 1 } else { p }
+                    if q < n && b[q] == '-' {
+                        let r = if q + 1 < n && b[q + 1] == ' ' { q + 2 } else { q + 1 }
+                        let w2e = r
+                        while w2e < n && is_ascii_alpha(b[w2e]) { w2e += 1 }
+                        if w2e > r + 1 {
+                            let w2 = b[r..w2e]
+                            let full2 = if wd1.len() > 0 {
+                                lookup_weekday_abbr(w2)
+                            } else if ascii_eq_cs(w2, "May") {
+                                "May"
+                            } else {
+                                lookup_month_abbr(w2, true)
+                            }
+                            if full2.len() > 0 {
+                                let has_dot2 = w2e < n && b[w2e] == '.'
+                                let end2 = if has_dot2 { w2e + 1 } else { w2e }
+                                if is_word_end(b, end2) {
+                                    out.push_str(if wd1.len() > 0 { wd1 } else { mo1 })
+                                    out.push_str(" to ")
+                                    out.push_str(full2)
+                                    if has_dot2 && is_sentence_end_after(b, end2) { out.push_byte('.') }
+                                    i = end2
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+                if we < n && b[we] == ',' && wd1.len() > 0 {
+                    let sp = we + 1
+                    while sp < n && is_space_byte(b[sp]) { sp += 1 }
+                    if sp < n && is_ascii_digit(b[sp]) {
+                        out.push_str(wd1)
+                        out.push_byte(',')
+                        i = we + 1
+                        continue
+                    }
+                }
+            }
+        }
+        // Month D[,] YYYY, Month-D ("Jan-15"), or Month D ("April 15")
+        if is_word_start(b, i) && is_ascii_alpha(b[i]) {
+            let (m_end, mname) = match_month_any(b, i)
+            if m_end > i {
+                if m_end < n && b[m_end] == '-' && m_end + 1 < n && is_ascii_digit(b[m_end + 1]) {
+                    let d_end = scan_digits(b, m_end + 1, 2)
+                    if d_end > m_end + 1 && is_word_end(b, d_end) {
+                        let d = parse_small_u64(b[m_end + 1..d_end]) ?? 0
+                        if d >= 1 && d <= 31 {
+                            out.push_str(mname)
+                            out.push_byte(' ')
+                            out.push_str(ordinal_u64(d))
+                            i = d_end
+                            continue
+                        }
+                    }
+                }
+                let sp = m_end
+                let y_sp = if m_end < n && b[m_end] == ',' { m_end + 1 } else { m_end }
+                while y_sp < n && is_space_byte(b[y_sp]) { y_sp += 1 }
+                if y_sp > m_end && y_sp + 4 <= n && is_ascii_digit(b[y_sp]) {
+                    let y4 = scan_digits(b, y_sp, 5)
+                    if y4 - y_sp == 4 && is_word_end(b, y4) && (is_ascii_upper(b[i]) || m_end - i > 4) {
+                        let y = parse_small_u64(b[y_sp..y4]) ?? 0
+                        if y >= 1100 && y <= 2099 {
+                            out.push_str(mname)
+                            out.push_str(if m_end < n && b[m_end] == ',' { ", " } else { " " })
+                            out.push_str(year_to_words(y))
+                            i = y4
+                            continue
+                        }
+                    }
+                }
+                while sp < n && is_space_byte(b[sp]) { sp += 1 }
+                if sp > m_end && sp < n && is_ascii_digit(b[sp]) {
+                    let d_end = scan_digits(b, sp, 2)
+                    if d_end > sp && is_word_end(b, d_end) {
+                        let d = parse_small_u64(b[sp..d_end]) ?? 0
+                        if d >= 1 && d <= 31 {
+                            let p = if d_end < n && b[d_end] == ',' { d_end + 1 } else { d_end }
+                            let sp2 = p
+                            while sp2 < n && is_space_byte(b[sp2]) { sp2 += 1 }
+                            if sp2 > p && sp2 + 4 <= n &&
+                               is_ascii_digit(b[sp2]) && is_ascii_digit(b[sp2 + 1]) &&
+                               is_ascii_digit(b[sp2 + 2]) && is_ascii_digit(b[sp2 + 3]) &&
+                               is_word_end(b, sp2 + 4) {
+                                let y = parse_small_u64(b[sp2..sp2 + 4]) ?? 0
+                                out.push_str(mname)
+                                out.push_byte(' ')
+                                out.push_str(ordinal_u64(d))
+                                out.push_str(", ")
+                                out.push_str(year_to_words(y))
+                                i = sp2 + 4
+                                continue
+                            }
+                            let is_dec = d_end + 1 < n && b[d_end] == '.' && is_ascii_digit(b[d_end + 1])
+                            if d_end == n || (!is_dec && b[d_end] != ':' && b[d_end] != '/') {
+                                out.push_str(mname)
+                                out.push_byte(' ')
+                                out.push_str(ordinal_u64(d))
+                                i = d_end
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Pass 5: Times (H:MM:SS, H:MM [am/pm], bare hours, and sports/ratio H:D)
+// ---------------------------------------------------------------------------
+
+priv fn should_keep_dot(b: [u8], end: u64) -> bool {
+    let n = b.len()
+    let j = end
+    while j < n && is_space_byte(b[j]) { j += 1 }
+    if j == n { return true }
+    if j == end { return false }
+    if is_timezone_word(next_alpha_word(b, j)) { return false }
+    is_ascii_upper(b[j])
+}
+
+priv fn scan_ampm(b: [u8], at: u64) -> (u64, u8, bool) {
+    let n = b.len()
+    if at >= n { return (at, 0, false) }
+    let c0 = ascii_lower_byte(b[at])
+    if c0 != 'a' && c0 != 'p' { return (at, 0, false) }
+    let kind: u8 = if c0 == 'a' { 1 } else { 2 }
+    let j = at + 1
+    if j < n && b[j] == '.' { j += 1 }
+    if j >= n || ascii_lower_byte(b[j]) != 'm' { return (at, 0, false) }
+    j += 1
+    let ended_dot = j < n && b[j] == '.'
+    if ended_dot { j += 1 }
+    if j < n && is_ascii_alpha(b[j]) {
+        if ended_dot && is_timezone_word(next_alpha_word(b, j)) { return (j, kind, ended_dot) }
+        return (at, 0, false)
+    }
+    (j, kind, ended_dot)
+}
+
+priv fn norm_times(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n + 32)
+    let i: u64 = 0
+    while i < n {
+        if is_word_start(b, i) && is_ascii_digit(b[i]) {
+            let h_end = scan_digits(b, i, 2)
+            // H:MM:SS — time of day after clock cue ("at 02:39:33"), otherwise duration ("in 3:12:45")
+            if h_end > i && h_end + 6 <= n && b[h_end] == ':' &&
+               is_ascii_digit(b[h_end + 1]) && is_ascii_digit(b[h_end + 2]) &&
+               b[h_end + 3] == ':' &&
+               is_ascii_digit(b[h_end + 4]) && is_ascii_digit(b[h_end + 5]) &&
+               is_word_end(b, h_end + 6) {
+                let h = parse_small_u64(b[i..h_end]) ?? 99
+                let mi = parse_small_u64(b[h_end + 1..h_end + 3]) ?? 99
+                let sec = parse_small_u64(b[h_end + 4..h_end + 6]) ?? 99
+                if mi <= 59 && sec <= 59 {
+                    let is_clock = h <= 23 && (
+                        in_ci(prev_alpha_word(b, i), ["at", "around", "about", "before", "after", "until", "by", "since", "from", "time", "timestamp", "logged", "recorded"]) ||
+                        is_timezone_word(next_alpha_word(b, h_end + 6))
+                    )
+                    if is_clock {
+                        let hh = if h == 0 { 12 } else { h }
+                        out.push_str(cardinal_u64(hh))
+                        if mi == 0 && sec == 0 {
+                            out.push_str(" o'clock")
+                        } else {
+                            out.push_str(if mi < 10 { " oh " } else { " " })
+                            out.push_str(cardinal_u64(mi))
+                            if sec > 0 {
+                                out.push_str(" and ")
+                                out.push_str(cardinal_u64(sec))
+                                out.push_str(if sec == 1 { " second" } else { " seconds" })
+                            }
+                        }
+                    } else {
+                        push_count(mut out, h, "hour,", "hours,")
+                        out.push_byte(' ')
+                        push_count(mut out, mi, "minute, and", "minutes, and")
+                        out.push_byte(' ')
+                        push_count(mut out, sec, "second", "seconds")
+                    }
+                    i = h_end + 6
+                    continue
+                }
+            }
+            // H:MM [am/pm]
+            if h_end > i && h_end + 3 <= n && b[h_end] == ':' &&
+               is_ascii_digit(b[h_end + 1]) && is_ascii_digit(b[h_end + 2]) &&
+               (h_end + 3 == n || !is_ascii_digit(b[h_end + 3])) {
+                let h = parse_small_u64(b[i..h_end]) ?? 99
+                let mi = parse_small_u64(b[h_end + 1..h_end + 3]) ?? 99
+                if h <= 23 && mi <= 59 {
+                    let after_m = h_end + 3
+                    let sp = after_m
+                    while sp < n && is_space_byte(b[sp]) { sp += 1 }
+                    let (ap_end, ap_kind, ended_dot) = scan_ampm(b, sp)
+                    let end = if ap_kind != 0 { ap_end } else { after_m }
+                    let nw = next_alpha_word(b, end)
+                    if ap_kind == 0 && h == 0 && mi > 0 && (ascii_eq_ci(nw, "remaining") || ascii_eq_ci(nw, "left")) {
+                        out.push_str(cardinal_u64(mi))
+                        out.push_str(if mi == 1 { " second" } else { " seconds" })
+                        i = end
+                        continue
+                    }
+                    let suffix = if ap_kind == 1 { " AM" } else if ap_kind == 2 { " PM" } else { "" }
+                    let hh = h
+                    if ap_kind == 0 && hh == 0 { hh = 12; suffix = " AM" }
+                    let spoken_h = if hh <= 12 || suffix == "" { hh } else { hh - 12 }
+                    if mi == 0 {
+                        if suffix == "" {
+                            out.push_str(cardinal_u64(hh))
+                            out.push_str(" o'clock")
+                        } else {
+                            out.push_str(cardinal_u64(spoken_h))
+                            out.push_str(suffix)
+                        }
+                    } else if mi < 10 {
+                        out.push_str(cardinal_u64(spoken_h))
+                        out.push_str(" oh ")
+                        out.push_str(cardinal_u64(mi))
+                        out.push_str(suffix)
+                    } else {
+                        out.push_str(cardinal_u64(spoken_h))
+                        out.push_byte(' ')
+                        out.push_str(cardinal_u64(mi))
+                        out.push_str(suffix)
+                    }
+                    if ended_dot && should_keep_dot(b, end) {
+                        out.push_byte('.')
+                    } else if ended_dot && end < n && is_ascii_alpha(b[end]) {
+                        out.push_byte(' ')
+                    }
+                    i = end
+                    continue
+                }
+            }
+            // Ratio / odds like "3:2"
+            if h_end > i && h_end + 2 <= n && b[h_end] == ':' && is_ascii_digit(b[h_end + 1]) {
+                let r_end = scan_digits(b, h_end + 1, 2)
+                if r_end > h_end + 1 && is_word_end(b, r_end) && (r_end == n || b[r_end] != ':') {
+                    out.push_str(cardinal_digits(b[i..h_end]))
+                    out.push_str(" to ")
+                    out.push_str(cardinal_digits(b[h_end + 1..r_end]))
+                    i = r_end
+                    continue
+                }
+            }
+            // Bare hour: 9am / 11 PM / 8 p.m.
+            if h_end > i && (h_end == n || !is_ascii_digit(b[h_end])) {
+                let h = parse_small_u64(b[i..h_end]) ?? 0
+                if h >= 1 && h <= 12 {
+                    let sp = h_end
+                    while sp < n && is_space_byte(b[sp]) { sp += 1 }
+                    let (ap_end, ap_kind, ended_dot) = scan_ampm(b, sp)
+                    if ap_kind != 0 {
+                        out.push_str(cardinal_u64(h))
+                        out.push_str(if ap_kind == 1 { " AM" } else { " PM" })
+                        if ended_dot && should_keep_dot(b, ap_end) { out.push_byte('.') }
+                        i = ap_end
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Pass 6: Phone numbers (international, leading-zero national, NANP, emergency)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn is_phone_sep(c: u8) -> bool { c == '-' || c == '.' || c == ' ' }
+
+priv fn push_groups(mut out: std.bytes.Bytes, groups: [str]) {
+    for gi in 0..groups.len() {
+        if gi > 0 { out.push_str(", ") }
+        out.push_str(groups[gi])
+    }
+}
+
+priv fn norm_phones(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n + 32)
+    let i: u64 = 0
+    while i < n {
+        // 1. International phone: "+CC ..."
+        if b[i] == '+' && i + 1 < n && is_ascii_digit(b[i + 1]) && !(b[i + 1] == '1' && (i + 2 < n && !is_ascii_digit(b[i + 2]))) {
+            let cc_e = scan_digits(b, i + 1, 3)
+            if cc_e > i + 1 && cc_e < n && (b[cc_e] == ' ' || b[cc_e] == '-') {
+                let groups: Vec<str> = [spell_digits(b[i + 1..cc_e])]
+                let total_d = cc_e - (i + 1)
+                let j = cc_e
+                while j < n && (b[j] == ' ' || b[j] == '-') && total_d <= 15 {
+                    let k = j + 1
+                    let ge = scan_digits(b, k, 6)
+                    if ge == k { break }
+                    total_d += ge - k
+                    groups.push(spell_digits(b[k..ge]))
+                    j = ge
+                }
+                if total_d >= 8 && total_d <= 15 && groups.len() >= 3 && is_word_end(b, j) {
+                    out.push_str("plus ")
+                    push_groups(mut out, groups)
+                    i = j
+                    continue
+                }
+            }
+        }
+        // 1b. Leading-zero national phones: "0800 123 456", "020 7946 0958"
+        if is_word_start(b, i) && b[i] == '0' && i + 2 < n && is_ascii_digit(b[i + 1]) {
+            let g0_e = scan_digits(b, i, 5)
+            if g0_e - i >= 3 && g0_e - i <= 5 && g0_e < n && (b[g0_e] == ' ' || b[g0_e] == '-') {
+                let groups: Vec<str> = [spell_digits(b[i..g0_e])]
+                let total_d = g0_e - i
+                let j = g0_e
+                while j < n && (b[j] == ' ' || b[j] == '-') && groups.len() < 4 {
+                    let k = j + 1
+                    let ge = scan_digits(b, k, 5)
+                    let glen = ge - k
+                    if glen < 2 || glen > 5 { break }
+                    total_d += glen
+                    groups.push(spell_digits(b[k..ge]))
+                    j = ge
+                }
+                if groups.len() >= 2 && total_d >= 7 && total_d <= 12 && is_word_end(b, j) {
+                    push_groups(mut out, groups)
+                    i = j
+                    continue
+                }
+            }
+        }
+        // 1c. 3-2-4 hyphenated numbers (e.g. SSN)
+        if is_word_start(b, i) && i + 11 <= n &&
+           scan_digits(b, i, 3) == i + 3 && b[i + 3] == '-' &&
+           scan_digits(b, i + 4, 2) == i + 6 && b[i + 6] == '-' &&
+           scan_digits(b, i + 7, 4) == i + 11 && is_word_end(b, i + 11) {
+            push_groups(mut out, [spell_digits(b[i..i + 3]), spell_digits(b[i + 4..i + 6]), spell_digits(b[i + 7..i + 11])])
+            i += 11
+            continue
+        }
+        // 2. Codes & digit-by-digit sequences after text/code/PIN/order/dial/#
+        if b[i] == '#' && i + 1 < n && is_ascii_digit(b[i + 1]) {
+            let de = scan_digits(b, i + 1, 16)
+            let dlen = de - (i + 1)
+            let plain_num = is_word_end(b, de) && (de == n || (b[de] != '/' && b[de] != ':')) &&
+                            !(de + 1 < n && (b[de] == '.' || b[de] == ',') && is_ascii_digit(b[de + 1]))
+            if plain_num && (dlen >= 5 || (dlen == 4 && is_code_cue(prev_alpha_word(b, i)))) {
+                out.push_str("number ")
+                out.push_str(spell_digits(b[i + 1..de]))
+                i = de
+                continue
+            }
+        }
+        if is_word_start(b, i) && is_ascii_digit(b[i]) {
+            let de = scan_digits(b, i, 16)
+            let dlen = de - i
+            let plain0 = dlen >= 2 && is_word_end(b, de) && (de == n || (b[de] != '/' && b[de] != ':' && b[de] != '%')) &&
+                         !(de + 1 < n && (b[de] == '.' || b[de] == ',') && is_ascii_digit(b[de + 1]))
+            if plain0 {
+                let pw = prev_alpha_word(b, i)
+                let p2 = prev2_alpha_word(b, i)
+                let text_to = ascii_eq_ci(pw, "to") && {
+                    let k = if i > 24 { i - 24 } else { 0 }
+                    for p in k..i { if p + 4 <= i && ascii_eq_ci(b[p..p + 4], "text") { break true } } else { false }
+                }
+                let cue = text_to || is_code_cue(pw) || (in_ci(pw, ["is", "was", "number", "no", "at", "code", "id"]) && is_code_cue(p2))
+                if cue {
+                    let groups: Vec<str> = [spell_digits(b[i..de])]
+                    let tot = dlen
+                    let j = de
+                    while j < n && (b[j] == ' ' || b[j] == '-') && groups.len() < 4 {
+                        let k = j + 1
+                        let ge = scan_digits(b, k, 7)
+                        let gl = ge - k
+                        if gl < 2 || gl > 6 || !is_word_end(b, ge) || (ge < n && (b[ge] == '/' || b[ge] == ':')) ||
+                           (ge + 1 < n && (b[ge] == '.' || b[ge] == ',') && is_ascii_digit(b[ge + 1])) { break }
+                        tot += gl
+                        groups.push(spell_digits(b[k..ge]))
+                        j = ge
+                    }
+                    if groups.len() >= 2 && tot >= 4 && !(groups.len() >= 3 && tot >= 7 && tot <= 11 && b[de] == '-') {
+                        push_groups(mut out, groups)
+                        i = j
+                        continue
+                    }
+                    if dlen == 3 && in_cs(b[i..de], ["911", "411", "311", "811", "999", "112"]) && in_ci(pw, ["dial", "call", "calling"]) {
+                        out.push_str(spell_digits(b[i..de]))
+                        i = de
+                        continue
+                    }
+                    if dlen >= 4 && !is_count_noun_after_num(next_alpha_word(b, de)) {
+                        out.push_str(spell_digits(b[i..de]))
+                        i = de
+                        continue
+                    }
+                }
+            }
+        }
+        // 3. US/NANP phone numbers: 555-0123, (800) 555-0199, +1-800-555-0144, 617.555.0190
+        let try_phone = (b[i] == '+' && i + 1 < n && b[i + 1] == '1') ||
+                        (b[i] == '(' && i + 4 < n && is_ascii_digit(b[i + 1])) ||
+                        (is_word_start(b, i) && is_ascii_digit(b[i]))
+        if try_phone {
+            let j = i
+            let digits = std.bytes.Bytes.with_capacity(12)
+            let ok = true
+            if j < n && b[j] == '+' {
+                if j + 1 < n && b[j + 1] == '1' {
+                    digits.push_byte('1'); j += 2
+                    if j < n && is_phone_sep(b[j]) { j += 1 }
+                } else { ok = false }
+            } else if j + 2 < n && b[j] == '1' && is_phone_sep(b[j + 1]) {
+                let k = j + 2
+                let k1 = if k + 4 < n && b[k] == '(' && scan_digits(b, k + 1, 3) == k + 4 && b[k + 4] == ')' { k + 5 }
+                    else if scan_digits(b, k, 3) == k + 3 { k + 3 } else { k }
+                if k1 > k && k1 < n && is_phone_sep(b[k1]) && scan_digits(b, k1 + 1, 3) == k1 + 4 {
+                    let k2 = if k1 + 4 < n && is_phone_sep(b[k1 + 4]) { k1 + 5 } else { k1 + 4 }
+                    if scan_digits(b, k2, 4) == k2 + 4 { digits.push_byte('1'); j += 2 }
+                }
+            }
+            let had_paren = false
+            if ok {
+                if j + 4 < n && b[j] == '(' && scan_digits(b, j + 1, 3) == j + 4 && b[j + 4] == ')' {
+                    digits.push_bytes(b[j + 1..j + 4]); j += 5; had_paren = true
+                } else if scan_digits(b, j, 3) == j + 3 {
+                    digits.push_bytes(b[j..j + 3]); j += 3
+                } else { ok = false }
+            }
+            if ok && ((j < n && is_phone_sep(b[j])) || (had_paren && j < n && is_ascii_digit(b[j]))) {
+                if j < n && is_phone_sep(b[j]) { j += 1 }
+                if scan_digits(b, j, 3) == j + 3 {
+                    digits.push_bytes(b[j..j + 3]); j += 3
+                    let k = if j < n && is_phone_sep(b[j]) { j + 1 } else { j }
+                    let tail = scan_digits(b, k, 4)
+                    if tail > k { digits.push_bytes(b[k..tail]); j = tail }
+                    let dview = digits.view_of()
+                    if dview.len() >= 7 && dview.len() <= 11 && is_word_end(b, j) {
+                        let start: u64 = 0
+                        let first_grp = true
+                        if dview.len() == 11 && dview[0] == '1' {
+                            out.push_str("one"); first_grp = false; start = 1
+                        }
+                        let cuts: [u64; 4] = if dview.len() - start == 7 {
+                            [start, start + 3, dview.len(), dview.len()]
+                        } else {
+                            [start, start + 3, start + 6, dview.len()]
+                        }
+                        for g in 0u64..3 {
+                            let a = cuts[g]
+                            let e = std.num.min(cuts[g + 1], dview.len())
+                            if a >= e { continue }
+                            if !first_grp { out.push_str(", ") }
+                            first_grp = false
+                            out.push_str(spell_digits(dview[a..e]))
+                        }
+                        i = j
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Pass 7: Currency, fractions/ratios, magnitudes, and numeric ranges
+// ---------------------------------------------------------------------------
+
+priv fn scan_magnitude(b: [u8], at: u64, allow_lowercase_letter: bool) -> (u64, str, bool) {
+    let n = b.len()
+    if at >= n { return (at, "", false) }
+    if at + 2 <= n && is_word_end(b, at + 2) {
+        let m = lookup_ci(b[at..at + 2], [("bn", "billion"), ("mn", "million"), ("tn", "trillion")])
+        if m.len() > 0 { return (at + 2, m, true) }
+    }
+    let full: [str; 4] = ["thousand", "million", "billion", "trillion"]
+    for w in full {
+        let l = w.len()
+        if at + l <= n && ascii_eq_ci(b[at..at + l], w) && is_word_end(b, at + l) {
+            return (at + l, w.clone(), true)
+        }
+    }
+    if is_word_end(b, at + 1) {
+        let c = b[at]
+        if c == 'K' || (allow_lowercase_letter && c == 'k') { return (at + 1, "thousand", false) }
+        if c == 'M' || (allow_lowercase_letter && c == 'm') { return (at + 1, "million", false) }
+        if c == 'B' || (allow_lowercase_letter && c == 'b') { return (at + 1, "billion", false) }
+        if c == 'T' || (allow_lowercase_letter && c == 't') { return (at + 1, "trillion", false) }
+    }
+    (at, "", false)
+}
+
+priv fn scan_per_unit(b: [u8], at: u64) -> (u64, str) {
+    let n = b.len()
+    if at >= n || b[at] != '/' { return (at, "") }
+    let p = at + 1
+    if p < n && is_space_byte(b[p]) { p += 1 }
+    let (sq_e, sq_sing, _) = scan_sq_unit(b, p)
+    if sq_e > p { return (sq_e, sq_sing) }
+    let we = p
+    while we < n && is_ascii_alpha(b[we]) { we += 1 }
+    if we == p { return (at, "") }
+    let e = if we < n && b[we] == '.' { we + 1 } else { we }
+    if !is_word_end(b, e) { return (at, "") }
+    let unit = lookup_per_unit(b[p..we])
+    if unit.len() > 0 { (e, unit) } else { (at, "") }
+}
+
+priv fn push_spoken_money(mut out: std.bytes.Bytes, neg: bool, raw: [u8], mag: str, cur: CurrencyInfo, attr_sing: bool) {
+    if neg { out.push_str("minus ") }
+    let dot: u64 = raw.len()
+    for k in 0..raw.len() { if raw[k] == '.' { dot = k; break } }
+    if mag.len() > 0 {
+        let frac_nz = dot < raw.len() && for k in dot + 1..raw.len() {
+            if raw[k] != '0' { break true }
+        } else { false }
+        out.push_str(if frac_nz { decimal_str(raw) } else { cardinal_digits(raw[0..dot]) })
+        out.push_byte(' ')
+        out.push_str(mag)
+        out.push_byte(' ')
+        out.push_str(if attr_sing { cur.singular } else { cur.plural })
+        return
+    }
+    if dot < raw.len() && cur.sub_plur.len() > 0 {
+        let d_part = raw[0..dot]
+        let c_part = raw[dot + 1..raw.len()]
+        let extra_nz = for k in 2..c_part.len() { if c_part[k] != '0' { break true } } else { false }
+        if extra_nz {
+            out.push_str(decimal_str(raw))
+            out.push_byte(' ')
+            out.push_str(if attr_sing { cur.singular } else { cur.plural })
+            return
+        }
+        let d_val = parse_no_comma(d_part)
+        let c0: u64 = if c_part.len() >= 1 && is_ascii_digit(c_part[0]) { (c_part[0] - '0').to_u64() } else { 0 }
+        let c1: u64 = if c_part.len() >= 2 && is_ascii_digit(c_part[1]) { (c_part[1] - '0').to_u64() } else { 0 }
+        let cents = c0 * 10 + c1
+        if d_part.len() == 0 && cents > 0 {
+            out.push_str(cardinal_u64(cents))
+            out.push_byte(' ')
+            out.push_str(if cents == 1 { cur.sub_sing } else { cur.sub_plur })
+            return
+        }
+        out.push_str(if d_part.len() > 0 { cardinal_digits(d_part) } else { "zero" })
+        out.push_byte(' ')
+        out.push_str(if d_val == 1 || attr_sing { cur.singular } else { cur.plural })
+        if cents > 0 {
+            out.push_str(" and ")
+            out.push_str(cardinal_u64(cents))
+            out.push_byte(' ')
+            out.push_str(if cents == 1 { cur.sub_sing } else { cur.sub_plur })
+        }
+        return
+    }
+    let d_val = parse_no_comma(raw)
+    out.push_str(if dot < raw.len() { decimal_str(raw) } else { cardinal_digits(raw) })
+    out.push_byte(' ')
+    out.push_str(if (d_val == 1 && dot == raw.len()) || attr_sing { cur.singular } else { cur.plural })
+}
+
+priv fn push_per_unit(mut out: std.bytes.Bytes, b: [u8], end: u64) -> u64 {
+    let (pu_end, pu_word) = scan_per_unit(b, end)
+    if pu_word.len() == 0 { return end }
+    out.push_str(" per ")
+    out.push_str(pu_word)
+    if pu_end > end && b[pu_end - 1] == '.' && is_sentence_end_after(b, pu_end) { out.push_byte('.') }
+    pu_end
+}
+
+priv fn is_usual_fraction_den(den: u64) -> bool {
+    match den {
+        2 | 3 | 4 | 5 | 6 | 8 | 9 | 10 | 12 | 16 | 32 | 64 | 100 => true
+        _ => false
+    }
+}
+
+priv fn push_spoken_fraction(mut out: std.bytes.Bytes, a: u64, den: u64) {
+    if a == 1 && den == 2 { out.push_str("a half") }
+    else if den == 2 { out.push_str(cardinal_u64(a)); out.push_str(" halves") }
+    else if a == 1 && den == 3 { out.push_str("a third") }
+    else if a == 2 && den == 3 { out.push_str("two thirds") }
+    else if a == 1 && den == 4 { out.push_str("a quarter") }
+    else if den == 4 { out.push_str(cardinal_u64(a)); out.push_str(" quarters") }
+    else if a == 1 && den == 8 { out.push_str("an eighth") }
+    else {
+        out.push_str(cardinal_u64(a))
+        out.push_byte(' ')
+        out.push_str(ordinal_u64(den))
+        if a != 1 { out.push_byte('s') }
+    }
+}
+
+priv fn norm_money_frac_mag_ranges(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n + 64)
+    let i: u64 = 0
+    let num_fail_until: u64 = 0
+    while i < n {
+        // 1. Optional minus + currency prefix: -$45.25, €3.5M, $2.5bn, £10k, $.506, $12.8 million
+        let neg = false
+        let cpos = i
+        if b[i] == '-' && (i == 0 || !is_word_byte(b[i - 1])) && match_currency_prefix(b, i + 1).bytes > 0 {
+            neg = true
+            cpos = i + 1
+        }
+        let cur = match_currency_prefix(b, cpos)
+        if cur.bytes > 0 {
+            let p = cpos + cur.bytes
+            if p < n && is_space_byte(b[p]) { p += 1 }
+            let num_end = if p + 1 < n && b[p] == '.' && is_ascii_digit(b[p + 1]) {
+                let d = p + 1
+                while d < n && is_ascii_digit(b[d]) { d += 1 }
+                d
+            } else {
+                scan_num(b, p)
+            }
+            if num_end > p {
+                let sp = if num_end < n && is_space_byte(b[num_end]) { num_end + 1 } else { num_end }
+                let (mag_end, mag_w, _) = scan_magnitude(b, sp, true)
+                let end = if mag_w.len() > 0 { mag_end } else { num_end }
+                // Single-currency range: "$5-7 per person", "€10-20", "$1.5-2.5M"
+                let has_r2 = end + 1 < n && b[end] == '-' && (is_ascii_digit(b[end + 1]) || (b[end + 1] == '.' && end + 2 < n && is_ascii_digit(b[end + 2])))
+                if has_r2 {
+                    let p2 = end + 1
+                    let n2_end = if p2 + 1 < n && b[p2] == '.' {
+                        let d = p2 + 1; while d < n && is_ascii_digit(b[d]) { d += 1 }; d
+                    } else {
+                        scan_num(b, p2)
+                    }
+                    if n2_end > p2 && (n2_end == n || b[n2_end] != '-') {
+                        let sp2 = if n2_end < n && is_space_byte(b[n2_end]) { n2_end + 1 } else { n2_end }
+                        let (m2_end, m2_w, _) = scan_magnitude(b, sp2, true)
+                        let end2 = if m2_w.len() > 0 { m2_end } else { n2_end }
+                        let raw1 = b[p..num_end]
+                        let raw2 = b[p2..n2_end]
+                        let dot1 = for k in 0..raw1.len() { if raw1[k] == '.' { break true } } else { false }
+                        let dot2 = for k in 0..raw2.len() { if raw2[k] == '.' { break true } } else { false }
+                        let attr_sing = (!dot2 || m2_w.len() > 0) && is_money_attributive(b, i, end2)
+                        if dot1 && mag_w.len() == 0 && m2_w.len() == 0 {
+                            push_spoken_money(mut out, neg, raw1, "", cur, false)
+                            out.push_str(" to ")
+                            push_spoken_money(mut out, false, raw2, "", cur, attr_sing)
+                        } else {
+                            if neg { out.push_str("minus ") }
+                            out.push_str(if dot1 { decimal_str(raw1) } else { cardinal_digits(raw1) })
+                            if mag_w.len() > 0 { out.push_byte(' '); out.push_str(mag_w) }
+                            out.push_str(" to ")
+                            push_spoken_money(mut out, false, raw2, m2_w, cur, attr_sing)
+                        }
+                        i = push_per_unit(mut out, b, end2)
+                        continue
+                    }
+                }
+                let has_dot = for k in p..num_end { if b[k] == '.' { break true } } else { false }
+                let attr_sing = (!has_dot || mag_w.len() > 0) && is_money_attributive(b, i, end)
+                push_spoken_money(mut out, neg, b[p..num_end], mag_w, cur, attr_sing)
+                end = push_per_unit(mut out, b, end)
+                if end < n && b[end] == '-' && end + 1 < n && match_currency_prefix(b, end + 1).bytes > 0 {
+                    out.push_str(" to ")
+                    i = end + 1
+                    continue
+                }
+                i = end
+                continue
+            }
+        }
+
+        if is_word_start(b, i) && is_ascii_digit(b[i]) {
+            // 2a. Mixed fractions: "3 1/2 pizzas"
+            let whole_e = scan_digits(b, i, 4)
+            if whole_e > i && whole_e < n && b[whole_e] == ' ' {
+                let fs = whole_e + 1
+                let num_f = scan_digits(b, fs, 2)
+                if num_f > fs && num_f < n && b[num_f] == '/' {
+                    let den_f = scan_digits(b, num_f + 1, 2)
+                    if den_f > num_f + 1 && is_word_end(b, den_f) && (den_f == n || b[den_f] != '/') {
+                        let a = parse_small_u64(b[fs..num_f]) ?? 0
+                        let den = parse_small_u64(b[num_f + 1..den_f]) ?? 0
+                        if a > 0 && den > 1 && a < den {
+                            out.push_str(cardinal_digits(b[i..whole_e]))
+                            out.push_str(" and ")
+                            push_spoken_fraction(mut out, a, den)
+                            i = den_f
+                            continue
+                        }
+                    }
+                }
+            }
+            // 2b. Fractions & ratios: d{1,3}/d{1,3}
+            let num_f = scan_digits(b, i, 3)
+            if num_f > i && num_f < n && b[num_f] == '/' {
+                let den_f = scan_digits(b, num_f + 1, 3)
+                if den_f > num_f + 1 && is_word_end(b, den_f) && (den_f == n || b[den_f] != '/') {
+                    let a = parse_small_u64(b[i..num_f]) ?? 0
+                    let den = parse_small_u64(b[num_f + 1..den_f]) ?? 0
+                    if den > 0 {
+                        if a == 24 && den == 7 {
+                            out.push_str("twenty-four seven")
+                        } else if a == 9 && den == 11 {
+                            out.push_str("nine eleven")
+                        } else if a > 0 && is_usual_fraction_den(den) &&
+                                  (a < den || ((den == 2 || den == 3 || den == 4) && a < 10 && a % den != 0)) {
+                            push_spoken_fraction(mut out, a, den)
+                        } else {
+                            out.push_str(cardinal_u64(a))
+                            out.push_str(" over ")
+                            out.push_str(cardinal_u64(den))
+                        }
+                        i = den_f
+                        continue
+                    }
+                }
+            }
+            // 3. Number + [magnitude] + trailing currency code, or contextual standalone magnitude
+            if i >= num_fail_until {
+                let m_num = scan_num(b, i)
+                if m_num > i {
+                    let sp = m_num
+                    while sp < n && is_space_byte(b[sp]) { sp += 1 }
+                    let (mag_end, mag_w, explicit_mag) = scan_magnitude(b, sp, false)
+                    let after_mag = if mag_w.len() > 0 { mag_end } else { m_num }
+                    let sp2 = after_mag
+                    while sp2 < n && is_space_byte(b[sp2]) { sp2 += 1 }
+                    let tcur = match_currency_code(b, sp2)
+                    if tcur.bytes > 0 {
+                        let end = sp2 + tcur.bytes
+                        let has_dot = for k in i..m_num { if b[k] == '.' { break true } } else { false }
+                        let attr_sing = (!has_dot || mag_w.len() > 0) && is_money_attributive(b, i, end)
+                        push_spoken_money(mut out, false, b[i..m_num], mag_w, tcur, attr_sing)
+                        i = push_per_unit(mut out, b, end)
+                        continue
+                    }
+                    if mag_w.len() > 0 && (explicit_mag || (sp == m_num && !(mag_end < n && b[mag_end] == '.') && is_magnitude_context_word(next_alpha_word(b, mag_end)))) {
+                        out.push_str(decimal_str(b[i..m_num]))
+                        out.push_byte(' ')
+                        out.push_str(mag_w)
+                        i = mag_end
+                        continue
+                    }
+                    num_fail_until = m_num
+                }
+            }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Pass 8: Measurement units, degrees, feet/inches, and compound durations
+// ---------------------------------------------------------------------------
+
+priv fn push_count(mut out: std.bytes.Bytes, v: u64, sing: str, plur: str) {
+    out.push_str(cardinal_u64(v))
+    out.push_byte(' ')
+    out.push_str(if v == 1 { sing } else { plur })
+}
+
+priv fn push_qty_unit(mut out: std.bytes.Bytes, prefix: str, word: str, use_sing: bool) {
+    out.push_str(prefix)
+    out.push_byte(' ')
+    out.push_str(if use_sing { singular_unit(word) } else { word })
+}
+
+priv fn is_one_literal(raw: [u8]) -> bool {
+    let clean = std.bytes.Bytes.with_capacity(raw.len())
+    for c in raw { if c != ',' { clean.push_byte(c) } }
+    let v = clean.view_of()
+    ascii_eq_cs(v, "1") || ascii_eq_cs(v, "1.0")
+}
+
+priv fn is_attributive_unit(b: [u8], uend: u64) -> bool {
+    let n = b.len()
+    let p = uend
+    while p < n && is_space_byte(b[p]) { p += 1 }
+    if p == uend || p >= n { return false }
+    if b[p] == '(' {
+        let q = p + 1
+        while q < n && b[q] != ')' && q - p < 24 { q += 1 }
+        if q < n && b[q] == ')' {
+            p = q + 1
+            while p < n && is_space_byte(b[p]) { p += 1 }
+        }
+    }
+    if p >= n || !is_ascii_alpha(b[p]) { return false }
+    let we = p
+    while we < n && is_ascii_alpha(b[we]) { we += 1 }
+    is_unit_attr_head(b[p..we])
+}
+
+/// Scans a duration part like `1h`, `30m`, `15s` -> `(end, value, kind: 1=h 2=m 3=s 0=none)`.
+priv fn scan_dur_part(b: [u8], at: u64) -> (u64, u64, u8) {
+    let n = b.len()
+    let de = scan_digits(b, at, 3)
+    if de == at || de >= n { return (at, 0, 0) }
+    let us = if b[de] == ' ' { de + 1 } else { de }
+    let ue = us
+    while ue < n && is_ascii_alpha(b[ue]) { ue += 1 }
+    if ue == us || !is_word_end(b, ue) { return (at, 0, 0) }
+    let u = b[us..ue]
+    let k: u8 = if ascii_eq_cs(u, "h") || ascii_eq_ci(u, "hr") || ascii_eq_ci(u, "hrs") { 1 }
+        else if ascii_eq_cs(u, "m") || ascii_eq_ci(u, "min") || ascii_eq_ci(u, "mins") { 2 }
+        else if ascii_eq_cs(u, "s") || ascii_eq_ci(u, "sec") || ascii_eq_ci(u, "secs") { 3 }
+        else { 0 }
+    if k == 0 { (at, 0, 0) } else { (ue, parse_small_u64(b[at..de]) ?? 0, k) }
+}
+
+priv fn format_unit_num(b: [u8], i: u64, num_end: u64, has_range: bool, n2_start: u64, r_end: u64) -> str {
+    if has_range {
+        "${decimal_str(b[i..num_end])} to ${decimal_str(b[n2_start..r_end])}"
+    } else {
+        decimal_str(b[i..num_end])
+    }
+}
+
+priv fn norm_units(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n + 48)
+    let i: u64 = 0
+    let deg_fail_until: u64 = 0
+    let num_fail_until: u64 = 0
+    while i < n {
+        // 1. Degrees: [-−]?[\d.]+\s?°\s?[CF]\b
+        let neg = false
+        let num_start = i
+        if b[i] == '-' && (i == 0 || !is_word_byte(b[i - 1])) {
+            neg = true; num_start = i + 1
+        } else if is_minus_utf8(b, i) {
+            neg = true; num_start = i + 3
+        }
+        if num_start >= deg_fail_until && num_start < n && is_ascii_digit(b[num_start]) {
+            let num_end = num_start
+            while num_end < n && (is_ascii_digit(b[num_end]) || b[num_end] == '.') { num_end += 1 }
+            let dpos = if num_end < n && is_space_byte(b[num_end]) { num_end + 1 } else { num_end }
+            if is_degree_at(b, dpos) {
+                let upos = if dpos + 2 < n && is_space_byte(b[dpos + 2]) { dpos + 3 } else { dpos + 2 }
+                if upos < n && (b[upos] == 'C' || b[upos] == 'c' || b[upos] == 'F' || b[upos] == 'f') && is_word_end(b, upos + 1) {
+                    if neg { out.push_str("minus ") }
+                    out.push_str(decimal_str(b[num_start..num_end]))
+                    out.push_str(" degrees ")
+                    out.push_str(if ascii_lower_byte(b[upos]) == 'c' { "Celsius" } else { "Fahrenheit" })
+                    i = upos + 1
+                    continue
+                }
+            }
+            deg_fail_until = num_end
+        }
+
+        // 2. Feet/inches, compound durations, and units after numbers
+        if is_word_start(b, i) && is_ascii_digit(b[i]) {
+            // 2a. Feet & inches with quotes: 6'2", 5'11"
+            let ft_end = scan_digits(b, i, 2)
+            if ft_end > i && ft_end < n && b[ft_end] == '\'' {
+                let p = if ft_end + 1 < n && b[ft_end + 1] == ' ' { ft_end + 2 } else { ft_end + 1 }
+                let in_end = scan_digits(b, p, 2)
+                if in_end > p && in_end < n && b[in_end] == '"' {
+                    let ft_v = parse_small_u64(b[i..ft_end]) ?? 999
+                    let in_v = parse_small_u64(b[p..in_end]) ?? 999
+                    if ft_v <= 99 && in_v <= 11 {
+                        push_count(mut out, ft_v, "foot", "feet")
+                        out.push_byte(' ')
+                        push_count(mut out, in_v, "inch", "inches")
+                        i = in_end + 1
+                        continue
+                    }
+                }
+            }
+            // 2b. "6 ft 2 in" / "5 ft. 11 in."
+            if ft_end > i && ft_end + 4 < n {
+                let sp = if b[ft_end] == ' ' { ft_end + 1 } else { ft_end }
+                if sp + 2 <= n && ascii_eq_ci(b[sp..sp + 2], "ft") {
+                    let aft = if sp + 2 < n && b[sp + 2] == '.' { sp + 3 } else { sp + 2 }
+                    if aft < n && b[aft] == ' ' {
+                        let ins = aft + 1
+                        let ine = scan_digits(b, ins, 2)
+                        let sp2 = if ine < n && b[ine] == ' ' { ine + 1 } else { ine }
+                        if ine > ins && sp2 + 2 <= n && ascii_eq_ci(b[sp2..sp2 + 2], "in") {
+                            let aend = if sp2 + 2 < n && b[sp2 + 2] == '.' { sp2 + 3 } else { sp2 + 2 }
+                            if is_word_end(b, aend) {
+                                push_count(mut out, parse_small_u64(b[i..ft_end]) ?? 0, "foot", "feet")
+                                out.push_byte(' ')
+                                push_count(mut out, parse_small_u64(b[ins..ine]) ?? 0, "inch", "inches")
+                                i = aend; continue
+                            }
+                        }
+                    }
+                }
+            }
+            // 2c. Compound durations: "1h 30m [15s]", "45m 10s"
+            let (e1, v1, k1) = scan_dur_part(b, i)
+            if (k1 == 1 || k1 == 2) && e1 < n && b[e1] == ' ' {
+                let (e2, v2, k2) = scan_dur_part(b, e1 + 1)
+                if k2 == k1 + 1 {
+                    push_count(mut out, v1, if k1 == 1 { "hour" } else { "minute" }, if k1 == 1 { "hours" } else { "minutes" })
+                    out.push_byte(' ')
+                    push_count(mut out, v2, if k2 == 2 { "minute" } else { "second" }, if k2 == 2 { "minutes" } else { "seconds" })
+                    let end = e2
+                    if k2 == 2 && end < n && b[end] == ' ' {
+                        let (e3, v3, k3) = scan_dur_part(b, end + 1)
+                        if k3 == 3 { out.push_byte(' '); push_count(mut out, v3, "second", "seconds"); end = e3 }
+                    }
+                    i = end; continue
+                }
+            }
+
+            if i >= num_fail_until {
+                let num_end = scan_num(b, i)
+                if num_end > i {
+                    // Optional range before unit/degree: "65-95 mmHg", "10-20 kg", "20-30 °C"
+                    let has_range = false
+                    let r_end = num_end
+                    let n2_start = num_end
+                    if num_end + 1 < n && b[num_end] == '-' && is_ascii_digit(b[num_end + 1]) {
+                        let ne2 = scan_num(b, num_end + 1)
+                        if ne2 > num_end + 1 && (ne2 == n || b[ne2] != '-') {
+                            has_range = true
+                            n2_start = num_end + 1
+                            r_end = ne2
+                        }
+                    }
+                    let up = r_end
+                    let attached = true
+                    if up < n && is_space_byte(b[up]) { up += 1; attached = false }
+                    // Degree range: "20-30 °C"
+                    if has_range && is_degree_at(b, up) {
+                        let upos = if up + 2 < n && is_space_byte(b[up + 2]) { up + 3 } else { up + 2 }
+                        if upos < n && (b[upos] == 'C' || b[upos] == 'c' || b[upos] == 'F' || b[upos] == 'f') && is_word_end(b, upos + 1) {
+                            out.push_str(format_unit_num(b, i, num_end, has_range, n2_start, r_end))
+                            out.push_str(" degrees ")
+                            out.push_str(if ascii_lower_byte(b[upos]) == 'c' { "Celsius" } else { "Fahrenheit" })
+                            i = upos + 1
+                            continue
+                        }
+                    }
+                    // kΩ / MΩ / Ω
+                    if up < n && (b[up] == 'k' || b[up] == 'M') {
+                        let ol = omega_len_at(b, up + 1)
+                        if ol > 0 {
+                            out.push_str(format_unit_num(b, i, num_end, has_range, n2_start, r_end))
+                            out.push_str(if b[up] == 'k' { " kilo-ohms" } else { " mega-ohms" })
+                            i = up + 1 + ol
+                            continue
+                        }
+                    }
+                    let ol0 = omega_len_at(b, up)
+                    if ol0 > 0 {
+                        out.push_str(format_unit_num(b, i, num_end, has_range, n2_start, r_end))
+                        out.push_str(if !has_range && is_one_literal(b[i..num_end]) { " ohm" } else { " ohms" })
+                        i = up + ol0
+                        continue
+                    }
+                    // µs / µm / µg / µL / µV / µA / µW / µmol / µS/cm
+                    let ml = micro_len_at(b, up)
+                    if ml > 0 && up + ml < n {
+                        let ms = up + ml
+                        let me = ms
+                        while me < n && me - ms <= 8 && (is_ascii_alpha(b[me]) || b[me] == '/') { me += 1 }
+                        if me > ms && me - ms <= 6 && is_word_end(b, me) && (me == n || b[me] != '/') {
+                            let mword = lookup_micro_unit(b[ms..me])
+                            if mword.len() > 0 {
+                                push_qty_unit(mut out, format_unit_num(b, i, num_end, has_range, n2_start, r_end), mword, (!has_range && is_one_literal(b[i..num_end])) || is_attributive_unit(b, me))
+                                i = me; continue
+                            }
+                        }
+                    }
+                    // Two-word "sq ft" / "sq m"
+                    let (sq_e, sq_sing, sq_plur) = scan_sq_unit(b, up)
+                    if sq_e > up {
+                        let use_sing = (!has_range && is_one_literal(b[i..num_end])) || is_attributive_unit(b, sq_e)
+                        out.push_str(format_unit_num(b, i, num_end, has_range, n2_start, r_end)); out.push_byte(' ')
+                        out.push_str(if use_sing { sq_sing } else { sq_plur })
+                        i = sq_e; continue
+                    }
+                    // Slash units and power units (all known entries <= 9 bytes)
+                    let su = up
+                    while su < n && su - up <= 12 && (is_ascii_alnum(b[su]) || b[su] == '/') { su += 1 }
+                    if su > up && su - up <= 10 && is_word_end(b, su) && (su == n || b[su] != '/') {
+                        let sw = lookup_slash_unit(b[up..su])
+                        if sw.len() > 0 {
+                            push_qty_unit(mut out, format_unit_num(b, i, num_end, has_range, n2_start, r_end), sw, !has_range && is_one_literal(b[i..num_end]))
+                            i = su; continue
+                        }
+                        let pw = lookup_pow_unit(b[up..su])
+                        if pw.len() > 0 {
+                            push_qty_unit(mut out, format_unit_num(b, i, num_end, has_range, n2_start, r_end), pw, (!has_range && is_one_literal(b[i..num_end])) || is_attributive_unit(b, su))
+                            i = su; continue
+                        }
+                    }
+                    // Alphabetic units (allowing trailing "." on oz., lb., ft., min., etc.)
+                    let uend = up
+                    while uend < n && uend - up <= 8 && is_ascii_alpha(b[uend]) { uend += 1 }
+                    if uend > up && uend - up <= 6 && is_word_end(b, uend) {
+                        let utok = b[up..uend]
+                        if !has_range && attached && utok.len() == 1 && utok[0] == 's' {
+                            let pw = prev_alpha_word(b, i)
+                            if ascii_eq_ci(pw, "pound") || ascii_eq_ci(pw, "pounds") {
+                                out.push_str(cardinal_digits(b[i..num_end])); out.push_str(" shillings"); i = uend; continue
+                            }
+                            if (i >= 2 && b[i - 1] == '-' && is_ascii_alpha(b[i - 2])) ||
+                               in_ci(pw, ["the", "these", "those", "early", "mid", "late"]) {
+                                out.push_str(cardinal_digits(b[i..num_end])); out.push_str("'s"); i = uend; continue
+                            }
+                        }
+                        let has_dot = uend < n && b[uend] == '.'
+                        let is_dotted_unit = has_dot && in_ci(utok, [
+                            "oz", "lb", "lbs", "ft", "yd", "yds", "hr", "hrs",
+                            "min", "mins", "sec", "secs", "tsp", "tbsp", "gal", "in",
+                        ])
+                        let word = if is_dotted_unit && ascii_eq_ci(utok, "in") { "inches" } else { lookup_unit(utok, attached) }
+                        if word.len() > 0 && !(has_dot && !is_dotted_unit && !is_sentence_end_after(b, uend + 1)) {
+                            let end = if is_dotted_unit { uend + 1 } else { uend }
+                            push_qty_unit(mut out, format_unit_num(b, i, num_end, has_range, n2_start, r_end), word, (!has_range && is_one_literal(b[i..num_end])) || is_attributive_unit(b, end))
+                            if is_dotted_unit && is_sentence_end_after(b, end) { out.push_byte('.') }
+                            i = end; continue
+                        }
+                    }
+                    num_fail_until = num_end
+                }
+            }
+        }
+
+        // 3. Standalone mixed-case scientific units ("(mmHg)", "(kPa)") and culinary/measure units after fractions ("3/4 tsp. of salt")
+        if is_word_start(b, i) && is_ascii_alpha(b[i]) {
+            let ue = i
+            while ue < n && ue - i <= 10 && (is_ascii_alpha(b[ue]) || b[ue] == '/') { ue += 1 }
+            if ue > i && ue - i <= 8 && is_word_end(b, ue) && (ue == n || b[ue] != '/') {
+                let utok = b[i..ue]
+                let su = lookup_standalone_unit(utok)
+                if su.len() > 0 {
+                    out.push_str(su)
+                    i = ue
+                    continue
+                }
+                let has_dot = ue < n && b[ue] == '.'
+                let end = if has_dot { ue + 1 } else { ue }
+                let cul = lookup_ci(utok, [
+                    ("tsp", "teaspoon"), ("tbsp", "tablespoon"),
+                    ("oz", "ounce"), ("lb", "pound"), ("lbs", "pounds"),
+                    ("pt", "pint"), ("qt", "quart"),
+                ])
+                if cul.len() > 0 && (ascii_eq_ci(utok, "tsp") || ascii_eq_ci(utok, "tbsp") ||
+                   (has_dot && in_ci(prev_alpha_word(b, i), [
+                       "half", "halves", "quarter", "quarters", "third", "thirds",
+                       "eighth", "eighths", "fifth", "fifths", "one", "two", "three", "four", "five",
+                   ]))) {
+                    out.push_str(cul)
+                    if has_dot && is_sentence_end_after(b, end) { out.push_byte('.') }
+                    i = end
+                    continue
+                }
+            }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Pass 11: Bare numbers (leading decimals, negatives, leading-zero codes, years, cardinals)
+// ---------------------------------------------------------------------------
+
+priv fn norm_numbers(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n + 64)
+    let i: u64 = 0
+    let num_fail_until: u64 = 0
+    while i < n {
+        if b[i] == '.' && (i == 0 || is_space_byte(b[i - 1])) && i + 1 < n && is_ascii_digit(b[i + 1]) {
+            let de = i + 1
+            while de < n && is_ascii_digit(b[de]) { de += 1 }
+            if is_word_end(b, de) {
+                out.push_str("point ")
+                out.push_str(spell_digits(b[i + 1..de]))
+                i = de
+                continue
+            }
+        }
+
+        let prev_ok = i == 0 || (!is_word_byte(b[i - 1]) && b[i - 1] != '.')
+        if prev_ok && b[i] == '-' && i + 1 < n && is_ascii_digit(b[i + 1]) {
+            out.push_str("minus "); i += 1; continue
+        }
+        if prev_ok && is_minus_utf8(b, i) && i + 3 < n && is_ascii_digit(b[i + 3]) {
+            out.push_str("minus "); i += 3; continue
+        }
+
+        if is_word_start(b, i) && is_ascii_digit(b[i]) {
+            // Integer / year ranges and sports scores: d+ - d+ (runs after norm_units so "65-95 mmHg" keeps its unit)
+            let dend = i
+            while dend < n && is_ascii_digit(b[dend]) { dend += 1 }
+            if dend > i {
+                let p = if dend < n && is_space_byte(b[dend]) { dend + 1 } else { dend }
+                if p < n && b[p] == '-' {
+                    let q = if p + 1 < n && is_space_byte(b[p + 1]) { p + 2 } else { p + 1 }
+                    if q < n && is_ascii_digit(b[q]) {
+                        let d2 = q
+                        while d2 < n && is_ascii_digit(b[d2]) { d2 += 1 }
+                        if is_word_end(b, d2) && (d2 == n || b[d2] != '-') {
+                            let s1 = b[i..dend]
+                            let s2 = b[q..d2]
+                            let is_year_range = s1.len() == 4 && s2.len() == 4 && {
+                                let y1 = parse_small_u64(s1) ?? 0
+                                let y2 = parse_small_u64(s2) ?? 0
+                                y1 >= 1500 && y1 <= 2099 && y2 >= 1500 && y2 <= 2099 && y1 < y2
+                            }
+                            if is_year_range {
+                                out.push_str(year_to_words(parse_small_u64(s1) ?? 0))
+                                out.push_str(" to ")
+                                out.push_str(year_to_words(parse_small_u64(s2) ?? 0))
+                            } else {
+                                out.push_str(cardinal_digits(s1))
+                                out.push_str(" to ")
+                                out.push_str(cardinal_digits(s2))
+                            }
+                            i = d2
+                            continue
+                        }
+                    }
+                }
+            }
+            if i >= num_fail_until {
+                let end = scan_num(b, i)
+                if end > i && is_word_end(b, end) {
+                    let tok = b[i..end]
+                    let has_dot_or_comma = for k in 0..tok.len() {
+                        if tok[k] == '.' || tok[k] == ',' { break true }
+                    } else { false }
+                    if tok.len() >= 2 && tok[0] == '0' && !has_dot_or_comma {
+                        out.push_str(spell_digits(tok))
+                        i = end
+                        continue
+                    }
+                    // Room / flight / suite / gate / bus / route / apt / port 3- or 4-digit designators
+                    if !has_dot_or_comma && (tok.len() == 3 || tok.len() == 4) && is_designator_prefix(prev_alpha_word(b, i)) {
+                        let v = parse_small_u64(tok) ?? 0
+                        let hi = v / 100
+                        let lo = v % 100
+                        if lo == 0 {
+                            out.push_str(if hi % 10 == 0 && tok.len() == 4 { cardinal_u64(v) } else { "${cardinal_u64(hi)} hundred" })
+                        } else if lo < 10 {
+                            out.push_str("${cardinal_u64(hi)} oh ${small_word(lo)}")
+                        } else {
+                            out.push_str("${cardinal_u64(hi)} ${cardinal_u64(lo)}")
+                        }
+                        i = end
+                        continue
+                    }
+                    if tok.len() == 4 && !has_dot_or_comma {
+                        let y = parse_small_u64(tok) ?? 0
+                        let pw = prev_alpha_word(b, i)
+                        let p2 = prev2_alpha_word(b, i)
+                        let nw = next_alpha_word(b, end)
+                        let is_qty_of = ascii_eq_ci(pw, "of") &&
+                            in_ci(p2, ["total", "sum", "count", "size", "length", "limit", "maximum", "minimum", "average", "out"])
+                        let is_id_num = is_qty_of || is_count_noun_after_num(nw) || in_ci(pw, [
+                            "box", "number", "authors", "contributors", "rfc", "total", "count",
+                            "code", "error", "status", "exit", "page", "line", "step",
+                            "issue", "order", "serial", "section", "chapter", "figure", "table", "clause",
+                        ])
+                        let has_year_ctx = (ascii_eq_ci(pw, "of") && !is_qty_of) || is_month_word_ci(pw) ||
+                            in_ci(pw, ["in", "since", "by", "from", "until", "circa", "year"])
+                        if !is_id_num && ((y >= 1500 && y <= 2099) || (y >= 1100 && y <= 1900 && y % 100 == 0) || (has_year_ctx && y >= 1100 && y <= 2099)) {
+                            out.push_str(year_to_words(y))
+                            i = end
+                            continue
+                        }
+                    }
+                    out.push_str(decimal_str(tok))
+                    i = end
+                    continue
+                }
+                num_fail_until = end
+            }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}

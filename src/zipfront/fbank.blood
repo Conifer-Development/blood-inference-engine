@@ -1,0 +1,231 @@
+/// Kaldi-compatible 80-bin log-mel filterbank (16 kHz, 400-sample Povey window, 160-sample hop,
+/// 512-point FFT, snip_edges=false, high_freq=7600 Hz, dither=0).
+namespace bie.zipfront
+
+const FBANK_BINS: u64 = 80
+const FRAME_LEN: u64 = 400
+const FRAME_HOP: u64 = 160
+priv const PREEMPH: f32 = 0.97
+priv const ENERGY_FLOOR: f32 = 1.1920928955078125e-7 // 2^-23 (FLT_EPSILON)
+
+/// Sparse triangular mel filter covering contiguous FFT bins `[start..end)`.
+@derive(Copy)
+priv struct MelBand {
+    start: u64
+    end: u64
+    offset: u64
+}
+
+/// Precomputed Povey window, 512-point FFT twiddles, and sparse 80-bin Kaldi mel filterbank.
+struct Fbank {
+    priv fft: Fft512
+    priv window: Vec<f32>
+    priv bands: Vec<MelBand>
+    priv weights: Vec<f32>
+}
+
+priv fn hz_to_mel_f32(f: f32) -> f32 { 1127.0 * (1.0 + f / 700.0).ln() }
+
+fn Fbank.new() -> Fbank {
+    let window: Vec<f32> = Vec.with_capacity(FRAME_LEN)
+    let step = std.f64.TAU / 399.0
+    for k in 0..FRAME_LEN {
+        let hann = 0.5 - 0.5 * std.f64.cos(step * k.to_f64())
+        let clamped = if hann < 0.0 { 0.0 } else { hann }
+        window.push(clamped.pow(0.85).to_f32())
+    }
+
+    // Match kaldi-native-fbank's float32 mel boundary arithmetic.
+    let m_lo = hz_to_mel_f32(20.0)
+    let m_hi = hz_to_mel_f32(7600.0)
+    let mel_step = (m_hi - m_lo) / (FBANK_BINS + 1).to_f32()
+
+    let bands: Vec<MelBand> = Vec.with_capacity(FBANK_BINS)
+    let weights: Vec<f32> = []
+    for j in 0..FBANK_BINS {
+        let left = m_lo + j.to_f32() * mel_step
+        let center = m_lo + (j + 1).to_f32() * mel_step
+        let right = m_lo + (j + 2).to_f32() * mel_step
+        let dl = center - left
+        let dr = right - center
+
+        let start = FFT_HALF
+        let end: u64 = 0
+        let offset = weights.len()
+        let dense: [f32; 256] = [0.0; 256]
+        for b in 0..FFT_HALF {
+            let mel = hz_to_mel_f32(31.25 * b.to_f32())
+            let up = (mel - left) / dl
+            let down = (right - mel) / dr
+            let w = std.num.min(up, down)
+            let val = if w > 0.0 { w } else { 0.0f32 }
+            dense[b] = val
+            if val > 0.0 {
+                if start == FFT_HALF { start = b }
+                end = b + 1
+            }
+        }
+        if start < end {
+            for b in start..end { weights.push(dense[b]) }
+        } else {
+            start = 0
+            end = 0
+        }
+        bands.push(MelBand { start, end, offset })
+    }
+
+    Fbank { fft: Fft512.new(), window: move window, bands: move bands, weights: move weights }
+}
+
+/// Number of Kaldi `snip_edges=false` frames for `samples` samples.
+pub fn fbank_frames(samples: u64) -> u64 {
+    if samples < 80 { 0 } else { (samples + 80) / FRAME_HOP }
+}
+
+/// Reflects `idx` into `0..n` including edge samples (`-1 -> 0`, `n -> n - 1`), repeating as needed.
+@inline(always)
+priv fn reflect_index(idx: i64, n: i64) -> u64 requires n > 0 {
+    let i = idx
+    while i < 0 || i >= n {
+        if i < 0 { i = -i - 1 } else { i = 2 * n - 1 - i }
+    }
+    i.to_u64()
+}
+
+/// Computes the mean of 400 floats using 4x8 SIMD accumulators in a fixed order.
+@inline(always)
+priv fn frame_mean(frame: [f32]) -> f32 requires frame.len() == FRAME_LEN {
+    let z = std.simd.f32x8.splat(0.0)
+    let (s0, s1, s2, s3) = (z, z, z, z)
+    let i: u64 = 0
+    while i + 32 <= FRAME_LEN {
+        s0 = s0 + std.simd.f32x8.load_slice(frame, i)
+        s1 = s1 + std.simd.f32x8.load_slice(frame, i + 8)
+        s2 = s2 + std.simd.f32x8.load_slice(frame, i + 16)
+        s3 = s3 + std.simd.f32x8.load_slice(frame, i + 24)
+        i += 32
+    }
+    while i + 8 <= FRAME_LEN {
+        s0 = s0 + std.simd.f32x8.load_slice(frame, i)
+        i += 8
+    }
+    std.simd.f32x8.reduce_add((s0 + s1) + (s2 + s3)) * (1.0 / 400.0)
+}
+
+/// Centers `frame` by subtracting `mean`, applies pre-emphasis (0.97), and multiplies by `window`.
+@inline(always)
+priv fn prepare_frame(mut frame: [f32], window: [f32]) requires frame.len() == FRAME_LEN && window.len() == FRAME_LEN {
+    let mean = frame_mean(frame)
+    let mean_v = std.simd.f32x8.splat(mean)
+    let i: u64 = 0
+    while i + 8 <= FRAME_LEN {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(frame, i) - mean_v, mut frame, i)
+        i += 8
+    }
+    // Pre-emphasize in reverse using each sample's own previous centered value.
+    let k: u64 = FRAME_LEN - 1
+    while k > 0 {
+        frame[k] = (-PREEMPH).fma(frame[k - 1], frame[k])
+        k -= 1
+    }
+    frame[0] = (-PREEMPH).fma(frame[0], frame[0])
+
+    i = 0
+    while i + 8 <= FRAME_LEN {
+        let v = std.simd.f32x8.load_slice(frame, i) * std.simd.f32x8.load_slice(window, i)
+        std.simd.f32x8.store_slice(v, mut frame, i)
+        i += 8
+    }
+}
+
+/// Scalar twin of `prepare_frame`, preserving the exact arithmetic order of `frame_mean` and FMA.
+priv fn prepare_frame_scalar(mut frame: [f32], window: [f32]) requires frame.len() == FRAME_LEN && window.len() == FRAME_LEN {
+    let s: [f32; 32] = [0.0; 32]
+    let i: u64 = 0
+    while i + 32 <= FRAME_LEN {
+        for j in 0..32u64 { s[j] += frame[i + j] }
+        i += 32
+    }
+    while i + 8 <= FRAME_LEN {
+        for j in 0..8u64 { s[j] += frame[i + j] }
+        i += 8
+    }
+    let total: f32 = 0.0
+    for j in 0..8u64 { total += (s[j] + s[j + 8]) + (s[j + 16] + s[j + 24]) }
+    let mean = total * (1.0 / 400.0)
+    for j in 0..FRAME_LEN { frame[j] -= mean }
+    let k: u64 = FRAME_LEN - 1
+    while k > 0 {
+        frame[k] = (-PREEMPH).fma(frame[k - 1], frame[k])
+        k -= 1
+    }
+    frame[0] = (-PREEMPH).fma(frame[0], frame[0])
+    for j in 0..FRAME_LEN { frame[j] *= window[j] }
+}
+
+/// Reusable buffers for `Fbank.compute` (zero steady-state allocations).
+struct FbankScratch {
+    priv fft: FftScratch
+    priv frame: [f32; 400]
+    priv power: [f32; 256]
+}
+
+fn FbankScratch.new() -> FbankScratch {
+    FbankScratch {
+        fft: FftScratch.new()
+        frame: [0.0; 400]
+        power: [0.0; 256]
+    }
+}
+
+/// Computes `F x 80` Kaldi log-mel features into `out` (clearing `out` first).
+/// Fails if any sample in `pcm` is non-finite.
+fn Fbank.compute(fb: Fbank, pcm: [f32], mut s: FbankScratch, mut out: Vec<f32>) fails { Error } {
+    out.clear()
+    for x in pcm {
+        if !x.is_finite() { fail Error { message: "non-finite audio sample" } }
+    }
+    let n = pcm.len()
+    let frames = fbank_frames(n)
+    if frames == 0 { return }
+
+    let total = frames * FBANK_BINS
+    out.reserve(total)
+    for _ in 0..total { out.push(0.0) }
+
+    let n_i64 = n.to_i64()
+    let window = fb.window.view_of()
+    let bands = fb.bands.view_of()
+    let weights = fb.weights.view_of()
+
+    for t in 0..frames {
+        let start = (t * FRAME_HOP).to_i64() - 120
+        if start >= 0 && start.to_u64() + FRAME_LEN <= n {
+            let base = start.to_u64()
+            let _ = std.slice.copy_from(mut s.frame, pcm[base..base + FRAME_LEN])
+        } else {
+            for i in 0..FRAME_LEN {
+                s.frame[i] = pcm[reflect_index(start + i.to_i64(), n_i64)]
+            }
+        }
+        prepare_frame(mut s.frame, window)
+        fb.fft.power_spectrum(s.frame, mut s.fft, mut s.power)
+
+        let row_base = t * FBANK_BINS
+        for j in 0..FBANK_BINS {
+            let band = bands[j]
+            let sum: f32 = 0.0
+            let off = band.offset
+            for b in band.start..band.end {
+                sum = s.power[b].fma(weights[off + (b - band.start)], sum)
+            }
+            let clamped = if sum < ENERGY_FLOOR { ENERGY_FLOOR } else { sum }
+            let val = clamped.ln()
+            if !val.is_finite() {
+                out.clear()
+                fail Error { message: "non-finite filterbank energy" }
+            }
+            out[row_base + j] = val
+        }
+    }
+}

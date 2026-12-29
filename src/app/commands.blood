@@ -15,12 +15,15 @@ pub fn launch(args: [str]) -> u8 needs {
             "$message\nRun `bie help` to see every command and option."
         }
         Failure { message } | bie.tok.Error { message } => message
-        std.sys.IoError { path, kind } => "$path: ${kind.message()}"
+        std.sys.IoError { path, kind } => "$path: ${kind.message()}${if is_port_taken(kind) { ". Another server may be running there: stop it, or choose another --port" } else { "" }}"
         e => "can't run this model: ${model_error(e)}"
     }
     std.sys.Stdio.eprintln("bie: ${harmless(message)}")
     code
 }
+
+/// Linux's EADDRINUSE, which has no name of its own.
+priv fn is_port_taken(kind: std.sys.IoKind) -> bool { kind == .Other { code: 98 } }
 
 priv fn model_error(e: bie.model.Error) -> str {
     match e {
@@ -47,17 +50,42 @@ priv fn run(o: Options) -> u8 needs {
     // copies are inlined less: prompts ran 6% slower.
     provide { Threads(if o.threads == 0 { std.u64.MAX } else { o.threads }) } {
         if o.command == "serve" { serve(o)? }
+        else if o.command != "quantize" && on_folder(o)? { 0 }
         else if o.command == "quantize" { quantize_cmd(o)? }
         else { on_model(o)? }
     }
 }
 
+/// Runs a command that also takes the folder of a Kitten model, SpeedASR or Phonon. Answers whether the model was one.
+priv fn on_folder(o: Options) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Usage, Failure } {
+    let folder = is_kitten(o.model)
+    if o.command == "speak" {
+        check_pair(o.model, o.codec, "speak needs --codec, the file of the sound decoder")?
+        if !folder && o.speed != 1.0 { fail Usage { message: "only the Kitten voices have a --speed" } }
+        if !folder { check_only_kitten(o)? }
+        if folder { speak_kitten(o)? }
+        return folder
+    }
+    if o.command == "transcribe" {
+        if is_dir(o.text[0]) && !is_dir(o.model) { fail Usage { message: "the model comes first, then the recording: bie transcribe ${o.text[0]} ${o.model}" } }
+        check_ears(o.model, o.encoder, "transcribe needs --mmproj, the file of the audio encoder")?
+        if is_speedasr(o.model) { transcribe_fast(o)? } else if is_phonon(o.model) { transcribe_spoken(o)? }
+        else if o.format.is_some() { fail Usage { message: "Qwen3-ASR has no timestamps. Use --format text or a SpeedASR, Phonon or Parakeet folder" } }
+        else { return false }
+        return true
+    }
+    if o.command != "inspect" { return false }
+    if folder { inspect_kitten(o)? } else if is_speedasr(o.model) { inspect_speedasr(o)? } else if is_phonon(o.model) { inspect_phonon(o)? } else { return false }
+    true
+}
+
 priv fn quantize_cmd(o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Failure } {
-    let r = bie.quant.quantize(o.model, o.text[0], bie.quant.Options { only: o.only.clone() }) catch {
+    let r = bie.quant.quantize(o.model, o.text[0], bie.quant.Options { only: o.only.clone(), to: o.to }) catch {
         bie.quant.Error { message, at: .Some(at) } => fail Failure { message: "can't use ${o.model}: $message (at byte $at)" }
         bie.quant.Error { message, at: .None } => fail Failure { message }
     }
-    note("${size_text(r.in_bytes)} -> ${size_text(r.out_bytes)}, ${many(r.changed, "tensor")} quantized (${r.total} total)")
+    let fb = if r.fallback == 0 { "" } else { ", ${r.fallback} fell back to Q8_0" }
+    note("${size_text(r.in_bytes)} -> ${size_text(r.out_bytes)}, ${many(r.changed, "tensor")} quantized$fb (${r.total} total)")
     0
 }
 
@@ -134,13 +162,18 @@ priv fn close_if(move map: Option<std.ReadMap>) {
 priv fn serve(o: Options) -> u8 needs {
     std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random
 } fails { std.sys.IoError, bie.model.Error, bie.tok.Error, Usage, Failure } {
+    check_pair(o.speaker, o.codec, "--tts and --codec go together: the model and its sound decoder")?
+    check_ears(o.listener, o.encoder, "--asr and --mmproj go together: the model and its audio encoder")?
+    if o.voices != "" && !is_speedasr(o.listener) { fail Usage { message: "--vad needs a SpeedASR folder as --asr: nothing else transcribes while someone talks" } }
+    let folder = is_kitten(o.speaker)
+    if !folder { check_only_kitten(o)? }
     let writer = open_if(o.model)?
     defer close_if(move writer)
-    let ears = open_if(o.listener)?
+    let ears: Option<std.ReadMap> = if is_speedasr(o.listener) || is_phonon(o.listener) { .None } else { open_if(o.listener)? }
     defer close_if(move ears)
     let encoder = open_if(o.encoder)?
     defer close_if(move encoder)
-    let mouth = open_if(o.speaker)?
+    let mouth = open_if(if folder { "" } else { o.speaker })?
     defer close_if(move mouth)
     let codec = open_if(o.codec)?
     defer close_if(move codec)
@@ -180,6 +213,7 @@ priv fn serve_files(s: Shelf, o: Options, loaded: () -> ()) needs {
         max_body: o.max_body << 20
         max_audio: o.max_audio << 20
     }
+    if o.voices != "" { options.voices = .Some(open_voices(o.voices)?) }
     if o.model != "" {
         let r = Runner.open(read_tables(o.model, s.writer)?, s.writer, o, o.slots, loaded)?
         options.model_id = if o.id == "" { file_stem(o.model) } else { o.id.clone() }
@@ -188,21 +222,55 @@ priv fn serve_files(s: Shelf, o: Options, loaded: () -> ()) needs {
         desk.writer = .Some((r.tok.clone(), r.ctx))
         house.writer.push(move r)
     }
-    if o.listener != "" {
+    let quick: Vec<Ear> = []
+    let broad: Vec<Phonon> = []
+    if is_speedasr(o.listener) {
+        let e = Ear.load(o.listener)?
+        options.listener_id = e.id.clone()
+        options.timestamps = true
+        desk.english = true
+        quick.push(move e)
+    } else if is_phonon(o.listener) {
+        let x = Phonon.load(o.listener)?
+        options.listener_id = x.id.clone()
+        options.timestamps = true
+        desk.broad = true
+        desk.original = is_original(o.listener)
+        broad.push(move x)
+    } else if o.listener != "" {
         let e = new_ears(read_tables(o.listener, s.ears)?, s.ears, read_tables(o.encoder, s.encoder)?, o.slots, o.batch, loaded)?
         options.listener_id = file_stem(o.listener)
         desk.ears = .Some(e.tok.clone())
         house.ears.push(move e)
     }
-    if o.speaker != "" {
+    let kits: Vec<Kit> = []
+    if is_kitten(o.speaker) {
+        let k = Kit.open(o.speaker)?
+        if o.even_loudness { k.even_out() }
+        if o.fast_voice { k.quantize() }
+        options.speaker_id = k.id.clone()
+        options.wav_head = bie.audio.wav_header(bie.say.RATE, .None)
+        options.speeds = true
+        kits.push(move k)
+    } else if o.speaker != "" {
         let m = Mouth.new(read_tables(o.speaker, s.mouth)?, s.mouth, read_tables(o.codec, s.codec)?, s.codec, o.slots, o.batch, loaded)?
+        m.engine.isolate = o.isolate
+        m.engine.warm(s.mouth, bie.speech.opening(m.script.tok, ""))
         options.speaker_id = file_stem(o.speaker)
         options.wav_head = bie.audio.wav_header(bie.codec.RATE, .None)
         desk.mouth = .Some(m.script.clone())
         house.mouth.push(move m)
     }
     loaded()
-    house.run_server(s, options, desk)?
+    house.run_beside(s, options, desk, kits, quick, broad)?
+}
+
+/// Loads the network that tells speech from noise.
+fn open_voices(path: str) -> bie.vad.Net needs { std.sys.Fs } fails { Failure } {
+    if is_dir(path) { fail Failure { message: "$path is a folder: --vad needs the file ${bie.vad.FILE}" } }
+    let map = open_model(path)?
+    defer close_if(.Some(move map))
+    bie.vad.Net.load(map.view_of()) catch { bie.vad.Error { message } => fail Failure { message: "can't use $path: $message" } }
 }
 
 /// `a/b.gguf` as `b`.

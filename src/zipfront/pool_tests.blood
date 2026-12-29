@@ -1,0 +1,382 @@
+/// Hermetic tests for `Pool`: ordering, fairness, first-part priority, spare newcomer lane,
+/// cancellation, per-recording failure isolation, dynamic `allow`, and determinism across lanes.
+namespace bie.zipfront
+
+priv fn fake_encode(features: [f32], mut rows: Vec<f32>) -> Result<u64, Error> {
+    let frames = features.len() / FBANK_BINS
+    if frames < 100 { return .Err(Error { message: "part too short: $frames" }) }
+    // Deterministic token derived from frame count so distinct parts produce distinct tokens.
+    let tok: u64 = if frames <= 150 { 17 } else if frames <= 1500 { 14 } else { 15 }
+    rows.clear()
+    for _ in 0..2 * JOINER_DIM { rows.push(0.0) }
+    rows[tok] = 5.0
+    .Ok(2)
+}
+
+priv struct Collected {
+    texts: Map<u64, Vec<str>>
+    done: Map<u64, (str, Vec<str>, u64)>
+    failed: Map<u64, str>
+}
+
+priv fn drain_pool(p: Pool, front: Front, weights: [u8]) -> Collected needs { std.tasks.Tasks } {
+    let out = Collected { texts: Map.new(), done: Map.new(), failed: Map.new() }
+    scope {
+        let workers = fork { run_made_up(p.inner, front, weights) }
+        while p.has_work() {
+            for ev in move p.events(2_000_000) {
+                match move ev {
+                    .Text { id, text } => {
+                        let list = out.texts.remove(id) ?? []
+                        list.push(move text)
+                        out.texts.insert(id, move list)
+                    }
+                    .Done { id, text, languages, completion_tokens, .. } => {
+                        out.done.insert(id, (move text, move languages, completion_tokens))
+                    }
+                    .Failed { id, message } => {
+                        out.failed.insert(id, move message)
+                    }
+                }
+            }
+        }
+        p.close()
+        std.tasks.Task.join(move workers)
+    }
+    out
+}
+
+test "Pool handles empty, silent, short padding, multi-part ordering, and lane-count invariance" {
+    let (front, w) = identity_front()?
+    provide { std.tasks.PoolTasks } {
+        let ref_done: Map<u64, (str, Vec<str>, u64)> = Map.new()
+        for lanes in [1u64, 2, 4, 8] {
+            let p = Pool.new(lanes, lanes)
+            // 1: empty
+            p.submit(Request { id: 1, samples: [] })
+            // 2: pure silence
+            p.submit(Request { id: 2, samples: Vec.filled<f32>(32_000, 0.0001) })
+            // 3: short non-silent (< 1 s -> right-padded to 1 s -> 100 frames -> "hi")
+            p.submit(Request { id: 3, samples: Vec.filled<f32>(400, 0.25) })
+            // 4: 25 s non-silent (2 parts: 14.2 s -> "olaf", 10.8 s -> "olaf")
+            let long_clip = Vec.filled<f32>(400_000, 0.3)
+            for i in 224_000..230_400u64 { long_clip[i] = 0.001 }
+            p.submit(Request { id: 4, samples: move long_clip })
+            // 5: 38 s with silent middle part? 3 parts: 14.2 s loud, 14.2 s silent, 9.6 s loud
+            let mid_sil = Vec.filled<f32>(608_000, 0.3)
+            for i in 224_000..454_400u64 { mid_sil[i] = 0.0 }
+            p.submit(Request { id: 5, samples: move mid_sil })
+
+            let c = drain_pool(p, front, w)
+            p.release()
+
+            assert c.failed.is_empty()
+            assert c.done.get_cloned(1) == .Some(("", [], 0))
+            assert c.done.get_cloned(2) == .Some(("", [], 0))
+            assert c.done.get_cloned(3) == .Some(("hi", ["English"], 1))
+            assert c.done.get_cloned(4) == .Some(("olaf olaf", ["English"], 2))
+            assert c.texts.get_cloned(4) == .Some(["olaf", " olaf"])
+            assert c.done.get_cloned(5) == .Some(("olaf olaf", ["English"], 2))
+            if lanes == 1 {
+                ref_done = c.done
+            } else {
+                for id in 1..6u64 {
+                    assert c.done.get_cloned(id) == ref_done.get_cloned(id)
+                }
+            }
+        }
+    }
+}
+
+test "Pool error in one recording ends only that recording with Failed and spares all others" {
+    let (front, w) = identity_front()?
+    provide { std.tasks.PoolTasks } {
+        let p = Pool.new(4, 4)
+        p.submit(Request { id: 1, samples: Vec.filled<f32>(16_000, 0.25) })
+        // Recording 2 has a NaN in part 2 (after 20 s) so part 1 succeeds and part 2 fails.
+        let bad = Vec.filled<f32>(400_000, 0.3)
+        bad[350_000] = std.f32.NAN
+        p.submit(Request { id: 2, samples: move bad })
+        p.submit(Request { id: 3, samples: Vec.filled<f32>(400_000, 0.3) })
+
+        let c = drain_pool(p, front, w)
+        p.release()
+
+        assert c.done.get_cloned(1) == .Some(("hi", ["English"], 1))
+        assert c.done.get_cloned(3) == .Some(("olaf olaf", ["English"], 2))
+        assert !c.done.contains(2)
+        assert c.failed.contains(2)
+        assert !c.failed.contains(1) && !c.failed.contains(3)
+    }
+}
+
+test "Pool cancel frees waiting recordings immediately and emits no further events" {
+    let (front, w) = identity_front()?
+    provide { std.tasks.PoolTasks } {
+        let p = Pool.new(2, 2)
+        p.submit(Request { id: 10, samples: Vec.filled<f32>(400_000, 0.3) })
+        p.submit(Request { id: 11, samples: Vec.filled<f32>(16_000, 0.2) })
+        p.cancel(10)
+        p.cancel(999)
+        let c = drain_pool(p, front, w)
+        p.release()
+        assert !c.done.contains(10) && !c.texts.contains(10) && !c.failed.contains(10)
+        assert c.done.get_cloned(11) == .Some(("hi", ["English"], 1))
+    }
+}
+
+priv fn width_at(p: Pool, hand: u64) -> u64 { p.inner.widths.view_linear()[hand].with { a => a.load(.Relaxed) } }
+
+priv fn drop_part(move part: bie.hear.Part) { part.consume { _ => () } }
+
+priv fn take_part(p: Pool, hand: u64) -> (Option<bie.hear.Part>, bool) {
+    p.inner.take(hand) { pcm, from => next_cut(pcm, from) }
+}
+
+priv fn put_ok(p: Pool, hand: u64, text: str, tokens: u64) {
+    p.inner.put_back(hand, .Ok(bie.hear.Transcript { text: text.clone(), tokens }))
+}
+
+priv fn put_err(p: Pool, hand: u64, msg: str) {
+    p.inner.put_back(hand, .Err(msg.clone()))
+}
+
+test "Pool scheduling: first parts first, fair turns, Gate preemption on spare hands, and dynamic allow" {
+    let p = Pool.new(4, 4)
+    // Submit two longer multi-part recordings (each 100 s -> 5+ parts).
+    p.submit(Request { id: 1, samples: Vec.filled<f32>(1_600_000, 0.2) })
+    p.submit(Request { id: 2, samples: Vec.filled<f32>(1_600_000, 0.2) })
+
+    // First two takes must be part 0 of rec 1 and part 0 of rec 2 (first parts first!).
+    let (mt0, more0) = take_part(p, 0)
+    assert more0
+    let .Some(t0) = move mt0 else { assert false; return }
+    assert t0.id == 1 && t0.place == 0
+    // Lone active lane gets all 4 threads!
+    assert width_at(p, 0) == 4
+
+    let (mt1, _) = take_part(p, 1)
+    let .Some(t1) = move mt1 else { assert false; return }
+    assert t1.id == 2 && t1.place == 0
+    // Two active lanes share 4 threads: 2 + 2.
+    assert width_at(p, 0) == 2
+    assert width_at(p, 1) == 2
+
+    // Return both first parts.
+    drop_part(move t0)
+    drop_part(move t1)
+    put_ok(p, 0, "a", 1)
+    put_ok(p, 1, "b", 1)
+
+    // Sustained parts fill all 4 lanes by fair turns (no idle reserved lanes).
+    let (ms0, _) = take_part(p, 0)
+    let (ms1, _) = take_part(p, 1)
+    let (ms2, _) = take_part(p, 2)
+    let (ms3, _) = take_part(p, 3)
+    let .Some(s0) = move ms0 else { assert false; return }
+    let .Some(s1) = move ms1 else { assert false; return }
+    let .Some(s2) = move ms2 else { assert false; return }
+    let .Some(s3) = move ms3 else { assert false; return }
+    assert s0.id == 1 && s0.place == 1
+    assert s1.id == 2 && s1.place == 1
+    assert s2.id == 1 && s2.place == 2
+    assert s3.id == 2 && s3.place == 2
+    // No fifth sustained take while all 4 lanes are busy.
+    let (extra, _) = take_part(p, 4)
+    assert extra.is_none()
+    if move extra is .Some(x) { drop_part(move x) }
+
+    // A short newcomer arrives -> spare hand 4 takes it immediately; oldest long hand keeps
+    // 1 thread while the other 3 long hands pause at width 0, and newcomer gets 3 threads.
+    p.submit(Request { id: 3, samples: Vec.filled<f32>(80_000, 0.2) })
+    let (mn0, _) = take_part(p, 4)
+    let .Some(n0) = move mn0 else { assert false; return }
+    assert n0.id == 3 && n0.place == 0
+    assert width_at(p, 0) == 1
+    assert width_at(p, 1) == 0
+    assert width_at(p, 2) == 0
+    assert width_at(p, 3) == 0
+    assert width_at(p, 4) == 3
+
+    // Dynamic allow(2) (< FEW) pauses all long hands and gives the urgent newcomer 2 threads.
+    p.allow(2)
+    assert width_at(p, 0) == 0
+    assert width_at(p, 4) == 2
+
+    // Dynamic allow(0) pauses all in-flight hands and prevents new starts.
+    p.allow(0)
+    assert width_at(p, 4) == 0
+    let (paused, _) = take_part(p, 5)
+    assert paused.is_none()
+    if move paused is .Some(x) { drop_part(move x) }
+
+    // Returning the newcomer after allow(4) immediately resumes all 4 long hands at 1 thread each.
+    p.allow(4)
+    drop_part(move n0)
+    put_ok(p, 4, "short", 1)
+    for i in 0..4u64 {
+        assert width_at(p, i) == 1
+    }
+
+    drop_part(move s0); drop_part(move s1); drop_part(move s2); drop_part(move s3)
+    // close() unpauses any width-0 hands so workers always exit cleanly.
+    p.allow(0)
+    p.close()
+    for i in 0..4u64 {
+        assert width_at(p, i) == 1
+    }
+    p.release()
+}
+
+test "Pool produces identical text while allow() changes threads mid-flight" {
+    let (front, w) = identity_front()?
+    provide { std.tasks.PoolTasks } {
+        let p = Pool.new(8, 4)
+        for id in 1..7u64 {
+            let clip = Vec.filled<f32>(400_000, 0.3)
+            for i in 224_000..230_400u64 { clip[i] = 0.001 }
+            p.submit(Request { id, samples: move clip })
+        }
+        let done: Map<u64, str> = Map.new()
+        scope {
+            let workers = fork { run_made_up(p.inner, front, w) }
+            let step: u64 = 0
+            let budgets: [u64; 5] = [1, 8, 2, 4, 3]
+            while p.has_work() {
+                p.allow(budgets[step % 5])
+                step += 1
+                for ev in move p.events(1_000_000) {
+                    if move ev is .Done { id, text, .. } {
+                        done.insert(id, move text)
+                    }
+                }
+            }
+            p.close()
+            std.tasks.Task.join(move workers)
+        }
+        p.release()
+        for id in 1..7u64 {
+            assert done.get_cloned(id) == .Some("olaf olaf")
+        }
+    }
+}
+
+test "a late transcript or failure cannot reach a replacement recording with the same id" {
+    let failures: Vec<Option<str>> = [.None, .Some("old failure")]
+    for why in failures {
+        let p = Pool.new(2, 2)
+        p.submit(Request { id: 7, samples: [0.2] })
+        let (old, _) = take_part(p, 0)
+        let .Some(a) = move old else { assert false; return }
+        drop_part(move a)
+        p.cancel(7)
+        p.submit(Request { id: 7, samples: [0.4] })
+        let (newer, _) = take_part(p, 1)
+        let .Some(b) = move newer else { assert false; return }
+        drop_part(move b)
+        if why is .Some(m) { put_err(p, 0, m) } else { put_ok(p, 0, "old", 1) }
+        assert p.events(0).is_empty()
+        put_ok(p, 1, "new", 1)
+        let events = p.events(0)
+        p.close()
+        p.release()
+        assert events.len() == 2 && events[0] == .Text { id: 7, text: "new" }
+        assert events[1] is .Done { id: 7, text: "new", .. }
+    }
+}
+
+test "a steady stream of new recordings cannot starve the rest of an older one" {
+    let p = Pool.new(1, 1)
+    p.submit(Request { id: 1, samples: Vec.filled<f32>(400_000, 0.2) })
+    let (first, _) = take_part(p, 0)
+    let .Some(a) = move first else { assert false; return }
+    drop_part(move a)
+    put_ok(p, 0, "a", 1)
+    let served = false
+    for id in 2..66u64 {
+        p.submit(Request { id, samples: [0.1] })
+        let (part, _) = take_part(p, 0)
+        let .Some(t) = move part else { assert false; return }
+        let who = t.id
+        drop_part(move t)
+        put_ok(p, 0, "b", 1)
+        let _ = p.events(0)
+        if who == 1 { served = true; break }
+    }
+    p.close()
+    p.release()
+    assert served
+}
+
+test "endless short clips cannot starve a long recording on 1, 3, or 8 threads" {
+    for threads in [1u64, 3, 8] {
+        let p = Pool.new(threads, threads)
+        p.submit(Request { id: 1, samples: Vec.filled<f32>(960_000, 0.2) })
+        let (first, _) = take_part(p, 0)
+        let .Some(a) = move first else { assert false; return }
+        drop_part(move a)
+        put_ok(p, 0, "a", 1)
+
+        let moved_on = false
+        for id in 2..30u64 {
+            p.submit(Request { id, samples: Vec.filled<f32>(80_000, 0.1) })
+            let (part, _) = take_part(p, 0)
+            if move part is .Some(t) {
+                let who = t.id
+                drop_part(move t)
+                if who == 1 {
+                    moved_on = true
+                    put_ok(p, 0, "c", 1)
+                    break
+                }
+                // On >= FEW threads, a second hand must still be able to start the long continuation.
+                if threads >= bie.hear.FEW {
+                    let (mlt, _) = take_part(p, 1)
+                    if move mlt is .Some(lt) {
+                        let lw = lt.id
+                        drop_part(move lt)
+                        put_ok(p, 1, "c", 1)
+                        if lw == 1 { moved_on = true }
+                    }
+                }
+                put_ok(p, 0, "b", 1)
+                if moved_on { break }
+            }
+        }
+        p.close()
+        p.release()
+        assert moved_on
+    }
+}
+
+test "a paused later part resumes under continuous short clips on few threads" {
+    for limit in [1u64, 2, 3] {
+        let p = Pool.new(limit, limit)
+        p.submit(Request { id: 1, samples: Vec.filled<f32>(960_000, 0.2) })
+        let (m0, _) = take_part(p, 0)
+        let .Some(t0) = move m0 else { assert false; return }
+        drop_part(move t0)
+        put_ok(p, 0, "a", 1)
+
+        // Start a later part on hand 0 and keep it in flight while short clips arrive.
+        let (ml, _) = take_part(p, 0)
+        let .Some(tl) = move ml else { assert false; return }
+        assert tl.id == 1 && tl.place == 1
+        for id in 2..=5u64 {
+            p.submit(Request { id, samples: Vec.filled<f32>(80_000, 0.1) })
+        }
+        let resumed = false
+        for _ in 0..4u64 {
+            let (ms, _) = take_part(p, 1)
+            let .Some(ts) = move ms else { assert false; return }
+            drop_part(move ts)
+            let w0 = width_at(p, 0)
+            if w0 > 0 { resumed = true }
+            put_ok(p, 1, "s", 1)
+        }
+        drop_part(move tl)
+        p.close()
+        p.release()
+        assert resumed
+    }
+}

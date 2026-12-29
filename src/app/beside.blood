@@ -1,0 +1,301 @@
+/// Serves the models that have a pool of their own, the Kitten voices, SpeedASR and Phonon, beside those that run in rounds.
+namespace bie.app
+
+/// Runs a server for the models of `h`, the voices of `kits` and the ears of `ears` or `broad`. Each is empty or has one.
+fn House.run_beside(move h: House, s: Shelf, move options: bie.server.Options, desk: Desk, kits: [Kit], ears: [Ear], broad: [Phonon]) needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let width = std.tasks.Tasks.width()
+    let says = Vec.new_linear<bie.say.Pool>()
+    for _ in kits { says.push_linear(bie.say.Pool.new(width, true)) }
+    let hears = Vec.new_linear<bie.hear.Pool>()
+    for _ in ears { hears.push_linear(bie.zipfront.new_pool(width)) }
+    for _ in broad { hears.push_linear(bie.parakeet.new_pool(width)) }
+    let live = LivePool.new(width)
+    let err: Option<std.sys.IoError> = .None
+    {
+        let says = says.view_linear()
+        let hears = hears.view_linear()
+        scope {
+            let hands = fork { for i in 0..kits.len() { says[i].run(kits[i].say) } }
+            let fetcher = fork { for i in 0..kits.len() { if kits[i].has_more() { says[i].fetch { k => kits[i].fetch(says[i], k) } } } }
+            let lanes = fork {
+                for i in 0..hears.len() {
+                    if ears.len() > 0 { bie.zipfront.run_pool(hears[i], ears[0].front, ears[0].encoder, []) }
+                    else { bie.parakeet.run_pool(hears[i], broad[0].front, broad[0].encoder) }
+                }
+            }
+            let talkers = fork { if ears.len() > 0 { live.run(ears[0]) } }
+            // Only SpeedASR can listen to somebody who still talks.
+            let res = provide { LiveLane(live, ears.len() > 0) } {
+                if h.mouth.is_empty() && says.len() + hears.len() > 0 {
+                    try h.run_pools(s, options, desk, kits, says, hears, live)
+                } else { try h.run_server(s, options, desk, hears, live) }
+            }
+            if res is .Err(e) { err = .Some(e) }
+            for i in 0..says.len() { says[i].close() }
+            for i in 0..hears.len() { hears[i].close() }
+            live.close()
+            std.tasks.Task.join(move hands)
+            std.tasks.Task.join(move fetcher)
+            std.tasks.Task.join(move lanes)
+            std.tasks.Task.join(move talkers)
+        }
+    }
+    says.drain_with { move p => p.release() }
+    hears.drain_with { move p => p.release() }
+    live.release()
+    if err is .Some(e) { fail e }
+}
+
+/// Runs the server without Qwen's voice. The models that go in rounds do so on a task of their own: a round can take 0.1 seconds, and
+/// neither finished words and sound nor new requests for the pools should wait for it.
+priv fn House.run_pools(move h: House, s: Shelf, move options: bie.server.Options, desk: Desk, kits: [Kit], says: [bie.say.Pool], hears: [bie.hear.Pool], live: LivePool) needs {
+    std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio, bie.server.LiveEars
+} fails { std.sys.IoError } {
+    let width = std.tasks.Tasks.width()
+    // The pools take everything at once and let it take turns, so what is short never waits for a slot.
+    if h.writer.is_empty() && h.ears.is_empty() { options.slots = std.num.max(options.slots, 2 * width) }
+    let rounds = Rounds.new(width, move h)
+    let hearing = Hearing {}
+    let err: Option<std.sys.IoError> = .None
+    scope {
+        let others = fork { rounds.run(s) }
+        let res = try bie.server.serve_live(options, { input => read_beside(kits, desk, input) }) { mut t => beside_turn(says, hears, live, rounds, mut hearing, width, mut t) }
+        if res is .Err(e) { err = .Some(e) }
+        rounds.close()
+        std.tasks.Task.join(move others)
+    }
+    rounds.release()
+    if err is .Some(e) { fail e }
+}
+
+/// What the server and the task with the rounds tell each other.
+priv struct Slate {
+    cancels: Vec<u64> = []
+    jobs: Vec<bie.server.Job> = []
+    replies: Vec<bie.server.Reply> = []
+    /// A round is under way, or another one follows.
+    busy: bool = false
+    closed: bool = false
+    /// Threads for the next round.
+    width: u64
+    /// The models, until the task takes them.
+    house: Option<House>
+}
+
+/// The models that go in rounds, on a task that runs [[Rounds.run]] until [[Rounds.close]].
+struct Rounds {
+    priv slate: std.sync.Mutex<Slate>
+    /// Wakes the task, and the one who waits for replies.
+    priv bell: std.sync.Channel<bool>
+    priv news: std.sync.Channel<bool>
+}
+
+fn Rounds.new(width: u64, move house: House) -> Rounds {
+    Rounds { slate: std.sync.Mutex.new(Slate { width, house: .Some(house) }), bell: std.sync.Channel.new<bool>(1), news: std.sync.Channel.new<bool>(1) }
+}
+
+fn Rounds.release(move r: Rounds) {
+    let Rounds { slate, bell, news } = move r
+    let _ = std.sync.Mutex.into_inner(move slate)
+    bell.release()
+    news.release()
+}
+
+fn Rounds.close(r: Rounds) {
+    r.slate.with { mut b => b.closed = true }
+    r.bell.close()
+}
+
+priv fn reply_id(r: bie.server.Reply) -> u64 {
+    match r { .Text { id, .. } => id, .Sound { id, .. } => id, .Heard { id, .. } => id, .Done { id, .. } => id, .Refused { id, .. } => id }
+}
+
+/// Hands over cancels and jobs.
+fn Rounds.send(r: Rounds, cancels: [u64], move jobs: Vec<bie.server.Job>) {
+    if cancels.len() == 0 && jobs.is_empty() { return }
+    r.slate.with { mut b =>
+        for id in cancels { b.cancels.push(id) }
+        // A job that no round has seen yet would come after its cancel.
+        b.jobs.retain { j => !cancels.any({ id => id == j.id }) }
+        // Nobody wants to hear more of these.
+        b.replies.retain { x => !cancels.any({ id => id == reply_id(x) }) }
+        b.busy = b.busy || !jobs.is_empty()
+        b.jobs.append_move(jobs)
+    }
+    let _ = r.bell.try_send(true)
+}
+
+priv fn Rounds.allow(r: Rounds, width: u64) { r.slate.with { mut b => b.width = width } }
+
+fn Rounds.busy(r: Rounds) -> bool { r.slate.with { b => b.busy || !b.replies.is_empty() } }
+
+/// What the rounds have made since the last call. If nothing, waits for up to `wait_ns`.
+fn Rounds.replies(r: Rounds, wait_ns: u64) -> Vec<bie.server.Reply> {
+    let found = r.slate.with { mut b => std.mem.take(mut b.replies) }
+    if !found.is_empty() || wait_ns == 0 { return found }
+    let _ = r.news.recv_timeout(wait_ns)
+    r.slate.with { mut b => std.mem.take(mut b.replies) }
+}
+
+/// The rounds of the models, one after the other while there is work.
+fn Rounds.run(r: Rounds, s: Shelf) needs { std.tasks.Tasks } {
+    let .Some(h) = r.slate.with { mut b => std.mem.replace(mut b.house, .None) } else { return }
+    let t = bie.server.Turn {}
+    loop {
+        let (width, closed) = r.slate.with { mut b =>
+            t.cancels = std.mem.take(mut b.cancels)
+            t.jobs = std.mem.take(mut b.jobs)
+            (b.width, b.closed)
+        }
+        if closed { return }
+        for id in t.cancels { h.cancel(id) }
+        for job in move std.mem.take(mut t.jobs) {
+            let id = job.id
+            if h.admit(move job) is .Some(why) { t.replies.push(.Refused { id, why: move why }) }
+        }
+        if h.has_work() { turn_others(mut h, s, width, mut t) }
+        let more = h.has_work()
+        let replies = std.mem.take(mut t.replies)
+        let news = r.slate.with { mut b =>
+            // Those that were cancelled during the round.
+            replies.retain { x => !b.cancels.contains(reply_id(x)) }
+            let news = !replies.is_empty()
+            b.replies.append_move(replies)
+            b.busy = more || !b.jobs.is_empty()
+            news || !b.busy
+        }
+        if news { let _ = r.news.try_send(true) }
+        if !more && (try r.bell.recv()) is .Err(_) { return }
+    }
+}
+
+fn House.has_work(h: House) -> bool { h.writer.any({ w => w.engine.has_work() }) || h.ears.any({ e => e.has_work() }) }
+
+/// [[Desk.read]] with the voices of `kits`.
+priv fn read_beside(kits: [Kit], desk: Desk, input: bie.server.Input) -> Result<bie.server.Work, bie.server.Refusal> needs { std.sys.Clock } {
+    if kits.len() == 0 { return desk.read(input) }
+    let .Script { text, voice, language, directions, speed } = input else { return desk.read(input) }
+    let at = kits[0].read(Part { text: text.clone(), voice: voice.clone(), language: language.clone(), directions: directions.clone() }) catch { Misread { param, message } => return .Err(.Bad { param, message: sentence(message) }) }
+    .Ok(.Say { text: text.clone(), voice: at, speed })
+}
+
+/// How badly a pool needs threads: `FIRST` when someone waits for the first words or the first sound, `GOES_ON` when it has other work.
+priv const IDLE: u64 = 0
+priv const GOES_ON: u64 = 1
+priv const FIRST: u64 = 3
+
+/// How many of `width` threads the ears, the voices and the rounds may use, in proportion to their needs. An assistant is as slow as the
+/// sum of its first words and first sound, while an answer that is being written is ahead of the reader. A pool without work may have
+/// all of them: it takes none, and what comes next starts at once.
+priv fn shares(width: u64, hears: u64, says: u64, others: bool) -> (u64, u64, u64) {
+    let all = hears + says + (if others { 1 } else { 0 })
+    if all == 0 { return (width, width, width) }
+    let ears = std.num.max(width * hears / all, 1)
+    let voices = std.num.max(width * says / all, 1)
+    let taken = (if hears == IDLE { 0 } else { ears }) + (if says == IDLE { 0 } else { voices })
+    let left = if width > taken { width - taken } else { 0 }
+    // Without rounds, what the division left over is for the ears, or else the voices.
+    let extra = if others { 0 } else { left }
+    (
+        if hears == IDLE { width } else { ears + extra },
+        if says == IDLE { width } else if hears == IDLE { voices + extra } else { voices },
+        std.num.max(left, 1),
+    )
+}
+
+/// How long the server waits for the one of its models that has work, and for each of several.
+priv const PATIENCE: u64 = 1_000_000
+priv const HASTE: u64 = 200_000
+
+/// Takes in what clients want, tells every model how many threads it may use, and passes on what they have made. A client that comes
+/// meanwhile waits no longer than this does.
+fn beside_turn(says: [bie.say.Pool], hears: [bie.hear.Pool], live: LivePool, rounds: Rounds, mut hearing: Hearing, width: u64, mut t: bie.server.Turn) {
+    hearing.take_jobs(hears, mut t)
+    if says.len() > 0 { hearing.go_on(says[0], mut t) }
+    let jobs: Vec<bie.server.Job> = []
+    for job in move std.mem.take(mut t.jobs) {
+        if says.len() > 0 && job.work is .Say { text, voice, speed } {
+            hearing.speak(says[0], Order { id: job.id, tongue: voice / VOICES, voice: voice % VOICES, text: text.clone(), speed }, mut t)
+        } else if job.work is .Write(prompt) && prompt.is_empty() {
+            // Said at once, so that a stream too gets the status for it.
+            t.replies.push(.Refused { id: job.id, why: .EmptyPrompt })
+        } else { jobs.push(job) }
+    }
+    if says.len() > 0 { for id in t.cancels { says[0].cancel(id) } }
+    rounds.send(t.cancels, move jobs)
+    let writes = rounds.busy()
+    let talks = says.len() > 0 && says[0].has_work()
+    let listens = hears.len() > 0 && hears[0].has_work()
+    let ear_need = if !listens { IDLE } else if hearing.someone_waits() { FIRST } else { GOES_ON }
+    let voice_need = if !talks { IDLE } else if says[0].someone_waits() { FIRST } else { GOES_ON }
+    let (ears, voices, left) = shares(live.share(width, listens || talks || writes), ear_need, voice_need, writes)
+    if hears.len() > 0 { hears[0].allow(ears) }
+    if says.len() > 0 { says[0].allow(voices) }
+    rounds.allow(left)
+    let kinds = (if listens { 1u64 } else { 0 }) + (if talks { 1u64 } else { 0 }) + (if writes { 1u64 } else { 0 })
+    let wait = if kinds > 1 { HASTE } else { PATIENCE }
+    // First what there is, and only if there is nothing, wait.
+    for patience in [0u64, wait] {
+        if listens { hearing.pass(hears, patience, mut t) }
+        if talks && (patience == 0 || t.replies.is_empty()) { pass_sound(says[0], patience, mut t) }
+        if writes && (patience == 0 || t.replies.is_empty()) { t.replies.append_move(rounds.replies(patience)) }
+        if !t.replies.is_empty() { break }
+    }
+    t.busy = rounds.busy() || !hearing.orders.is_empty() || (talks && says[0].has_work()) || (listens && hears[0].has_work())
+    // There may be no turn for a while.
+    if !t.busy { let _ = live.share(width, false) }
+}
+
+/// A text to speak, in the language `tongue` of the folder.
+struct Order { id: u64, tongue: u64, voice: u64, text: str, speed: f32 }
+
+/// Has a new text spoken. One in a language that isn't loaded waits, and its client with it, who may still get to hear of an error.
+fn Hearing.speak(mut h: Hearing, pool: bie.say.Pool, move o: Order, mut t: bie.server.Turn) {
+    // Join the outstanding order. Calling want again could clear a failure
+    // that arrived since go_on and leave the earlier callers waiting for a retry.
+    let ready = if o.tongue == 0 { bie.say.Ready.Yes }
+        else if h.orders.any({ x => x.tongue == o.tongue }) { bie.say.Ready.Soon }
+        else { pool.want(o.tongue) }
+    if ready is .Soon {
+        t.later.push(o.id)
+        h.orders.push(o)
+    } else { let _ = begin(pool, o, ready, mut t) }
+}
+
+/// Goes on with the texts whose language has been loaded, and forgets those that nobody waits for any more.
+fn Hearing.go_on(mut h: Hearing, pool: bie.say.Pool, mut t: bie.server.Turn) {
+    h.orders.retain { o => !t.cancels.contains(o.id) }
+    for o in move std.mem.take(mut h.orders) {
+        let ready = pool.ready(o.tongue)
+        if ready is .Soon { h.orders.push(o) } else if begin(pool, o, ready, mut t) { t.opened.push(o.id) }
+    }
+}
+
+/// Starts a text, or refuses it.
+priv fn begin(pool: bie.say.Pool, o: Order, ready: bie.say.Ready, mut t: bie.server.Turn) -> bool {
+    if ready is .No(why) {
+        t.replies.push(.Refused { id: o.id, why: .Failed(why.clone()) })
+        return false
+    }
+    // The server has looked at texts in the first language.
+    if o.tongue > 0 && !pool.can_say(o.tongue, o.text) {
+        let Misread { param, message } = silent()
+        t.replies.push(.Refused { id: o.id, why: .Bad { param, message: sentence(message) } })
+        return false
+    }
+    pool.open_as(o.id, o.tongue, o.voice, o.speed)
+    pool.add(o.id, bie.say.pieces(o.text), true)
+    true
+}
+
+priv fn pass_sound(pool: bie.say.Pool, wait_ns: u64, mut t: bie.server.Turn) {
+    for e in move pool.events(wait_ns) {
+        match e {
+            .Sound { id, bytes } => { if !bytes.is_empty() { t.replies.push(.Sound { id, seconds: sound_length(bytes.len()), bytes }) } }
+            .Done { id } => t.replies.push(.Done { id, finish: .Stop, prompt_tokens: 0, completion_tokens: 0 })
+            .Failed { id, message } => t.replies.push(.Refused { id, why: .Failed(message) })
+        }
+    }
+}

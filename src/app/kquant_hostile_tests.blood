@@ -1,0 +1,195 @@
+/// End-to-end hostile tests for K-quant GGUF models (`Q4_K`, `Q5_K`, `Q6_K`) from `bie.gguf.parse`
+/// through `Model.load`, `Model.arrange` (stored K-quant tiles), forward pass, and sampling,
+/// including broken `f16` scales (NaN, +/-Inf) and `bie quantize --to Q5_K` round trips.
+namespace bie.app
+
+priv fn kput(mut b: std.bytes.Bytes, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+priv fn kkey(mut b: std.bytes.Bytes, name: str, kind: u32) {
+    kput(mut b, name)
+    b.push_u32_le(kind)
+}
+
+priv fn ktext(mut b: std.bytes.Bytes, name: str, value: str) {
+    kkey(mut b, name, 8)
+    kput(mut b, value)
+}
+
+priv fn kprints(b: u64) -> bool { (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174 }
+
+priv fn kbyte_name(b: u64) -> str {
+    let c = b
+    if !kprints(b) {
+        c = 256
+        for lower in 0..b { if !kprints(lower) { c += 1 } }
+    }
+    if c < 128 { return std.text.from_utf8_lossy([c.to_u8()]) }
+    std.text.from_utf8_lossy([(0xc0 | (c >> 6)).to_u8(), (0x80 | (c & 0x3f)).to_u8()])
+}
+
+/// Builds a tiny 1-layer Qwen2 GGUF model of width `dim = 256` whose layer weight matrices use
+/// GGUF type `kind` (0 = F32, 12 = Q4_K, 13 = Q5_K, 14 = Q6_K), with optional broken f16 scale bits.
+priv fn build_k_model(kind: u32, d_bits: u16, dmin_bits: u16, broken: bool) -> Vec<u8> {
+    let dim: u64 = 256
+    let heads: u64 = 4
+    let head_dim: u64 = 64
+    let qdim = heads * head_dim
+    let ffn_dim: u64 = 256
+    let meta = std.bytes.Bytes.new()
+    let table = std.bytes.Bytes.new()
+    let data = std.bytes.Bytes.new()
+    let keys: u64 = 0
+    let tensors: u64 = 0
+
+    let tokens: Vec<str> = [kbyte_name(b) for b in 0..256]
+    for t in ["<|endoftext|>", "<|im_start|>", "<|im_end|>"] { tokens.push(t.clone()) }
+    ktext(mut meta, "general.architecture", "qwen2"); keys += 1
+    let ints: Vec<(str, u64)> = [
+        ("qwen2.block_count", 1), ("qwen2.embedding_length", dim), ("qwen2.attention.head_count", heads),
+        ("qwen2.attention.head_count_kv", heads), ("qwen2.attention.key_length", head_dim),
+        ("qwen2.feed_forward_length", ffn_dim), ("qwen2.context_length", 64),
+    ]
+    for (name, value) in ints {
+        kkey(mut meta, name, 4); keys += 1
+        meta.push_u32_le(value.to_u32())
+    }
+    kkey(mut meta, "qwen2.attention.layer_norm_rms_epsilon", 6); keys += 1
+    meta.push_u32_le((0.00001f32).to_bits())
+    ktext(mut meta, "tokenizer.ggml.model", "gpt2"); keys += 1
+    ktext(mut meta, "tokenizer.ggml.pre", "qwen2"); keys += 1
+    ktext(mut meta, "tokenizer.chat_template", "{{ '<|im_start|>' + message['role'] + '\\n' + message['content'] + '<|im_end|>' }}"); keys += 1
+    kkey(mut meta, "tokenizer.ggml.tokens", 9); keys += 1
+    meta.push_u32_le(8)
+    meta.push_u64_le(tokens.len())
+    for t in tokens { kput(mut meta, t) }
+    kkey(mut meta, "tokenizer.ggml.token_type", 9); keys += 1
+    meta.push_u32_le(5)
+    meta.push_u64_le(tokens.len())
+    for i in 0..tokens.len() { meta.push_u32_le(if i < 256 { 1 } else { 3 }) }
+    kkey(mut meta, "tokenizer.ggml.merges", 9); keys += 1
+    meta.push_u32_le(8)
+    meta.push_u64_le(0)
+
+    // Embeddings, norms, biases stay F32.
+    let f32_specs: Vec<(str, Vec<u64>)> = [
+        ("token_embd.weight", [dim, tokens.len()]),
+        ("output_norm.weight", [dim]),
+        ("blk.0.attn_norm.weight", [dim]),
+        ("blk.0.ffn_norm.weight", [dim]),
+        ("blk.0.attn_q.bias", [qdim]),
+        ("blk.0.attn_k.bias", [qdim]),
+        ("blk.0.attn_v.bias", [qdim]),
+    ]
+    for (name, dims) in f32_specs {
+        kput(mut table, name)
+        table.push_u32_le(dims.len().to_u32())
+        let n: u64 = 1
+        for x in dims { table.push_u64_le(x); n *= x }
+        table.push_u32_le(0)
+        while data.len() % 32 != 0 { data.push_byte(0) }
+        table.push_u64_le(data.len())
+        for _ in 0..n { data.push_u32_le((0.01f32).to_bits()) }
+        tensors += 1
+    }
+
+    // Weight matrices in requested type (`kind`).
+    let block_b: u64 = match kind { 12 => 144, 13 => 176, 14 => 210, _ => 256 * 4 }
+    for name in [
+        "blk.0.attn_q.weight", "blk.0.attn_k.weight", "blk.0.attn_v.weight",
+        "blk.0.attn_output.weight", "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight", "blk.0.ffn_down.weight",
+    ] {
+        kput(mut table, name)
+        table.push_u32_le(2)
+        table.push_u64_le(dim)
+        table.push_u64_le(dim)
+        table.push_u32_le(kind)
+        while data.len() % 32 != 0 { data.push_byte(0) }
+        table.push_u64_le(data.len())
+        if kind == 0 {
+            for k in 0..dim * dim {
+                let w = ((k % 17).to_f32() - 8.0) * 0.05
+                data.push_u32_le(w.to_bits())
+            }
+        } else {
+            for r in 0..dim {
+                let blk: Vec<u8> = Vec.filled(block_b, ((r * 31 + 7) & 0xff).to_u8())
+                let db = if broken { d_bits } else { 0x3400u16 }
+                let mb = if broken { dmin_bits } else { 0x3000u16 }
+                if kind == 14 {
+                    blk[208] = db.to_u8()
+                    blk[209] = (db >> 8).to_u8()
+                } else {
+                    blk[0] = db.to_u8()
+                    blk[1] = (db >> 8).to_u8()
+                    blk[2] = mb.to_u8()
+                    blk[3] = (mb >> 8).to_u8()
+                }
+                data.push_bytes(blk)
+            }
+        }
+        tensors += 1
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("GGUF")
+    out.push_u32_le(3)
+    out.push_u64_le(tensors)
+    out.push_u64_le(keys)
+    out.push_bytes(meta)
+    out.push_bytes(table)
+    while out.len() % 32 != 0 { out.push_byte(0) }
+    out.push_bytes(data)
+    out.into_vec()
+}
+
+priv fn run_k_chat(bytes: [u8]) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock }
+    fails { bie.gguf.Error, bie.tok.Error, bie.model.Error, Usage, Failure }
+{
+    let o = Options { command: "serve", model: "m", slots: 2, ctx: 64 }
+    let r = Runner.open(bie.gguf.parse(bytes)?, bytes, o, o.slots) {}?
+    let h = House {}
+    let none: [u8] = []
+    let shelf = Shelf { writer: bytes, ears: none, encoder: none, mouth: none, codec: none }
+    let t = bie.server.Turn {}
+    let input = bie.server.Input.Chat { messages: [bie.server.Message { role: "user", content: "hello" }], thinking: true }
+    let .Ok(ids) = move read_input(r.tok, r.ctx, input) else { return false }
+    t.jobs.push(bie.server.Job {
+        id: 1, work: .Write(move ids), max_tokens: 4,
+        temperature: 0.0, top_p: 1.0, top_k: 0, seed: 1, stops: [],
+    })
+    h.writer.push(move r)
+    let done: u64 = 0
+    for _ in 0..100 {
+        h.turn(shelf, mut t)
+        for reply in t.replies {
+            if reply is .Done { done += 1 }
+        }
+        t.replies.clear()
+        if !t.busy { break }
+    }
+    done == 1
+}
+
+test "hostile end-to-end K-quant models with broken scales (NaN, Inf) arrange tiles and run cleanly" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.Stdio.Null, std.sys.Env.Empty, std.sys.Clock.Fixed } {
+        for kind in [12u32, 13, 14] {
+            assert run_k_chat(build_k_model(kind, 0x3400, 0x3000, false))?
+            assert run_k_chat(build_k_model(kind, 0x7e00, 0x7e00, true))?
+            assert run_k_chat(build_k_model(kind, 0x7c00, 0xfc00, true))?
+        }
+    }
+}
+
+test "hostile end-to-end quantize --to Q5_K produces a runnable tiled model" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Null, std.sys.Env.Empty, std.sys.Clock.Fixed } {
+        let f32_model = build_k_model(0, 0, 0, false)
+        std.sys.Fs.write("/m.gguf", f32_model)?
+        let rep = bie.quant.quantize("/m.gguf", "/m-q5k.gguf", bie.quant.Options { to: .Q5_K })?
+        assert rep.changed == 7 && rep.fallback == 0
+        let q5k_model = std.sys.Fs.read("/m-q5k.gguf")?
+        assert run_k_chat(q5k_model)?
+    }
+}

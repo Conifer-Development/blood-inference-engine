@@ -1,0 +1,199 @@
+/// Cuts a text into pieces that are spoken in one go. The model gives each piece an intonation of its own, so cuts are only made where a
+/// speaker would pause.
+namespace bie.say
+
+/// What a speaker does after a piece.
+@derive(Copy, Eq, Show)
+pub enum Stop {
+    /// Goes on: the cut is inside a clause that has no end in sight.
+    None
+    Clause
+    Sentence
+    Paragraph
+    /// The text is over.
+    End
+}
+
+@derive(Eq, Show)
+pub struct Piece { pub text: str, pub then: Stop }
+
+/// Where in its text the next piece starts.
+@derive(Copy)
+pub struct Cutter { priv at: u64 = 0, priv first: bool = true }
+
+pub fn Cutter.new() -> Cutter { Cutter {} }
+
+/// Lengths are in letters, and count digits as [[DIGIT]]. A second of speech has about 15.
+///
+/// Sentences shorter than this are said together with the next one, which sounds better than each alone.
+priv const ENOUGH: u64 = 40
+
+/// But not if they get longer than this together.
+priv const TOGETHER: u64 = 90
+
+/// A longer first sentence is cut after a clause, since someone waits for it.
+priv const QUICK: u64 = 60
+
+/// A longer sentence is cut wherever it can be. Memory for a piece grows with its length.
+priv const MOST: u64 = 200
+
+/// Shorter parts of a sentence sound chopped off.
+priv const PART: u64 = 16
+
+/// A digit is often a word.
+priv const DIGIT: u64 = 5
+
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
+/// How long it takes to say `text`, in letters.
+pub fn length(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { n += weight(c) }
+    n
+}
+
+priv fn weight(c: std.text.Char) -> u64 { if c >= '0' && c <= '9' { DIGIT } else { 1 } }
+
+/// Titles and the like, whose point never ends a sentence.
+priv const BEFORE_NAME: [str; 24] = [
+    "dr", "mr", "mrs", "ms", "prof", "st", "gen", "col", "lt", "sgt", "capt", "cmdr", "rev", "hon", "sen", "rep", "gov", "pres", "mt", "ft", "vs", "messrs", "mme", "approx"
+]
+
+/// Words whose point ends no sentence if a number follows.
+priv const BEFORE_NUMBER: [str; 22] = [
+    "no", "nos", "fig", "figs", "vol", "ch", "sec", "eq", "pp", "p", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec"
+]
+
+/// Whether the point that ends `word` also ends a sentence, with `next` as the first byte after the space. `alone` is for a word that has
+/// nothing before it.
+priv fn point_ends(word: str, next: u8, alone: bool) -> bool {
+    if next >= 'a' && next <= 'z' { return false }
+    let digits = word.len() > 0
+    let points = false
+    let letters: u64 = 0
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if c < '0' || c > '9' { digits = false }
+        if c == '.' { points = true } else { letters += 1 }
+    }
+    // The number of an item in a list.
+    if digits { return !(alone && letters <= 3) }
+    let low = word.lower()
+    if low == "a.m" || low == "p.m" { return true }
+    // An initial, or something like "U.S." and "e.g.".
+    if letters == 1 || points && letters <= 4 { return false }
+    if BEFORE_NAME.any({ w => w == low }) { return false }
+    !(next >= '0' && next <= '9' && BEFORE_NUMBER.any({ w => w == low }))
+}
+
+/// What the text before the space at `at` allows, which starts at `from`. `next` is the first byte after the space, or 0.
+priv fn stop_before(text: str, from: u64, at: u64, next: u8) -> Stop {
+    let b: [u8] = text
+    let end = at
+    // Quotes and brackets that close after the mark.
+    loop {
+        if end > from && (b[end - 1] == '"' || b[end - 1] == '\'' || b[end - 1] == ')' || b[end - 1] == ']') { end -= 1 }
+        else if end >= from + 3 && b[end - 3] == 0xe2 && b[end - 2] == 0x80 && (b[end - 1] == 0x9d || b[end - 1] == 0x99) { end -= 3 }
+        else { break }
+    }
+    if end == from { return .None }
+    match b[end - 1] {
+        '!' | '?' => return .Sentence
+        ',' | ';' | ':' => return .Clause
+        '.' => {
+            if end > from + 1 && b[end - 2] == '.' { return if next >= 'a' && next <= 'z' { .Clause } else { .Sentence } }
+            let start = end - 1
+            while start > from && !is_space(b[start - 1]) && b[start - 1] != '(' && b[start - 1] != '"' { start -= 1 }
+            return if point_ends(text[start..end - 1], next, start == from) { .Sentence } else { .None }
+        }
+        _ => {}
+    }
+    if end >= from + 3 && b[end - 3] == 0xe2 && b[end - 2] == 0x80 {
+        // An ellipsis, and dashes.
+        if b[end - 1] == 0xa6 { return if next >= 'a' && next <= 'z' { .Clause } else { .Sentence } }
+        if b[end - 1] == 0x93 || b[end - 1] == 0x94 { return .Clause }
+    }
+    if end < at && b[at - 1] == ')' { .Clause } else { .None }
+}
+
+/// The next piece of `text`, or none at its end. Always give it the same text. It looks at a few hundred bytes at a time, however long the text is.
+pub fn Cutter.next(mut c: Cutter, text: str) -> Option<Piece> {
+    let b: [u8] = text
+    while c.at < b.len() && is_space(b[c.at]) { c.at += 1 }
+    if c.at == b.len() { return .None }
+    let from = c.at
+    let first = c.first
+    c.first = false
+    let at = from
+    let load: u64 = 0
+    // Where the piece could end: after a sentence, a clause, or any word.
+    let sentence: u64 = 0
+    let clause: u64 = 0
+    let word: u64 = 0
+    // The length at which a first sentence is cut after its clause: what is left must be worth a piece.
+    let due = QUICK
+    let line = from
+    while at < b.len() {
+        if !is_space(b[at]) {
+            let d = std.text.decode_char(text, at)
+            load += weight(d.c)
+            if load > TOGETHER && sentence > 0 { return .Some(c.cut(text, sentence, .Sentence)) }
+            if first && load > due && clause > 0 { return .Some(c.cut(text, clause, .Clause)) }
+            if load > MOST {
+                return .Some(if clause > 0 { c.cut(text, clause, .Clause) } else if word > 0 { c.cut(text, word, .None) } else { c.cut(text, at, .None) })
+            }
+            at += d.len
+            continue
+        }
+        let gap = at
+        let lines: u64 = 0
+        while at < b.len() && is_space(b[at]) {
+            if b[at] == '\n' { lines += 1 }
+            at += 1
+        }
+        if at == b.len() { return .Some(c.cut(text, gap, .End)) }
+        if lines > 1 { return .Some(c.cut(text, gap, .Paragraph)) }
+        let stop = stop_before(text, from, gap, b[at])
+        // A line that ends early is an item of a list, or a heading.
+        if lines == 1 && gap - line < 50 && !(b[at] >= 'a' && b[at] <= 'z') && !(stop is .Clause) { stop = .Sentence }
+        if lines == 1 { line = at }
+        load += at - gap
+        word = gap
+        if stop is .Sentence {
+            if first || load >= ENOUGH { return .Some(c.cut(text, gap, .Sentence)) }
+            sentence = gap
+        }
+        // Of a first sentence, the last clause that ends early, or else the first one.
+        if stop is .Clause && load >= PART && load + PART <= (if first && clause > 0 { QUICK } else { MOST }) {
+            clause = gap
+            due = std.num.max(QUICK, load + PART)
+        }
+    }
+    .Some(c.cut(text, at, .End))
+}
+
+priv fn Cutter.cut(mut c: Cutter, text: str, end: u64, then: Stop) -> Piece {
+    let piece = Piece { text: text[c.at..end].clone(), then }
+    c.at = end
+    piece
+}
+
+/// All pieces of `text`.
+pub fn pieces(text: str) -> Vec<Piece> {
+    let c = Cutter {}
+    let out: Vec<Piece> = []
+    while c.next(text) is .Some(p) { out.push(p) }
+    out
+}
+
+/// Whether most letters of `text` are of a script that English isn't written in.
+pub fn is_foreign(text: str) -> bool {
+    let latin: u64 = 0
+    let other: u64 = 0
+    for c in text.chars() {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= 0xc0 && c < 0x250) { latin += 1 }
+        // Greek to Hangul without the symbols between them, and the rarer Chinese characters.
+        else if (c >= 0x370 && c < 0x1e00) || (c >= 0x3040 && c < 0xd7b0) || (c >= 0x20000 && c < 0x40000) { other += 1 }
+    }
+    other > latin
+}

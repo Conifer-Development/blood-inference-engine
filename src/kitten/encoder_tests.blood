@@ -1,0 +1,57 @@
+namespace bie.kitten
+
+test "SIMD gate functions and approximate GELU against scalar" {
+    let x: [f32; 8] = [0.0; 8]
+    for i in 0..321u64 {
+        for j in 0..8u64 { x[j] = (i*8+j).to_f32() * 0.01 - 12.8 }
+        let a = tanh8(get8(x, 0)).to_array()
+        let b = sigmoid8(get8(x, 0)).to_array()
+        let input = x
+        gelu(mut x)
+        for j in 0..8u64 {
+            let v = input[j]
+            assert (a[j] - v.tanh()).abs() < 6e-7
+            assert (b[j] - sigmoid(v)).abs() < 5e-7
+            let expected = 0.5 * v * (1.0 + (0.79788456 * (v + 0.044715*v*v*v)).tanh())
+            assert (x[j] - expected).abs() < 4e-6
+        }
+    }
+}
+
+test "bidirectional toy LSTM carries state in opposite directions" {
+    provide { std.tasks.PoolTasks } {
+        let dirs: Vec<Direction> = []
+        for _j in 0..2 {
+            let raw = Vec.filled<f32>(32, 0.0)
+            for j in 16..24 { raw[j] = 1.0 }
+            dirs.push(Direction {
+                input: pack(move raw, Vec.filled<f32>(32, 0.0), 1, 32, 1, 1)?,
+                recurrent: pack(Vec.filled<f32>(256, 0.0), [], 8, 32, 1, 1)?,
+            })
+        }
+        let x: [f32; 3] = [1.0, 0.0, -1.0]
+        let y: Vec<f32> = []
+        let gates: Vec<f32> = []
+        recurrent(Lstm { dirs: move dirs }, x, 3, mut gates, mut y)
+        let state: f32 = 0.0
+        for i in 0..3u64 {
+            state = 0.5 * (state + x[i].tanh())
+            assert (y[i*16] - 0.5 * state.tanh()).abs() < 1e-6
+            assert (y[(2-i)*16+8] + 0.5 * state.tanh()).abs() < 1e-6
+        }
+    }
+}
+
+test "projection by panel agrees with time blocks, including the short final tile" {
+    provide { std.tasks.PoolTasks } {
+        let w: Vec<f32> = [(i % 37).to_f32() * 0.001 for i in 0..65536u64]
+        let m = pack(move w, Vec.filled<f32>(256, 1.0), 256, 256, 1, 1)?
+        let x: Vec<f32> = [(i % 29).to_f32() * 0.01 for i in 0..256u64*17]
+        let (panels, a, b): (Vec<f32>, Vec<f32>, Vec<f32>) = ([], [], [])
+        for n in [3u64, 8u64, 17u64] {
+            apply(m, x, n, mut a)
+            project(m, x, n, mut panels, mut b)
+            assert a == b
+        }
+    }
+}

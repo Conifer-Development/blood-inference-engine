@@ -1,0 +1,29 @@
+namespace bie.model
+
+test "head-parallel prompt storage matches serial rotation and copy across slot changes" {
+    let cfg = Config {
+        arch: .Qwen3, vocab: 8, dim: 1024, layers: 2, heads: 16, kv_heads: 8
+        head_dim: 128, ffn_dim: 3072, ctx_train: 128, rope_base: 10000.0, rms_eps: 0.00001
+    }
+    let serial = Cache.new(cfg, 2, 128)
+    let parallel = Cache.new(cfg, 2, 128)
+    let rng = std.rand.seeded(611)
+    let batch: Vec<Step> = []
+    for (slot, start, count) in [(0u32, 5u32, 3u32), (1, 6, 67), (0, 8, 64), (1, 74, 2)] {
+        for pos in start..start + count { batch.push(Step { token: 1, slot, pos, logits: false }) }
+    }
+    let n = batch.len()
+    let k = [rng.range_f32(-1.0, 1.0) for _ in 0..n * 1024]
+    let v = [rng.range_f32(-1.0, 1.0) for _ in 0..n * 1024]
+    let cos = [rng.range_f32(-1.0, 1.0) for _ in 0..n * 64]
+    let sin = [rng.range_f32(-1.0, 1.0) for _ in 0..n * 64]
+    let copy = k.clone()
+    serial.store(1, batch, mut k.view_of_mut(), v, cos, sin)
+    provide { std.tasks.PoolTasks } {
+        parallel.store_batch(1, batch, mut copy.view_of_mut(), v, cos, sin)
+    }
+    for i in 0..serial.keys.len() {
+        assert serial.keys[i].to_bits() == parallel.keys[i].to_bits()
+        assert serial.vals[i].to_bits() == parallel.vals[i].to_bits()
+    }
+}

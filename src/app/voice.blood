@@ -1,11 +1,12 @@
 /// The models that listen and speak. Each comes in two files.
 namespace bie.app
 
-/// A part of a voice model that isn't there, in words.
+/// A part of a voice model that isn't there, or a recording that can't be decoded, in words.
 priv fn sound_error(e: bie.audio.Error) -> str {
     match e {
-        .BadWav { message } => message.clone()
-        .BadRate { rate } => "a rate of $rate samples a second is not supported"
+        .BadWav { message } | .BadFlac { message } | .BadMp3 { message } | .BadFormat { message } => "only WAV, FLAC and MP3 files can be read: $message"
+        .TooLong { max_seconds } => "the recording is longer than $max_seconds seconds, the most that fits in one go"
+        .BadRate { rate } => "a rate of $rate samples a second is not supported (WAV, FLAC and MP3 from 4,000 to 768,000 Hz)"
         .MissingKey { key } => "the file lacks the key $key"
         .BadValue { key } => "the file has a bad value for $key"
         .MissingTensor { name } => "the file lacks the tensor $name"
@@ -14,7 +15,13 @@ priv fn sound_error(e: bie.audio.Error) -> str {
     }
 }
 
-priv fn codec_error(e: bie.codec.Error) -> str { "$e" }
+priv fn codec_error(e: bie.codec.Error) -> str {
+    match e {
+        .BadMetadata { key } => if key == "general.architecture" { "it isn't the sound decoder of Qwen3-TTS" } else { "it has a bad value for $key" }
+        .MissingTensor { name } => "it lacks the tensor $name"
+        .BadTensor { name } => "its tensor $name has the wrong shape"
+    }
+}
 
 /// Fails if caches of `bytes` can't fit in memory next to the rest.
 priv fn check_room(bytes: u64, what: str) needs { std.sys.Fs } fails { Failure } {
@@ -26,16 +33,24 @@ priv fn check_room(bytes: u64, what: str) needs { std.sys.Fs } fails { Failure }
 /// Seconds of sound that one recording may have, as with Qwen's own code.
 priv const LONGEST_RECORDING: u64 = 1200
 
-/// Reads a sound file into what the listener takes.
+/// Reads a WAV, FLAC or MP3 sound file by content into 16 kHz mono samples.
 fn read_sound(bytes: [u8]) -> Vec<f32> fails { Failure } {
-    let sound = bie.audio.parse_wav(bytes) catch { e => fail Failure { message: "only WAV files can be read: ${sound_error(e)}" } }
-    if sound.samples.is_empty() { fail Failure { message: "the recording is empty" } }
-    if sound.samples.len() > LONGEST_RECORDING * sound.rate.to_u64() {
-        let long = sound.samples.len().to_f64() / sound.rate.to_f64()
-        fail Failure { message: "the recording is ${fixed(long)} seconds long, and at most $LONGEST_RECORDING fit in one go" }
-    }
-    bie.audio.resample(sound.samples, sound.rate, bie.listen.RATE) catch { e => fail Failure { message: sound_error(e) } }
+    bie.audio.decode_recording(bytes, bie.listen.RATE, LONGEST_RECORDING) catch { e => fail Failure { message: sound_error(e) } }
 }
+
+/// The sound in the file at `path`, or from standard input for `-`.
+fn sound_at(path: str) -> Vec<f32> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Failure } {
+    let bytes: Vec<u8> = if path == "-" { std.bytes.Bytes.into_vec(std.sys.Stdio.read_all_bytes(std.u64.MAX)?) } else {
+        std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail Failure { message: "can't read $path: ${kind.message()}" } }
+    }
+    if bytes.is_empty() { fail Failure { message: if path == "-" { "no sound came in on standard input" } else { "$path is empty" } } }
+    read_sound(bytes) catch { Failure { message } => {
+        let advice = if path != "-" && message.ends_with("files are not supported") { ". To make a WAV file of it: ffmpeg -i $path sound.wav" } else { "" }
+        fail Failure { message: "$path: $message$advice" }
+    } }
+}
+
+fn heard_seconds(samples: u64) -> f64 { samples.to_f64() / bie.listen.RATE.to_f64() }
 
 /// The model's name for a language a user typed. Nothing for an empty one.
 fn heard_language(asked: str) -> Option<str> fails { Failure } {
@@ -130,119 +145,6 @@ priv fn speak_round(mut e: bie.speech.Engine, mut v: Voices, data: [u8], sound: 
     }
 }
 
-/// The sound of one burst, back from a worker. It is empty if the request was cancelled.
-struct Decoded { id: u64, piece: u64, samples: Vec<f32> }
-
-/// What the networks' thread and the one or two workers that decode sound beside it share. Whoever makes one forks [[Workers.run]] for
-/// 0 and for 1, and calls [[Workers.close]] before it joins them.
-struct Workers {
-    /// A seat always goes to the same queue, which keeps its sound in order.
-    queues: Vec<std.sync.Channel<bie.speech.Burst>>
-    back: std.sync.Channel<Decoded>
-    /// Bursts that no worker has finished.
-    decoding: std.sync.Atomic<u64>
-    /// Whether the workers may use all CPUs, because the networks have nothing to do.
-    full_speed: std.sync.Atomic<bool>
-    /// Requests whose sound nobody wants any more.
-    cancelled: std.sync.Mutex<Vec<u64>>
-    seats: u64
-    /// Threads in all, and those of one worker while the networks run.
-    width: u64
-    each: u64
-}
-
-fn Workers.new(count: u64, seats: u64, width: u64) -> Workers {
-    Workers {
-        queues: [std.sync.Channel.new<bie.speech.Burst>(std.num.max(4, seats * 2)) for _ in 0..count]
-        back: std.sync.Channel.new<Decoded>(std.num.max(16, seats * 4))
-        decoding: std.sync.Atomic.new(0u64), full_speed: std.sync.Atomic.new(false), cancelled: std.sync.Mutex.new<Vec<u64>>([])
-        seats, width, each: std.num.max(1, width / 4 / count)
-    }
-}
-
-/// Lets the workers go. Sound that is still queued isn't made.
-fn Workers.close(w: Workers) {
-    for q in w.queues {
-        q.close()
-        while q.try_recv() is .Ok(_) {}
-    }
-    w.back.close()
-}
-
-fn Workers.release(move w: Workers) {
-    let Workers { queues, back, cancelled, .. } = move w
-    for q in move queues { q.release() }
-    back.release()
-    let _ = std.sync.Mutex.into_inner(move cancelled)
-}
-
-/// Threads for the networks now.
-fn Workers.left(w: Workers) -> u64 {
-    if w.decoding.load(.Acquire) > 0 { std.num.max(1, w.width - w.each * w.queues.len()) } else { w.width }
-}
-
-/// Answers each burst of queue `i` with one [[Decoded]], in order, until the queue closes. Who sends counts on an answer to every
-/// burst, so one of a cancelled request gets an empty one.
-fn Workers.answer(w: Workers, i: u64, decode: (bie.speech.Burst) -> Vec<f32>) {
-    loop {
-        let .Ok(b) = try w.queues[i].recv() else { return }
-        let skip = std.sync.Mutex.with(w.cancelled) { mut c => c.contains(b.id) }
-        let samples: Vec<f32> = if skip { [] } else { decode(b) }
-        let _ = w.decoding.fetch_sub(1, .AcqRel)
-        let _ = w.back.send(Decoded { id: b.id, piece: b.piece, samples })
-    }
-}
-
-/// The work of worker `i`, if there is one.
-fn Workers.run(w: Workers, i: u64, codec: bie.codec.Codec, sound: [u8]) needs { std.tasks.Tasks } {
-    if i >= w.queues.len() { return }
-    let seats: Vec<Option<bie.codec.Voice>> = [.None for _ in 0..w.seats]
-    let work = bie.codec.Workspace.new()
-    w.answer(i) { b =>
-        let voice = if b.fresh { codec.voice() } else { std.mem.replace(mut seats[b.seat], .None) ?? codec.voice() }
-        let samples: Vec<f32> = []
-        // With one burst in all, the other worker has nothing to do.
-        let busy = std.num.min(std.num.max(w.decoding.load(.Acquire), 1), w.queues.len())
-        let threads = if w.full_speed.load(.Acquire) { std.num.max(1, w.width / busy) } else { w.each }
-        decode_on(threads, codec, sound, mut voice, mut work, b.codes, mut samples)
-        seats[b.seat] = .Some(voice)
-        samples
-    }
-}
-
-priv fn decode_on(threads: u64, codec: bie.codec.Codec, sound: [u8], mut voice: bie.codec.Voice, mut work: bie.codec.Workspace, codes: [u16], mut out: Vec<f32>)
-    needs { std.tasks.Tasks }
-{
-    provide { Threads(threads) } { codec.decode(sound, mut voice, mut work, codes, mut out) }
-}
-
-/// Sends `b` to its worker. While the queue is full, it takes answers into `back`, so that neither side waits for the other.
-fn Workers.send(w: Workers, move b: bie.speech.Burst, mut back: Vec<Decoded>) {
-    let i = b.seat % w.queues.len()
-    let _ = w.decoding.fetch_add(1, .AcqRel)
-    let item = move b
-    loop {
-        match w.queues[i].try_send(move item) {
-            .Ok(_) => return
-            .Err(.Closed { .. }) => return
-            .Err(.Full { item: again }) => {
-                item = move again
-                let .Ok(d) = try w.back.recv() else { return }
-                back.push(d)
-            }
-        }
-    }
-}
-
-/// Keeps an id that was cancelled, so that the workers skip what is left of it. An id that falls out costs only the work.
-fn Workers.forget(w: Workers, id: u64) {
-    std.sync.Mutex.with(w.cancelled) { mut c =>
-        if c.contains(id) { return }
-        if c.len() >= 64 { let _ = c.try_remove(0) }
-        c.push(id)
-    }
-}
-
 /// Passes on the sound in `d`, unless its request was cancelled.
 priv fn hand_over(move d: Decoded, mut in_flight: Vec<u64>, mut events: Vec<bie.speech.Event>) {
     let .Some(i) = in_flight.find_index({ x => x == d.id }) else { return }
@@ -258,42 +160,106 @@ priv fn drain_decoded(w: Workers, mut in_flight: Vec<u64>, mut events: Vec<bie.s
 }
 
 /// Reports the requests that are done and have all their sound.
-priv fn flush_done(in_flight: [u64], mut done: Vec<bie.speech.PendingDone>, mut events: Vec<bie.speech.Event>) {
-    for d in done {
-        if !in_flight.any({ x => x == d.id }) { events.push(.Done { id: d.id, finish: d.finish, prompt_tokens: d.prompt_tokens, frames: d.frames }) }
+priv fn Overlap.flush_done(mut o: Overlap, engine: bie.speech.Engine, mut events: Vec<bie.speech.Event>) {
+    let before = events.len()
+    for d in o.done {
+        if !o.in_flight.contains(d.id) { events.push(.Done { id: d.id, finish: d.finish, prompt_tokens: d.prompt_tokens, frames: d.frames }) }
     }
-    done.retain { d => in_flight.any({ x => x == d.id }) }
+    o.done.retain { d => o.in_flight.contains(d.id) }
+    if events.len() > before { o.admission = if engine.has_net_work() { .Refill } else { .Starting } }
 }
 
-/// One round of the server's speech, with sound decoded by `w`. `in_flight` has the id of every burst
-/// that a live request still waits for.
-fn step_overlapped(
-    mut engine: bie.speech.Engine, mut done: Vec<bie.speech.PendingDone>, data: [u8], w: Workers, mut in_flight: Vec<u64>, mut events: Vec<bie.speech.Event>
-) needs { std.tasks.Tasks } {
-    drain_decoded(w, mut in_flight, mut events)
-    if !engine.has_net_work() && !in_flight.is_empty() {
-        w.full_speed.store(true, .Release)
-        if (try w.back.recv()) is .Ok(d) { hand_over(move d, mut in_flight, mut events) }
-        drain_decoded(w, mut in_flight, mut events)
+@derive(Copy, Eq)
+priv enum Admission { Starting, Refill, Running }
+
+/// What the server's speech keeps from one round to the next.
+struct Overlap {
+    /// The id of every burst that a live request still waits for.
+    in_flight: Vec<u64> = []
+    /// Those that the networks wait for.
+    first: Vec<u64> = []
+    done: Vec<bie.speech.PendingDone> = []
+    /// How long a round of the networks takes, in nanoseconds.
+    round: u64 = 50_000_000
+    priv admission: Admission = .Starting
+}
+
+fn Overlap.cancel(mut o: Overlap, id: u64) {
+    o.done.retain { d => d.id != id }
+    o.in_flight.retain { x => x != id }
+    o.first.retain { x => x != id }
+}
+
+fn Overlap.busy(o: Overlap) -> bool { !o.done.is_empty() || !o.in_flight.is_empty() }
+
+/// Give a group one turn to fill vacant slots before starting a whole round without
+/// the last arrivals. After Done a client needs a trip through the socket and reader
+/// to join again. An initial request on its own already waited in the server.
+fn Overlap.collect(mut o: Overlap, engine: bie.speech.Engine) -> bool {
+    let why = std.mem.replace(mut o.admission, .Running)
+    if why == .Running || (why == .Starting && engine.text_count() < 2) { return false }
+    engine.has_room() && engine.has_net_work()
+}
+
+/// Runs the networks for one round, beside as many workers as they leave behind.
+priv fn net_round(mut e: bie.speech.Engine, data: [u8], w: Workers, mut round: u64, mut events: Vec<bie.speech.Event>) needs { std.tasks.Tasks } {
+    let left = w.allow(w.share(round))
+    let real = e.has_net_work()
+    let start = std.perf.now_ns()
+    provide { Threads(left) } { e.start_round(data, mut events) }
+    // By now a worker may have run out of sound.
+    provide { Threads(w.left()) } { e.finish_round(data) }
+    if real { round = (3 * round + std.perf.now_ns() - start) / 4 }
+}
+
+/// One round of the server's speech, with sound decoded by `w`.
+fn step_overlapped(mut engine: bie.speech.Engine, mut o: Overlap, data: [u8], w: Workers, mut events: Vec<bie.speech.Event>) needs { std.tasks.Tasks } {
+    drain_decoded(w, mut o.in_flight, mut events)
+    o.first.retain { x => o.in_flight.contains(x) }
+    if !events.is_empty() && engine.has_net_work() {
+        o.flush_done(engine, mut events)
+        return
     }
-    w.full_speed.store(!engine.has_net_work(), .Release)
-    provide { Threads(w.left()) } { engine.step_net(data, mut events) }
+    if (!o.first.is_empty() || !engine.has_net_work()) && !o.in_flight.is_empty() {
+        // Sound goes out as soon as there is some, so this comes back here for the next.
+        if events.is_empty() {
+            if engine.has_net_work() { w.allow_urgent() } else { let _ = w.allow(w.width) }
+            if (try w.back.recv()) is .Ok(d) {
+                hand_over(move d, mut o.in_flight, mut events)
+                drain_decoded(w, mut o.in_flight, mut events)
+            }
+            o.first.retain { x => o.in_flight.contains(x) }
+        }
+        if engine.has_net_work() {
+            if o.first.is_empty() { let _ = w.allow(w.share(o.round)) }
+            o.flush_done(engine, mut events)
+            return
+        }
+    } else {
+        if o.collect(engine) {
+            std.tasks.sleep(std.time.nanos(5_000_000)) ?? ()
+            return
+        }
+        net_round(mut engine, data, w, mut o.round, mut events)
+        drain_decoded(w, mut o.in_flight, mut events)
+    }
     let bursts: Vec<bie.speech.Burst> = []
-    engine.take_bursts(false, mut bursts, mut done)
-    // Someone waits for the first sound of a text, so it doesn't share the CPUs with another round.
-    let urgent = in_flight.is_empty() && bursts.any({ b => b.urgent })
-    if urgent { w.full_speed.store(true, .Release) }
-    let back: Vec<Decoded> = []
+    engine.take_bursts(false, mut bursts, mut o.done)
+    for b in bursts { if b.urgent { o.first.push(b.id) } }
     for b in move bursts {
-        in_flight.push(b.id)
-        w.send(move b, mut back)
+        o.in_flight.push(b.id)
+        w.send(move b)
     }
-    for d in move back { hand_over(move d, mut in_flight, mut events) }
-    while urgent && !in_flight.is_empty() {
-        let .Ok(d) = try w.back.recv() else { break }
-        hand_over(move d, mut in_flight, mut events)
+    if !o.first.is_empty() {
+        w.allow_urgent()
+        if events.is_empty() && (try w.back.recv()) is .Ok(d) {
+            hand_over(move d, mut o.in_flight, mut events)
+            drain_decoded(w, mut o.in_flight, mut events)
+        }
+        o.first.retain { x => o.in_flight.contains(x) }
     }
-    flush_done(in_flight, mut done, mut events)
+    if o.first.is_empty() && engine.has_net_work() { let _ = w.allow(w.share(o.round)) }
+    o.flush_done(engine, mut events)
 }
 
 /// A text ready to be spoken.
@@ -318,7 +284,8 @@ fn Script.read(s: Script, part: Part) -> Lines fails { Misread } {
         long
     }
     if directions != "" && !s.directed { fail Misread { param: "instructions", message: "this model can't be told how to speak. The 1.7B one can" } }
-    let pieces: Vec<Vec<u32>> = [s.tok.encode(p, false) for p in bie.speech.pieces(text)]
+    let spoken = bie.phon.spell_numbers(text, name)
+    let pieces: Vec<Vec<u32>> = [s.tok.encode(p, false) for p in bie.speech.pieces(spoken)]
     if pieces.is_empty() { fail Misread { param: "input", message: "there is nothing to say in this text" } }
     Lines { opening: bie.speech.opening(s.tok, directions), pieces, voice: at, language: name }
 }
@@ -405,22 +372,22 @@ fn speak_overlapped(
     mut e: bie.speech.Engine, data: [u8], w: Workers, mut r: Reel, mut done: Vec<bie.speech.PendingDone>
 ) needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
     let in_flight: u64 = 0
+    let round: u64 = 50_000_000
     while e.has_work() || in_flight > 0 {
-        w.full_speed.store(!e.has_net_work(), .Release)
         if e.has_net_work() {
             let events: Vec<bie.speech.Event> = []
-            provide { Threads(w.left()) } { e.step_net(data, mut events) }
+            net_round(mut e, data, w, mut round, mut events)
         }
         let bursts: Vec<bie.speech.Burst> = []
-        e.take_bursts(r.to_file && w.queues.len() > 1 && r.ahead < MAX_AHEAD, mut bursts, mut done)
+        e.take_bursts(r.to_file && w.count > 1 && r.ahead < MAX_AHEAD, mut bursts, mut done)
         let urgent = in_flight == 0 && bursts.any({ b => b.urgent })
-        if urgent { w.full_speed.store(true, .Release) }
         let back: Vec<Decoded> = []
         in_flight += bursts.len()
         for b in move bursts {
             r.waiting[b.piece] += 1
-            w.send(move b, mut back)
+            w.send(move b)
         }
+        if urgent || !e.has_net_work() { let _ = w.allow(w.width) }
         if (urgent || !e.has_net_work()) && back.len() < in_flight {
             if (try w.back.recv()) is .Ok(d) { back.push(d) }
         }
@@ -469,17 +436,15 @@ priv fn speak(f: bie.gguf.File, model: std.ReadMap, o: Options) needs { std.task
     if width >= 4 {
         let reel = Reel.new(num_pieces, max_frames, to_file, start)
         let done: Vec<bie.speech.PendingDone> = []
-        // A second worker only helps with pieces that are made in advance.
-        let w = Workers.new(if to_file && slots > 1 { 2 } else { 1 }, slots, width)
+        // Other workers only help with pieces that are made in advance.
+        let w = Workers.new(if to_file { slots } else { 1 }, width)
         let err: Option<std.sys.IoError> = .None
         let codec = voices.codec
         scope {
-            let one = fork { w.run(0, codec, sound) }
-            let two = fork { w.run(1, codec, sound) }
+            let hands = fork { w.run(codec, sound) }
             if (try speak_overlapped(mut engine, data, w, mut reel, mut done)) is .Err(e) { err = .Some(e) }
             w.close()
-            std.tasks.Task.join_ok(move one)
-            std.tasks.Task.join_ok(move two)
+            std.tasks.Task.join_ok(move hands)
         }
         w.release()
         if err is .Some(e) { fail e }
@@ -520,11 +485,7 @@ priv fn transcribe(f: bie.gguf.File, model: std.ReadMap, o: Options) needs { std
     std.sys.IoError, bie.model.Error, bie.tok.Error, Failure
 } {
     let language = heard_language(o.language)?
-    let path = o.text[0].clone()
-    let bytes: Vec<u8> = if path == "-" { std.bytes.Bytes.into_vec(std.sys.Stdio.read_all_bytes(std.u64.MAX)?) } else {
-        std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail Failure { message: "can't read $path: ${kind.message()}" } }
-    }
-    let samples = read_sound(bytes) catch { Failure { message } => fail Failure { message: "$path: $message" } }
+    let samples = sound_at(o.text[0])?
     let map = open_model(o.encoder)?
     defer std.ReadMap.close(move map) ?? ()
     let sound = map.view_of()
@@ -532,7 +493,7 @@ priv fn transcribe(f: bie.gguf.File, model: std.ReadMap, o: Options) needs { std
     let e = new_ears(f, data, read_tables(o.encoder, sound)?, o.slots, o.batch) { release(model) }?
     release(model)
     let context = e.tok.encode(o.context, false)
-    let long = samples.len().to_f64() / bie.listen.RATE.to_f64()
+    let long = heard_seconds(samples.len())
     let start = std.perf.now_ns()
     let first: f64 = 0.0
     e.submit(bie.listen.Request { id: 0, samples, language, context })

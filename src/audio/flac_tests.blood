@@ -1,0 +1,357 @@
+/// Tests for the RFC 9639 FLAC decoder: all sample depths (4..32), predictors, Rice partitions,
+/// stereo decorrelation modes, wasted bits, CRC-8, CRC-16, cut files, billion-sample header claims, and fuzzing.
+namespace bie.audio
+
+priv struct FlacPcm {
+    rate: u32
+    channels: u32
+    bps: u32
+    samples: Vec<i32>
+}
+
+priv fn parse_flac(bytes: [u8]) -> Sound fails { Error } {
+    let s = Sound { rate: 0, samples: [] }
+    decode_flac_blocks<Error>(bytes) { info, ch_buf, stride, bs =>
+        s.rate = info.rate
+        mix_flac_block_mono(info, ch_buf, stride, bs, mut s.samples)
+    }?
+    s
+}
+
+priv fn decode_flac_pcm(bytes: [u8]) -> FlacPcm fails { Error } {
+    let pcm = FlacPcm { rate: 0, channels: 0, bps: 0, samples: [] }
+    decode_flac_blocks<Error>(bytes) { info, ch_buf, stride, bs =>
+        pcm.rate = info.rate
+        pcm.channels = info.channels
+        pcm.bps = info.bps
+        for i in 0..bs {
+            for c in 0..info.channels.to_u64() { pcm.samples.push(ch_buf[c * stride + i].to_i32()) }
+        }
+    }?
+    pcm
+}
+
+struct BitOut {
+    bytes: Vec<u8> = []
+    cur: u8 = 0
+    used: u64 = 0
+}
+
+fn BitOut.put_u64(mut b: BitOut, val: u64, n: u64) {
+    for i in 0..n {
+        let bit = ((val >> (n - 1 - i)) & 1).to_u8()
+        b.cur = (b.cur << 1) | bit
+        b.used += 1
+        if b.used == 8 {
+            b.bytes.push(b.cur)
+            b.cur = 0
+            b.used = 0
+        }
+    }
+}
+
+fn BitOut.put_i64(mut b: BitOut, val: i64, n: u64) {
+    let mask = if n == 64 { std.u64.MAX } else { (1u64 << n) - 1 }
+    b.put_u64(val.to_u64() & mask, n)
+}
+
+fn BitOut.put_unary(mut b: BitOut, q: u64) {
+    for _ in 0..q { b.put_u64(0, 1) }
+    b.put_u64(1, 1)
+}
+
+fn BitOut.align_zero(mut b: BitOut) {
+    if b.used > 0 {
+        b.cur = b.cur << (8 - b.used).to_u8()
+        b.bytes.push(b.cur)
+        b.cur = 0
+        b.used = 0
+    }
+}
+
+priv fn push_streaminfo(mut out: Vec<u8>, last: bool, min_bs: u16, max_bs: u16, rate: u32, channels: u32, bps: u32, total_samples: u64) {
+    out.push(if last { 0x80 } else { 0x00 })
+    out.push(0); out.push(0); out.push(34)
+    out.push((min_bs >> 8).to_u8()); out.push((min_bs & 0xff).to_u8())
+    out.push((max_bs >> 8).to_u8()); out.push((max_bs & 0xff).to_u8())
+    for _ in 0..6 { out.push(0) }
+    let packed = (rate.to_u64() << 44) | ((channels - 1).to_u64() << 41) | ((bps - 1).to_u64() << 36) | (total_samples & 0xfffffffff)
+    for i in 0..8u64 { out.push(((packed >> (56 - 8 * i)) & 0xff).to_u8()) }
+    for _ in 0..16 { out.push(0) }
+}
+
+priv fn finish_flac_frame(mut out: Vec<u8>, rate: u32, chan_mode: u8, block_size: u64, frame_no: u8, subframes: [u8]) {
+    let tbl = make_crc16_table()
+    let fh: Vec<u8> = [0xff, 0xf8, 0x7d, (chan_mode << 4), frame_no]
+    let bs1 = (block_size - 1).to_u16()
+    fh.push((bs1 >> 8).to_u8()); fh.push((bs1 & 0xff).to_u8())
+    fh.push(((rate >> 8) & 0xff).to_u8()); fh.push((rate & 0xff).to_u8())
+    fh.push(flac_crc8(fh))
+    let start = out.len()
+    for x in fh { out.push(x) }
+    for x in subframes { out.push(x) }
+    let crc = crc16(tbl, 0, out[start..])
+    out.push((crc >> 8).to_u8())
+    out.push((crc & 0xff).to_u8())
+}
+
+priv fn zigzag_encode(r: i64) -> u64 {
+    if r >= 0 { (r.to_u64()) << 1 } else { ((-r - 1).to_u64() << 1) | 1 }
+}
+
+test "FLAC decodes all bit depths 4..32, wasted bits, fixed 0..4, LPC, Rice/Rice2 escapes, and stereo modes" {
+    // 1. Test every bit depth from 4 to 32 with verbatim + wasted bits + padding metadata block.
+    for bps in 4..=32u32 {
+        let lo = -(1i64 << (bps - 1).to_i64())
+        let hi = (1i64 << (bps - 1).to_i64()) - 1
+        let wasted: u64 = if bps >= 8 { 2 } else { 0 }
+        let mask = (-1i64) << wasted.to_i64()
+        let samples: Vec<i64> = []
+        for i in 0..16u64 {
+            let v = if i == 0 {
+                lo & mask
+            } else if i == 1 {
+                hi & mask
+            } else {
+                (((i.to_i64() * 7 - 50) % (hi / 2 + 1))) & mask
+            }
+            samples.push(v)
+        }
+        let file: Vec<u8> = ['f', 'L', 'a', 'C']
+        push_streaminfo(mut file, false, 16, 16, 16000, 1, bps, 16)
+        // Add a PADDING metadata block (type 1, last = true, 4 zero bytes).
+        file.push(0x81); file.push(0); file.push(0); file.push(4)
+        for _ in 0..4 { file.push(0) }
+
+        let bo = BitOut {}
+        bo.put_u64(0, 1) // padding
+        bo.put_u64(1, 6) // VERBATIM
+        if wasted > 0 {
+            bo.put_u64(1, 1)
+            bo.put_unary(wasted - 1)
+        } else {
+            bo.put_u64(0, 1)
+        }
+        let eff = bps.to_u64() - wasted
+        for s in samples { bo.put_i64(s >> wasted.to_i64(), eff) }
+        bo.align_zero()
+        finish_flac_frame(mut file, 16000, 0, 16, 0, bo.bytes)
+
+        let pcm = decode_flac_pcm(file)?
+        assert pcm.rate == 16000 && pcm.channels == 1 && pcm.bps == bps && pcm.samples.len() == 16
+        for i in 0..16u64 { assert pcm.samples[i].to_i64() == samples[i] }
+    }
+
+    // 2. Test stereo decorrelation modes: independent (1), left/side (8), side/right (9), mid/side (10)
+    //    Including 32-bit mid/side where the side channel requires full 33-bit signed precision!
+    for (bps, chan_mode) in [(16u32, 1u8), (16, 8), (16, 9), (16, 10), (32, 10), (32, 8), (32, 9)] {
+        let scale: i64 = if bps == 32 { 1_500_000_000 } else { 20_000 }
+        let interleaved: Vec<i64> = []
+        let left: Vec<i64> = []
+        let right: Vec<i64> = []
+        for i in 0..16u64 {
+            let l = if (i & 1) == 0 { scale - i.to_i64() * 111 } else { -scale + i.to_i64() * 73 }
+            let r = if (i & 1) == 0 { -scale + i.to_i64() * 59 } else { scale - i.to_i64() * 97 }
+            left.push(l); right.push(r)
+            interleaved.push(l); interleaved.push(r)
+        }
+        let c0: Vec<i64> = []
+        let c1: Vec<i64> = []
+        for i in 0..16u64 {
+            let l = left[i]
+            let r = right[i]
+            if chan_mode == 1 {
+                c0.push(l); c1.push(r)
+            } else if chan_mode == 8 {
+                c0.push(l); c1.push(l - r)
+            } else if chan_mode == 9 {
+                c0.push(l - r); c1.push(r)
+            } else {
+                c0.push((l + r) >> 1); c1.push(l - r)
+            }
+        }
+        let file: Vec<u8> = ['f', 'L', 'a', 'C']
+        push_streaminfo(mut file, true, 16, 16, 44100, 2, bps, 16)
+        let bo = BitOut {}
+        let bps0 = bps.to_u64() + (if chan_mode == 9 { 1 } else { 0 })
+        let bps1 = bps.to_u64() + (if chan_mode == 8 || chan_mode == 10 { 1 } else { 0 })
+        bo.put_u64(0x02, 8) // VERBATIM ch0
+        for v in c0 { bo.put_i64(v, bps0) }
+        bo.put_u64(0x02, 8) // VERBATIM ch1
+        for v in c1 { bo.put_i64(v, bps1) }
+        bo.align_zero()
+        finish_flac_frame(mut file, 44100, chan_mode, 16, 0, bo.bytes)
+
+        let pcm = decode_flac_pcm(file)?
+        assert pcm.samples.len() == 32
+        for i in 0..32u64 { assert pcm.samples[i].to_i64() == interleaved[i] }
+    }
+
+    // 3. Test FIXED order 2 (Rice 4-bit + escaped partition) and LPC order 2 (Rice2 5-bit + escaped 0-bit partition).
+    let sig: Vec<i64> = [((i.to_i64() * 37) - 200) for i in 0..16u64]
+    let f_fixed: Vec<u8> = ['f', 'L', 'a', 'C']
+    push_streaminfo(mut f_fixed, true, 16, 16, 16000, 1, 16, 16)
+    let bo = BitOut {}
+    bo.put_u64(0, 1)
+    bo.put_u64(8 + 2, 6) // FIXED order 2
+    bo.put_u64(0, 1)
+    bo.put_i64(sig[0], 16)
+    bo.put_i64(sig[1], 16)
+    bo.put_u64(0, 2) // Rice 4-bit
+    bo.put_u64(1, 4) // partition order 1 -> 2 partitions (6 + 8 residuals)
+    // Partition 0: k = 3
+    bo.put_u64(3, 4)
+    for i in 2..8u64 {
+        let res = sig[i] - (2 * sig[i - 1] - sig[i - 2])
+        let u = zigzag_encode(res)
+        bo.put_unary(u >> 3)
+        bo.put_u64(u & 7, 3)
+    }
+    // Partition 1: escape (15), raw_bits = 12
+    bo.put_u64(15, 4)
+    bo.put_u64(12, 5)
+    for i in 8..16u64 {
+        let res = sig[i] - (2 * sig[i - 1] - sig[i - 2])
+        bo.put_i64(res, 12)
+    }
+    bo.align_zero()
+    finish_flac_frame(mut f_fixed, 16000, 0, 16, 0, bo.bytes)
+    let got_fixed = decode_flac_pcm(f_fixed)?
+    for i in 0..16u64 { assert got_fixed.samples[i].to_i64() == sig[i] }
+
+    // LPC order 2 with coeffs [3, -1], shift = 1 (`pred = (3*s[i-1] - 1*s[i-2]) >> 1`) and Rice2 (5-bit).
+    let f_lpc: Vec<u8> = ['f', 'L', 'a', 'C']
+    push_streaminfo(mut f_lpc, true, 16, 16, 16000, 1, 16, 16)
+    let bo2 = BitOut {}
+    bo2.put_u64(0, 1)
+    bo2.put_u64(32 + 1, 6) // LPC order 2
+    bo2.put_u64(0, 1)
+    bo2.put_i64(sig[0], 16)
+    bo2.put_i64(sig[1], 16)
+    bo2.put_u64(4 - 1, 4) // qlp_prec = 4 bits
+    bo2.put_i64(1, 5)     // qlp_shift = 1
+    bo2.put_i64(3, 4)     // coeff[0] = 3
+    bo2.put_i64(-1, 4)    // coeff[1] = -1
+    bo2.put_u64(1, 2)     // Rice2 (5-bit)
+    bo2.put_u64(0, 4)     // partition order 0
+    bo2.put_u64(4, 5)     // k = 4
+    for i in 2..16u64 {
+        let pred = (3 * sig[i - 1] - sig[i - 2]) >> 1
+        let u = zigzag_encode(sig[i] - pred)
+        bo2.put_unary(u >> 4)
+        bo2.put_u64(u & 15, 4)
+    }
+    bo2.align_zero()
+    finish_flac_frame(mut f_lpc, 16000, 0, 16, 0, bo2.bytes)
+    let got_lpc = decode_flac_pcm(f_lpc)?
+    for i in 0..16u64 { assert got_lpc.samples[i].to_i64() == sig[i] }
+}
+
+test "FLAC detects CRC-8 and CRC-16 corruption and refuses billion-sample bombs" {
+    let samples: Vec<i64> = [1000 * i.to_i64() for i in 0..16u64]
+    let valid: Vec<u8> = ['f', 'L', 'a', 'C']
+    push_streaminfo(mut valid, true, 16, 16, 16000, 1, 16, 16)
+    let bo = BitOut {}
+    bo.put_u64(0x02, 8)
+    for s in samples { bo.put_i64(s, 16) }
+    bo.align_zero()
+    finish_flac_frame(mut valid, 16000, 0, 16, 0, bo.bytes)
+    assert parse_flac(valid)?.samples.len() == 16
+
+    // Flip frame header CRC-8 (offset 42 + 9 = 51).
+    let bad_crc8 = valid.clone()
+    bad_crc8[51] = bad_crc8[51] ^ 0x01
+    assert (try parse_flac(bad_crc8)).is_err()
+
+    // Flip audio payload byte -> caught by frame footer CRC-16.
+    let bad_crc16 = valid.clone()
+    let last = bad_crc16.len()
+    bad_crc16[last - 4] = bad_crc16[last - 4] ^ 0x40
+    assert (try parse_flac(bad_crc16)).is_err()
+
+    // Small FLAC claiming 60 billion samples in STREAMINFO does not over-allocate and is refused.
+    let bomb: Vec<u8> = ['f', 'L', 'a', 'C']
+    push_streaminfo(mut bomb, true, 16, 65535, 48000, 8, 24, 60_000_000_000)
+    let bo_c = BitOut {}
+    bo_c.put_u64(0x00, 8) // CONSTANT 0
+    for _ in 0..8 { bo_c.put_i64(0, 24); if bo_c.bytes.len() < 30 { bo_c.put_u64(0x00, 8) } }
+    assert (try decode_recording(bomb, 16000, 1200)).is_err()
+}
+
+test "a FLAC of many channels at a high rate stops before it is unpacked" {
+    for (channels, fits) in [(5u32, true), (6, false), (8, false)] {
+        let file: Vec<u8> = ['f', 'L', 'a', 'C']
+        push_streaminfo(mut file, true, 16, 65535, 65535, channels, 16, 0)
+        let quiet: Vec<u8> = Vec.filled(channels.to_u64() * 3, 0)
+        finish_flac_frame(mut file, 65535, (channels - 1).to_u8(), 65535, 0, quiet)
+        assert (try decode_recording(file, 16000, 1)).is_ok() == fits
+        assert parse_flac(file)?.samples.len() == 65535
+    }
+}
+
+/// Samples in the file, or 0 if it is refused.
+priv fn heard(b: [u8]) -> u64 { match try decode_recording(b, 16000, 1200) { .Ok(x) => x.len(), .Err(_) => 0 } }
+
+test "a FLAC that was cut is heard as far as it goes, and a damaged one is refused" {
+    let file: Vec<u8> = ['f', 'L', 'a', 'C']
+    push_streaminfo(mut file, true, 16, 160, 16000, 1, 16, 640)
+    let ends: Vec<u64> = [file.len()]
+    for i in 0..4u8 {
+        finish_flac_frame(mut file, 16000, 0, 160, i, [0, 1, i])
+        ends.push(file.len())
+    }
+    assert heard(file) == 640
+    // Also if the disk filled the rest with zeros, or a program put something of its own there.
+    let rests: Vec<Vec<u8>> = [[], Vec.filled(40, 0), b"TAG and some more text, longer than a frame".to_vec()]
+    for rest in rests {
+        for i in 1..ends.len() - 1 {
+            for at in [ends[i], ends[i] + 5, ends[i + 1] - 1] {
+                let part = file[..at].to_vec()
+                for x in rest { part.push(x) }
+                assert heard(part) == i * 160
+            }
+        }
+        let long = file.clone()
+        for x in rest { long.push(x) }
+        assert heard(long) == 640
+    }
+    assert heard(file[..ends[1] - 1]) == 0
+    let bad = file.clone()
+    bad[ends[1] + 12] ^= 1
+    assert heard(bad) == 0
+    // Two files in one. Half of what somebody said is no answer.
+    for x in file { bad.push(x) }
+    assert heard(bad) == 0
+}
+
+test "property: mutated and random FLAC bytes never trap or over-allocate" {
+    let samples: Vec<i64> = [(i.to_i64() * 513 - 4000) for i in 0..32u64]
+    let seed_flac: Vec<u8> = ['f', 'L', 'a', 'C']
+    push_streaminfo(mut seed_flac, true, 16, 32, 16000, 2, 16, 16)
+    let bo = BitOut {}
+    bo.put_u64(0x02, 8)
+    for i in 0..16u64 { bo.put_i64(samples[i * 2], 16) }
+    bo.put_u64(0x02, 8)
+    for i in 0..16u64 { bo.put_i64(samples[i * 2 + 1], 16) }
+    bo.align_zero()
+    finish_flac_frame(mut seed_flac, 16000, 1, 16, 0, bo.bytes)
+
+    verify.property(seed: 9639, trials: 4000) { mut t =>
+        let b = if t.pick(4) == 0 {
+            let n = t.uint_span(0, 128)
+            [t.pick(256).to_u8() for _ in 0..n]
+        } else {
+            let c = seed_flac.clone()
+            for _ in 0..1 + t.pick(5) {
+                let at = t.pick(c.len())
+                if t.bool() { c[at] = t.pick(256).to_u8() } else { c[at] = c[at] ^ (1u8 << t.pick(8).to_u8()) }
+            }
+            if t.pick(3) == 0 { c.truncate(t.pick(c.len() + 1)) }
+            c
+        }
+        match try decode_recording(b, 16000, 1) {
+            .Ok(x) => x.len() <= 16000
+            .Err(_) => true
+        }
+    }
+}

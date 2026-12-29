@@ -1,0 +1,73 @@
+namespace bie.say
+
+priv fn cuts(text: str) -> Vec<str> { [p.text.clone() for p in pieces(text)] }
+
+test "sentences are cut apart, and short ones after the first stay together" {
+    assert cuts("Good morning! It is late. Yes. We should go home before the rain starts again. Come on.") ==
+        ["Good morning!", "It is late. Yes. We should go home before the rain starts again.", "Come on."]
+    assert pieces("One.\n\nTwo.") == [Piece { text: "One.", then: .Paragraph }, Piece { text: "Two.", then: .End }]
+    assert pieces("She said \"no.\" He left (at last). \n") ==
+        [Piece { text: "She said \"no.\"", then: .Sentence }, Piece { text: "He left (at last).", then: .End }]
+}
+
+test "a point that ends no sentence cuts nothing" {
+    for text in [
+        "Dr. Smith met Mr. J. K. Lee of the U.S. Navy at 3.5 m."
+        "See Fig. 3 of Nov. 12, vs. St. Mary's."
+        "1. Open the box."
+        "Wait... what was that?"
+        "Version 2.10.3 of www.example.com is out."
+    ] { assert cuts(text) == [text.clone()] }
+    assert cuts("No. That is wrong.") == ["No.", "That is wrong."]
+    assert cuts("It was in 1999. We left at 3 p.m. Nobody saw us.")[0] == "It was in 1999."
+}
+
+test "a long first sentence is cut after a clause, so that it is heard soon" {
+    let text = "Dr. Lee said the train leaves at noon, but we were already standing on the platform, wondering whether anyone would come."
+    assert pieces(text) == [
+        Piece { text: "Dr. Lee said the train leaves at noon,", then: .Clause }
+        Piece { text: "but we were already standing on the platform, wondering whether anyone would come.", then: .End }
+    ]
+    // Nobody waits for the second one.
+    assert cuts("Hello. $text") == ["Hello.", text]
+    // Also when the first clause is a long one.
+    assert cuts("I am a digital assistant without any name of my own, and I help people with all kinds of tasks, or try to.") ==
+        ["I am a digital assistant without any name of my own,", "and I help people with all kinds of tasks, or try to."]
+    // Too little would be left, or there is no place at all.
+    assert cuts("We stood on the long platform for hours in the rain, all of us.").len() == 1
+    assert cuts("We stood on the long platform for hours in the rain and nobody ever came to fetch us.").len() == 1
+}
+
+test "lines of a list are sentences, and those of a wrapped text aren't" {
+    assert cuts("Things to buy\nTwo loaves of fresh bread and butter\nMilk") == ["Things to buy", "Two loaves of fresh bread and butter\nMilk"]
+    assert cuts("The lighthouse at the edge of the cliff was built by the\nBritish a long time ago.").len() == 1
+}
+
+priv fn bare(s: str) -> str { s.replace(" ", "").replace("\n", "") }
+
+test "nothing is lost or repeated, whatever the text is" {
+    let words = ""
+    for i in 0..3000 { words.push(if i % 7 == 6 { "naïve, " } else { "word " }) }
+    let long = ""
+    for _ in 0..5000 { long.push("é") }
+    for text in ["", "   \n\n ", "...", "?! ?! ?!", "🎉🎉🎉", "a", words, long, "你好。世界！", "1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6"] {
+        let joined = ""
+        for p in pieces(text) {
+            assert length(p.text) <= MOST && p.text.trim() == p.text && p.text != ""
+            joined.push(p.text)
+        }
+        assert bare(joined) == bare(text)
+    }
+}
+
+test "a wide gap counts towards the piece limit" {
+    let gap = " ".repeat(MOST)
+    let text = "Hello${gap}world."
+    assert cuts(text) == ["Hello", "world."]
+    assert cuts("Hello  world.") == ["Hello  world."]
+}
+
+test "foreign scripts are told from Latin letters with accents" {
+    assert is_foreign("你好世界") && is_foreign("Привет, как дела?") && is_foreign("안녕하세요 Bob")
+    assert !is_foreign("naïve façade, Beyoncé") && !is_foreign("The word 猫 means cat.") && !is_foreign("...") && !is_foreign("🎉 100% → €5")
+}

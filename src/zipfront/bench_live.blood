@@ -1,0 +1,661 @@
+/// Benchmark and evaluation CLI for live streaming SpeedASR (`bie.zipfront.Live`).
+///
+/// Build with `BLOOD_CPU=native blood build --release bie.zipfront.bench_live.main -o ~/live-bench`.
+namespace bie.zipfront.bench_live
+
+priv layer LimitThreads(limit: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { std.num.min(limit, std.tasks.Tasks.width()) }
+    ..
+}
+
+priv layer Share(threads: std.sync.Shared<std.sync.Atomic<u64>>): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { std.num.max(1, threads.with { n => n.load(.Relaxed) }) }
+    ..
+}
+
+priv fn load_wav_16k(path: str) -> Vec<f32> needs { std.sys.Fs } fails { bie.audio.Error, std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let sound = bie.audio.parse_wav(bytes)?
+    if sound.rate == bie.zipfront.RATE {
+        sound.samples
+    } else {
+        bie.audio.resample(sound.samples, sound.rate, bie.zipfront.RATE)?
+    }
+}
+
+priv fn load_encoder(cfg: [u8], weights: [u8], path: str) -> bie.zipasr.Encoder
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { bie.zipfront.Error, bie.zipasr.Error, std.sys.IoError }
+{
+    let index = bie.safe.parse(weights) catch {
+        bie.safe.Error { message } => fail bie.zipfront.Error { message: move message }
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close(move fd) ?? ()
+    bie.zipasr.Encoder.load_indexed(cfg, index, fd)?
+}
+
+priv fn decode_slice_raw(
+    front: bie.zipfront.Front,
+    encoder: bie.zipasr.Encoder,
+    raw: [f32],
+    mut padded: Vec<f32>,
+    mut scratch: bie.zipfront.Scratch,
+    mut work: bie.zipasr.Workspace,
+    mut features: Vec<f32>,
+    mut rows: Vec<f32>,
+    mut ids: Vec<u32>,
+    mut frames: Vec<u32>,
+) -> str needs { std.tasks.Tasks } fails { bie.zipfront.Error } {
+    ids.clear()
+    frames.clear()
+    if raw.is_empty() || bie.zipfront.silent(raw) { return "" }
+    if raw.len() < bie.zipfront.MIN_PART {
+        let _ = std.slice.copy_from(mut padded.slice_mut(0, raw.len()), raw)
+        for i in raw.len()..bie.zipfront.MIN_PART { padded[i] = 0.0 }
+        front.features(padded, mut scratch, mut features)?
+    } else {
+        front.features(raw, mut scratch, mut features)?
+    }
+    let t_rows = encoder.encode([], features, mut work, mut rows) catch {
+        bie.zipasr.Error { message } => fail bie.zipfront.Error { message: move message }
+    }
+    if rows.len() != t_rows * 512 {
+        fail bie.zipfront.Error { message: "encoder returned ${rows.len()} floats for $t_rows rows" }
+    }
+    front.decode([], rows, mut scratch, mut ids, mut frames)?
+    front.text(ids)?
+}
+
+priv fn format_pairs(ids: [u32], frames: [u32], frame_offset: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..ids.len() {
+        if i > 0 { b.push_str(",") }
+        b.push_u64(frames[i].to_u64() + frame_offset)
+        b.push_str(":")
+        b.push_u64(ids[i].to_u64())
+    }
+    b.to_str() ?? ""
+}
+
+priv fn split_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\n' || s.byte(i) == '\r') { i += 1 }
+        if i >= n { break }
+        let st = i
+        while i < n && s.byte(i) != ' ' && s.byte(i) != '\t' && s.byte(i) != '\n' && s.byte(i) != '\r' { i += 1 }
+        out.push(s[st..i].clone())
+    }
+    out
+}
+
+priv fn read_lines(path: str) -> Vec<str> needs { std.sys.Fs } fails { bie.zipfront.Error, std.sys.IoError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail bie.zipfront.Error { message: "invalid utf-8 in $path" }
+        _ => ?
+    }
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.is_empty() { out.push(move t) }
+    }
+    out
+}
+
+/// Entry point for live ASR benchmarking and evaluation.
+///
+/// Modes:
+/// - `cost CONFIG WEIGHTS TOKENS WAV`
+/// - `eval CONFIG WEIGHTS TOKENS THREADS STEP_MS OUT_PATH WAV_LIST [TRAIL_SIL_MS]`
+/// - `finishbench CONFIG WEIGHTS TOKENS STEP_MS WAV_LIST`
+/// - `capacity CONFIG WEIGHTS TOKENS STREAMS STEP_MS WAV`
+/// - `mem1h CONFIG WEIGHTS TOKENS STEP_MS WAV`
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        run_live_cli(std.os.args()) catch {
+            bie.zipfront.Error { message } => {
+                std.sys.Stdio.eprintln("live_bench: $message")
+                return 1
+            }
+            bie.zipasr.Error { message } => {
+                std.sys.Stdio.eprintln("zipasr: $message")
+                return 1
+            }
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("io: ${kind.message()}")
+                return 1
+            }
+            e => {
+                std.sys.Stdio.eprintln("audio: $e")
+                return 1
+            }
+        }
+        0
+    }
+}
+
+priv fn run_live_cli(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { bie.zipfront.Error, bie.zipasr.Error, bie.audio.Error, std.sys.IoError }
+{
+    if args.len() < 4 {
+        fail bie.zipfront.Error { message: "usage: live_bench (cost|eval|finishbench|capacity|mem1h) CONFIG WEIGHTS TOKENS ..." }
+    }
+    let mode = args[0]
+    let cfg = std.sys.Fs.read(args[1])?
+    let tok = std.sys.Fs.read(args[3])?
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[2]))?
+    defer std.ReadMap.close(move map) ?? ()
+    let weights = map.view_of()
+
+    let front = bie.zipfront.Front.load(cfg, weights, tok)?
+    let encoder = load_encoder(cfg, weights, args[2])?
+    map.advise(.DontNeed) ?? ()
+
+    match mode {
+        "cost" => {
+            if args.len() < 5 { fail bie.zipfront.Error { message: "usage: live_bench cost CONFIG WEIGHTS TOKENS WAV" } }
+            let pcm = load_wav_16k(args[4])?
+            run_cost(front, encoder, pcm)?
+        }
+        "eval" => {
+            if args.len() < 8 {
+                fail bie.zipfront.Error { message: "usage: live_bench eval CONFIG WEIGHTS TOKENS THREADS STEP_MS OUT_PATH WAV_LIST [TRAIL_SIL_MS]" }
+            }
+            let threads = std.num.parse_u64(args[4]) ?? 0
+            let step_ms = std.num.parse_u64(args[5]) ?? 0
+            let out_path = args[6]
+            let paths = read_lines(args[7])?
+            let trail_sil_ms = if args.len() >= 9 { std.num.parse_u64(args[8]) ?? 0 } else { 0u64 }
+            if threads < 1 || step_ms < 20 { fail bie.zipfront.Error { message: "bad threads or step_ms" } }
+            run_eval(front, encoder, threads, step_ms, trail_sil_ms, out_path, paths)?
+        }
+        "finishbench" => {
+            if args.len() < 6 {
+                fail bie.zipfront.Error { message: "usage: live_bench finishbench CONFIG WEIGHTS TOKENS STEP_MS WAV_LIST" }
+            }
+            let step_ms = std.num.parse_u64(args[4]) ?? 0
+            let paths = read_lines(args[5])?
+            if step_ms < 20 { fail bie.zipfront.Error { message: "bad step_ms" } }
+            run_finish_bench(front, encoder, step_ms, paths)?
+        }
+        "capacity" => {
+            if args.len() < 7 {
+                fail bie.zipfront.Error { message: "usage: live_bench capacity CONFIG WEIGHTS TOKENS STREAMS STEP_MS WAV" }
+            }
+            let streams = std.num.parse_u64(args[4]) ?? 0
+            let step_ms = std.num.parse_u64(args[5]) ?? 0
+            let pcm = load_wav_16k(args[6])?
+            if streams < 1 || step_ms < 20 { fail bie.zipfront.Error { message: "bad streams or step_ms" } }
+            run_capacity(front, encoder, streams, step_ms, pcm)?
+        }
+        "mem1h" => {
+            if args.len() < 6 {
+                fail bie.zipfront.Error { message: "usage: live_bench mem1h CONFIG WEIGHTS TOKENS STEP_MS WAV" }
+            }
+            let step_ms = std.num.parse_u64(args[4]) ?? 0
+            let pcm = load_wav_16k(args[5])?
+            if step_ms < 20 { fail bie.zipfront.Error { message: "bad step_ms" } }
+            run_mem1h(front, encoder, step_ms, pcm)?
+        }
+        _ => fail bie.zipfront.Error { message: "unknown mode '$mode'" }
+    }
+}
+
+priv fn run_cost(front: bie.zipfront.Front, encoder: bie.zipasr.Encoder, pcm: [f32])
+    needs { std.sys.Stdio, std.tasks.Tasks }
+    fails { bie.zipfront.Error, std.sys.IoError }
+{
+    let secs: [u64; 12] = [1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 18, 20]
+    let thread_counts: [u64; 4] = [1, 2, 4, 8]
+    std.sys.Stdio.write_out("sec\tthreads\tfbank_ms\tencode_ms\tdecode_ms\ttotal_ms\trt\n")?
+    let scratch = bie.zipfront.Scratch.new()
+    let work = bie.zipasr.Workspace.new()
+    let features: Vec<f32> = []
+    let rows: Vec<f32> = []
+    let ids: Vec<u32> = []
+    let frames: Vec<u32> = []
+    for th in thread_counts {
+        if th > std.tasks.Tasks.width() { continue }
+        provide { LimitThreads(th) } {
+            for s in secs {
+                let n = s * bie.zipfront.RATE.to_u64()
+                if n > pcm.len() { continue }
+                let slice = pcm[0..n]
+                front.features(slice, mut scratch, mut features)?
+                let _ = encoder.encode([], features, mut work, mut rows) catch {
+                    bie.zipasr.Error { message } => fail bie.zipfront.Error { message: move message }
+                }
+                front.decode([], rows, mut scratch, mut ids, mut frames)?
+
+                let runs: u64 = 5
+                let fb_times: Vec<u64> = []
+                let en_times: Vec<u64> = []
+                let de_times: Vec<u64> = []
+                let tot_times: Vec<u64> = []
+                for _ in 0..runs {
+                    let t0 = std.perf.now_ns()
+                    front.features(slice, mut scratch, mut features)?
+                    let t1 = std.perf.now_ns()
+                    let _ = encoder.encode([], features, mut work, mut rows) catch {
+                        bie.zipasr.Error { message } => fail bie.zipfront.Error { message: move message }
+                    }
+                    let t2 = std.perf.now_ns()
+                    front.decode([], rows, mut scratch, mut ids, mut frames)?
+                    let t3 = std.perf.now_ns()
+                    fb_times.push(t1 - t0)
+                    en_times.push(t2 - t1)
+                    de_times.push(t3 - t2)
+                    tot_times.push(t3 - t0)
+                }
+                fb_times.sort(); en_times.sort(); de_times.sort(); tot_times.sort()
+                let mid = runs / 2
+                let tot_ms = tot_times[mid].to_f64() / 1e6
+                let rt = s.to_f64() * 1000.0 / tot_ms
+                std.sys.Stdio.write_out("$s\t$th\t${fb_times[mid].to_f64() / 1e6}\t${en_times[mid].to_f64() / 1e6}\t${de_times[mid].to_f64() / 1e6}\t$tot_ms\t$rt\n")?
+            }
+        }
+    }
+}
+
+priv fn ensure_u64(mut v: Vec<u64>, need: u64, val: u64) {
+    if v.len() < need {
+        v.reserve(need - v.len())
+        while v.len() < need { v.push(val) }
+    }
+}
+
+priv fn ensure_bool(mut v: Vec<bool>, need: u64, val: bool) {
+    if v.len() < need {
+        v.reserve(need - v.len())
+        while v.len() < need { v.push(val) }
+    }
+}
+
+priv fn run_eval(
+    front: bie.zipfront.Front,
+    encoder: bie.zipasr.Encoder,
+    threads: u64,
+    step_ms: u64,
+    trail_sil_ms: u64,
+    out_path: str,
+    paths: [str],
+) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bie.audio.Error, std.sys.IoError } {
+    let pcms: Vec<Vec<f32>> = []
+    for p in paths { pcms.push(load_wav_16k(p)?) }
+    let step_samples = step_ms * (bie.zipfront.RATE.to_u64() / 1000)
+    let trail_samples = trail_sil_ms * (bie.zipfront.RATE.to_u64() / 1000)
+    let results = Vec.filled<str>(paths.len(), "")
+    let next_idx = std.sync.Shared.new_atomic(0u64)
+    let out_mu = std.sync.Mutex.new(move results)
+    let worker_ids: Vec<u64> = [i for i in 0..threads]
+    let outer = std.sync.Shared.new_atomic(threads)
+    let t_wall0 = std.perf.now_ns()
+    provide { Share(outer) } {
+        std.tasks.par_for(worker_ids) { _wid =>
+            provide { LimitThreads(1) } {
+                let ls = bie.zipfront.LiveScratch.new()
+                let ref_scratch = bie.zipfront.Scratch.new()
+                let ref_work = bie.zipasr.Workspace.new()
+                let ref_pad = Vec.filled<f32>(bie.zipfront.MIN_PART, 0.0)
+                let ref_feat: Vec<f32> = []
+                let ref_rows: Vec<f32> = []
+                let ref_ids: Vec<u32> = []
+                let ref_frames: Vec<u32> = []
+                loop {
+                    let idx = next_idx.with { a => a.fetch_add(1, .Relaxed) }
+                    if idx >= paths.len() { break }
+                    let orig_pcm = pcms[idx].view_of()
+                    let name = paths[idx]
+
+                    let full_text = std.text.with_capacity(256)
+                    let full_pairs_buf = std.bytes.Bytes.new()
+                    let pstart: u64 = 0
+                    while pstart < orig_pcm.len() {
+                        let pend = bie.zipfront.next_cut(orig_pcm, pstart)
+                        let ptxt = decode_slice_raw(
+                            front, encoder, orig_pcm[pstart..pend], mut ref_pad, mut ref_scratch, mut ref_work,
+                            mut ref_feat, mut ref_rows, mut ref_ids, mut ref_frames
+                        ) ?? ""
+                        if !ptxt.is_empty() {
+                            if !full_text.is_empty() { full_text.push(" ") }
+                            full_text.push(ptxt)
+                        }
+                        let foff = pstart / 640
+                        let ps = format_pairs(ref_ids, ref_frames, foff)
+                        if !ps.is_empty() {
+                            if !full_pairs_buf.is_empty() { full_pairs_buf.push_str(",") }
+                            full_pairs_buf.push_str(ps)
+                        }
+                        pstart = pend
+                    }
+                    let full_pairs = full_pairs_buf.to_str() ?? ""
+
+                    let pcm_run: Vec<f32> = Vec.with_capacity(orig_pcm.len() + trail_samples)
+                    for s in orig_pcm { pcm_run.push(s) }
+                    for _ in 0..trail_samples { pcm_run.push(0.0) }
+
+                    let live = bie.zipfront.Live.with_options(bie.zipfront.LiveOptions { step_ms })
+                    let settled_all = std.text.with_capacity(256)
+                    let settled_words: Vec<str> = []
+                    let prev_shown: Vec<str> = []
+                    let first_shown_ms: Vec<u64> = []
+                    let settled_at_ms: Vec<u64> = []
+                    let changed_flags: Vec<bool> = []
+                    let rewrites: u64 = 0
+                    let max_buf: u64 = 0
+                    let push_ns: u64 = 0
+
+                    let pos: u64 = 0
+                    while pos < pcm_run.len() {
+                        let end = std.num.min(pos + step_samples, pcm_run.len())
+                        let t0 = std.perf.now_ns()
+                        let upd = live.push(front, encoder, pcm_run[pos..end], mut ls) ?? bie.zipfront.LiveUpdate { settled: "", tentative: "" }
+                        push_ns += std.perf.now_ns() - t0
+                        let cur_ms = end * 1000 / bie.zipfront.RATE.to_u64()
+                        let b = live.buffered_samples()
+                        if b > max_buf { max_buf = b }
+
+                        if !upd.settled.is_empty() {
+                            settled_all.push(upd.settled)
+                            for w in split_words(upd.settled) {
+                                let wi = settled_words.len()
+                                settled_words.push(w.clone())
+                                ensure_u64(mut settled_at_ms, wi + 1, cur_ms)
+                                settled_at_ms[wi] = cur_ms
+                                ensure_u64(mut first_shown_ms, wi + 1, cur_ms)
+                                ensure_bool(mut changed_flags, wi + 1, false)
+                            }
+                        }
+                        let cur_shown = settled_words.clone()
+                        if !upd.tentative.is_empty() {
+                            for w in split_words(upd.tentative) { cur_shown.push(w.clone()) }
+                        }
+                        let lcp: u64 = 0
+                        let m = std.num.min(prev_shown.len(), cur_shown.len())
+                        while lcp < m && prev_shown[lcp] == cur_shown[lcp] { lcp += 1 }
+                        rewrites += prev_shown.len() - lcp
+                        ensure_bool(mut changed_flags, prev_shown.len(), false)
+                        for k in lcp..prev_shown.len() { changed_flags[k] = true }
+                        ensure_u64(mut first_shown_ms, cur_shown.len(), cur_ms)
+                        ensure_bool(mut changed_flags, cur_shown.len(), false)
+                        prev_shown = move cur_shown
+                        pos = end
+                    }
+
+                    let tf0 = std.perf.now_ns()
+                    let fin = live.finish(front, encoder, mut ls) ?? bie.zipfront.LiveUpdate { settled: "", tentative: "" }
+                    let fin_ns = std.perf.now_ns() - tf0
+                    let end_ms = pcm_run.len() * 1000 / bie.zipfront.RATE.to_u64()
+                    if !fin.settled.is_empty() {
+                        settled_all.push(fin.settled)
+                        for w in split_words(fin.settled) {
+                            let wi = settled_words.len()
+                            settled_words.push(w.clone())
+                            ensure_u64(mut settled_at_ms, wi + 1, end_ms)
+                            settled_at_ms[wi] = end_ms
+                            ensure_u64(mut first_shown_ms, wi + 1, end_ms)
+                            ensure_bool(mut changed_flags, wi + 1, false)
+                        }
+                    }
+                    let lcp: u64 = 0
+                    let m = std.num.min(prev_shown.len(), settled_words.len())
+                    while lcp < m && prev_shown[lcp] == settled_words[lcp] { lcp += 1 }
+                    rewrites += prev_shown.len() - lcp
+                    ensure_bool(mut changed_flags, prev_shown.len(), false)
+                    for k in lcp..prev_shown.len() { changed_flags[k] = true }
+                    let uniq_changed: u64 = 0
+                    for f in changed_flags { if f { uniq_changed += 1 } }
+
+                    let sb = std.bytes.Bytes.new()
+                    for i in 0..settled_words.len() {
+                        if i > 0 { sb.push_str(",") }
+                        sb.push_u64(if i < first_shown_ms.len() { first_shown_ms[i] } else { end_ms })
+                        sb.push_str(":")
+                        sb.push_u64(if i < settled_at_ms.len() { settled_at_ms[i] } else { end_ms })
+                    }
+                    let times_str = sb.to_str() ?? ""
+
+                    let line = std.bytes.Bytes.new()
+                    line.push_str(name); line.push_str("\t")
+                    line.push_u64(orig_pcm.len()); line.push_str("\t")
+                    line.push_u64(push_ns); line.push_str("\t")
+                    line.push_u64(fin_ns); line.push_str("\t")
+                    line.push_u64(live.decode_runs()); line.push_str("\t")
+                    line.push_u64(live.decode_audio_samples()); line.push_str("\t")
+                    line.push_u64(max_buf); line.push_str("\t")
+                    line.push_u64(rewrites); line.push_str("\t")
+                    line.push_u64(uniq_changed); line.push_str("\t")
+                    line.push_str(full_pairs); line.push_str("\t")
+                    line.push_str(times_str); line.push_str("\t")
+                    line.push_str(full_text); line.push_str("\t")
+                    line.push_str(settled_all); line.push_str("\n")
+                    let ls_str = line.to_str() ?? ""
+                    out_mu.with { mut r => r[idx] = move ls_str }
+                }
+            }
+        }
+    }
+    outer.release_atomic()
+    next_idx.release_atomic()
+    let done_results = std.sync.Mutex.into_inner(move out_mu)
+    let total = std.bytes.Bytes.new()
+    for s in done_results { total.push_str(s) }
+    std.sys.Fs.write(out_path, std.bytes.Bytes.into_vec(move total))?
+    let wall_s = (std.perf.now_ns() - t_wall0).to_f64() / 1e9
+    std.sys.Stdio.eprintln("eval ${paths.len()} clips (step=${step_ms}ms, trail=${trail_sil_ms}ms) in $wall_s s -> $out_path")
+}
+
+/// Measures `finish()` wall latency in three scenarios on `paths`:
+/// 1. Trailing 1.0 s silence (work during silence counts -> 0 encoder runs).
+/// 2. Mid-step (unprocessed tail < step_ms) on 1 thread.
+/// 3. Mid-step (unprocessed tail < step_ms) on all threads.
+priv fn run_finish_bench(
+    front: bie.zipfront.Front,
+    encoder: bie.zipasr.Encoder,
+    step_ms: u64,
+    paths: [str],
+) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bie.zipfront.Error, bie.audio.Error, std.sys.IoError } {
+    let step_samples = step_ms * (bie.zipfront.RATE.to_u64() / 1000)
+    let sil_1s = Vec.filled<f32>(bie.zipfront.RATE.to_u64(), 0.0)
+    let sil_times: Vec<u64> = []
+    let mid1_times: Vec<u64> = []
+    let mid8_times: Vec<u64> = []
+    let ls = bie.zipfront.LiveScratch.new()
+
+    for p in paths {
+        let pcm = load_wav_16k(p)?
+        // Case 1: speech + 1 s trailing silence pushed in step_ms chunks, then finish().
+        provide { LimitThreads(1) } {
+            let live = bie.zipfront.Live.with_options(bie.zipfront.LiveOptions { step_ms })
+            let pos: u64 = 0
+            while pos < pcm.len() {
+                let end = std.num.min(pos + step_samples, pcm.len())
+                let _ = live.push(front, encoder, pcm[pos..end], mut ls)?
+                pos = end
+            }
+            let spos: u64 = 0
+            while spos < sil_1s.len() {
+                let end = std.num.min(spos + step_samples, sil_1s.len())
+                let _ = live.push(front, encoder, sil_1s[spos..end], mut ls)?
+                spos = end
+            }
+            let t0 = std.perf.now_ns()
+            let _ = live.finish(front, encoder, mut ls)?
+            sil_times.push(std.perf.now_ns() - t0)
+        }
+
+        // Case 2: mid-step unprocessed tail (half a step), finish on 1 thread.
+        provide { LimitThreads(1) } {
+            let live = bie.zipfront.Live.with_options(bie.zipfront.LiveOptions { step_ms })
+            let pos: u64 = 0
+            while pos + step_samples <= pcm.len() {
+                let _ = live.push(front, encoder, pcm[pos..pos + step_samples], mut ls)?
+                pos += step_samples
+            }
+            // Push a partial tail (< step_samples) so finish() must decode it.
+            let tail_len = if pos < pcm.len() { pcm.len() - pos } else { 0u64 }
+            if tail_len > 0 {
+                let _ = live.push(front, encoder, pcm[pos..pcm.len()], mut ls)?
+            } else if pcm.len() > step_samples / 2 {
+                // Ensure a genuine mid-step tail by trimming last half-step in a fresh run.
+                let live2 = bie.zipfront.Live.with_options(bie.zipfront.LiveOptions { step_ms })
+                let lim = pcm.len() - step_samples / 2
+                let q: u64 = 0
+                while q < lim {
+                    let e = std.num.min(q + step_samples, lim)
+                    let _ = live2.push(front, encoder, pcm[q..e], mut ls)?
+                    q = e
+                }
+                let _ = live2.push(front, encoder, pcm[lim..pcm.len()], mut ls)?
+                let t0 = std.perf.now_ns()
+                let _ = live2.finish(front, encoder, mut ls)?
+                mid1_times.push(std.perf.now_ns() - t0)
+                continue
+            }
+            let t0 = std.perf.now_ns()
+            let _ = live.finish(front, encoder, mut ls)?
+            mid1_times.push(std.perf.now_ns() - t0)
+        }
+
+        // Case 3: mid-step unprocessed tail, finish using all available threads.
+        let live8 = bie.zipfront.Live.with_options(bie.zipfront.LiveOptions { step_ms })
+        let lim8 = if pcm.len() > step_samples / 2 { pcm.len() - step_samples / 2 } else { 0u64 }
+        provide { LimitThreads(1) } {
+            let q: u64 = 0
+            while q + step_samples <= lim8 {
+                let _ = live8.push(front, encoder, pcm[q..q + step_samples], mut ls)?
+                q += step_samples
+            }
+            if q < pcm.len() {
+                let _ = live8.push(front, encoder, pcm[q..pcm.len()], mut ls)?
+            }
+        }
+        let t0 = std.perf.now_ns()
+        let _ = live8.finish(front, encoder, mut ls)?
+        mid8_times.push(std.perf.now_ns() - t0)
+    }
+
+    sil_times.sort(); mid1_times.sort(); mid8_times.sort()
+    std.sys.Stdio.write_out("step_ms=$step_ms n=${paths.len()} after_sil_p50_ms=${pct_ms(sil_times, 50)} after_sil_p90_ms=${pct_ms(sil_times, 90)} mid_1t_p50_ms=${pct_ms(mid1_times, 50)} mid_1t_p90_ms=${pct_ms(mid1_times, 90)} mid_all_p50_ms=${pct_ms(mid8_times, 50)} mid_all_p90_ms=${pct_ms(mid8_times, 90)}\n")?
+}
+
+priv fn pct_ms(v: [u64], pct: u64) -> f64 {
+    if v.is_empty() { return 0.0 }
+    let idx = std.num.min(v.len() - 1, (v.len() * pct) / 100)
+    v[idx].to_f64() / 1e6
+}
+
+priv fn run_capacity(
+    front: bie.zipfront.Front,
+    encoder: bie.zipasr.Encoder,
+    streams: u64,
+    step_ms: u64,
+    pcm: [f32],
+) needs { std.sys.Stdio, std.tasks.Tasks } fails { bie.zipfront.Error, std.sys.IoError } {
+    let workers = std.tasks.Tasks.width()
+    let step_samples = step_ms * (bie.zipfront.RATE.to_u64() / 1000)
+    let clip_len = std.num.min(pcm.len(), 30 * bie.zipfront.RATE.to_u64())
+    let clip = pcm[0..clip_len]
+    let clip_s = clip_len.to_f64() / bie.zipfront.RATE.to_f64()
+
+    // Warmup one pass.
+    provide { LimitThreads(1) } {
+        let wls = bie.zipfront.LiveScratch.new()
+        let wl = bie.zipfront.Live.new()
+        let _ = wl.push(front, encoder, clip[0..std.num.min(clip_len, 16_000)], mut wls)?
+    }
+
+    let next_stream = std.sync.Shared.new_atomic(0u64)
+    let total_push_ns = std.sync.Shared.new_atomic(0u64)
+    let total_runs = std.sync.Shared.new_atomic(0u64)
+    let worker_ids: Vec<u64> = [i for i in 0..workers]
+    let outer = std.sync.Shared.new_atomic(workers)
+
+    let t0 = std.perf.now_ns()
+    provide { Share(outer) } {
+        std.tasks.par_for(worker_ids) { _wid =>
+            provide { LimitThreads(1) } {
+                let ls = bie.zipfront.LiveScratch.new()
+                loop {
+                    let s = next_stream.with { a => a.fetch_add(1, .Relaxed) }
+                    if s >= streams { break }
+                    let live = bie.zipfront.Live.with_options(bie.zipfront.LiveOptions { step_ms })
+                    let pos: u64 = 0
+                    let pns: u64 = 0
+                    while pos < clip_len {
+                        let end = std.num.min(pos + step_samples, clip_len)
+                        let a = std.perf.now_ns()
+                        let _ = live.push(front, encoder, clip[pos..end], mut ls) ?? bie.zipfront.LiveUpdate { settled: "", tentative: "" }
+                        pns += std.perf.now_ns() - a
+                        pos = end
+                    }
+                    let _ = live.finish(front, encoder, mut ls) ?? bie.zipfront.LiveUpdate { settled: "", tentative: "" }
+                    let _ = total_push_ns.with { a => a.fetch_add(pns, .Relaxed) }
+                    let _ = total_runs.with { a => a.fetch_add(live.decode_runs(), .Relaxed) }
+                }
+            }
+        }
+    }
+    let wall_ns = std.perf.now_ns() - t0
+    outer.release_atomic()
+    next_stream.release_atomic()
+    let p_sum = total_push_ns.with { a => a.load(.Relaxed) }
+    let r_sum = total_runs.with { a => a.load(.Relaxed) }
+    total_push_ns.release_atomic()
+    total_runs.release_atomic()
+
+    let wall_s = wall_ns.to_f64() / 1e9
+    let agg_audio_s = clip_s * streams.to_f64()
+    let rt_streams = agg_audio_s / wall_s
+    let cores_per_stream = (p_sum.to_f64() / 1e9) / agg_audio_s
+    std.sys.Stdio.write_out("streams=$streams step_ms=$step_ms clip_s=$clip_s wall_s=$wall_s rt_streams_8vcpu=$rt_streams cores_per_stream=$cores_per_stream runs=$r_sum\n")?
+}
+
+priv fn run_mem1h(
+    front: bie.zipfront.Front,
+    encoder: bie.zipasr.Encoder,
+    step_ms: u64,
+    pcm: [f32],
+) needs { std.sys.Stdio, std.tasks.Tasks } fails { bie.zipfront.Error, std.sys.IoError } {
+    let target_samples: u64 = 3_600 * bie.zipfront.RATE.to_u64()
+    let step_samples = step_ms * (bie.zipfront.RATE.to_u64() / 1000)
+    provide { LimitThreads(1) } {
+        let ls = bie.zipfront.LiveScratch.new()
+        let live = bie.zipfront.Live.with_options(bie.zipfront.LiveOptions { step_ms })
+        let warm_samples: u64 = 60 * bie.zipfront.RATE.to_u64()
+        let pos: u64 = 0
+        let total_settled_bytes: u64 = 0
+        let max_buf: u64 = 0
+        let rss_1m: u64 = 0
+        let rss_30m: u64 = 0
+        let t0 = std.perf.now_ns()
+        while pos < target_samples {
+            let chunk_len = std.num.min(step_samples, target_samples - pos)
+            let off = pos % pcm.len()
+            let upd = if off + chunk_len <= pcm.len() {
+                live.push(front, encoder, pcm[off..off + chunk_len], mut ls)?
+            } else {
+                let tmp: Vec<f32> = Vec.with_capacity(chunk_len)
+                for s in pcm[off..pcm.len()] { tmp.push(s) }
+                for s in pcm[0..chunk_len - (pcm.len() - off)] { tmp.push(s) }
+                live.push(front, encoder, tmp, mut ls)?
+            }
+            total_settled_bytes += upd.settled.len()
+            let b = live.buffered_samples()
+            if b > max_buf { max_buf = b }
+            pos += chunk_len
+            if pos >= warm_samples && rss_1m == 0 { rss_1m = std.perf.rss_bytes() ?? 0 }
+            if pos >= target_samples / 2 && rss_30m == 0 { rss_30m = std.perf.rss_bytes() ?? 0 }
+        }
+        let fin = live.finish(front, encoder, mut ls)?
+        total_settled_bytes += fin.settled.len()
+        let rss_60m = std.perf.rss_bytes() ?? 0
+        let peak_rss = std.perf.peak_rss_bytes() ?? 0
+        let wall_s = (std.perf.now_ns() - t0).to_f64() / 1e9
+        std.sys.Stdio.write_out("audio_s=3600 step_ms=$step_ms wall_s=$wall_s runs=${live.decode_runs()} settled_bytes=$total_settled_bytes max_buf_samples=$max_buf rss_1m_kib=${rss_1m / 1024} rss_30m_kib=${rss_30m / 1024} rss_60m_kib=${rss_60m / 1024} peak_rss_kib=${peak_rss / 1024}\n")?
+    }
+}

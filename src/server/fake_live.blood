@@ -1,0 +1,96 @@
+/// Stands in for a model that transcribes live: it counts.
+namespace bie.server.fake
+
+@derive(Copy)
+priv struct Heard { step: u64, bytes: u64 = 0, steps: u64 = 0, first: u16 = 0 }
+
+priv struct State {
+    streams: Map<u64, Heard> = Map.new()
+    news: Vec<bie.server.LiveNews> = []
+}
+
+priv struct Parts { state: std.sync.Mutex<State>, wake: std.sync.Mutex<Option<std.sys.Waker>> }
+
+/// Settles " 1", " 2" and so on, one for each step, and at the end how many bytes there were. A stream whose first sample is
+/// [[FAILS]] fails at once, and nothing is taken of one that begins with [[STUCK]].
+pub struct Ears { priv parts: std.sync.Shared<Parts> }
+
+pub const FAILS: u16 = 0x7ffe
+pub const STUCK: u16 = 0x7fff
+
+/// The most streams at once.
+pub const ROOM: u64 = 3
+
+pub fn Ears.new() -> Ears {
+    Ears { parts: std.sync.Shared.new(Parts { state: std.sync.Mutex.new(State {}), wake: std.sync.Mutex.new(Option<std.sys.Waker>.None) }) }
+}
+
+pub fn Ears.release(move e: Ears) {
+    let Ears { parts } = move e
+    std.sync.Shared.release_with(move parts) { move p =>
+        let Parts { state, wake } = move p
+        let _ = std.sync.Mutex.into_inner(move state)
+        if std.sync.Mutex.into_inner(move wake) is .Some(w) { w.release() }
+    }
+}
+
+/// How many streams there are.
+fn Ears.open_streams(e: Ears) -> u64 { e.with { mut s => s.streams.len() } }
+
+priv fn Ears.with<R>(e: Ears, f: (mut State) -> R) -> R { e.parts.with { p => p.state.with(f) } }
+
+priv fn Ears.tell(e: Ears) {
+    let w = e.parts.with { p => p.wake.with { mut w => if w is .Some(x) { Option.Some(x.share()) } else { Option<std.sys.Waker>.None } } }
+    if move w is .Some(w) {
+        w.wake()
+        w.release()
+    }
+}
+
+pub layer LiveFake(e: Ears): bie.server.LiveEars {
+    fn room() -> u64 { ROOM }
+    fn check(language: str, hint: str) -> Option<bie.server.Refusal> {
+        if language != "" && language != "en" { return .Some(.Bad { param: "language", message: "Only English." }) }
+        if hint != "" { return .Some(.Bad { param: "prompt", message: "No hints." }) }
+        .None
+    }
+    fn claim(move wake: std.sys.Waker) {
+        let slot = Option.Some(move wake)
+        e.parts.with { p => p.wake.with { mut w => std.mem.swap(mut w, mut slot) } }
+        if move slot is .Some(w) { w.release() }
+    }
+    fn open(id: u64, step_ms: u64) { e.with { mut s => s.streams.insert(id, Heard { step: step_ms * 48 }) } }
+    fn hear(id: u64, sound: [u8]) {
+        e.with { mut s =>
+            let .Some(h) = s.streams.remove(id) else { return }
+            if h.bytes == 0 { h.first = sound[0].to_u16() | sound[1].to_u16() << 8 }
+            h.bytes += sound.len()
+            if h.first == FAILS {
+                s.news.push(bie.server.LiveNews { id, taken: h.bytes, end: .Failed("The fake ears broke.") })
+                return
+            }
+            let more = ""
+            while h.first != STUCK && (h.steps + 1) * h.step <= h.bytes {
+                h.steps += 1
+                more.push(" ${h.steps}")
+            }
+            if more != "" { s.news.push(bie.server.LiveNews { id, settled: more, tentative: " maybe ${h.steps + 1}", taken: h.bytes }) }
+            s.streams.insert(id, h)
+        }
+        e.tell()
+    }
+    fn end(id: u64) {
+        e.with { mut s =>
+            let .Some(h) = s.streams.remove(id) else { return }
+            s.news.push(bie.server.LiveNews { id, settled: " of ${h.bytes}", taken: h.bytes, end: .Done })
+        }
+        e.tell()
+    }
+    fn forget(id: u64) {
+        e.with { mut s =>
+            let _ = s.streams.remove(id)
+            s.news.retain { n => n.id != id }
+        }
+    }
+    fn news() -> Vec<bie.server.LiveNews> { e.with { mut s => std.mem.take(mut s.news) } }
+}

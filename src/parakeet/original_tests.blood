@@ -1,0 +1,76 @@
+namespace bie.parakeet
+
+priv fn try_vocab(data: [u8]) -> Option<Vec<str>> { try vocabulary(data) }
+
+test "original Parakeet refuses unknown releases and invalid vocabularies" {
+    let bad: [u8] = "{}"
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("/bad.safetensors", bad.to_vec())?
+        let fd = std.sys.Fs.open("/bad.safetensors", .ReadNonBlock)?
+        defer std.sys.Fs.close(move fd) ?? ()
+        assert (try original(bad, fd, bad)).is_err()
+        assert (try open_original_header(bad, fd, bad)).is_err()
+    }
+    assert (try verify_file(bad, "config.json", 2, "wrong")).is_err()
+    assert try_vocab(r#"{"model":{"vocab":{"test":8192}}}"#).is_none()
+    assert try_vocab(r#"{"model":{"vocab":{"a":2,"b":2}}}"#).is_none()
+    assert try_vocab(r#"{"model":{"vocab":{"a":0}}}"#).is_none()
+    // Layer slots must form a permutation of 0..24 with contiguous 28-piece coverage of [0..ORIG_BYTES).
+    assert ORIG_DECODER_END + 24 * ORIG_LAYER_BYTES == ORIG_STEM_AT
+    assert ORIG_STEM_AT < ORIG_JOINT_AT && ORIG_JOINT_AT < ORIG_BYTES
+    let seen: [bool; 24] = [false; 24]
+    for i in 0..24u64 {
+        let s = ORIG_LAYER_SLOT[i]
+        assert s < 24 && !seen[s] && ORIG_LAYER_SHAS[i].len() == 64
+        seen[s] = true
+    }
+}
+
+test "original rows quantize once, reject non-finite values and give exact scalar products on every panel width" {
+    let raw = std.bytes.Bytes.new()
+    let x = Vec.filled<f32>(11*80, 0.0)
+    for t in 0..10u64 {
+        let z = (t*255/9).to_f32()
+        for j in 0..80u64 { x[80*t+j] = if j%5 == 0 { -z } else { 255.0-z } }
+    }
+    let w = Vec.filled<f32>(64*80, 0.0)
+    for r in 0..64u64 {
+        for j in 0..80u64 {
+            let v: f32 = if r == 0 { 0.0 } else if j%5 < 3 { 127.0 } else { -r.to_f32() }
+            w[80*r+j] = v
+            raw.push_u32_le((v*0.25).to_bits())
+        }
+    }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/w.bin", raw.view_of().to_vec())?
+        let fd = std.sys.Fs.open("/w.bin", .ReadNonBlock)?
+        defer std.sys.Fs.close(move fd) ?? ()
+        for unit in [bie.kernel.Unit.Dot, .Madd, .Sdot] {
+            let f = Index { unit, records: Map.new() }
+            f.records.insert("w.weight", Record { at: 0, end: raw.len() })
+            let rd = StreamReader.new(0, 4096)
+            let m = rd.next_matrix(f, fd, "w.weight", 80, 64, 0.5, Vec.filled<f32>(64, 0.0))?
+            let y = Vec.filled<f32>(11*64, 0.25)
+            run_int(m, x, mut y.view_of_mut(), true)
+            for t in 0..11u64 {
+                for r in 0..64u64 {
+                    let sum: f32 = 0.0
+                    for j in 0..80u64 { sum += w[80*r+j]*x[80*t+j] }
+                    assert y[64*t+r] == 0.25+sum*0.125
+                }
+            }
+        }
+        let f = Index { unit: .Dot, records: Map.new() }
+        f.records.insert("w.weight", Record { at: 0, end: raw.len() })
+        let rd = StreamReader.new(0, 4096)
+        assert (try rd.next_matrix(f, fd, "w.weight", 16, 64, 1.0, Vec.filled<f32>(64, 0.0))).is_err()
+        let first = raw.slice_mut(0, 4)
+        first[3] = 127
+        first[2] = 255
+        std.sys.Fs.write("/bad_w.bin", raw.view_of().to_vec())?
+        let bfd = std.sys.Fs.open("/bad_w.bin", .ReadNonBlock)?
+        defer std.sys.Fs.close(move bfd) ?? ()
+        let brd = StreamReader.new(0, 4096)
+        assert (try brd.next_matrix(f, bfd, "w.weight", 80, 64, 1.0, Vec.filled<f32>(64, 0.0))).is_err()
+    }
+}

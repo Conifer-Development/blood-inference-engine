@@ -1,0 +1,261 @@
+/// A Kitten folder with several languages, from the command line and behind the server, with made-up models.
+namespace bie.app
+
+const MANY: str = r#"{"name":"Made Up","family":"pico","sample_rate":24000,"languages":{"xx":{"weights_file":"xx.st","voices":"xx.npz"},"es":{"weights_file":"es.st","voices":"es.npz"},"en":{"weights_file":"made_up_en.safetensors","voices":"voices_en.npz"},"it":{"weights_file":"it.st","voices":"it.npz"}},"voices":{"en":[{"key":"ada"},{"key":"bob"}],"it":[{"key":"gia"}]}}"#
+
+/// The made-up voices under two other names of the same length.
+priv fn renamed(a: str, b: str) -> Vec<u8> {
+    let out = bie.say.made_up_voices()
+    for (from, to) in [("ada.npy", "$a.npy"), ("bob.npy", "$b.npy")] {
+        let x = std.bytes.of_str(from)
+        let y = std.bytes.of_str(to)
+        for i in 0..out.len() - 7 { if out[i] == x[0] && out[i..i + 7] == x { for j in 0..7 { out[i + j] = y[j] } } }
+    }
+    out
+}
+
+/// [[put_folder]] with Spanish, and with a config that also knows Italian.
+priv fn put_tongues() needs { std.sys.Fs } fails { std.sys.IoError } {
+    put_folder()?
+    std.sys.Fs.write("/k/config.json", std.bytes.of_str(MANY))?
+    std.sys.Fs.write("/k/es.st", bie.say.made_up_weights())?
+    std.sys.Fs.write("/k/es.npz", renamed("eva", "leo"))?
+}
+
+priv fn refusal<T>(r: Result<T, Misread>) -> (str, str) {
+    match r { .Ok(_) => ("", "taken"), .Err(e) => (e.param.clone(), e.message.clone()) }
+}
+
+priv const ITALIAN: str = "the files for Italian aren't here: download it.st and it.npz from where the others came from into the same folder, and start bie again"
+
+test "a language, a voice, or both, say who speaks" {
+    provide { std.sys.MemFs } {
+        put_tongues()?
+        let f = Folder.open("/k")?
+        assert [t.name.clone() for t in f.tongues] == ["English", "Spanish", "Italian"]
+        for (voice, language, place) in [
+            ("", "", (0u64, 0u64)), ("", "auto", (0, 0)), ("bob", "", (0, 1)), ("Bob", "en-GB", (0, 1)), ("", "es", (1, 0)), ("", " Spanish ", (1, 0))
+            (" LEO ", "", (1, 1)), ("eva", "Auto", (1, 0)), ("leo", "es-MX", (1, 1))
+        ] { assert f.pick(voice, language)? == place }
+        for (voice, language, param, message) in [
+            ("eva", "en", "voice", "the voice \"eva\" speaks Spanish, not English. For English there are only ada, bob")
+            ("ada", "es", "voice", "the voice \"ada\" speaks English, not Spanish. For Spanish there are only eva, leo")
+            ("zoe", "es", "voice", "there is no voice \"zoe\" for Spanish, only eva, leo")
+            ("zoe", "", "voice", "there is no voice \"zoe\", only ada, bob (English), eva, leo (Spanish)")
+            ("", "xx", "language", "the voices don't speak \"xx\", only English, Spanish, Italian")
+            ("", "../es", "language", "the voices don't speak \"../es\", only English, Spanish, Italian")
+            ("", "it", "language", ITALIAN), ("gia", "", "language", ITALIAN), ("eva", "it", "language", ITALIAN)
+        ] {
+            let (p, m) = refusal(try f.pick(voice, language))
+            assert p == param && m == message
+        }
+        let (p, m) = refusal(try bie.app.Folder.read(f, Part { text: "Привет, мир", language: "es" }))
+        assert p == "input" && m.starts_with("this voice only speaks Spanish, and most of this text is in another script")
+    }
+}
+
+test "speak in the languages of a folder, with nothing of the others" {
+    provide { Threaded } {
+        put_tongues()?
+        let speak = ["speak", "/k", "Hello casa.", "-o", "/m/x.wav"]
+        assert run_with(speak.clone(), "", false)?.code == 0
+        let english = std.sys.Fs.read("/m/x.wav")?
+        assert run_with(["speak", "/k", "Hello casa.", "-o", "/m/x.wav", "--language", "es"], "", false)?.code == 0
+        let spanish = std.sys.Fs.read("/m/x.wav")?
+        assert spanish.len() > 4000 && spanish != english
+        assert run_with(["speak", "/k", "Hello casa.", "-o", "/m/x.wav", "--voice", "Eva"], "", false)?.code == 0
+        assert std.sys.Fs.read("/m/x.wav")? == spanish
+        let r = run_with(["speak", "/k", "ciao", "-o", "/m/y.wav", "--language", "it"], "", false)?
+        assert r.code == 1 && r.err == "bie: $ITALIAN\n"
+        assert run_with(["speak", "/k", "¿?", "-o", "/m/y.wav", "--language", "es"], "", false)?.err == "bie: there is nothing to say in this text\n"
+        assert !(std.sys.Fs.exists("/m/y.wav")?)
+        // The files of other languages may be damaged or gone.
+        for file in ["g2p/cmu_misaki_us.json", "made_up_en.safetensors"] { std.sys.Fs.write("/k/$file", std.bytes.of_str("damaged"))? }
+        assert run_with(["speak", "/k", "Hello casa.", "-o", "/m/x.wav", "--language", "es"], "", false)?.code == 0
+        assert std.sys.Fs.read("/m/x.wav")? == spanish
+        for file in ["made_up_en.safetensors", "voices_en.npz"] { std.sys.Fs.remove("/k/$file")? }
+        assert run_with(speak, "", false)?.code == 0
+        // Without any English file, Spanish is what a folder speaks.
+        assert std.sys.Fs.read("/m/x.wav")? == spanish
+    }
+}
+
+test "damaged files of a second language stop those who need them, and a server at its start" {
+    provide { Threaded } {
+        put_tongues()?
+        let whole = bie.say.made_up_weights()
+        let cut = whole.clone()
+        cut.truncate(whole.len() - 4)
+        let junk: Vec<u8> = []
+        junk.append_copy(std.bytes.of_str("damaged"))
+        for (file, bytes) in [("es.npz", junk.clone()), ("es.st", junk), ("es.st", cut)] {
+            let kept = std.sys.Fs.read("/k/$file")?
+            std.sys.Fs.write("/k/$file", bytes)?
+            let r = run_with(["speak", "/k", "casa", "-o", "/m/x.wav", "--language", "es"], "", false)?
+            assert r.code == 1 && r.err.starts_with("bie: can't use /k: bad ")
+            assert run_with(["speak", "/k", "hello", "-o", "/m/x.wav"], "", false)?.code == 0
+            let (why, open) = match try Kit.open("/k") { .Ok(_) => ("", true), .Err(e) => (e.message.clone(), false) }
+            assert !open && why.contains("for Spanish")
+            assert run_with(["inspect", "/k"], "", false)?.out.contains("\nSpanish        no: can't use /k: bad ")
+            std.sys.Fs.write("/k/$file", kept)?
+        }
+        // One of two files is as good as none.
+        std.sys.Fs.remove("/k/es.npz")?
+        assert run_with(["speak", "/k", "casa", "-o", "/m/x.wav", "--language", "es"], "", false)?.err.starts_with("bie: the files for Spanish aren't here: download es.npz from ")
+        assert Kit.open("/k")?.folder.tongues.len() == 3
+    }
+}
+
+test "inspect lists every language with its voices, or the files it needs" {
+    provide { Sandbox } {
+        put_tongues()?
+        let out = run_with(["inspect", "/k"], "", false)?.out
+        assert out.contains(" for each language\nruns here      yes, to speak English, Spanish\nEnglish        ada, bob\nSpanish        eva, leo\nItalian        needs it.st and it.npz\n")
+        for file in ["es.st", "es.npz"] { std.sys.Fs.remove("/k/$file")? }
+        let out = run_with(["inspect", "/k"], "", false)?.out
+        assert out.contains("\nruns here      yes, to speak English. Voices: ada, bob\nSpanish        needs es.st and es.npz\nItalian        needs it.st and it.npz\n")
+    }
+}
+
+priv fn tongue_order(id: u64, tongue: u64, text: str) -> bie.server.Job {
+    bie.server.Job { id, work: .Say { text: text.clone(), voice: tongue * VOICES + 1, speed: 2.0 }, max_tokens: 0, temperature: 0.0, top_p: 1.0, top_k: 0, seed: 0, stops: [] }
+}
+
+/// What the server's rounds gave: the sound of each text, how each ended, and who was let in late.
+priv struct Heard { bytes: Vec<Vec<u8>>, done: Vec<u64> = [], refused: Vec<(u64, bie.server.Refusal)> = [], later: Vec<u64> = [], opened: Vec<u64> = [] }
+
+/// Serves `jobs`, and cancels those of `cancels` in the round after they came.
+priv fn serve_all(kit: Kit, move jobs: Vec<bie.server.Job>, cancels: [u64]) -> Heard needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    let h = Heard { bytes: [[] for _ in 0..jobs.len()] }
+    let none: [u8] = []
+    let shelf = Shelf { writer: none, ears: none, encoder: none, mouth: none, codec: none }
+    let pools = Vec.new_linear<bie.say.Pool>()
+    let none_hears = Vec.new_linear<bie.hear.Pool>()
+    pools.push_linear(bie.say.Pool.new(3, true))
+    {
+        let says = pools.view_linear()
+        let live = LivePool.new(3)
+        let rounds = Rounds.new(3, House {})
+        let hearing = Hearing {}
+        scope {
+            let others = fork { rounds.run(shelf) }
+            let hands = fork { says[0].run(kit.say) }
+            let fetcher = fork { says[0].fetch { k => kit.fetch(says[0], k) } }
+            let t = bie.server.Turn { jobs }
+            let round: u64 = 0
+            loop {
+                beside_turn(says, none_hears.view_linear(), live, rounds, mut hearing, 3, mut t)
+                h.later.append_move(std.mem.take(mut t.later))
+                h.opened.append_move(std.mem.take(mut t.opened))
+                for r in move std.mem.take(mut t.replies) {
+                    match r {
+                        .Sound { id, bytes, .. } => h.bytes[id].append_copy(bytes)
+                        .Done { id, .. } => h.done.push(id)
+                        .Refused { id, why } => h.refused.push((id, why))
+                        _ => {}
+                    }
+                }
+                if !t.busy { break }
+                round += 1
+                t.cancels = if round == 1 { cancels.to_vec() } else { [] }
+            }
+            says[0].close()
+            rounds.close()
+            std.tasks.Task.join(move hands)
+            std.tasks.Task.join(move fetcher)
+            std.tasks.Task.join(move others)
+        }
+        rounds.release()
+        live.release()
+    }
+    none_hears.drain_with { move p => p.release() }
+    pools.drain_with { move p => p.release() }
+    h.done.sort()
+    h.later.sort()
+    h.opened.sort()
+    h
+}
+
+test "many languages at once sound as they do alone, and a language loads for the first who asks" {
+    provide { Threaded } {
+        put_tongues()?
+        for file in ["it.st", "it.npz"] { std.sys.Fs.write("/k/$file", if file == "it.st" { bie.say.made_up_weights() } else { renamed("gia", "ugo") })? }
+        let kit = Kit.open("/k")?
+        let texts = ["Hello casa. The dog run.", "Hello casa. La casa.", "Ciao casa. La casa."]
+        let alone: Vec<Vec<u8>> = [serve_all(kit, [tongue_order(0, k, texts[k])], []).bytes[0].clone() for k in 0..3u64]
+        assert alone[0] != alone[1] && alone.all({ x => x.len() > 4000 })
+        // The places 3, 4 and 5 have long texts, whose clients leave while the languages are still being loaded or soon after.
+        let h = serve_all(kit, [tongue_order(id, id % 3, if id >= 3 && id < 6 { "${texts[id % 3]} ".repeat(30) } else { texts[id % 3] }) for id in 0..12u64], [3, 4, 5])
+        assert h.done == [0, 1, 2, 6, 7, 8, 9, 10, 11] && h.refused.is_empty()
+        for id in h.done { assert h.bytes[id] == alone[id % 3] }
+        // English never waits to be let in.
+        assert !h.later.any({ id => id % 3 == 0 }) && h.later.contains(1) && h.later.contains(2) && h.opened.contains(1) && h.opened.contains(2)
+        for id in h.later { assert h.opened.contains(id) != (id == 4 || id == 5) || id == 4 || id == 5 }
+    }
+}
+
+test "a language that can't be loaded refuses its texts, and is tried again" {
+    provide { Threaded } {
+        put_tongues()?
+        let kit = Kit.open("/k")?
+        let good = std.sys.Fs.read("/k/es.st")?
+        let weights = good.clone()
+        // A weight that isn't a number, which the head of the file doesn't tell.
+        for i in 0..4 { weights[weights.len() - 1 - i] = 0xff }
+        std.sys.Fs.write("/k/es.st", weights)?
+        let h = serve_all(kit, [tongue_order(0, 1, "casa"), tongue_order(1, 0, "hello"), tongue_order(2, 1, "casa")], [])
+        assert h.done == [1] && h.opened.is_empty() && h.later == [0, 2] && h.refused.len() == 2
+        for (_, why) in h.refused { assert why == .Failed("the files for Spanish can't be used") }
+        std.sys.Fs.write("/k/es.st", good)?
+        let h = serve_all(kit, [tongue_order(0, 1, "casa"), tongue_order(1, 1, "¡!")], [])
+        assert h.done == [0] && h.opened == [0] && h.refused == [(1u64, .Bad { param: "input", message: "There is nothing to say in this text." })]
+        // Voices are known by their place, so other ones can't take over.
+        std.sys.Fs.write("/k/es.npz", renamed("leo", "eva"))?
+        assert serve_all(kit, [tongue_order(0, 1, "casa")], []).refused.len() == 1
+    }
+}
+
+priv fn say_http(port: u16, body: str) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    send_http(port, post_speech(std.bytes.of_str(body)))?
+}
+
+@timeout(ms: 20000)
+test "a first request in a language gets a proper status over HTTP" {
+    provide {
+        std.sys.MemFs, std.sys.Stdio.Null, std.sys.Env.Test, std.tasks.PoolTasks,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.sys.Signals.Test, std.sys.Random.Live
+    } {
+        put_tongues()?
+        let kit = Kit.open("/k")?
+        let good = std.sys.Fs.read("/k/es.st")?
+        let cut = good.clone()
+        cut.truncate(1000)
+        std.sys.Fs.write("/k/es.st", cut)?
+        let none: [u8] = []
+        let shelf = Shelf { writer: none, ears: none, encoder: none, mouth: none, codec: none }
+        let options = bie.server.Options { host: "127.0.0.1", port: 0, slots: 4, speaker_id: kit.id.clone(), wav_head: bie.audio.wav_header(bie.say.RATE, .None), speeds: true, max_body: 65536 }
+        let port_ch = std.sync.Channel.new<u16>(1)
+        defer port_ch.release()
+        scope {
+            let client = fork {
+                defer std.sys.Signals.Test.inject(.Int)
+                let port = port_ch.recv() ?? 0u16
+                let r = say_http(port, r#"{"input":"La casa.","language":"es"}"#)?
+                assert head_str(r).starts_with("HTTP/1.1 500") && has_bytes(r, b"the files for Spanish can't be used") && !has_bytes(r, b"/k")
+                std.sys.Fs.write("/k/es.st", good)?
+                let r = say_http(port, r#"{"input":"¿?","voice":"eva"}"#)?
+                assert head_str(r).starts_with("HTTP/1.1 400") && has_bytes(r, b"\"param\":\"input\"")
+                let r = say_http(port, r#"{"input":"La casa.","voice":"leo"}"#)?
+                assert head_str(r).starts_with("HTTP/1.1 200") && has_bytes(r, b"RIFF") && has_bytes(r, b"0\r\n\r\n")
+                let r = say_http(port, r#"{"input":"La casa.","voice":"leo","language":"en"}"#)?
+                assert head_str(r).starts_with("HTTP/1.1 400") && has_bytes(r, b"\"param\":\"voice\"") && has_bytes(r, b"ada, bob")
+                let r = say_http(port, r#"{"input":"La casa.","language":"it"}"#)?
+                assert head_str(r).starts_with("HTTP/1.1 400") && has_bytes(r, b"download it.st and it.npz")
+            }
+            let served = provide { PortCatcher(port_ch) } { try House {}.run_beside(shelf, options, Desk {}, [move kit], [], []) }
+            std.tasks.Task.join(move client)?
+            assert served is .Ok(_)
+        }
+    }
+}

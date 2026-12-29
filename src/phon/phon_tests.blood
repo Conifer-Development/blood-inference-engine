@@ -1,0 +1,496 @@
+/// Tests for `bie.phon`: normalization, dictionary, suffixes, stress/function words,
+/// heteronyms, sentence splitting, BART unknown-word model, and hostile input handling.
+namespace bie.phon
+
+/// Tiny synthetic vocab containing the IPA symbols and punctuation used in tests.
+priv fn tiny_vocab() -> str {
+    "{\";\":1,\":\":2,\",\":3,\".\":4,\"!\":5,\"?\":6,\"—\":9,\"…\":10,\"\\\"\":11,\"(\":12,\")\":13,\"“\":14,\"”\":15,\" \":16,\"A\":24,\"I\":25,\"O\":31,\"T\":36,\"W\":39,\"Y\":41,\"ᵊ\":42,\"a\":43,\"b\":44,\"d\":46,\"e\":47,\"f\":48,\"h\":50,\"i\":51,\"j\":52,\"k\":53,\"l\":54,\"m\":55,\"n\":56,\"o\":57,\"p\":58,\"r\":60,\"s\":61,\"t\":62,\"u\":63,\"v\":64,\"w\":65,\"z\":68,\"ɑ\":69,\"ɐ\":70,\"æ\":72,\"ɔ\":76,\"ð\":81,\"ʤ\":82,\"ə\":83,\"ɛ\":86,\"ɜ\":87,\"ɡ\":92,\"ɪ\":102,\"ŋ\":112,\"θ\":119,\"ɹ\":123,\"ʃ\":131,\"ʧ\":133,\"ʊ\":135,\"ʌ\":138,\"ʒ\":147,\"ˈ\":156,\"ˌ\":157,\"ᵻ\":177}"
+}
+
+/// Tiny synthetic dictionary for unit tests (never commits real model dictionaries).
+priv fn tiny_dict() -> str {
+    "{\"apple\":\"ˈæpəl\",\"book\":\"bˈʊk\",\"broadcast\":\"bɹˈɔdkˌæst\",\"cafe\":\"kəfˈA\",\"cat\":\"kˈæt\",\"city\":\"sˈɪɾi\",\"doctor\":\"dˈɑktəɹ\",\"dog\":\"dˈɔɡ\",\"dollar\":\"dˈɑləɹ\",\"five\":\"fˈIv\",\"forty\":\"fˈɔɹTi\",\"hello\":\"həlˈO\",\"jump\":\"ʤˈʌmp\",\"ninety\":\"nˈIndi\",\"nine\":\"nˈIn\",\"one\":\"wˈʌn\",\"paul\":\"pˈɔl\",\"run\":\"ɹˈʌn\",\"saint\":\"sˈAnt\",\"smith\":\"smˈɪθ\",\"stop\":\"stˈɑp\",\"street\":\"stɹˈit\",\"three\":\"θɹˈi\",\"try\":\"tɹˈI\",\"twenty\":\"twˈɛnti\",\"two\":\"tˈu\",\"water\":\"wˈɔɾəɹ\",\"went\":\"wˈɛnt\",\"world\":\"wˈɜɹld\",\"yesterday\":\"jˈɛstəɹdˌA\"}"
+}
+
+priv struct TensorPack {
+    names: Vec<str>
+    shapes: Vec<Vec<u64>>
+    payloads: Vec<Vec<f32>>
+}
+
+priv fn pack_add(mut p: TensorPack, name: str, move shape: Vec<u64>, move vals: Vec<f32>) {
+    p.names.push(name.clone())
+    p.shapes.push(move shape)
+    p.payloads.push(move vals)
+}
+
+priv fn pack_add_attn(mut p: TensorPack, prefix: str) {
+    pack_add(mut p, "$prefix.q_proj.weight", [4, 4], Vec.filled(16, 0.0f32))
+    pack_add(mut p, "$prefix.q_proj.bias", [4], Vec.filled(4, 0.0f32))
+    pack_add(mut p, "$prefix.k_proj.weight", [4, 4], Vec.filled(16, 0.0f32))
+    pack_add(mut p, "$prefix.k_proj.bias", [4], Vec.filled(4, 0.0f32))
+    pack_add(mut p, "$prefix.v_proj.weight", [4, 4], Vec.filled(16, 0.0f32))
+    pack_add(mut p, "$prefix.v_proj.bias", [4], Vec.filled(4, 0.0f32))
+    pack_add(mut p, "$prefix.out_proj.weight", [4, 4], Vec.filled(16, 0.0f32))
+    pack_add(mut p, "$prefix.out_proj.bias", [4], Vec.filled(4, 0.0f32))
+}
+
+/// Builds a tiny valid safetensors + config BART G2P model with d_model=4, 1 layer, 1 head, vocab=10.
+priv fn tiny_bart() -> (Vec<u8>, Vec<u8>) {
+    let cfg = "{\"d_model\":4,\"encoder_layers\":1,\"decoder_layers\":1,\"encoder_attention_heads\":1,\"decoder_attention_heads\":1,\"encoder_ffn_dim\":8,\"decoder_ffn_dim\":8,\"max_position_embeddings\":16,\"vocab_size\":10,\"bos_token_id\":1,\"eos_token_id\":2,\"decoder_start_token_id\":1,\"scale_embedding\":false,\"grapheme_chars\":\"____abcdef\",\"phoneme_chars\":\"____abɾʔst\"}"
+    let pk = TensorPack { names: [], shapes: [], payloads: [] }
+
+    // Row 6 ('ɾ' -> 'T') -> [+1, -1, 0, 0], Row 2 (eos) -> [-1, +1, 0, 0], all other rows 0.
+    let shared = Vec.filled(40, 0.0f32)
+    shared[6 * 4 + 0] = 1.0
+    shared[6 * 4 + 1] = -1.0
+    shared[2 * 4 + 0] = -1.0
+    shared[2 * 4 + 1] = 1.0
+    pack_add(mut pk, "model.shared.weight", [10, 4], move shared)
+    pack_add(mut pk, "final_logits_bias", [1, 10], Vec.filled(10, 0.0f32))
+
+    pack_add(mut pk, "model.encoder.embed_positions.weight", [18, 4], Vec.filled(18 * 4, 0.0f32))
+    pack_add(mut pk, "model.encoder.layernorm_embedding.weight", [4], Vec.filled(4, 1.0f32))
+    pack_add(mut pk, "model.encoder.layernorm_embedding.bias", [4], Vec.filled(4, 0.0f32))
+    pack_add_attn(mut pk, "model.encoder.layers.0.self_attn")
+    pack_add(mut pk, "model.encoder.layers.0.self_attn_layer_norm.weight", [4], Vec.filled(4, 1.0f32))
+    pack_add(mut pk, "model.encoder.layers.0.self_attn_layer_norm.bias", [4], Vec.filled(4, 0.0f32))
+    pack_add(mut pk, "model.encoder.layers.0.fc1.weight", [8, 4], Vec.filled(32, 0.0f32))
+    pack_add(mut pk, "model.encoder.layers.0.fc1.bias", [8], Vec.filled(8, 0.0f32))
+    pack_add(mut pk, "model.encoder.layers.0.fc2.weight", [4, 8], Vec.filled(32, 0.0f32))
+    pack_add(mut pk, "model.encoder.layers.0.fc2.bias", [4], Vec.filled(4, 0.0f32))
+    pack_add(mut pk, "model.encoder.layers.0.final_layer_norm.weight", [4], Vec.filled(4, 1.0f32))
+    pack_add(mut pk, "model.encoder.layers.0.final_layer_norm.bias", [4], Vec.filled(4, 0.0f32))
+
+    // Decoder positions: step 0 (row 2) -> [+1, -1, 0, 0] -> wins row 6 ('ɾ'->'T');
+    // step 1 (row 3) -> [-1, +1, 0, 0] -> wins row 2 (eos).
+    let dec_pos = Vec.filled(18 * 4, 0.0f32)
+    dec_pos[2 * 4 + 0] = 1.0
+    dec_pos[2 * 4 + 1] = -1.0
+    dec_pos[3 * 4 + 0] = -1.0
+    dec_pos[3 * 4 + 1] = 1.0
+    pack_add(mut pk, "model.decoder.embed_positions.weight", [18, 4], move dec_pos)
+    pack_add(mut pk, "model.decoder.layernorm_embedding.weight", [4], Vec.filled(4, 1.0f32))
+    pack_add(mut pk, "model.decoder.layernorm_embedding.bias", [4], Vec.filled(4, 0.0f32))
+    pack_add_attn(mut pk, "model.decoder.layers.0.self_attn")
+    pack_add(mut pk, "model.decoder.layers.0.self_attn_layer_norm.weight", [4], Vec.filled(4, 1.0f32))
+    pack_add(mut pk, "model.decoder.layers.0.self_attn_layer_norm.bias", [4], Vec.filled(4, 0.0f32))
+    pack_add_attn(mut pk, "model.decoder.layers.0.encoder_attn")
+    pack_add(mut pk, "model.decoder.layers.0.encoder_attn_layer_norm.weight", [4], Vec.filled(4, 1.0f32))
+    pack_add(mut pk, "model.decoder.layers.0.encoder_attn_layer_norm.bias", [4], Vec.filled(4, 0.0f32))
+    pack_add(mut pk, "model.decoder.layers.0.fc1.weight", [8, 4], Vec.filled(32, 0.0f32))
+    pack_add(mut pk, "model.decoder.layers.0.fc1.bias", [8], Vec.filled(8, 0.0f32))
+    pack_add(mut pk, "model.decoder.layers.0.fc2.weight", [4, 8], Vec.filled(32, 0.0f32))
+    pack_add(mut pk, "model.decoder.layers.0.fc2.bias", [4], Vec.filled(4, 0.0f32))
+    pack_add(mut pk, "model.decoder.layers.0.final_layer_norm.weight", [4], Vec.filled(4, 1.0f32))
+    pack_add(mut pk, "model.decoder.layers.0.final_layer_norm.bias", [4], Vec.filled(4, 0.0f32))
+
+    // Serialize safetensors header + F32 data bytes.
+    let hdr = std.bytes.Bytes.new()
+    hdr.push_byte('{')
+    let off: u64 = 0
+    for i in 0..pk.names.len() {
+        if i > 0 { hdr.push_byte(',') }
+        let nbytes = pk.payloads[i].len() * 4
+        hdr.push_str("\"${pk.names[i]}\":{\"dtype\":\"F32\",\"shape\":[")
+        for j in 0..pk.shapes[i].len() {
+            if j > 0 { hdr.push_byte(',') }
+            hdr.push_u64(pk.shapes[i][j])
+        }
+        hdr.push_str("],\"data_offsets\":[")
+        hdr.push_u64(off)
+        hdr.push_byte(',')
+        hdr.push_u64(off + nbytes)
+        hdr.push_str("]}")
+        off += nbytes
+    }
+    hdr.push_byte('}')
+
+    let file = std.bytes.Bytes.with_capacity(8 + hdr.len() + off)
+    file.push_u64_le(hdr.len())
+    file.push_bytes(hdr.view_of())
+    for p in pk.payloads {
+        for v in p {
+            file.push_u32_le(v.to_bits())
+        }
+    }
+    (std.bytes.of_str(cfg), std.bytes.Bytes.into_vec(move file))
+}
+
+test "normalize numbers dates times money units symbols" {
+    assert normalize("It cost $5.99 at the store.") == "It cost five dollars and ninety-nine cents at the store."
+    assert normalize("Dr. Smith lives on St. Paul St.") == "Doctor Smith lives on Saint Paul Street."
+    assert normalize("The meeting is at 3:45pm on 2026-10-13.") == "The meeting is at three forty-five PM on October thirteenth, twenty twenty-six."
+    assert normalize("NASA's budget rose 12% to $24.5B.") == "NASA's budget rose twelve percent to twenty-four point five billion dollars."
+    assert normalize("Chapter IV, section 3b.") == "Chapter four, section 3b."
+    assert normalize("Call 555-0123 ext. 42.") == "Call five five five, zero one two three extension forty-two."
+    assert normalize("He ran 5km in 22min.") == "He ran five kilometers in twenty-two minutes."
+    assert normalize("The temperature is -3°C today.") == "The temperature is minus three degrees Celsius today."
+    assert normalize("e.g. apples, i.e. fruit, etc.") == "for example, apples, that is, fruit, etcetera."
+    assert normalize("She owns 1,234 books & 7 cats.") == "She owns one thousand, two hundred and thirty-four books and seven cats."
+    assert normalize("Version 2.0.1 fixes 3/4 of the bugs.") == "Version two point zero point one fixes three quarters of the bugs."
+    assert normalize("Visit https://example.com or email a@b.com.") == "Visit example dot com or email A at B dot com."
+    assert normalize("The 3rd of May, 1999 — see pages 10-15.") == "The third of May, nineteen ninety-nine - see pages ten to fifteen."
+    assert normalize("Meet at 9am. Then at 11 p.m.") == "Meet at nine AM. Then at eleven PM."
+}
+
+test "normalize addresses decades units currencies versions web chem romans" {
+    // 1. Magnitude vs house/room/gate/resolution numbers
+    assert normalize("221B Baker St.") == "221B Baker Street."
+    assert normalize("Gate 14B and 4K video.") == "Gate 14B and 4K video."
+    assert normalize("100M viewers watched.") == "one hundred million viewers watched."
+    assert normalize("Oak Dr. meets Dr. Smith.") == "Oak Drive meets Doctor Smith."
+    assert normalize("1600 Pennsylvania Ave. NW, Boston, MA 02116.") == "sixteen hundred Pennsylvania Avenue NW, Boston, Massachusetts zero two one one six."
+
+    // 2. Decades
+    assert normalize("The 1990s were wild.") == "The nineteen nineties were wild."
+    assert normalize("In the '90s and 1800s and 2000s.") == "In the nineties and eighteen hundreds and two thousands."
+    assert normalize("Popular in the mid-1980s and their 30s.") == "Popular in the mid-nineteen eighties and their thirties."
+
+    // 3. Units after numbers win over titles (especially "0.05 ms.")
+    assert normalize("Each step takes 0.05 ms.") == "Each step takes zero point zero five milliseconds."
+    assert normalize("Wind reached 95 km/h and 4.2 s.") == "Wind reached ninety-five kilometers per hour and four point two seconds."
+    assert normalize("Uses 75 kWh, 3.8 GHz, 65 W, 120 g, 10 m.") == "Uses seventy-five kilowatt hours, three point eight gigahertz, sixty-five watts, one hundred and twenty grams, ten meters."
+
+    // 4. Multi-currency prices with decimals and magnitudes
+    assert normalize("Raised €3.5M and $2.5bn and £10k.") == "Raised three point five million euros and two point five billion dollars and ten thousand pounds."
+    assert normalize("Total 3.5M EUR, £12.50, -$45.25, $12.8 million.") == "Total three point five million euros, twelve pounds and fifty pence, minus forty-five dollars and twenty-five cents, twelve point eight million dollars."
+
+    // 5. Read-aloud emails, URLs, filenames, and 7-digit phone grouping
+    assert normalize("Email help@example.com or visit https://example.com/docs.") == "Email help at example dot com or visit example dot com slash docs."
+    assert normalize("Edit config.json, README.md, and photo_01.jpg.") == "Edit config dot Jason, read me dot M D, and photo underscore zero one dot J peg."
+    assert normalize("Read https://docs.example.dev/llms.txt or call 555-0123.") == "Read docs dot example dot dev slash LLMs dot T X T or call five five five, zero one two three."
+
+    // 6. Software versions and IPv4 addresses (including at sentence end)
+    assert normalize("Version 2.10.3 and v1.2.3-rc1.") == "Version two point ten point three and V one point two point three R C one."
+    assert normalize("Connect to 10.0.0.1 or 192.168.1.254.") == "Connect to ten dot zero dot zero dot one or one hundred and ninety-two dot one hundred and sixty-eight dot one dot two hundred and fifty-four."
+    assert normalize("Upgrade v0.3.0 to v1.0.") == "Upgrade V zero point three point zero to V one point zero."
+
+    // 7. Chemical/math symbols and monarch/event Roman numerals
+    assert normalize("H₂O and CO₂ and π times r² and 2³ = 8.") == "H two O and C O two and pi times r squared and two cubed equals eight."
+    assert normalize("King Henry VIII and Queen Elizabeth II and Super Bowl LVIII.") == "King Henry the eighth and Queen Elizabeth the second and Super Bowl fifty-eight."
+}
+
+test "double contractions and house numbers in g2p" {
+    let p = Phonemizer.load(tiny_vocab(), tiny_dict(), .None)?
+    assert phonemize_chunks(p, "couldn't've")[0] == "kˌʊdᵊntəv"
+    assert phonemize_chunks(p, "shouldn't've")[0] == "ʃˌʊdᵊntəv"
+    assert phonemize_chunks(p, "I'd've")[0] == "ˌIdəv"
+    assert phonemize_chunks(p, "Y'all'd")[0] == "jˈɔld"
+    assert phonemize_chunks(p, "Who'd've")[0] == "hˌudəv"
+    assert phonemize_chunks(p, "Y'all're")[0] == "jˈɔləɹ"
+    assert phonemize_chunks(p, "y'all've")[0] == "jˈɔləv"
+    // House number keeps its letter ("21B" -> twenty one B, never billion)
+    assert phonemize_chunks(p, "21B")[0] == "twˈɛnti wˈʌn bˈi"
+    // Single 'A' at sentence start stays determiner; 'A' after number or beside single letter is letter 'ˈA'
+    assert phonemize_chunks(p, "A cat")[0] == "ɐ kˈæt"
+    assert phonemize_chunks(p, "2A")[0] == "tˈu ˈA"
+}
+
+test "normalize and g2p real-world edge cases" {
+    // Year ranges
+    assert normalize("from 1984-1991") == "from nineteen eighty-four to nineteen ninety-one"
+    // Durations: m after h or before s is minutes, never meters
+    assert normalize("1h 30m") == "one hour thirty minutes"
+    assert normalize("1h 30m 15s and 45m 10s") == "one hour thirty minutes fifteen seconds and forty-five minutes ten seconds"
+    // Feet and inches
+    assert normalize("6'2\" tall and 5'11\" or 6 ft 2 in") == "six feet two inches tall and five feet eleven inches or six feet two inches"
+    // Leading zeros and national phones without '+'
+    assert normalize("Call 0800 123 456 or (555)555-5555.") == "Call zero eight zero zero, one two three, four five six or five five five, five five five, five five five five."
+    assert normalize("The (010) plane") == "The (zero one zero) plane"
+    // Mixed fractions
+    assert normalize("3 1/2 pizzas and 2 3/4 cups") == "three and a half pizzas and two and three quarters cups"
+    // Per-unit rates and currency ranges
+    assert normalize("$2,150/mo. and £10/wk and $3/sq ft") == "two thousand, one hundred and fifty dollars per month and ten pounds per week and three dollars per square foot"
+    assert normalize("$50.00-$100.00") == "fifty dollars to one hundred dollars"
+    // Keyboard shortcuts
+    assert normalize("Press Ctrl+C or Ctrl+Alt+Del or Esc.") == "Press control C or control alt delete or escape."
+    // Bare domains with vowel-less labels, finance YoY, resolutions, eras, singular attributive units
+    assert normalize("Visit bbc.co.uk for news.") == "Visit B B C dot co dot U K for news."
+    assert normalize("Revenue grew 12% YoY in 1080p since 1000 AD.") == "Revenue grew twelve percent year over year in ten eighty P since one thousand A D."
+    assert normalize("A 2 TB SSD and a 100m dash and 12 V power.") == "A two terabyte SSD and a one hundred meter dash and twelve volt power."
+
+    // G2P checks with tiny synthetic dictionary (Ms., JSON, CUDA, verb uses, wind/bass heteronyms,
+    // possessive/inflected ALL-CAPS, compound dictionary split, vowel-less OOV spelling)
+    let ext_dict = "{\"cat\":\"kˈæt\",\"clock\":\"klˈɑk\",\"caught\":\"kˈɔt\",\"played\":\"plˈAd\",\"change\":\"ʧˈAnʤ\",\"log\":\"lˈɔɡ\",\"fowl\":\"fˈWl\",\"smith\":\"smˈɪθ\",\"sensor\":\"sˈɛnsəɹ\",\"uses\":\"jˈusᵻz\",\"water\":\"wˈɔɾəɹ\"}"
+    let p = Phonemizer.load(tiny_vocab(), ext_dict, .None)?
+    assert phonemize_chunks(p, "Ms. Smith")[0] == "mˈɪz smˈɪθ"
+    assert phonemize_chunks(p, "JSON and CUDA")[0] == "ʤˈAsᵊn ænd kˈudə"
+    assert phonemize_chunks(p, "they wind the clock")[0] == "ðA wˈInd ðə klˈɑk"
+    assert phonemize_chunks(p, "caught a bass")[0] == "kˈɔt ɐ bˈæs"
+    assert phonemize_chunks(p, "played a bass")[0] == "plˈAd ɐ bˈAs"
+    assert phonemize_chunks(p, "The sensor uses water.")[0] == "ðə sˈɛnsəɹ jˈuzᵻz wˈɔTəɹ."
+    assert phonemize_chunks(p, "many uses")[0] == "jˈusᵻz" || phonemize_chunks(p, "the uses")[0] == "ðə jˈusᵻz"
+    assert phonemize_chunks(p, "AFC's FOWLS")[0] == "ˌAˌɛfsˈiz fˈWlz"
+    assert phonemize_chunks(p, "changelog")[0] == "ʧˈAnʤlˌɔɡ"
+    assert phonemize_chunks(p, "bbc")[0] == "bˌibˌisˈi"
+}
+
+test "final english fixes and zero silent loss" {
+    // M/D dates without year, non-fraction ratios, letter grades, leading-dot currency
+    assert normalize("as of 9/30") == "as of September thirtieth"
+    assert normalize("due on 4/15 and by 12/1") == "due on April fifteenth and by December first"
+    assert normalize("blood pressure: 120/80") == "blood pressure, one hundred and twenty over eighty"
+    assert normalize("24/7 support and 3/16 inch") == "twenty-four seven support and three sixteenths inch"
+    assert normalize("a B- in art and an A+ in math and C++") == "a B minus in art and an A plus in math and C plus plus"
+    assert normalize("a B-movie") == "a B-movie"
+    assert normalize("$.506 and $.99 and £.50") == "zero point five zero six dollars and ninety-nine cents and fifty pence"
+
+    // Generic chemical formulas, scientific units, plural Romans, quantity gating
+    assert normalize("CaCO3, CaCl2, NaHSO4, CH3COOH, Ca(OH)2") == "C A C O three, C A C L two, N A H S O four, C H three C O O H, C A O H two"
+    assert normalize("45 kJ/mol, 120 mmHg, 50 μS/cm") == "forty-five kilojoules per mole, one hundred and twenty millimeters of mercury, fifty microsiemens per centimeter"
+    assert normalize("Super Bowls XLVII and LIV; Chapters IV, V, and VI") == "Super Bowls forty-seven and fifty-four; Chapters four, five, and six"
+    assert normalize("a total of 1234 bytes; Authors: 1652") == "a total of one thousand, two hundred and thirty-four bytes; Authors, one thousand, six hundred and fifty-two"
+
+    // No silent symbol loss: #, *, spaced /, --, ⟶, ·
+    assert normalize("#rule and \"*\" and upgrade / update") == "hash rule and \"asterisk\" and upgrade slash update"
+    assert normalize("*( SP / HTAB ) and *etagc and 2 * 3") == "star (SP slash HTAB) and star etagc and two times three"
+    assert normalize("GENERALLY--SAVORY and A ⟶ B and H2SO4·2H2O") == "GENERALLY - SAVORY and A yields B and H two S O four dot two H two O"
+
+    // G2P: WHO acronym vs ALL-CAPS heading vs AIDS, Tears noun vs verb, Cwm & TERRAPIN not mis-spelled/split
+    let d = "{\"who\":\"hˈu\",\"says\":\"sˈɛz\",\"we\":\"wˈi\",\"are\":\"ˈɑɹ\",\"aids\":\"ˈAdz\",\"ran\":\"ɹˈæn\",\"down\":\"dˈWn\",\"art\":\"ˈɑɹt\",\"minus\":\"mˈInəs\",\"terra\":\"tˈɛɹə\",\"pin\":\"pˈɪn\",\"sweet\":\"swˈit\",\"bread\":\"bɹˈɛd\"}"
+    let p = Phonemizer.load(tiny_vocab(), d, .None)?
+    assert phonemize_chunks(p, "The WHO says")[0] == "ðə dˌʌbᵊljuˌAʧˈO sˈɛz"
+    assert phonemize_chunks(p, "WHO WE ARE")[0] == "hˈu wˈi ˈɑɹ"
+    assert phonemize_chunks(p, "The AIDS report")[0].starts_with("ði ˈAdz")
+    assert phonemize_chunks(p, "Tears ran down")[0] == "tˈɪɹz ɹˈæn dˌWn"
+    assert phonemize_chunks(p, "He tears down")[0] == "hˌi tˈɛɹz dˌWn"
+    assert phonemize_chunks(p, "a B- in art")[0] == "ɐ bˈi mˈInəs ɪn ˈɑɹt"
+    // Cwm (Title-Case) must NOT be spelled "C W M"; TERRAPIN must NOT compound-split into terra+pin.
+    assert phonemize_chunks(p, "Cwm").len() == 0
+    assert phonemize_chunks(p, "TERRAPIN").len() == 0
+    // SWEETBREADS (5+6) still splits cleanly.
+    assert phonemize_chunks(p, "SWEETBREADS")[0] == "swˈitbɹˌɛdz"
+}
+
+test "narrow everyday fixes" {
+    // 1. Sentence-final Month D. vs decimal
+    assert normalize("on March 8. By August 22.") == "on March eighth. By August twenty-second."
+    assert normalize("March 2.5") == "March two point five"
+    // 2. Plurals of numbers & shillings, never seconds
+    assert normalize("the 270s weren't and the 80s and E-1s and £3 10s") == "the two seventies weren't and the eighties and E-one's and three pounds ten shillings"
+    // 3. Era AD with year/century
+    assert normalize("in AD 54 and the third century AD") == "in A D fifty-four and the third century A D"
+    // 4. Mid-sentence abbreviation dots never become full stops
+    assert normalize("Add 3/4 tsp. of salt, 1/2 tbsp. sugar, 1/2 oz. butter, approx. 5 no. 2.") == "Add three quarters teaspoon of salt, a half tablespoon sugar, a half ounce butter, approximately five number two."
+    // 5. Day & month ranges
+    assert normalize("Mon-Fri and Mon.-Fri., 9-5 and Jan-Mar") == "Monday to Friday and Monday to Friday, nine to five and January to March"
+    // 6. Range before unit, standalone (mmHg)/(kPa), ions Na+/Cl-/Ca2+
+    assert normalize("65-95 mmHg, (mmHg), (kPa), Na+ and Cl- and Ca2+") == "sixty-five to ninety-five millimeters of mercury, (millimeters of mercury), (kilopascals), N A plus and C L minus and C A two plus"
+    // 7. Roman II/III and clock-time HH:MM:SS vs duration
+    assert normalize("Angiotensin II, Type II, Phase III") == "Angiotensin two, Type two, Phase three"
+    assert normalize("opened at 02:39:33 and finished in 3:12:45") == "opened at two thirty-nine and thirty-three seconds and finished in three hours, twelve minutes, and forty-five seconds"
+    // 8. Angle-bracket URLs and 2-part product versions
+    assert normalize("See <https://example.com/docs>. Python 3.12 and version 2.14.") == "See example dot com slash docs. Python three point twelve and version two point fourteen."
+    // 9. Room/flight/suite/gate/bus/route/apt designators
+    assert normalize("Room 1408, Flight 408, Suite 312, Bus 204, Route 101, Apt. 402") == "Room fourteen oh eight, Flight four oh eight, Suite three twelve, Bus two oh four, Route one oh one, Apartment four oh two"
+
+    // G2P: WHO in mixed-case contexts, WHO's, ACA, EVA
+    let d = "{\"who\":\"hˈu\",\"observer\":\"əbzˈɜɹvəɹ\",\"meetings\":\"mˈiTɪŋz\",\"created\":\"kɹiˈATᵻd\",\"aca\":\"ˈækə\",\"eva\":\"ˈAvə\",\"in\":\"ɪn\",\"a\":\"ɐ\",\"the\":\"ðə\"}"
+    let p = Phonemizer.load(tiny_vocab(), d, .None)?
+    assert phonemize_chunks(p, "A WHO observer")[0] == "ɐ dˌʌbᵊljuˌAʧˈO əbzˈɜɹvəɹ"
+    assert phonemize_chunks(p, "in WHO meetings")[0] == "ɪn dˌʌbᵊljuˌAʧˈO mˈiTɪŋz"
+    assert phonemize_chunks(p, "WHO created")[0] == "dˌʌbᵊljuˌAʧˈO kɹiˈATᵻd"
+    assert phonemize_chunks(p, "WHO's meetings")[0] == "dˌʌbᵊljuˌAʧˈOz mˈiTɪŋz"
+    assert phonemize_chunks(p, "the ACA and the EVA")[0] == "ði ˌAsˌiˈA ænd ði ˌivˌiˈA"
+}
+
+test "everyday polish streets money acronyms codes heteronyms" {
+    // 1. Undotted streets & months while preserving St Paul as Saint
+    assert normalize("Open 9AM-5PM.") == "Open nine AM to five PM."
+    assert normalize("June–September is dry.") == "June to September is dry."
+    assert normalize("Go to 115 W Mercer St.") == "Go to one hundred and fifteen West Mercer Street."
+    assert normalize("A 60 W bulb, a 60 W Philips bulb.") == "A sixty watts bulb, a sixty watts Philips bulb."
+    assert normalize("After the 9/11 attacks") == "After the nine eleven attacks"
+    assert normalize("45 Park Ave and 5th St, near Main St and Elm.") == "forty-five Park Avenue and fifth Street, near Main Street and Elm."
+    assert normalize("St Paul in Dec 2026 and 221 St Paul St.") == "Saint Paul in December twenty twenty-six and two hundred and twenty-one Saint Paul Street."
+    assert normalize("14 Oak Dr meets Dr Smith on Hwy 101.") == "fourteen Oak Drive meets Doctor Smith on Highway one oh one."
+    // 2. Single-currency ranges & general singular money before any noun
+    assert normalize("$5-7 per person and €10-20") == "five to seven dollars per person and ten to twenty euros"
+    assert normalize("a $3 surcharge, a flat $25 fee, $3 more, costs $3") == "a three dollar surcharge, a flat twenty-five dollar fee, three dollars more, costs three dollars"
+    // 4. Digit-by-digit codes & p. 407
+    assert normalize("text 60835, Your code is 482 913, order #48213, see p. 407.") == "text six zero eight three five, Your code is four eight two, nine one three, order number four eight two one three, see page four hundred and seven."
+
+    // 3, 4, 5 in G2P: COVID-19, TfL, DOI, letter A, heteronyms, life-threatening, -ise spellings
+    let d = "{\"nineteen\":\"nˌIntˈin\",\"plan\":\"plˈæn\",\"vitamin\":\"vˈITəmən\",\"from\":\"fɹˈʌm\",\"to\":\"tˈu\",\"show\":\"ʃˈO\",\"the\":\"ðə\",\"a\":\"ɐ\",\"he\":\"hˈi\",\"store\":\"stˈɔɹ\",\"all\":\"ˈɔl\",\"eggs\":\"ˈɛɡz\",\"in\":\"ɪn\",\"bowls\":\"bˈOlz\",\"life\":\"lˈIf\",\"threatening\":\"θɹˈɛtənɪŋ\",\"life-threatening\":\"lˈIpθɹˌɛtnɪŋ\",\"criticized\":\"kɹˈɪTəsˌIzd\",\"organize\":\"ˈɔɹɡənˌIz\",\"doi\":\"dˈY\"}"
+    let p = Phonemizer.load(tiny_vocab(), d, .None)?
+    assert phonemize_chunks(p, "COVID-19")[0] == "kˈOvɪd nˌIntˈin"
+    assert phonemize_chunks(p, "TfL and DOI")[0] == "tˌiˌɛfˈɛl ænd dˌiˌOˈI"
+    assert phonemize_chunks(p, "from A to B, plan A, vitamin A")[0] == "fɹʌm ˈA tə bˈi, plˈæn ˈA, vˈITəmən ˈA"
+    assert phonemize_chunks(p, "Records show")[0] == "ɹˈɛkəɹdz ʃˈO"
+    assert phonemize_chunks(p, "He records the show")[0] == "hˌi ɹəkˈɔɹdz ðə ʃˈO"
+    assert phonemize_chunks(p, "a discount")[0] == "ɐ dˈɪskˌWnt"
+    assert phonemize_chunks(p, "Separate the eggs in separate bowls")[0] == "sˈɛpəɹˌAt ði ˈɛɡz ɪn sˈɛpəɹət bˈOlz"
+    assert phonemize_chunks(p, "life-threatening")[0] == "lˌIfθɹˈɛtənɪŋ"
+    assert phonemize_chunks(p, "criticised and organise")[0] == "kɹˈɪTəsˌIzd ænd ˈɔɹɡənˌIz"
+}
+
+test "split sentences preserves numbers and abbreviations" {
+    let s1 = split_sentences("Dr. Smith paid $3.14 on Jan. 5. He left at 9 a.m. next day!")
+    assert s1.len() == 2
+    assert s1[0] == "Dr. Smith paid $3.14 on Jan. 5."
+    assert s1[1] == "He left at 9 a.m. next day!"
+
+    let s2 = split_sentences("See U.S. Patent v2.0.1 (e.g. Fig. 3). Really? Yes!")
+    assert s2.len() == 3
+    assert s2[0] == "See U.S. Patent v2.0.1 (e.g. Fig. 3)."
+    assert s2[1] == "Really?"
+    assert s2[2] == "Yes!"
+}
+
+test "phonemizer dictionary suffixes function words heteronyms" {
+    let p = Phonemizer.load(tiny_vocab(), tiny_dict(), .None)?
+    assert dict_count(p.dict) == 30
+
+    // Basic words + punctuation + framing [0, ..., 10, 0]
+    let chunks = phonemize_chunks(p, "Hello world.")
+    assert chunks.len() == 1
+    assert chunks[0] == "həlˈO wˈɜɹld."
+    let ids = p.read("Hello world.")
+    assert ids.len() == 1
+    assert ids[0][0] == 0
+    assert ids[0][ids[0].len() - 2] == 10
+    assert ids[0][ids[0].len() - 1] == 0
+
+    // Function words: the (before vowel vs consonant), to (before vowel vs consonant vs end), a
+    assert phonemize_chunks(p, "the apple and the cat")[0] == "ði ˈæpəl ænd ðə kˈæt"
+    assert phonemize_chunks(p, "to apple to cat to.")[0] == "tʊ ˈæpəl tə kˈæt tu."
+
+    // Suffixes: -s, -es, -ies, -ed, -ing (with doubled consonant)
+    assert phonemize_chunks(p, "cats tries stopped running")[0] == "kˈæts tɹˈIz stˈɑpt ɹˈʌnɪŋ"
+
+    // Flap T folding from dictionary ('ɾ' -> 'T')
+    assert phonemize_chunks(p, "water city")[0] == "wˈɔTəɹ sˈɪTi"
+
+    // Heteronyms: read (past vs present), live (verb vs adj)
+    assert phonemize_chunks(p, "I read the book yesterday, and I will read it.")[0] == "ˌI ɹˈɛd ðə bˈʊk jˈɛstəɹdˌA, ænd ˌI wɪl ɹˈid ɪt."
+    assert phonemize_chunks(p, "I live in a live broadcast.")[0] == "ˌI lˈɪv ɪn ɐ lˈIv bɹˈɔdkˌæst."
+
+    // Accented words + emoji skipped
+    assert phonemize_chunks(p, "café 😊!")[0] == "kəfˈA !"
+
+    // Alphanumeric + CamelCase splitting + compound stress
+    assert phonemize_chunks(p, "ARM21")[0] == "ˈAɹˈɛm twˈɛnti wˈʌn" || phonemize_chunks(p, "cat21")[0] == "kˈæt twˈɛnti wˈʌn"
+    assert phonemize_chunks(p, "HelloWorld.")[0] == "həlˌOwˈɜɹld." || phonemize_chunks(p, "HelloWorld.")[0] == "həlˈOwˌɜɹld."
+
+    // Long multi-sentence text splits cleanly into chunks <= 350 phonemes each, framed [0, ..., 10, 0].
+    let long_b = std.bytes.Bytes.new()
+    for _i in 0u64..40 {
+        long_b.push_str("Dr. Smith ran 5km to the world. ")
+    }
+    let long_s = std.bytes.Bytes.into_str_lossy(move long_b)
+    let long_ids = p.read(long_s)
+    assert long_ids.len() >= 3
+    for chunk in long_ids {
+        assert chunk.len() >= 4
+        assert chunk.len() <= MAX_PHON + 3
+        assert chunk[0] == 0
+        assert chunk[chunk.len() - 2] == 10
+        assert chunk[chunk.len() - 1] == 0
+    }
+}
+
+test "bart unknown word model greedy decode" {
+    let (cfg, weights) = tiny_bart()
+    let p = Phonemizer.load(tiny_vocab(), tiny_dict(), .Some((cfg, weights)))?
+    // "abcdef" is not in tiny_dict -> BART emits token 6 ('ɾ' -> folded to 'T') then EOS (2).
+    let chunks = phonemize_chunks(p, "abcdef")
+    assert chunks.len() == 1
+    assert chunks[0] == "T"
+}
+
+test "titles without a full stop, sounds, lower-case units and the two readings of close" {
+    assert normalize("Prof Green, Capt Kirk and Smith Jr met Sr Editor Jones.") == "Professor Green, Captain Kirk and Smith Junior met Senior Editor Jones."
+    assert normalize("Gen Z and the rev counter") == "Gen Z and the rev counter"
+    assert normalize("A 2000mah battery, 65w and 12v.") == "A two thousand milliamp hour battery, sixty-five watts and twelve volts."
+    let d = "{\"at\":\"æt\",\"banks\":\"bˈæŋks\",\"did\":\"dˈɪd\",\"does\":\"dˈʌz\",\"friends\":\"fɹˈɛndz\",\"get\":\"ɡˈɛt\",\"it\":\"ɪt\",\"stay\":\"stˈA\",\"we\":\"wˈi\"}"
+    let p = Phonemizer.load(tiny_vocab(), d, .None)?
+    for (text, verb) in [("Does it close?", true), ("The banks close at it.", true), ("Did we get close?", false), ("Stay close.", false), ("It is close.", false), ("Did we stay close friends?", false)] {
+        let said = std.text.join(phonemize_chunks(p, text), " ")
+        assert said.contains("klˈOz") == verb
+        assert said.contains("klˈOs") != verb
+    }
+}
+
+test "hostile inputs never trap" {
+    // Bad vocab / dict / bart inputs must return Error cleanly.
+    assert (try Phonemizer.load(b"", b"{}", .None)).is_err()
+    assert (try Phonemizer.load(b"{bad", b"{}", .None)).is_err()
+    assert (try Phonemizer.load(b"{\"ab\": 1}", b"{}", .None)).is_err()
+    assert (try Phonemizer.load(tiny_vocab(), b"not json", .None)).is_err()
+    assert (try Phonemizer.load(tiny_vocab(), b"{\"a\": 123}", .None)).is_err()
+    assert (try Phonemizer.load(tiny_vocab(), b"{\"a\": \"\\uD800\"}", .None)).is_err()
+    assert (try Phonemizer.load(tiny_vocab(), b"{\"a\": \"\xff\"}", .None)).is_err()
+    assert (try Phonemizer.load(tiny_vocab(), tiny_dict(), .Some((b"{}", b"bad")))).is_err()
+
+    // Unsorted dict and duplicate keys are handled safely.
+    let p = Phonemizer.load(tiny_vocab(), "{\"z\":\"zˈi\",\"a\":\"ˈA\",\"a\":\"ə\"}", .None)?
+    assert dict_count(p.dict) == 2
+
+    // Arbitrary / empty / emoji / punctuation / huge number text never traps.
+    assert p.read("").len() == 0
+    assert p.read("   \n\t  ").len() == 0
+    assert p.read("😊🚀🎉").len() == 0
+    let _ = p.read("9999999999999999999999999999999999999999999")
+    let _ = p.read("---...!!!???\"\"\"'''((()))[[[]]]")
+    let _ = p.read("Привет мир 你好世界 مرحبا")
+}
+
+test "doubled non-ASCII UTF-8 bytes before -ed never trap" {
+    let p = Phonemizer.load(tiny_vocab(), tiny_dict(), .None)?
+    // U+3082 ('も') encodes as E3 82 82: b[n-3] == b[n-4] == 0x82 inside a UTF-8 char.
+    for s in ["aもed", "xↆed", "b⊈ed", "もed"] {
+        let _ = p.read(s)
+    }
+}
+
+test "repeated clitic contractions do not overflow stack or go quadratic" {
+    let p = Phonemizer.load(tiny_vocab(), tiny_dict(), .None)?
+    let clitics = "a${"'d".repeat(40000)}"
+    let t0 = std.perf.now_ns()
+    let _ = p.read(clitics)
+    let ms = (std.perf.now_ns() - t0) / 1_000_000
+    assert ms < 500
+}
+
+test "wrap_phonemes scales linearly on long phoneme strings" {
+    let big = "həlˈO ".repeat(60000)
+    let t0 = std.perf.now_ns()
+    let chunks = wrap_phonemes(big, MAX_PHON)
+    let ms = (std.perf.now_ns() - t0) / 1_000_000
+    assert chunks.len() > 1000
+    for c in chunks { assert char_count(c) <= MAX_PHON }
+    assert ms < 300
+}
+
+test "numeric normalization passes scale linearly on digits, commas and slashes" {
+    for sample in ["9".repeat(60000), "1,1,".repeat(12000), "a/a/".repeat(25000), "1a/1a/".repeat(15000)] {
+        let t0 = std.perf.now_ns()
+        let _ = norm_money_frac_mag_ranges(sample)
+        let _ = norm_units(sample)
+        let _ = norm_numbers(sample)
+        let ms = (std.perf.now_ns() - t0) / 1_000_000
+        assert ms < 500
+    }
+}
+
+test "web, shortcut and chemistry passes scale linearly" {
+    for sample in ["a.a.".repeat(15000), "${"Ctrl+".repeat(6000)}!", "A(A)2".repeat(15000)] {
+        let t0 = std.perf.now_ns()
+        let _ = norm_web_files_and_latin(sample)
+        let _ = norm_chem_and_symbols(sample)
+        let ms = (std.perf.now_ns() - t0) / 1_000_000
+        assert ms < 500
+    }
+}
+
+test "English never silently drops bare URL schemes or Latin-1 thorn" {
+    let (cfg, weights) = tiny_bart()
+    let p = Phonemizer.load(tiny_vocab(), tiny_dict(), .Some((cfg, weights)))?
+    for text in ["https:///", "https://...", "http:///"] {
+        assert !normalize(text).is_empty()
+        assert !phonemize_chunks(p, text).is_empty()
+    }
+    assert fold_latin_accents("þ") == "th"
+    assert fold_latin_accents("Þ") == "Th"
+}

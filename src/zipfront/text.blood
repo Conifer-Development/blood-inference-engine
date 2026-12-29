@@ -1,0 +1,109 @@
+/// SpeedASR text formatting from emitted transducer token IDs.
+namespace bie.zipfront
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn capitalize_word(w: str) -> str {
+    let out = std.text.with_capacity(w.len())
+    let first = true
+    for c in w.chars() {
+        if first {
+            std.text.push_scalar(mut out, std.text.upper_char(c))
+            first = false
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn is_control_marker(w: str) -> bool {
+    w.len() >= 2 && w.byte(0) == '<' && w.byte(w.len() - 1) == '>'
+}
+
+/// Turns emitted token IDs into formatted English text.
+///
+/// Concatenates pieces without artificial spaces, skipping IDs 0 (`<blk>`), 1 (`<sos/eos>`),
+/// and 7 (`<unk>`), replaces U+2581 with space, splits on whitespace, applies standalone
+/// `<cap>` and `<upp>` to the preceding word, attaches `<.>`, `<,>`, `<?>` directly to the
+/// preceding word, discards control markers, and collapses spaces.
+pub fn Front.text(f: Front, ids: [u32]) -> str fails { Error } {
+    for id in ids {
+        if id.to_u64() >= f.tokens.len() {
+            fail Error { message: "token id $id out of range (vocab ${f.tokens.len()})" }
+        }
+    }
+    let raw = std.text.with_capacity(ids.len() * 4)
+    for id in ids {
+        if id == 0 || id == 1 || id == 7 { continue }
+        raw.push(f.tokens[id.to_u64()])
+    }
+    let spaced = raw.replace("▁", " ")
+    let words: Vec<str> = []
+    let i: u64 = 0
+    let n = spaced.len()
+    while i < n {
+        while i < n && is_ascii_space(spaced.byte(i)) { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && !is_ascii_space(spaced.byte(i)) { i += 1 }
+        let piece = spaced[start..i]
+        match piece {
+            "<cap>" => {
+                if !words.is_empty() {
+                    let last = words.len() - 1
+                    words[last] = capitalize_word(words[last])
+                }
+            }
+            "<upp>" => {
+                if !words.is_empty() {
+                    let last = words.len() - 1
+                    words[last] = words[last].upper()
+                }
+            }
+            "<.>" => {
+                if !words.is_empty() {
+                    let last = words.len() - 1
+                    words[last].push(".")
+                }
+            }
+            "<,>" => {
+                if !words.is_empty() {
+                    let last = words.len() - 1
+                    words[last].push(",")
+                }
+            }
+            "<?>" => {
+                if !words.is_empty() {
+                    let last = words.len() - 1
+                    words[last].push("?")
+                }
+            }
+            _ => {
+                if !is_control_marker(piece) {
+                    words.push(piece.clone())
+                }
+            }
+        }
+    }
+    std.text.join(words, " ")
+}
+
+/// As in live transcription, a capital or punctuation mark changes the spelling,
+/// but the last *spoken* token is the last evidence of sound. One token per frame.
+priv fn timed_words(f: Front, ids: [u32], frames: [u32], clock: bie.hear.Clock) -> Vec<bie.hear.Word> fails { Error } {
+    let parts = group_timed_words(f, ids, frames, 0)?
+    let words: Vec<bie.hear.Word> = []
+    let i: u64 = 0
+    for k in 0..parts.len() {
+        let from = i
+        while i < ids.len() && (k + 1 == parts.len() || frames[i].to_u64() * 40 < parts[k + 1].start_ms) { i += 1 }
+        words.push(bie.hear.Word {
+            text: parts[k].text.clone(), start: parts[k].start_ms, end: parts[k].word_end_ms, tokens: ids[from..i].to_vec()
+        })
+    }
+    clock.place(mut words, 130)
+    words
+}

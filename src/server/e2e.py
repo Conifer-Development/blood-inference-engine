@@ -1,12 +1,12 @@
 """End-to-end test of the server over real sockets, with the fake engine and the `openai` client.
 
     blood build bie.server.fake.main -o /tmp/bie-fake
-    python3 -m venv /tmp/venv && /tmp/venv/bin/pip install openai prometheus_client
+    python3 -m venv /tmp/venv && /tmp/venv/bin/pip install 'openai[realtime]' prometheus_client
     /tmp/venv/bin/python src/server/e2e.py /tmp/bie-fake [TEST...]
 
 With no names it runs every test but `overhead`, which measures and wants a release build and a quiet machine.
 """
-import atexit, glob, http.client, json, random, signal, socket, subprocess, sys, threading, time, warnings
+import atexit, base64, glob, http.client, json, math, random, signal, socket, subprocess, sys, threading, time, warnings
 import openai
 from prometheus_client.parser import text_string_to_metric_families
 
@@ -18,8 +18,8 @@ BIN = sys.argv[1]
 class Server:
     """The fake engine, on a free port. The keywords are its arguments."""
 
-    def __init__(self, delay_ms=5, slots=4, max_queue=64, drain_ms=30_000, max_body=2**20, key="", cors=""):
-        args = [0, delay_ms, slots, max_queue, drain_ms, max_body, key, cors]
+    def __init__(self, delay_ms=5, slots=4, max_queue=64, drain_ms=30_000, max_body=2**20, key="", cors="", listener=""):
+        args = [0, delay_ms, slots, max_queue, drain_ms, max_body, key, cors, listener]
         self.p = subprocess.Popen([BIN, *map(str, args)], stderr=subprocess.PIPE, text=True)
         atexit.register(self.p.kill)
         self.port = int(self.p.stderr.readline().rsplit(":", 1)[1])
@@ -535,6 +535,71 @@ GOOD = [("{" + M + "," + x + "}").encode() for x in [
 ]] + [b'{"messages":[{"role":"user","content":"\\ud800 x \\udc00"}]}', b'{"messages":[{"role":"developer","content":"a"},{"role":"user","content":"b"},{"role":"assistant","content":"c","refusal":null,"tool_calls":[]},{"role":"user","content":"d"}]}']
 
 
+def live():
+    """The realtime API with OpenAI's own client, then with clients that send rubbish, and what a shutdown says."""
+    s = Server(listener="ears", key="secret")
+    piece = base64.b64encode(bytes(4800)).decode()  # 100 ms
+    with s.ai.realtime.connect(extra_query={"intent": "transcription"}) as c:
+        c.session.update(session={"type": "transcription", "audio": {"input": {"transcription": {"model": "ears", "language": "en"}, "turn_detection": None}}})
+        for _ in range(4): c.input_audio_buffer.append(audio=piece)
+        c.input_audio_buffer.commit()
+        c.send({"type": "response.create", "event_id": "mine"})
+        seen = {}
+        while "error" not in seen or not any(k.endswith("completed") for k in seen):
+            e = c.recv()
+            seen.setdefault(e.type, []).append(e)
+        name = "conversation.item.input_audio_transcription"
+        assert [e.delta for e in seen[f"{name}.delta"]] == [" 1", " 2", " of 19200"], seen
+        assert seen[f"{name}.completed"][0].transcript == " 1 2 of 19200" and seen["error"][0].error.event_id == "mine"
+        assert s.metrics("-H", "Authorization: Bearer secret")[("bie_live_connections",)] == 1
+    # A client that sets nothing up gets its turns from the server, as from OpenAI's: half a second of hum in the quiet, twice.
+    hum = b"".join(int(6000 * math.sin(i * 0.3)).to_bytes(2, "little", signed=True) for i in range(12000))
+    with s.ai.realtime.connect(extra_query={"intent": "transcription"}) as c:
+        sound = 2 * (bytes(48000) + hum + bytes(48000))
+        for i in range(0, len(sound), 4800): c.input_audio_buffer.append(audio=base64.b64encode(sound[i:i + 4800]).decode())
+        seen, done = {}, 0
+        while done < 2:
+            e = c.recv()
+            done += e.type.endswith("completed")
+            seen.setdefault(e.type.split(".")[-1], []).append(e)
+        assert seen["created"][0].session.audio.input.turn_detection.silence_duration_ms == 500, seen
+        ids = [e.item_id for e in seen["speech_started"]]
+        assert len(set(ids)) == 2 and all([e.item_id for e in seen[k]] == ids for k in ["speech_stopped", "committed", "completed"]), seen
+        starts, ends = [e.audio_start_ms for e in seen["speech_started"]], [e.audio_end_ms for e in seen["speech_stopped"]]
+        assert all(a <= x <= a + 200 for a, x in zip([700, 3200], starts)) and all(a <= x <= a + 200 for a, x in zip([2000, 4500], ends)), (starts, ends)
+
+    hello = (b"GET /v1/realtime?intent=transcription HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\nUpgrade: websocket\r\n"
+             b"Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+    rng = random.Random(1)
+    event = b'{"type":"input_audio_buffer.commit"}'
+    good = b"\x81" + bytes([0x80 | len(event)]) + bytes(4) + event
+    codes = {}
+    for i in range(1500):
+        k = s.raw(hello)
+        b = bytearray(good * 3)
+        for _ in range(rng.randrange(1, 4)): b[rng.randrange(len(b))] = rng.randrange(256)
+        k.sendall(bytes(b[:rng.randrange(1, len(b))]))
+        if i % 3 == 0:  # hang up without waiting
+            k.close()
+            continue
+        k.shutdown(socket.SHUT_WR)
+        try: out = read_all(k)
+        except ConnectionResetError: out = b""
+        code = out.split(b" ")[1].decode() if out else "reset"
+        codes[code] = codes.get(code, 0) + 1
+        k.close()
+    for _ in range(100):
+        if (left := s.metrics("-H", "Authorization: Bearer secret")[("bie_live_connections",)]) == 0: break
+        time.sleep(0.02)
+    assert left == 0 and set(codes) <= {"101", "429", "reset"}, (left, codes)
+    print(f"    1500 clients that sent rubbish: {codes}, {rss_mb(s.p.pid)} MB")
+
+    k = s.raw(hello)
+    time.sleep(0.2)
+    s.stop()
+    assert b"\x03\xe9The server is shutting down." in read_all(k)
+
+
 def malformed():
     s = Server(delay_ms=0)
     for body in BAD:
@@ -610,7 +675,7 @@ def malformed():
 
 
 if __name__ == "__main__":
-    tests = [basics, choices, auth, cors, refusals, pages, metrics, connections, concurrent, hostile, disconnects, overload, shutdown, stalled, malformed, timeout, overhead]
+    tests = [basics, choices, auth, cors, refusals, pages, metrics, connections, concurrent, hostile, disconnects, overload, shutdown, stalled, live, malformed, timeout, overhead]
     for test in tests:
         if test.__name__ not in (sys.argv[2:] or [t.__name__ for t in tests[:-1]]): continue
         t = time.perf_counter()

@@ -1,0 +1,148 @@
+namespace bie.zipasr
+
+priv struct Matrix {
+    c: u64, d: u64, w: Vec<f32>, bias: Vec<f32>
+    bytes: Vec<u8> = [], scale: Vec<f32> = [], offset: Vec<i32> = [], unit: bie.kernel.Unit = .Dot
+}
+
+/// Group outputs by eight, with input channels contiguous within each tap.
+priv fn pack(raw: [f32], move bias: Vec<f32>, taps: u64) -> Matrix {
+    let d = bias.len()
+    let c = raw.len()/d
+    let w = Vec.with_capacity<f32>(raw.len())
+    for p in 0..d/8 {
+        for t in 0..taps {
+            for i in 0..c/taps {
+                for j in 0..8u64 { w.push(raw[(8*p+j)*c+i*taps+t]) }
+            }
+        }
+    }
+    Matrix { c, d, w: move w, bias: move bias }
+}
+
+priv fn grow(mut v: Vec<f32>, n: u64) {
+    if v.len() < n { v = Vec.filled<f32>(n, 0.0) }
+}
+
+@inline(always)
+priv fn load8(x: [f32], i: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(x, i) }
+@inline(always)
+priv fn store8(mut x: [f32], i: u64, v: simd<f32, 8>) { std.simd.f32x8.store_slice(v, mut x, i) }
+@inline(always)
+priv fn broadcast(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always)
+priv fn madd(x: simd<f32, 8>, y: simd<f32, 8>, z: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.fma(x, y, z) }
+
+@inline(always)
+priv fn write8(mut y: [f32], at: u64, z: simd<f32, 8>, add: bool) {
+    store8(mut y, at, if add { load8(y, at)+z } else { z })
+}
+
+@overflow(wrap)
+priv fn run_float(m: Matrix, x: [f32], mut y: [f32], add: bool) {
+    let (c, d) = (m.c, m.d)
+    let n = y.len()/d
+    for p in 0..(d+15)/16 {
+        let o = p*16
+        let w = m.w.view_of()[o*c..(o+8)*c]
+        let b = load8(m.bias, o)
+        let t: u64 = 0
+        if o+16 <= d {
+            let second = m.w.view_of()[(o+8)*c..(o+16)*c]
+            let bias = load8(m.bias, o+8)
+            while t+6 <= n {
+                let x0 = x[(t+0)*c..(t+1)*c]
+                let (s0, v0) = (b, bias)
+                let x1 = x[(t+1)*c..(t+2)*c]
+                let (s1, v1) = (b, bias)
+                let x2 = x[(t+2)*c..(t+3)*c]
+                let (s2, v2) = (b, bias)
+                let x3 = x[(t+3)*c..(t+4)*c]
+                let (s3, v3) = (b, bias)
+                let x4 = x[(t+4)*c..(t+5)*c]
+                let (s4, v4) = (b, bias)
+                let x5 = x[(t+5)*c..(t+6)*c]
+                let (s5, v5) = (b, bias)
+                for i in 0..c {
+                    let a = load8(w, 8*i)
+                    let z = load8(second, 8*i)
+                    let r0 = broadcast(x0[i])
+                    s0 = madd(r0, a, s0)
+                    v0 = madd(r0, z, v0)
+                    let r1 = broadcast(x1[i])
+                    s1 = madd(r1, a, s1)
+                    v1 = madd(r1, z, v1)
+                    let r2 = broadcast(x2[i])
+                    s2 = madd(r2, a, s2)
+                    v2 = madd(r2, z, v2)
+                    let r3 = broadcast(x3[i])
+                    s3 = madd(r3, a, s3)
+                    v3 = madd(r3, z, v3)
+                    let r4 = broadcast(x4[i])
+                    s4 = madd(r4, a, s4)
+                    v4 = madd(r4, z, v4)
+                    let r5 = broadcast(x5[i])
+                    s5 = madd(r5, a, s5)
+                    v5 = madd(r5, z, v5)
+                }
+                write8(mut y, (t+0)*d+o, s0, add)
+                write8(mut y, (t+0)*d+o+8, v0, add)
+                write8(mut y, (t+1)*d+o, s1, add)
+                write8(mut y, (t+1)*d+o+8, v1, add)
+                write8(mut y, (t+2)*d+o, s2, add)
+                write8(mut y, (t+2)*d+o+8, v2, add)
+                write8(mut y, (t+3)*d+o, s3, add)
+                write8(mut y, (t+3)*d+o+8, v3, add)
+                write8(mut y, (t+4)*d+o, s4, add)
+                write8(mut y, (t+4)*d+o+8, v4, add)
+                write8(mut y, (t+5)*d+o, s5, add)
+                write8(mut y, (t+5)*d+o+8, v5, add)
+                t += 6
+            }
+            for j in t..n {
+                let s = bias
+                for i in 0..c { s = madd(broadcast(x[j*c+i]), load8(second, 8*i), s) }
+                write8(mut y, j*d+o+8, s, add)
+            }
+        }
+        while t < n {
+            let s = b
+            for i in 0..c { s = madd(broadcast(x[t*c+i]), load8(w, 8*i), s) }
+            write8(mut y, t*d+o, s, add)
+            t += 1
+        }
+    }
+}
+
+priv fn swoosh(v: f32, left: bool) -> f32 {
+    let z = v - (if left { 4.0 } else { 1.0 })
+    let soft = std.num.max(0.0, z) + (1.0 + (-z.abs()).exp()).ln()
+    soft - 0.08*v - (if left { 0.035 } else { 0.313261687 })
+}
+
+priv fn apply(m: Matrix, x: [f32], mut dst: [f32], add: bool) {
+    if m.bytes.is_empty() {
+        run_float(m, x, mut dst, add)
+    } else {
+        run_int(m, x, mut dst, add)
+    }
+}
+
+@derive(Copy)
+priv enum Post { None, Swoosh, Nonlinear, Glu }
+
+priv fn project(m: Matrix, x: [f32], n: u64, mut y: Vec<f32>, add: bool, post: Post) needs { std.tasks.Tasks } {
+    grow(mut y, n*m.d)
+    let width = std.tasks.Tasks.width()
+    let step = if m.bytes.is_empty() { 6u64 } else { 8u64 }
+    let tile = (n+width*step-1)/(width*step)*step
+    std.tasks.par_for_chunks_mut(mut y.slice_mut(0, n*m.d), tile*m.d) { i, mut dest =>
+        apply(m, x[i*tile*m.c..n*m.c], mut dest, add)
+        match post {
+            .None => {}
+            .Swoosh => activate(mut dest, true)
+            .Nonlinear => gates(mut dest, m.d/3, true)
+            .Glu => gates(mut dest, m.d/2, false)
+        }
+    }
+}

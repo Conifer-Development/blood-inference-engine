@@ -1,0 +1,526 @@
+/// Developer CLI for verifying, scoring, and benchmarking the joined SpeedASR engine
+/// (`bie.zipfront.Pool` + `bie.zipasr.Encoder`).
+///
+/// Build with `blood build bie.zipfront.main --release -o zipfront`.
+namespace bie.zipfront
+
+priv layer LimitThreads(limit: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { std.num.min(limit, std.tasks.Tasks.width()) }
+    ..
+}
+
+/// Modes:
+/// - `run CONFIG WEIGHTS TOKENS THREADS LANES WAV...`
+/// - `concurrent CONFIG WEIGHTS TOKENS THREADS LANES WAV...`
+/// - `serve CONFIG WEIGHTS TOKENS THREADS LANES (PORT | --port PORT)`
+/// - `features CONFIG WEIGHTS TOKENS WAV OUT.f32`
+/// - `decode CONFIG WEIGHTS TOKENS ROWS.f32`
+/// - `bench CONFIG WEIGHTS TOKENS WAV ROWS.f32 RUNS`
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        run_cli(std.os.args()) catch {
+            Error { message } => {
+                std.sys.Stdio.eprintln("zipfront: $message")
+                return 1
+            }
+            bie.zipasr.Error { message } => {
+                std.sys.Stdio.eprintln("zipasr: $message")
+                return 1
+            }
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("io: ${kind.message()}")
+                return 1
+            }
+            e => {
+                std.sys.Stdio.eprintln("audio: $e")
+                return 1
+            }
+        }
+        0
+    }
+}
+
+priv fn load_wav_16k(path: str) -> Vec<f32> needs { std.sys.Fs } fails { bie.audio.Error, std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    decode_wav_16k(bytes)?
+}
+
+priv fn decode_wav_16k(bytes: [u8]) -> Vec<f32> fails { bie.audio.Error } {
+    let sound = bie.audio.parse_wav(bytes)?
+    if sound.rate == RATE {
+        sound.samples
+    } else {
+        bie.audio.resample(sound.samples, sound.rate, RATE)?
+    }
+}
+
+priv fn read_f32_file(path: str) -> Vec<f32> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    if raw.len() % 4 != 0 { fail Error { message: "$path size ${raw.len()} is not a multiple of 4" } }
+    let n = raw.len() / 4
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4)))
+    }
+    out
+}
+
+priv fn write_f32_file(path: str, vals: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 4)
+    for v in vals { b.push_u32_le(v.to_bits()) }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+}
+
+/// Reads the large weights tensor by tensor, so that the file never has to be in memory as a whole.
+priv fn load_encoder(cfg: [u8], weights: [u8], path: str) -> bie.zipasr.Encoder
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { Error, bie.zipasr.Error, std.sys.IoError }
+{
+    let index = bie.safe.open(weights) catch { bie.safe.Error { message } => fail Error { message: move message } }
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close(move fd) ?? ()
+    bie.zipasr.Encoder.load_indexed(cfg, index, fd)?
+}
+
+priv fn check_language(asked: str) -> bool {
+    let trimmed = asked.trim().lower()
+    trimmed.is_empty() || trimmed == "en" || trimmed == "english" || trimmed.starts_with("en-")
+}
+
+priv fn run_cli(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Random, std.tasks.Tasks }
+    fails { Error, bie.zipasr.Error, bie.audio.Error, std.sys.IoError }
+{
+    if args.len() < 5 {
+        fail Error { message: "usage: zipfront (run|concurrent|serve|features|decode|bench) CONFIG WEIGHTS TOKENS ..." }
+    }
+    let mode = args[0]
+    let cfg = std.sys.Fs.read(args[1])?
+    let tok = std.sys.Fs.read(args[3])?
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[2]))?
+    defer std.ReadMap.close(move map) ?? ()
+    let weights = map.view_of()
+
+    match mode {
+        "features" => {
+            if args.len() < 6 { fail Error { message: "usage: zipfront features CONFIG WEIGHTS TOKENS WAV OUT.f32" } }
+            let t0 = std.perf.now_ns()
+            let front = Front.load(cfg, weights, tok)?
+            let load_us = (std.perf.now_ns() - t0) / 1000
+            let s = Scratch.new()
+            let pcm = load_wav_16k(args[4])?
+            let feats: Vec<f32> = []
+            let b0 = std.perf.now_ns()
+            front.features(pcm, mut s, mut feats)?
+            let dt_us = (std.perf.now_ns() - b0) / 1000
+            write_f32_file(args[5], feats)?
+            let frames = fbank_frames(pcm.len())
+            std.sys.Stdio.write_out("load_us=$load_us samples=${pcm.len()} frames=$frames fbank_us=$dt_us\n")?
+        }
+        "decode" => {
+            if args.len() < 5 { fail Error { message: "usage: zipfront decode CONFIG WEIGHTS TOKENS ROWS.f32" } }
+            let front = Front.load(cfg, weights, tok)?
+            let s = Scratch.new()
+            let rows = read_f32_file(args[4])?
+            let ids: Vec<u32> = []
+            let frames: Vec<u32> = []
+            let b0 = std.perf.now_ns()
+            front.decode(weights, rows, mut s, mut ids, mut frames)?
+            let dt_us = (std.perf.now_ns() - b0) / 1000
+            let txt = front.text(ids)?
+            let pairs = std.bytes.Bytes.new()
+            for i in 0..ids.len() {
+                if i > 0 { pairs.push_str(",") }
+                pairs.push_u64(frames[i].to_u64())
+                pairs.push_str(":")
+                pairs.push_u64(ids[i].to_u64())
+            }
+            let pair_str = pairs.to_str() ?? ""
+            std.sys.Stdio.write_out("decode_us=$dt_us emits=${ids.len()} pairs=$pair_str\ntext=$txt\n")?
+        }
+        "bench" => {
+            if args.len() < 7 { fail Error { message: "usage: zipfront bench CONFIG WEIGHTS TOKENS WAV ROWS.f32 RUNS" } }
+            let front = Front.load(cfg, weights, tok)?
+            let s = Scratch.new()
+            let pcm = load_wav_16k(args[4])?
+            let rows = read_f32_file(args[5])?
+            let runs = std.num.parse_u64(args[6]) ?? 0
+            if runs == 0 { fail Error { message: "bad RUNS" } }
+            let feats: Vec<f32> = []
+            let ids: Vec<u32> = []
+            let frames: Vec<u32> = []
+            provide { LimitThreads(1) } {
+                front.features(pcm, mut s, mut feats)?
+                front.decode(weights, rows, mut s, mut ids, mut frames)?
+                let fb_best = std.u64.MAX
+                let dec_best = std.u64.MAX
+                let fb_sum: u64 = 0
+                let dec_sum: u64 = 0
+                let alloc0 = std.perf.heap_allocs()
+                for _ in 0..runs {
+                    let a = std.perf.now_ns()
+                    front.features(pcm, mut s, mut feats)?
+                    let fa = std.perf.now_ns() - a
+                    fb_sum += fa
+                    if fa < fb_best { fb_best = fa }
+
+                    let b = std.perf.now_ns()
+                    front.decode(weights, rows, mut s, mut ids, mut frames)?
+                    let db = std.perf.now_ns() - b
+                    dec_sum += db
+                    if db < dec_best { dec_best = db }
+                }
+                let allocs = std.perf.heap_allocs() - alloc0
+                let txt = front.text(ids)?
+                std.sys.Stdio.write_out("runs=$runs fbank_min_us=${fb_best / 1000} fbank_avg_us=${fb_sum / runs / 1000} decode_min_us=${dec_best / 1000} decode_avg_us=${dec_sum / runs / 1000} allocs=$allocs emits=${ids.len()} text=$txt\n")?
+            }
+        }
+        "run" | "concurrent" => {
+            if args.len() < 7 {
+                fail Error { message: "usage: zipfront (run|concurrent) CONFIG WEIGHTS TOKENS THREADS LANES WAV..." }
+            }
+            let threads = std.num.parse_u64(args[4]) ?? 0
+            let lanes = std.num.parse_u64(args[5]) ?? 0
+            if threads < 1 || threads > std.tasks.Tasks.width() || lanes < 1 || lanes > 64 {
+                fail Error { message: "bad THREADS or LANES" }
+            }
+            let t0 = std.perf.now_ns()
+            let front = Front.load(cfg, weights, tok)?
+            let encoder = load_encoder(cfg, weights, args[2])?
+            map.advise(.DontNeed) ?? ()
+            let load_ms = (std.perf.now_ns() - t0).to_f64() / 1e6
+            std.sys.Stdio.eprintln("loaded in $load_ms ms (threads=$threads lanes=$lanes)")
+            let pool = Pool.new(threads, lanes)
+            let run_err: Option<Error> = .None
+            let io_err: Option<std.sys.IoError> = .None
+            let audio_err: Option<bie.audio.Error> = .None
+            scope {
+                let workers = fork { pool.run(front, encoder, []) }
+                try {
+                    if mode == "run" {
+                        run_sequential(pool, args[6..])?
+                    } else {
+                        run_concurrent(pool, args[6..])?
+                    }
+                } catch {
+                    Error { message } => { run_err = .Some(Error { message: message.clone() }) }
+                    std.sys.IoError { kind, path } => { io_err = .Some(std.sys.IoError { kind, path: path.clone() }) }
+                    e => { audio_err = .Some(e.clone()) }
+                }
+                pool.close()
+                std.tasks.Task.join(move workers)
+            }
+            pool.release()
+            if run_err is .Some(e) { fail e }
+            if io_err is .Some(e) { fail e }
+            if audio_err is .Some(e) { fail e }
+        }
+        "serve" => {
+            if args.len() < 7 {
+                fail Error { message: "usage: zipfront serve CONFIG WEIGHTS TOKENS THREADS LANES (PORT | --port PORT)" }
+            }
+            let threads = std.num.parse_u64(args[4]) ?? 0
+            let lanes = std.num.parse_u64(args[5]) ?? 0
+            let port_arg = if args[6] == "--port" && args.len() >= 8 { args[7] } else { args[6] }
+            let port_u64 = std.num.parse_u64(port_arg) ?? 0
+            if threads < 1 || threads > std.tasks.Tasks.width() || lanes < 1 || lanes > 64 || port_u64 > 65535 {
+                fail Error { message: "bad THREADS, LANES, or PORT" }
+            }
+            let front = Front.load(cfg, weights, tok)?
+            let encoder = load_encoder(cfg, weights, args[2])?
+            map.advise(.DontNeed) ?? ()
+            let pool = Pool.new(threads, lanes)
+            let lengths: Map<u64, f64> = Map.new()
+            let opts = bie.server.Options {
+                host: "127.0.0.1"
+                port: port_u64.to_u16()
+                slots: std.num.max(lanes, 16)
+                listener_id: "speedasr"
+                max_audio: 536_870_912
+            }
+            let serve_err: Option<std.sys.IoError> = .None
+            scope {
+                let workers = fork { pool.run(front, encoder, []) }
+                let res = try bie.server.serve(opts, { input =>
+                    match input {
+                        .Recording { file, language, context } => {
+                            if !context.trim().is_empty() {
+                                return .Err(.Bad { param: "prompt", message: "SpeedASR does not support prompt or context bias." })
+                            }
+                            if !check_language(language) {
+                                return .Err(.Bad { param: "language", message: "SpeedASR supports English only." })
+                            }
+                            let samples = decode_wav_16k(file) catch {
+                                e => return .Err(.Bad { param: "file", message: "$e" })
+                            }
+                            .Ok(.Listen { samples: move samples, language: "English", context: [] })
+                        }
+                        _ => .Err(.Failed("this server only runs SpeedASR transcription"))
+                    }
+                }, { mut turn =>
+                    for id in turn.cancels {
+                        let _ = lengths.remove(id)
+                        pool.cancel(id)
+                    }
+                    let had_jobs = !turn.jobs.is_empty()
+                    for job in move std.mem.take(mut turn.jobs) {
+                        let id = job.id
+                        match move job.work {
+                            .Listen { samples, .. } => {
+                                let secs = samples.len().to_f64() / RATE.to_f64()
+                                lengths.insert(id, secs)
+                                pool.submit(Request { id, samples: move samples })
+                            }
+                            _ => { turn.replies.push(.Refused { id, why: .Failed("unsupported job") }) }
+                        }
+                    }
+                    pool.allow(threads)
+                    let wait = if had_jobs || !turn.replies.is_empty() { 0u64 } else { 200_000u64 }
+                    for ev in move pool.events(wait) {
+                        match move ev {
+                            .Text { id, text } => { turn.replies.push(.Text { id, text }) }
+                            .Done { id, text, languages, prompt_tokens, completion_tokens, .. } => {
+                                let secs = lengths.remove(id) ?? 0.0
+                                turn.replies.push(.Heard { id, text, words: [], language: std.text.join(languages, ", "), seconds: secs })
+                                turn.replies.push(.Done { id, finish: .Stop, prompt_tokens, completion_tokens })
+                            }
+                            .Failed { id, message } => {
+                                let _ = lengths.remove(id)
+                                turn.replies.push(.Refused { id, why: .Failed(message) })
+                            }
+                        }
+                    }
+                    turn.busy = pool.has_work()
+                })
+                if res is .Err(e) { serve_err = .Some(e) }
+                pool.close()
+                std.tasks.Task.join(move workers)
+            }
+            pool.release()
+            if serve_err is .Some(e) { fail e }
+        }
+        "bench2h" => {
+            if args.len() < 8 {
+                fail Error { message: "usage: zipfront bench2h CONFIG WEIGHTS TOKENS THREADS LANES LONG_WAV SHORT_WAV" }
+            }
+            let threads = std.num.parse_u64(args[4]) ?? 0
+            let lanes = std.num.parse_u64(args[5]) ?? 0
+            if threads < 1 || threads > std.tasks.Tasks.width() || lanes < 1 || lanes > 64 {
+                fail Error { message: "bad THREADS or LANES" }
+            }
+            let front = Front.load(cfg, weights, tok)?
+            let encoder = load_encoder(cfg, weights, args[2])?
+            map.advise(.DontNeed) ?? ()
+            let base_long = load_wav_16k(args[6])?
+            let short_pcm = load_wav_16k(args[7])?
+            // Build four 2-hour recordings (4 x 7200 s = 4 x 115,200,000 samples).
+            let target_len: u64 = 7_200 * RATE.to_u64()
+            let pool = Pool.new(threads, lanes)
+            let b2h_err: Option<std.sys.IoError> = .None
+            scope {
+                let workers = fork { pool.run(front, encoder, []) }
+                // Warm up with one short clip first.
+                pool.submit(Request { id: 900, samples: short_pcm.clone() })
+                while pool.has_work() { let _ = pool.events(5_000_000) }
+
+                for r in 0..4u64 {
+                    let big: Vec<f32> = Vec.with_capacity(target_len)
+                    while big.len() + base_long.len() <= target_len {
+                        big.append_copy(base_long)
+                    }
+                    let rem = target_len - big.len()
+                    for i in 0..rem { big.push(base_long[i]) }
+                    let t_sub = std.perf.now_ns()
+                    pool.submit(Request { id: r + 1, samples: move big })
+                    let sub_us = (std.perf.now_ns() - t_sub) / 1000
+                    std.sys.Stdio.eprintln("submitted 2h rec ${r + 1} in $sub_us us")
+                }
+
+                // Measure 5 short requests arriving while the four 2-hour recordings are actively running!
+                for trial in 0..5u64 {
+                    let _ = pool.events(50_000_000)
+                    let sid = 100 + trial
+                    let t0 = std.perf.now_ns()
+                    pool.submit(Request { id: sid, samples: short_pcm.clone() })
+                    let first_ns: u64 = 0
+                    let done_ns: u64 = 0
+                    let got_text = ""
+                    while done_ns == 0 {
+                        for ev in move pool.events(1_000_000) {
+                            match move ev {
+                                .Text { id, text } if id == sid => {
+                                    if first_ns == 0 && !text.trim().is_empty() {
+                                        first_ns = std.perf.now_ns() - t0
+                                    }
+                                }
+                                .Done { id, text, .. } if id == sid => {
+                                    done_ns = std.perf.now_ns() - t0
+                                    got_text = text
+                                }
+                                .Failed { id, message } if id == sid => {
+                                    std.sys.Stdio.eprintln("short failed: $message")
+                                    done_ns = 1
+                                }
+                                _ => ()
+                            }
+                        }
+                    }
+                    if (try std.sys.Stdio.write_out("trial=$trial first_ms=${first_ns.to_f64() / 1e6} done_ms=${done_ns.to_f64() / 1e6} text=$got_text\n")) is .Err(e) {
+                        b2h_err = .Some(e)
+                        break
+                    }
+                }
+
+                // Cancel all four 2-hour recordings and verify immediate cancellation.
+                let tc0 = std.perf.now_ns()
+                for r in 0..4u64 { pool.cancel(r + 1) }
+                let cancel_us = (std.perf.now_ns() - tc0) / 1000
+                if (try std.sys.Stdio.write_out("cancelled_4x2h_us=$cancel_us has_work=${pool.has_work()}\n")) is .Err(e) {
+                    b2h_err = .Some(e)
+                }
+                pool.close()
+                std.tasks.Task.join(move workers)
+            }
+            pool.release()
+            if b2h_err is .Some(e) { fail e }
+        }
+        "allowtest" => {
+            if args.len() < 7 {
+                fail Error { message: "usage: zipfront allowtest CONFIG WEIGHTS TOKENS THREADS LANES WAV..." }
+            }
+            let threads = std.num.parse_u64(args[4]) ?? 0
+            let lanes = std.num.parse_u64(args[5]) ?? 0
+            if threads < 1 || threads > std.tasks.Tasks.width() || lanes < 1 || lanes > 64 {
+                fail Error { message: "bad THREADS or LANES" }
+            }
+            let front = Front.load(cfg, weights, tok)?
+            let encoder = load_encoder(cfg, weights, args[2])?
+            map.advise(.DontNeed) ?? ()
+            let paths = args[6..]
+            let pcms: Vec<Vec<f32>> = []
+            for path in paths { pcms.push(load_wav_16k(path)?) }
+            let pool = Pool.new(threads, lanes)
+            let texts = Vec.filled<str>(paths.len(), "")
+            let err: Option<Error> = .None
+            scope {
+                let workers = fork { pool.run(front, encoder, []) }
+                for k in 0..pcms.len() {
+                    let pcm = std.mem.take(mut pcms[k])
+                    pool.submit(Request { id: k + 1, samples: move pcm })
+                }
+                let seq: [u64; 7] = [1, 8, 2, 0, 4, 3, 6]
+                let step: u64 = 0
+                while pool.has_work() {
+                    let budget = std.num.min(seq[step % 7], threads)
+                    pool.allow(budget)
+                    step += 1
+                    for ev in move pool.events(5_000_000) {
+                        match move ev {
+                            .Done { id, text, .. } => { texts[id - 1] = text }
+                            .Failed { message, .. } => { err = .Some(Error { message: move message }) }
+                            _ => ()
+                        }
+                    }
+                    if budget == 0 { pool.allow(threads) }
+                }
+                pool.close()
+                std.tasks.Task.join(move workers)
+            }
+            pool.release()
+            if err is .Some(e) { fail e }
+            for k in 0..paths.len() {
+                std.sys.Stdio.write_out("${paths[k]}\t${texts[k]}\n")?
+            }
+        }
+        _ => fail Error { message: "unknown mode '$mode'" }
+    }
+}
+
+priv fn run_sequential(pool: Pool, paths: [str])
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { Error, bie.audio.Error, std.sys.IoError }
+{
+    let next_id: u64 = 1
+    for path in paths {
+        let pcm = load_wav_16k(path)?
+        let audio_s = pcm.len().to_f64() / RATE.to_f64()
+        let id = next_id
+        next_id += 1
+        let start = std.perf.now_ns()
+        let first_ns: u64 = 0
+        pool.submit(Request { id, samples: move pcm })
+        let final_text = ""
+        let tokens: u64 = 0
+        while pool.has_work() {
+            for ev in move pool.events(5_000_000) {
+                match move ev {
+                    .Text { text, .. } => {
+                        if first_ns == 0 && !text.trim().is_empty() {
+                            first_ns = std.perf.now_ns() - start
+                        }
+                    }
+                    .Done { text, completion_tokens, .. } => {
+                        final_text = text
+                        tokens = completion_tokens
+                    }
+                    .Failed { message, .. } => fail Error { message: move message }
+                }
+            }
+        }
+        let total_ns = std.perf.now_ns() - start
+        let first_ms = first_ns.to_f64() / 1e6
+        let total_ms = total_ns.to_f64() / 1e6
+        let rtf = if total_ns > 0 { audio_s * 1e9 / total_ns.to_f64() } else { 0.0 }
+        std.sys.Stdio.write_out("$path\t$audio_s\t$first_ms\t$total_ms\t$rtf\t$tokens\t$final_text\n")?
+    }
+}
+
+priv fn run_concurrent(pool: Pool, paths: [str])
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { Error, bie.audio.Error, std.sys.IoError }
+{
+    let total_samples: u64 = 0
+    let audio_secs: Vec<f64> = []
+    let pcms: Vec<Vec<f32>> = []
+    for path in paths {
+        let pcm = load_wav_16k(path)?
+        total_samples += pcm.len()
+        audio_secs.push(pcm.len().to_f64() / RATE.to_f64())
+        pcms.push(move pcm)
+    }
+    let first_ns = Vec.filled<u64>(paths.len(), 0)
+    let done_ns = Vec.filled<u64>(paths.len(), 0)
+    let texts = Vec.filled<str>(paths.len(), "")
+    let start = std.perf.now_ns()
+    for k in 0..pcms.len() {
+        let pcm = std.mem.take(mut pcms[k])
+        pool.submit(Request { id: k + 1, samples: move pcm })
+    }
+    while pool.has_work() {
+        for ev in move pool.events(5_000_000) {
+            let now = std.perf.now_ns() - start
+            match move ev {
+                .Text { id, text } => {
+                    let k = id - 1
+                    if first_ns[k] == 0 && !text.trim().is_empty() { first_ns[k] = now }
+                }
+                .Done { id, text, .. } => {
+                    let k = id - 1
+                    done_ns[k] = now
+                    texts[k] = text
+                }
+                .Failed { message, .. } => fail Error { message: move message }
+            }
+        }
+    }
+    let total_ns = std.perf.now_ns() - start
+    let total_audio = total_samples.to_f64() / RATE.to_f64()
+    let total_ms = total_ns.to_f64() / 1e6
+    let agg_rt = if total_ns > 0 { total_audio * 1e9 / total_ns.to_f64() } else { 0.0 }
+    for k in 0..paths.len() {
+        let fms = first_ns[k].to_f64() / 1e6
+        let dms = done_ns[k].to_f64() / 1e6
+        std.sys.Stdio.write_out("${paths[k]}\t${audio_secs[k]}\t$fms\t$dms\t${texts[k]}\n")?
+    }
+    std.sys.Stdio.write_out("TOTAL\t$total_audio\t$total_ms\t$agg_rt\n")?
+}

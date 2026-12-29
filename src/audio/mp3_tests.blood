@@ -1,0 +1,324 @@
+/// Tests for the MPEG-1 / MPEG-2 / MPEG-2.5 Layer III (MP3) decoder:
+/// SIMD vs scalar synthesis filterbank parity, Huffman codebook partition completeness,
+/// ID3v2 / APEv2 / ID3v1 tag skipping, Xing/LAME gapless trimming, damaged-frame silence
+/// substitution, mostly-damaged rejection, free-format refusal, and fuzzing.
+namespace bie.audio
+
+priv fn parse_mp3(bytes: [u8]) -> Sound fails { Error } {
+    let s = Sound { rate: 0, samples: [] }
+    decode_mp3_stream<Error>(bytes) { rate, chunk =>
+        s.rate = rate
+        for x in chunk { s.samples.push(x) }
+    }?
+    s
+}
+
+/// Builds a minimal valid Layer III frame (MPEG-1, 2 or 2.5) with one non-zero subband tone or silence.
+priv fn make_mp3_frame(ver: u8, br_idx: u8, sr_idx: u8, mode: u8, non_zero: bool) -> Vec<u8> {
+    let b1: u8 = 0xe0 | (ver << 3) | (1 << 1) | 1
+    let b2: u8 = (br_idx << 4) | (sr_idx << 2)
+    let b3: u8 = mode << 6
+    let hdr_bytes: [u8; 4] = [0xff, b1, b2, b3]
+    let .Some(h) = parse_mp3_header(hdr_bytes, 0, 4096) else { return [] }
+
+    let out: Vec<u8> = Vec.filled(h.frame_size, 0)
+    for i in 0..4u64 { out[i] = hdr_bytes[i] }
+
+    if !non_zero {
+        // Side info all zero -> main_data_begin=0, part2_3_len=0, big_values=0 -> valid silent frame.
+        return out
+    }
+
+    // Encode a simple valid non-zero granule in ch 0 using Huffman table 1 (1,0 -> code '01', sign '0' -> +1)
+    // and global_gain = 190 so output has a clear non-zero waveform.
+    let bo = BitOut {}
+    if !h.lsf {
+        bo.put_u64(0, 9) // main_data_begin = 0
+        bo.put_u64(0, if h.channels == 1 { 5 } else { 3 })
+        for _ in 0..(h.channels * 4) { bo.put_u64(0, 1) } // scfsi = 0
+    } else {
+        bo.put_u64(0, 8) // main_data_begin = 0
+        bo.put_u64(0, if h.channels == 1 { 1 } else { 2 })
+    }
+    for gr in 0..h.granules {
+        for ch in 0..h.channels {
+            let active = gr == 0 && ch == 0
+            bo.put_u64(if active { 3 } else { 0 }, 12)  // part2_3_len = 3 bits ('01' + sign '0')
+            bo.put_u64(if active { 1 } else { 0 }, 9)   // big_values = 1 pair
+            bo.put_u64(if active { 190 } else { 0 }, 8) // global_gain
+            bo.put_u64(0, if !h.lsf { 4 } else { 9 })   // scalefac_compress = 0 (0 bits of scalefactors)
+            bo.put_u64(0, 1)                            // window_switching_flag = 0
+            bo.put_u64(if active { 1 } else { 0 }, 5)   // table_select[0] = table 1
+            bo.put_u64(0, 5)                            // table_select[1]
+            bo.put_u64(0, 5)                            // table_select[2]
+            bo.put_u64(0, 4)                            // region0_count
+            bo.put_u64(0, 3)                            // region1_count
+            if !h.lsf { bo.put_u64(0, 1) }              // preflag
+            bo.put_u64(0, 1)                            // scalefac_scale
+            bo.put_u64(0, 1)                            // count1table_select
+        }
+    }
+    bo.align_zero()
+    for i in 0..h.side_len { out[4 + i] = bo.bytes[i] }
+    // Main data for active (gr=0, ch=0): Huffman table 1 symbol (1, 0) = '01' (2b) + sign '+' = '0' (1b) -> 0b010_00000 = 0x40.
+    out[4 + h.side_len] = 0x40
+    out
+}
+
+/// Plain scalar twin of `synth_step_simd` from ISO/IEC 11172-3 Figure 3-A.2.
+priv fn synth_step_scalar(s: [f32; 32], mut v_buf: [f32; 1024], mut v_off: u64, mut pcm: [f32]) {
+    v_off = (v_off + 960) & 1023
+    for i in 0..64u64 {
+        let sum: f64 = 0.0
+        let fi = (16 + i).to_f64() * (std.f64.PI / 64.0)
+        for k in 0..32u64 { sum += std.f64.cos(fi * (2 * k + 1).to_f64()) * s[k].to_f64() }
+        v_buf[v_off + i] = sum.to_f32()
+    }
+    for j in 0..32u64 {
+        let acc: f32 = 0.0
+        for i in 0..8u64 {
+            let v0 = v_buf[((v_off + i * 128) & 1023) + j]
+            let v1 = v_buf[((v_off + i * 128 + 96) & 1023) + j]
+            acc += v0 * SYNTH_D[i * 64 + j] + v1 * SYNTH_D[i * 64 + 32 + j]
+        }
+        pcm[j] = acc
+    }
+}
+
+test "MP3 SIMD synthesis filterbank matches scalar twin and achieves unity DC gain" {
+    let tbl = Mp3Tables.new()
+    let v_simd = [0.0f32; 1024]
+    let v_scal = [0.0f32; 1024]
+    let off_simd: u64 = 0
+    let off_scal: u64 = 0
+    let pcm_simd = [0.0f32; 32]
+    let pcm_scal = [0.0f32; 32]
+
+    for step in 0..40u64 {
+        let s = [0.0f32; 32]
+        for k in 0..32u64 {
+            s[k] = std.f64.sin((step * 7 + k * 3).to_f64() * 0.17).to_f32() * 0.25
+        }
+        synth_step_simd(tbl, s, mut v_simd, mut off_simd, mut pcm_simd)
+        synth_step_scalar(s, mut v_scal, mut off_scal, mut pcm_scal)
+        assert off_simd == off_scal
+        for j in 0..32u64 {
+            assert std.f32.abs(pcm_simd[j] - pcm_scal[j]) < 2.0e-6
+        }
+    }
+
+    // Unity DC gain check: feeding constant S = [1, 0, ..., 0] for 16 steps yields ~1.0 across all 32 phases.
+    let v_dc = [0.0f32; 1024]
+    let off_dc: u64 = 0
+    let s_dc = [0.0f32; 32]
+    s_dc[0] = 1.0
+    for _ in 0..16 {
+        synth_step_simd(tbl, s_dc, mut v_dc, mut off_dc, mut pcm_simd)
+    }
+    for j in 0..32u64 {
+        assert std.f32.abs(pcm_simd[j] - 1.0) < 1.0e-4
+    }
+}
+
+test "all 15 ISO 11172-3 Huffman pair codebooks and scalefactor tables decode round-trip" {
+    for rc in 0..7u64 {
+        let (l_off, s_off) = sfb_offsets(rc)
+        assert l_off[22] == 576 && s_off[13] == 192
+    }
+    let tbl = Mp3Tables.new()
+    for tsel in 1..32u64 {
+        if tsel == 4 || tsel == 14 { continue }
+        let cb = HUFF_TABLE_CB[tsel].to_u64()
+        let start = HUFF_CB_START[cb].to_u64()
+        let count = HUFF_CB_COUNT[cb].to_u64()
+        for i in start..start + count {
+            let w = HUFF_SPECS[i]
+            let want_x = ((w >> 28) & 0xf).to_i32()
+            let want_y = ((w >> 24) & 0xf).to_i32()
+            let hlen = ((w >> 19) & 0x1f).to_u64()
+            let hcod = (w & 0x7ffff).to_u64()
+            let lb = HUFF_LINBITS[tsel].to_u64()
+            let ext_x: u64 = if lb > 0 { 5 & ((1u64 << lb) - 1) } else { 0 }
+            let ext_y: u64 = if lb > 0 { 3 & ((1u64 << lb) - 1) } else { 0 }
+            let bo = BitOut {}
+            bo.put_u64(hcod, hlen)
+            if want_x == 15 && lb > 0 { bo.put_u64(ext_x, lb) }
+            if want_x != 0 { bo.put_u64(0, 1) }
+            if want_y == 15 && lb > 0 { bo.put_u64(ext_y, lb) }
+            if want_y != 0 { bo.put_u64(1, 1) }
+            let total_bits = bo.bytes.len() * 8 + bo.used
+            bo.align_zero()
+
+            let g = Granule {
+                part2_3_len: total_bits.to_u16(), big_values: 1, global_gain: 210, scalefac_compress: 0,
+                win_switch: false, block_type: 0, mixed: false, table_select: [tsel.to_u8(), 0, 0],
+                subblock_gain: [0; 3], r1_start: 576, r2_start: 576, preflag: false,
+                scalefac_scale: 0, count1_table: 0,
+            }
+            let bits = Mp3Bits.new(0, total_bits)
+            let is_vals = [0i32; 576]
+            let _ = decode_huffman(tbl, mut bits, bo.bytes, g, mut is_vals)?
+            let exp_x = want_x + (if want_x == 15 { ext_x.to_i32() } else { 0 })
+            let exp_y = -(want_y + (if want_y == 15 { ext_y.to_i32() } else { 0 }))
+            assert is_vals[0] == exp_x && is_vals[1] == exp_y
+        }
+    }
+}
+
+test "MP3 decodes MPEG-1, MPEG-2 and MPEG-2.5, skips ID3v2/APE/ID3v1, trims Xing/LAME, and handles damaged frames" {
+    // 1. MPEG-1 (44.1 kHz), MPEG-2 (22.05 kHz), MPEG-2.5 (11.025 kHz and 8 kHz)
+    for (ver, br, sr, want_rate, spf) in [
+        (3u8, 9u8, 0u8, 44100u32, 1152u64),
+        (2u8, 8u8, 0u8, 22050u32, 576u64),
+        (0u8, 4u8, 0u8, 11025u32, 576u64),
+        (0u8, 4u8, 2u8, 8000u32, 576u64),
+    ] {
+        let f = make_mp3_frame(ver, br, sr, 3, true)
+        let stream: Vec<u8> = []
+        // Prepend a 20-byte ID3v2 tag ("ID3", v2.3, size=10).
+        for b in [b"ID3"[0], b"ID3"[1], b"ID3"[2], 3, 0, 0, 0, 0, 0, 10] { stream.push(b) }
+        for _ in 0..10 { stream.push('x') }
+        for _ in 0..4 { for b in f { stream.push(b) } }
+        // Append a 32-byte APEv2 footer + 128-byte ID3v1 TAG.
+        for b in b"APETAGEX" { stream.push(b) }
+        for b in [0xd0u8, 0x07, 0, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] { stream.push(b) }
+        for _ in 0..8 { stream.push(0) }
+        stream.push('T'); stream.push('A'); stream.push('G')
+        for _ in 0..125 { stream.push(0) }
+
+        let s = parse_mp3(stream)?
+        assert s.rate == want_rate && s.samples.len() == 4 * spf
+        assert s.samples.any({ x => std.f32.abs(x) > 1.0e-4 })
+    }
+
+    // 2. Xing + LAME header drops encoder delay + 529 and trailing padding - 529.
+    let xing_f = make_mp3_frame(3, 9, 0, 3, false)
+    let p: u64 = 4 + 17
+    xing_f[p] = 'X'; xing_f[p + 1] = 'i'; xing_f[p + 2] = 'n'; xing_f[p + 3] = 'g'
+    xing_f[p + 7] = 1 // frames flag
+    xing_f[p + 11] = 4
+    let loff = p + 12
+    for i in 0..9u64 { xing_f[loff + i] = b"LAME3.100"[i] }
+    // enc_delay = 576 (0x240), enc_padding = 700 (0x2bc) -> trim 576 + 700 = 1276 from 4 * 1152 = 4608 -> 3332 samples!
+    xing_f[loff + 21] = 0x24
+    xing_f[loff + 22] = 0x02
+    xing_f[loff + 23] = 0xbc
+    let audio_f = make_mp3_frame(3, 9, 0, 3, true)
+    let lame_mp3 = xing_f.clone()
+    for _ in 0..4 { for b in audio_f { lame_mp3.push(b) } }
+    assert parse_mp3(lame_mp3)?.samples.len() == 4 * 1152 - 576 - 700
+
+    // 3. One damaged frame inside a 5-frame MP3 becomes silence of the exact same length;
+    //    a mostly-damaged MP3 (4 of 5 frames damaged) is refused!
+    let five: Vec<u8> = []
+    for _ in 0..5 { for b in audio_f { five.push(b) } }
+    let fsize = audio_f.len()
+    let one_bad = five.clone()
+    // Corrupt frame 2's header syncword -> replaced by 1152 silent samples, total length still 5 * 1152!
+    one_bad[2 * fsize] = 0x00
+    one_bad[2 * fsize + 1] = 0x00
+    let s_rec = parse_mp3(one_bad)?
+    assert s_rec.samples.len() == 5 * 1152
+    for i in (2u64 * 1152)..(3u64 * 1152) { assert s_rec.samples[i] == 0.0 }
+
+    let mostly_bad = five.clone()
+    for k in 1..5u64 {
+        mostly_bad[k * fsize] = 0x00
+        mostly_bad[k * fsize + 1] = 0x00
+    }
+    assert (try parse_mp3(mostly_bad)).is_err()
+
+    // 4. Free-format MP3 (bitrate_idx == 0) is refused clearly.
+    let free_mp3: Vec<u8> = [0xff, 0xfb, 0x00, 0xc0, 0, 0, 0, 0]
+    assert (try parse_mp3(free_mp3)).is_err()
+
+}
+
+/// Four frames of MPEG-1 at 44.1 kHz. Each channel is a gain and whether its first granule has short blocks. The second begins the other way round.
+priv fn make_tones(channels: [(u64, bool)]) -> Vec<u8> {
+    let mono = channels.len() == 1
+    let head: [u8; 4] = [0xff, 0xfb, 0x90, if mono { 0xc0 } else { 0 }]
+    let .Some(h) = parse_mp3_header(head, 0, 4) else { return [] }
+    let bo = BitOut {}
+    bo.put_u64(0, if mono { 14 } else { 12 })
+    bo.put_u64(0, 4 * channels.len())
+    let main = BitOut {}
+    for gr in 0..2u64 {
+        for (gain, short) in channels {
+            // Huffman table 1: 1 and 0, then the sign.
+            main.put_u64(if short && gr == 0 { 3 } else { 2 }, 3)
+            bo.put_u64(3, 12)
+            bo.put_u64(1, 9)
+            bo.put_u64(gain, 8)
+            bo.put_u64(0, 4)
+            if short && gr == 0 {
+                // Short blocks, not mixed, and table 1.
+                bo.put_u64(0b1100, 4)
+                bo.put_u64(1, 5)
+                bo.put_u64(0, 14)
+            } else {
+                bo.put_u64(0, 1)
+                bo.put_u64(1, 5)
+                bo.put_u64(0, 17)
+            }
+            bo.put_u64(0, 3)
+        }
+    }
+    bo.align_zero()
+    main.align_zero()
+    let frame = Vec.filled<u8>(h.frame_size, 0)
+    for i in 0..4u64 { frame[i] = head[i] }
+    for i in 0..h.side_len { frame[4 + i] = bo.bytes[i] }
+    for i in 0..main.bytes.len() { frame[4 + h.side_len + i] = main.bytes[i] }
+    let out: Vec<u8> = []
+    for _ in 0..4 { for x in frame { out.push(x) } }
+    out
+}
+
+test "stereo comes out as the mean of its channels, also when their blocks differ" {
+    for split in [false, true] {
+        let both = parse_mp3(make_tones([(190, false), (186, split)]))?.samples
+        let left = parse_mp3(make_tones([(190, false)]))?.samples
+        let right = parse_mp3(make_tones([(186, split)]))?.samples
+        assert both.len() == 4 * 1152 && left.any({ x => x.abs() > 0.001 }) && right.any({ x => x.abs() > 0.001 })
+        for i in 0..both.len() { assert (both[i] - (left[i] + right[i]) * 0.5).abs() < 2.0e-6 }
+    }
+}
+
+test "an MP3 made of two keeps both, and what follows the last frame adds nothing" {
+    let file: Vec<u8> = []
+    for (ver, mode, many) in [(3u8, 3u8, 4u64), (3, 0, 4), (2, 3, 20)] {
+        for _ in 0..many { for x in make_mp3_frame(ver, 9, 0, mode, true) { file.push(x) } }
+    }
+    let want = resampled_len(8 * 1152, 44100, 16000) + resampled_len(20 * 576, 22050, 16000)
+    let got = decode_recording(file, 16000, 1200)?
+    assert got.len() == want
+    assert got[want - 7000..].any({ x => x.abs() > 1.0e-4 })
+    for i in 0..3000u64 { file.push((i % 251).to_u8()) }
+    assert decode_recording(file, 16000, 1200)?.len() == want
+}
+
+test "property: mutated and random MP3 bytes never trap or over-allocate" {
+    let f = make_mp3_frame(3, 9, 0, 1, true)
+    let seed_mp3: Vec<u8> = []
+    for _ in 0..3 { for b in f { seed_mp3.push(b) } }
+
+    verify.property(seed: 11172, trials: 1500) { mut t =>
+        let b = if t.pick(3) == 0 {
+            let n = t.uint_span(0, 256)
+            [t.pick(256).to_u8() for _ in 0..n]
+        } else {
+            let c = seed_mp3.clone()
+            for _ in 0..1 + t.pick(6) {
+                let at = t.pick(c.len())
+                c[at] = t.pick(256).to_u8()
+            }
+            if t.pick(3) == 0 { c.truncate(t.pick(c.len() + 1)) }
+            c
+        }
+        match try decode_recording(b, 16000, 1) {
+            .Ok(x) => x.len() <= 16002
+            .Err(_) => true
+        }
+    }
+}

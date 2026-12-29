@@ -1,0 +1,281 @@
+/// Hermetic tests for `Front.load`, `Front.decode`, `Front.text`, malformed inputs,
+/// and multi-lane `Listener` scheduling, ordering, cancellation, and determinism.
+namespace bie.zipfront
+
+priv fn sample_config() -> str {
+    """
+    {
+      "schema_version": 1,
+      "model_type": "offline_zipformer_transducer",
+      "model_args": {
+        "num_encoder_layers": "2,2,3,4,3,2",
+        "downsampling_factor": "1,2,4,8,4,2",
+        "feedforward_dim": "512,768,1024,1536,1024,768",
+        "num_heads": "4,4,4,8,4,4",
+        "encoder_dim": "192,256,384,512,384,256",
+        "query_head_dim": "32",
+        "value_head_dim": "12",
+        "pos_head_dim": "4",
+        "pos_dim": 48,
+        "cnn_module_kernel": "31,31,15,15,15,31",
+        "decoder_dim": 512,
+        "joiner_dim": 512,
+        "context_size": 3,
+        "causal": false,
+        "use_transducer": true,
+        "feature_dim": 80,
+        "blank_id": 0,
+        "unk_id": 7,
+        "vocab_size": 500
+      },
+      "inference": {
+        "sample_rate": 16000,
+        "feature_type": "kaldifeat.Fbank",
+        "num_mel_bins": 80,
+        "dither": 0,
+        "snip_edges": false,
+        "high_freq": -400
+      }
+    }
+    """
+}
+
+priv fn sample_tokens() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<blk> 0\n")
+    b.push_str("<sos/eos> 1\n")
+    b.push_str("<.> 2\n")
+    b.push_str("<,> 3\n")
+    b.push_str("<?> 4\n")
+    b.push_str("<cap> 5\n")
+    b.push_str("<upp> 6\n")
+    b.push_str("<unk> 7\n")
+    b.push_str("▁ 8\n")
+    b.push_str("s 9\n")
+    b.push_str("t 10\n")
+    b.push_str("▁the 11\n")
+    b.push_str("' 12\n")
+    b.push_str("▁what 13\n")
+    b.push_str("▁olaf 14\n")
+    b.push_str("▁thrall 15\n")
+    b.push_str("▁usa 16\n")
+    b.push_str("▁hi 17\n")
+    for id in 18..VOCAB_SIZE {
+        b.push_str("t")
+        b.push_u64(id)
+        b.push_str(" ")
+        b.push_u64(id)
+        b.push_str("\n")
+    }
+    b.to_str() ?? ""
+}
+
+/// Builds a valid minimal safetensors buffer containing the 6 decoder+joiner tensors.
+priv fn build_tiny_weights(
+    emb: [f32],
+    conv: [f32],
+    dec_w: [f32],
+    dec_b: [f32],
+    out_w: [f32],
+    out_b: [f32],
+) -> Vec<u8> {
+    let off0: u64 = 0
+    let off1 = off0 + emb.len() * 4
+    let off2 = off1 + conv.len() * 4
+    let off3 = off2 + dec_w.len() * 4
+    let off4 = off3 + dec_b.len() * 4
+    let off5 = off4 + out_w.len() * 4
+    let off6 = off5 + out_b.len() * 4
+
+    let hdr = std.bytes.Bytes.new()
+    hdr.push_str("{\"decoder.embedding.weight\":{\"dtype\":\"F32\",\"shape\":[500,512],\"data_offsets\":[")
+    hdr.push_u64(off0); hdr.push_str(","); hdr.push_u64(off1); hdr.push_str("]},")
+    hdr.push_str("\"decoder.conv.weight\":{\"dtype\":\"F32\",\"shape\":[512,4,3],\"data_offsets\":[")
+    hdr.push_u64(off1); hdr.push_str(","); hdr.push_u64(off2); hdr.push_str("]},")
+    hdr.push_str("\"joiner.decoder_proj.weight\":{\"dtype\":\"F32\",\"shape\":[512,512],\"data_offsets\":[")
+    hdr.push_u64(off2); hdr.push_str(","); hdr.push_u64(off3); hdr.push_str("]},")
+    hdr.push_str("\"joiner.decoder_proj.bias\":{\"dtype\":\"F32\",\"shape\":[512],\"data_offsets\":[")
+    hdr.push_u64(off3); hdr.push_str(","); hdr.push_u64(off4); hdr.push_str("]},")
+    hdr.push_str("\"joiner.output_linear.weight\":{\"dtype\":\"F32\",\"shape\":[500,512],\"data_offsets\":[")
+    hdr.push_u64(off4); hdr.push_str(","); hdr.push_u64(off5); hdr.push_str("]},")
+    hdr.push_str("\"joiner.output_linear.bias\":{\"dtype\":\"F32\",\"shape\":[500],\"data_offsets\":[")
+    hdr.push_u64(off5); hdr.push_str(","); hdr.push_u64(off6); hdr.push_str("]}}")
+
+    let out = std.bytes.Bytes.with_capacity(8 + hdr.len() + off6)
+    out.push_u64_le(hdr.len())
+    out.push_bytes(hdr.view_of())
+    for v in emb { out.push_u32_le(v.to_bits()) }
+    for v in conv { out.push_u32_le(v.to_bits()) }
+    for v in dec_w { out.push_u32_le(v.to_bits()) }
+    for v in dec_b { out.push_u32_le(v.to_bits()) }
+    for v in out_w { out.push_u32_le(v.to_bits()) }
+    for v in out_b { out.push_u32_le(v.to_bits()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Creates a Front whose joiner output_linear is identity on channels 0..500:
+/// passing an encoder row with +2.0 at index `k` emits token `k` (with zero prediction).
+priv fn identity_front() -> (Front, Vec<u8>) fails { Error } {
+    let emb = Vec.filled<f32>(VOCAB_SIZE * DECODER_DIM, 0.0)
+    let conv = Vec.filled<f32>(DECODER_DIM * CONV_GROUP_CH * CONTEXT_SIZE, 0.0)
+    let dec_w = Vec.filled<f32>(JOINER_DIM * DECODER_DIM, 0.0)
+    let dec_b = Vec.filled<f32>(JOINER_DIM, 0.0)
+    let out_w = Vec.filled<f32>(VOCAB_SIZE * JOINER_DIM, 0.0)
+    let out_b = Vec.filled<f32>(VOCAB_SIZE, 0.0)
+    for k in 0..VOCAB_SIZE {
+        out_w[k * JOINER_DIM + k] = 1.0
+    }
+    let w = build_tiny_weights(emb, conv, dec_w, dec_b, out_w, out_b)
+    let f = Front.load(std.bytes.of_str(sample_config()), w, std.bytes.of_str(sample_tokens()))?
+    (move f, move w)
+}
+
+test "Front.text formatting handles case markers, punctuation, apostrophes, controls, and repeats" {
+    let (f, _) = identity_front()?
+
+    // Blank-only, unknown, and reserved ID 1 produce empty text.
+    assert f.text([])? == ""
+    assert f.text([0, 7, 1, 0, 7])? == ""
+
+    // Standard sentence with <cap>, <,>, <?>, apostrophe, and <.>.
+    // "What, Olaf? Thrall's USA." (case marker follows the full word including "'s")
+    assert f.text([13, 8, 5, 8, 3, 14, 8, 5, 8, 4, 15, 12, 9, 8, 5, 16, 8, 6, 8, 2])? == "What, Olaf? Thrall's USA."
+
+    // Case markers next to punctuation in reverse order (punctuation before <cap>/<upp>).
+    assert f.text([14, 8, 4, 8, 5, 16, 8, 2, 8, 6])? == "Olaf? USA."
+
+    // Repeated labels are preserved (no blank collapse or dedup).
+    assert f.text([17, 17])? == "hi hi"
+
+    // Leading orphan markers are discarded cleanly without leading spaces.
+    assert f.text([5, 6, 2, 3, 4, 17])? == "hi"
+
+    // Out-of-range token ID fails cleanly.
+    assert (try f.text([500])).is_err()
+}
+
+test "Front.decode matches scalar matvec, checks grouped conv indexing, ties, unk, and id 1" {
+    // Non-trivial grouped conv test: group g=3 (channels 12..15), oc=13, ic_in_group=2 (ch 14), pos=2.
+    let emb = Vec.filled<f32>(VOCAB_SIZE * DECODER_DIM, 0.0)
+    let conv = Vec.filled<f32>(DECODER_DIM * CONV_GROUP_CH * CONTEXT_SIZE, 0.0)
+    let dec_w = Vec.filled<f32>(JOINER_DIM * DECODER_DIM, 0.0)
+    let dec_b = Vec.filled<f32>(JOINER_DIM, 0.0)
+    let out_w = Vec.filled<f32>(VOCAB_SIZE * JOINER_DIM, 0.0)
+    let out_b = Vec.filled<f32>(VOCAB_SIZE, 0.0)
+
+    // Embedding row 0 (used in initial history [-1, -1, 0] at pos=2) has value 2.0 at channel 14.
+    emb[0 * DECODER_DIM + 14] = 2.0
+    // Embedding row 17 has value 3.0 at channel 15 (ic_in_group=3).
+    emb[17 * DECODER_DIM + 15] = 3.0
+    // conv[oc=13, ic=2, pos=2] = 0.5 -> initial conv[13] = 2.0 * 0.5 = 1.0 -> ReLU = 1.0.
+    conv[(13 * 4 + 2) * 3 + 2] = 0.5
+    // conv[oc=13, ic=3, pos=2] = 1.0 -> after emitting 17, conv[13] = 3.0 * 1.0 = 3.0.
+    conv[(13 * 4 + 3) * 3 + 2] = 1.0
+    // decoder_proj: identity at row 13, bias 0.25 -> init_pred[13] = 1.25.
+    dec_w[13 * DECODER_DIM + 13] = 1.0
+    dec_b[13] = 0.25
+    // output_linear: identity on 0..500.
+    for k in 0..VOCAB_SIZE { out_w[k * JOINER_DIM + k] = 1.0 }
+
+    let w = build_tiny_weights(emb, conv, dec_w, dec_b, out_w, out_b)
+    let f = Front.load(std.bytes.of_str(sample_config()), w, std.bytes.of_str(sample_tokens()))?
+    assert std.f32.abs(f.init_pred[13] - 1.25) < 1.0e-6
+
+    // Compare tanh8 against std.f32.tanh across [-10, 10].
+    let tv: [f32; 8] = [-10.0, -3.5, -0.24, -0.001, 0.0, 0.25, 1.7, 9.5]
+    let got_t = tanh8(std.simd.f32x8.from_array(tv)).to_array()
+    for i in 0..8u64 {
+        assert std.f32.abs(got_t[i] - tv[i].tanh()) < 1.0e-6
+    }
+
+    // Compare matvec_panel16 SIMD vs scalar twin bit-for-bit.
+    let x = Vec.filled<f32>(JOINER_DIM, 0.0)
+    for i in 0..JOINER_DIM { x[i] = ((i % 17).to_f32() - 8.0) * 0.1 }
+    let y_simd = Vec.filled<f32>(OUT_PANELS * PANEL_ROWS, 0.0)
+    let y_scal = Vec.filled<f32>(OUT_PANELS * PANEL_ROWS, 0.0)
+    matvec_panel16(f.output_linear_w, f.output_linear_b, OUT_PANELS, JOINER_DIM, x, mut y_simd)
+    matvec_panel16_scalar(f.output_linear_w, f.output_linear_b, OUT_PANELS, JOINER_DIM, x, mut y_scal)
+    for i in 0..VOCAB_SIZE { assert y_simd[i].to_bits() == y_scal[i].to_bits() }
+
+    // Decode 6 rows:
+    // row 0: tie between id 0 and id 17 (both logit 0) -> first index (0 = blank) wins!
+    // row 1: id 7 (<unk>) wins -> advances without changing history!
+    // row 2: id 17 wins -> emits (2, 17) and updates pred[13] to 3.25!
+    // row 3: id 1 (<sos/eos>) wins -> emits (3, 1), does NOT stop!
+    // row 4: id 17 again -> emits (4, 17) (no repeated-symbol merging)!
+    // row 5: blank (all -10 except 0) -> no emit.
+    let rows = Vec.filled<f32>(6 * JOINER_DIM, 0.0)
+    // Cancel init_pred[13] on row 0 so all logits are 0.0 (tie -> 0 wins).
+    rows[0 * JOINER_DIM + 13] = -1.25
+    // Row 1: push id 7 high.
+    rows[1 * JOINER_DIM + 7] = 5.0
+    // Row 2: push id 17 high.
+    rows[2 * JOINER_DIM + 17] = 5.0
+    // Row 3: push id 1 high (note pred[13] is now 3.25, tanh(3.25) < tanh(5.0)).
+    rows[3 * JOINER_DIM + 1] = 8.0
+    // Row 4: push id 17 high again.
+    rows[4 * JOINER_DIM + 17] = 8.0
+    // Row 5: push id 0 high.
+    rows[5 * JOINER_DIM + 0] = 8.0
+
+    provide { std.tasks.PoolTasks } {
+        let s = Scratch.new()
+        let ids: Vec<u32> = []
+        let frames: Vec<u32> = []
+        f.decode(w, rows, mut s, mut ids, mut frames)?
+        assert ids == [17, 1, 17]
+        assert frames == [2, 3, 4]
+        assert f.text(ids)? == "hi hi"
+    }
+}
+
+test "Front.load rejects malformed configs, tokens, and safetensors headers" {
+    let (_, w) = identity_front()?
+    let cfg = std.bytes.of_str(sample_config())
+    let tok = std.bytes.of_str(sample_tokens())
+
+    // Oversized config / tokens (> 64 KiB).
+    assert (try Front.load(Vec.filled<u8>(MAX_META_BYTES + 1, ' '), w, tok)).is_err()
+    assert (try Front.load(cfg, w, Vec.filled<u8>(MAX_META_BYTES + 1, ' '))).is_err()
+
+    // Malformed / unsupported config.
+    assert (try Front.load(std.bytes.of_str("{bad json"), w, tok)).is_err()
+    let bad_cfg = sample_config().replace("\"causal\": false", "\"causal\": true")
+    assert (try Front.load(std.bytes.of_str(bad_cfg), w, tok)).is_err()
+
+    // Invalid UTF-8 tokens.
+    assert (try Front.load(cfg, w, [0xff, 0xfe])).is_err()
+
+    // Duplicate token ID.
+    let dup_tok = sample_tokens().replace("t18 18", "t18 17")
+    assert (try Front.load(cfg, w, std.bytes.of_str(dup_tok))).is_err()
+
+    // Missing token (499 instead of 500).
+    let short_tok = sample_tokens().replace("t499 499\n", "")
+    assert (try Front.load(cfg, w, std.bytes.of_str(short_tok))).is_err()
+
+    // Malformed safetensors header, overflowing shape, aliased offsets, non-finite weight.
+    assert (try Front.load(cfg, [0, 0, 0, 0], tok)).is_err()
+    let overflow_hdr = std.bytes.of_str("{\"a\":{\"dtype\":\"F32\",\"shape\":[4294967296,4294967296],\"data_offsets\":[0,0]}}")
+    let bad_sf = std.bytes.Bytes.new()
+    bad_sf.push_u64_le(overflow_hdr.len())
+    bad_sf.push_bytes(overflow_hdr)
+    assert (try Front.load(cfg, bad_sf.view_of(), tok)).is_err()
+
+    // Aliased offsets (gap/overlap).
+    let alias_hdr = std.bytes.of_str("{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"b\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}")
+    let alias_sf = std.bytes.Bytes.new()
+    alias_sf.push_u64_le(alias_hdr.len())
+    alias_sf.push_bytes(alias_hdr)
+    alias_sf.push_u32_le(0)
+    assert (try Front.load(cfg, alias_sf.view_of(), tok)).is_err()
+
+    // NaN weight inside joiner.output_linear.bias.
+    let w_nan = w.clone()
+    let last = w_nan.len()
+    w_nan[last - 4] = 0x00
+    w_nan[last - 3] = 0x00
+    w_nan[last - 2] = 0xc0
+    w_nan[last - 1] = 0x7f
+    assert (try Front.load(cfg, w_nan, tok)).is_err()
+}

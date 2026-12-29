@@ -1,0 +1,195 @@
+/// SpeedASR from the command line and behind the server. The network itself needs its real weights, so a made-up encoder stands in for it.
+namespace bie.app
+
+priv fn put_ears() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/s")?
+    std.sys.Fs.write("/s/model_config.json", std.bytes.of_str("{}"))?
+    std.sys.Fs.write("/s/tokens.txt", std.bytes.of_str("a 0\n"))?
+    std.sys.Fs.write("/s/pretrained.pt", std.bytes.of_str("PK\x03\x04 damaged"))?
+    std.sys.Fs.make_dir_all("/k")?
+    std.sys.Fs.write("/k/voices_en.npz", std.bytes.of_str("x"))?
+    std.sys.Fs.make_dir_all("/empty")?
+    std.sys.Fs.write("/x.wav", bie.audio.write_wav(Vec.filled<f32>(16000, 0.25), 16000))?
+    std.sys.Fs.write("/none.wav", [])?
+    std.sys.Fs.write("/talk.m4a", std.bytes.of_str("\x00\x00\x00\x20ftypM4A \x00\x00\x00\x00M4A mp42isom"))?
+}
+
+test "what the folder of SpeedASR can't do is said in one line" {
+    provide { Sandbox } {
+        put_ears()?
+        let cases: Vec<(Vec<str>, u8, str)> = [
+            (["transcribe", "/s", "/x.wav", "--mmproj", "e"], 2, "/s has its own encoder: leave out --mmproj")
+            (["transcribe", "/s", "/x.wav", "--context", "Olaf"], 2, "SpeedASR can't be told what may come up: leave out --context")
+            (["transcribe", "/s", "/x.wav", "--language", "de"], 1, "SpeedASR doesn't know \"de\", only English")
+            (["transcribe", "/s", "/gone.wav"], 1, "can't read /gone.wav: ")
+            (["transcribe", "/s", "/s/tokens.txt"], 1, "/s/tokens.txt: only WAV, FLAC and MP3 files can be read")
+            (["transcribe", "/s", "/x.wav", "--language", "English"], 1, "can't use /s: ")
+            (["transcribe", "/m/gone", "/x.wav"], 1, "there is no file or folder /m/gone")
+            (["transcribe", "/x.wav", "/s"], 2, "the model comes first, then the recording: bie transcribe /s /x.wav")
+            (["transcribe", "/x.wav", "/x.wav"], 1, "/x.wav is not a GGUF file")
+            (["transcribe", "/s", "/none.wav"], 1, "/none.wav is empty")
+            (["transcribe", "/s", "-"], 1, "no sound came in on standard input")
+            (["transcribe", "/s", "/talk.m4a"], 1, "/talk.m4a: only WAV, FLAC and MP3 files can be read: M4A/MP4 files are not supported. To make a WAV file of it: ffmpeg -i /talk.m4a sound.wav\n")
+            (["transcribe", "/m/other.gguf", "/x.wav"], 2, "transcribe needs --mmproj, the file of the audio encoder")
+            (["transcribe", "/m/gone", "/x.wav", "--mmproj", "e", "--format=srt"], 2, "Qwen3-ASR has no timestamps")
+            (["transcribe", "/k", "/x.wav"], 1, "/k is a Kitten model, which speaks and can't listen")
+            (["transcribe", "/empty", "/x.wav"], 1, "/empty is a directory, not a GGUF file")
+            (["speak", "/s", "hi", "-o", "/y.wav"], 1, "/s is SpeedASR, which listens and can't speak")
+            (["serve", "--asr", "/m/gone"], 1, "there is no file or folder /m/gone")
+            (["serve", "--asr", "/m/other.gguf"], 2, "--asr and --mmproj go together: the model and its audio encoder")
+            (["serve", "--asr", "/s", "--mmproj", "e"], 2, "/s has its own encoder: leave out --mmproj")
+            (["serve", "--asr", "/m/gone", "--mmproj", "e", "--vad", "/x.wav"], 2, "--vad needs a SpeedASR folder as --asr")
+            (["serve", "--asr", "/s", "--vad", "/empty"], 1, "/empty is a folder: --vad needs the file silero_vad_16k.safetensors")
+            (["serve", "--asr", "/s", "--vad", "/gone"], 1, "there is no file /gone")
+            (["serve", "--asr", "/s", "--vad", "/x.wav"], 1, "can't use /x.wav: this isn't silero_vad_16k.safetensors of Silero VAD 6.3, or it is damaged\n")
+            (["serve", "--asr", "/k"], 1, "/k is a Kitten model, which speaks and can't listen")
+            (["serve", "--tts", "/s"], 1, "/s is SpeedASR, which listens and can't speak")
+            (["chat", "/s"], 1, "/s is a directory, not a GGUF file. It is a model for `bie transcribe` and `bie serve --asr`\n")
+        ]
+        for (args, code, message) in cases {
+            let r = run_with(args, "", false)?
+            assert r.err.starts_with("bie: $message")
+            assert r.code == code && r.out == ""
+        }
+    }
+}
+
+test "a folder of SpeedASR with a part missing is refused by name" {
+    provide { Sandbox } {
+        put_ears()?
+        for name in ["model_config.json", "tokens.txt", "pretrained.pt"] {
+            let kept = std.sys.Fs.read("/s/$name")?
+            std.sys.Fs.remove("/s/$name")?
+            let r = run_with(["transcribe", "/s", "/x.wav"], "", false)?
+            assert r.err == "bie: there is no file /s/$name. SpeedASR needs its whole folder, see the README\n" && r.code == 1
+            std.sys.Fs.write("/s/$name", kept)?
+        }
+        let r = run_with(["inspect", "/s"], "", false)?
+        assert r.code == 1 && r.err.starts_with("bie: can't use /s/pretrained.pt: the checkpoint")
+        // A conversion goes first.
+        std.sys.Fs.write("/s/speedasr.safetensors", std.bytes.of_str("damaged too"))?
+        assert run_with(["inspect", "/s"], "", false)?.err.starts_with("bie: can't use /s/speedasr.safetensors: missing safetensors header")
+    }
+}
+
+test "the CPUs are shared by those that have work" {
+    // One alone has all.
+    assert shares(8, FIRST, IDLE, false).0 == 8 && shares(8, IDLE, GOES_ON, false).1 == 8 && shares(8, IDLE, IDLE, true).2 == 8
+    assert shares(8, GOES_ON, GOES_ON, false) == (4, 4, 1) && shares(7, GOES_ON, GOES_ON, false) == (4, 3, 1)
+    assert shares(8, FIRST, IDLE, true) == (6, 8, 2) && shares(8, IDLE, GOES_ON, true) == (8, 4, 4)
+    assert shares(8, FIRST, FIRST, true) == (3, 3, 2) && shares(8, GOES_ON, FIRST, true) == (1, 4, 3)
+    for width in 1..70u64 {
+        for hears in [IDLE, GOES_ON, FIRST] {
+            for says in [IDLE, GOES_ON, FIRST] {
+                for others in [false, true] {
+                    let (a, b, c) = shares(width, hears, says, others)
+                    let used = (if hears == IDLE { 0 } else { a }) + (if says == IDLE { 0 } else { b }) + (if others { c } else { 0 })
+                    assert a > 0 && b > 0 && c > 0
+                    assert used == 0 || (used >= width && used <= std.num.max(width, 3))
+                }
+            }
+        }
+    }
+}
+
+priv fn recording(id: u64, seconds: u64) -> bie.server.Job {
+    let samples = Vec.filled<f32>(seconds * 16000, 0.25)
+    bie.server.Job { id, work: .Listen { samples, language: "", context: [] }, max_tokens: 0, temperature: 0.0, top_p: 1.0, top_k: 0, seed: 0, stops: [] }
+}
+
+test "rounds of the server with SpeedASR: text in order, one end each, and a cancelled recording" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let desk = Desk { english: true }
+        let wav = bie.audio.write_wav(Vec.filled<f32>(16000, 0.25), 16000)
+        assert desk.read(.Recording { file: wav.clone(), language: "en-GB", context: " " }) is .Ok(.Listen { language: "", .. })
+        assert desk.read(.Recording { file: wav.clone(), language: "fr", context: "" }) is .Err(.Bad { param: "language", .. })
+        assert desk.read(.Recording { file: wav, language: "", context: "Olaf" }) is .Err(.Bad { param: "prompt", .. })
+        let .Err(.Bad { param: "file", message: bad_msg }) = desk.read(.Recording { file: [1, 2, 3], language: "", context: "" }) else { assert false; return }
+        assert bad_msg.contains("WAV") && bad_msg.contains("FLAC") && bad_msg.contains("MP3")
+        let bad_containers: Vec<(Vec<u8>, str)> = [
+            ([0, 0, 0, 24, 'f', 't', 'y', 'p', 'M', '4', 'A', ' '], "M4A"),
+            (['O', 'g', 'g', 'S', 0, 2, 0, 0, 'O', 'p', 'u', 's', 'H', 'e', 'a', 'd'], "Ogg/Opus"),
+            ([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01], "WebM"),
+        ]
+        for (magic, label) in move bad_containers {
+            let .Err(.Bad { param: "file", message: m }) = desk.read(.Recording { file: magic, language: "", context: "" }) else { assert false; return }
+            assert m.contains(label) && m.contains("WAV") && m.contains("FLAC") && m.contains("MP3")
+        }
+        // FLAC and MP3 recordings are detected by content (even with misleading extensions) in both Desk.read and sound_at.
+        let flac_tiny: Vec<u8> = [
+            'f', 'L', 'a', 'C', 0x80, 0, 0, 34, 0, 16, 0, 16, 0, 0, 0, 0, 0, 0,
+            0x03, 0xe8, 0x00, 0xf0, 0x00, 0x00, 0x00, 0x10,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0xff, 0xf8, 0x65, 0x08, 0x00, 0x0f, 0xd8, 0x00, 0x20, 0x00, 0x66, 0x86,
+        ]
+        let mp3_tiny: Vec<u8> = Vec.filled(288, 0)
+        for base in [0u64, 144] {
+            mp3_tiny[base] = 0xff
+            mp3_tiny[base + 1] = 0xf3
+            mp3_tiny[base + 2] = 0x48
+            mp3_tiny[base + 3] = 0xc0
+        }
+        assert desk.read(.Recording { file: flac_tiny.clone(), language: "", context: "" }) is .Ok(.Listen { samples: flac_s, .. }) && flac_s.len() == 16 && flac_s[0] == 0.25
+        assert desk.read(.Recording { file: mp3_tiny.clone(), language: "", context: "" }) is .Ok(.Listen { samples: mp3_s, .. }) && mp3_s.len() == 1152
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Fs.write("/misnamed.wav", flac_tiny)?
+            std.sys.Fs.write("/misnamed.bin", mp3_tiny)?
+            assert sound_at("/misnamed.wav")?.len() == 16
+            assert sound_at("/misnamed.bin")?.len() == 1152
+        }
+        let (front, weights) = bie.zipfront.made_up_front()?
+        let none: [u8] = []
+        let shelf = Shelf { writer: none, ears: none, encoder: none, mouth: none, codec: none }
+        let says = Vec.new_linear<bie.say.Pool>()
+        let hears = Vec.new_linear<bie.hear.Pool>()
+        hears.push_linear(bie.zipfront.new_pool(3))
+        let text: Vec<str> = ["", "", "", ""]
+        let heard: Vec<str> = ["", "", "", ""]
+        let ends: Vec<u64> = []
+        let long: Vec<f64> = [1.0, 600.0, 45.0, 0.0]
+        let pools = hears.view_linear()
+        let live = LivePool.new(3)
+        let rounds = Rounds.new(3, House {})
+        let hearing = Hearing {}
+        scope {
+            let others = fork { rounds.run(shelf) }
+            let lanes = fork { bie.zipfront.run_made_up(pools[0], front, weights) }
+            let t = bie.server.Turn {}
+            t.jobs = [recording(0, 1), recording(1, 600), recording(2, 45), recording(3, 0)]
+            loop {
+                beside_turn(says.view_linear(), pools, live, rounds, mut hearing, 3, mut t)
+                for r in move std.mem.take(mut t.replies) {
+                    match r {
+                        .Text { id, text: more } => {
+                            assert !ends.contains(id)
+                            text[id].push(more)
+                        }
+                        .Heard { id, text: all, language, seconds, words } => {
+                            assert words.is_empty()
+                            assert language == (if id == 3 { "" } else { "English" }) && seconds == long[id]
+                            heard[id] = all
+                        }
+                        .Done { id, finish, prompt_tokens, .. } => {
+                            assert finish is .Stop && prompt_tokens == 0
+                            ends.push(id)
+                        }
+                        _ => { assert false }
+                    }
+                }
+                if !t.busy { break }
+                // The long one's client leaves once another is served.
+                t.cancels = if ends.contains(0) && !ends.contains(1) { [1] } else { [] }
+            }
+            pools[0].close()
+            rounds.close()
+            std.tasks.Task.join(move lanes)
+            std.tasks.Task.join(move others)
+        }
+        rounds.release()
+        live.release()
+        says.drain_with { move p => p.release() }
+        hears.drain_with { move p => p.release() }
+        assert !ends.contains(1) && ends.len() == 3 && text[0] == "hi" && heard[0] == "hi"
+        assert text[2] == heard[2] && text[2].split(" ").len() == 4 && heard[3] == "" && hearing.lengths.is_empty() && !hearing.someone_waits()
+    }
+}

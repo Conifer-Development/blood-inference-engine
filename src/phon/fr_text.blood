@@ -1,0 +1,131 @@
+/// Tokenize elided articles together with the following word. Hyphens
+/// between words separate tokens, including in spelled-out numbers.
+namespace bie.phon
+
+priv fn fr_letter(c: u64) -> bool { latin_letter(c) || c == 0x153 || c == 0x152 }
+
+priv fn fr_abbr(w: str) -> str {
+    match w {
+        "m" => "monsieur", "mme" => "madame", "mm" => "messieurs", "mlle" => "mademoiselle", "dr" => "docteur"
+        "pr" => "professeur", "st" => "saint", "ste" => "sainte", "av" => "avenue", "bd" => "boulevard"
+        "env" => "environ", "tél" | "tel" => "téléphone", "etc" => "et cetera"
+        "lun" => "lundi", "mar" => "mardi", "mer" => "mercredi", "jeu" => "jeudi", "ven" => "vendredi"
+        "sam" => "samedi", "dim" => "dimanche"
+        "janv" => "janvier", "fév" | "févr" => "février", "avr" => "avril", "juil" | "juill" => "juillet", "sept" => "septembre"
+        "oct" => "octobre", "nov" => "novembre", "déc" => "décembre"
+        _ => ""
+    }
+}
+
+/// True when `w`, written with a full stop, may just be a word that ends its sentence: la mer, un jeu,
+/// Sam, rien de tel. It is short for something only when the line goes on in lower case, with a
+/// digit or with a mark, or when another day stands just before it (du lun. au jeu.).
+priv fn fr_ends_sentence(raw: str, w: str, rest: str, out: [str]) -> bool {
+    if !in_cs(w, ["mer", "jeu", "tel"]) && raw != "Sam" { return false }
+    let days = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
+    if out.len() >= 2 && in_cs(out[out.len() - 2], days) { return false }
+    if w == "mer" && !out.is_empty() && in_cs(out[out.len() - 1], ["la", "de", "en", "une", "cette", "haute", "pleine"]) { return true }
+    let next = rest.trim()
+    if next.is_empty() { return true }
+    let c = next.byte(0)
+    !(is_ascii_digit(c) || c >= 'a' && c <= 'z' || c == '-' || c == ',' || c == ':' || c == ')' || c == '+' || next.starts_with("–"))
+}
+
+priv fn fr_roman(raw: str, mut out: Vec<str>) -> bool {
+    if raw.len() < 2 || !is_ascii_upper(raw.byte(0)) || raw == "Le" { return false }
+    for suffix in ["ème", "ère", "er", "re", "e", ""] {
+        if !raw.ends_with(suffix) { continue }
+        let root = raw[..raw.len() - suffix.len()]
+        let n = roman_value(root)
+        if n == 0 { continue }
+        if suffix == "" {
+            if root.len() == 1 || root == "XL" { return false }
+            fr_number(n, false, mut out)
+        } else { fr_ordinal(n, suffix == "re" || suffix == "ère", mut out) }
+        return true
+    }
+    false
+}
+
+priv fn fr_initialism(raw: str) -> bool {
+    if raw.len() < 2 || raw.len() > 6 { return false }
+    let bytes: [u8] = raw
+    for b in bytes { if !is_ascii_upper(b) { return false } }
+    // Without a nucleus, or with an impossible onset or coda, spell
+    // the initials. Keep pronounceable acronyms such as OTAN intact.
+    if !has_vowel_bytes(raw) || in_cs(raw, ["UE", "USA", "IA", "AI", "USB", "ADN", "URL", "API", "CPU",
+                                           "EDF", "JO", "OM", "BCE", "PIB", "XL"]) { return true }
+    let a = raw[..2]
+    let b = raw[raw.len() - 2..]
+    !has_vowel_bytes(a) && !in_cs(a, ["BL", "BR", "CH", "CL", "CR", "DR", "FL", "FR", "GL", "GR", "PH", "PL", "PR", "SC", "SL", "SM", "SN", "SP", "ST", "TR", "VR"]) ||
+        in_cs(b, ["TP", "TF", "DF", "CP", "CB", "BF", "PS", "RP", "PC", "PD", "FC", "BC", "BN", "BM"])
+}
+
+priv fn fr_letters(w: str, mut out: Vec<str>) {
+    let names = ["a", "bé", "cé", "dé", "e", "effe", "gé", "ache", "i", "ji", "ka", "elle", "emme", "enne", "o", "pé",
+                 "ku", "erre", "esse", "té", "u", "vé", "double vé", "ix", "i grec", "zède"]
+    for i in 0..w.len() { out.append_move(names[(w.byte(i) - 'A').to_u64()].split(" ")) }
+}
+
+priv fn french_tokens(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let ch = std.text.decode_char(text, i)
+        let c = ch.c.to_u64()
+        let next = letter(text, i + ch.len)
+        if (c == 'x' || c == 'X' || c == 0xd7) && is_ascii_digit(before(text, i)) && is_ascii_digit(next) {
+            out.push("par")
+        } else if fr_letter(c) {
+            let start = i
+            let elision: u64 = 0
+            while i < text.len() && i - start < 96 {
+                let d = std.text.decode_char(text, i)
+                let x = d.c.to_u64()
+                if elision == 0 && (x == 39 || x == 0x2019) && i + d.len < text.len() && fr_letter(std.text.decode_char(text, i + d.len).c.to_u64()) {
+                    elision = i + d.len
+                } else if !fr_letter(x) { break }
+                i += d.len
+            }
+            let raw = text[start..i]
+            let w = raw.lower().replace("’", "'")
+            if w == "n" && (text[i..].starts_with("°") || text[i..].starts_with("º")) {
+                out.push("numéro")
+                i += 2
+                continue
+            }
+            let dot = letter(text, i) == '.'
+            if dot || in_cs(raw, ["Mme", "Mlle", "Dr", "Pr", "St", "Ste"]) {
+                let full = fr_abbr(w)
+                if full != "" && !(dot && fr_ends_sentence(raw, w, text[i + 1..], out)) && !(w == "sept" && (start < 2 || !is_ascii_digit(before(text, start - 1)))) {
+                    out.append_move(full.split(" "))
+                    if dot && i + 1 < text.len() { i += 1 }
+                    continue
+                }
+            }
+            if fr_roman(raw, mut out) { continue }
+            if elision != 0 && fr_initialism(text[elision..i]) {
+                let first = out.len()
+                fr_letters(text[elision..i], mut out)
+                out[first] = "${w[..w.len() - (i - elision)]}${out[first]}"
+                continue
+            }
+            if fr_initialism(raw) {
+                fr_letters(raw, mut out)
+            } else { out.push(move w) }
+            continue
+        } else if is_ascii_digit(text.byte(i)) || c == 0x20ac || c == 36 {
+            let stop = fr_quantity(text, i, mut out)
+            if stop > i { i = stop
+                continue }
+        } else if (c == '-' || c == 0x2212 || c == 0x2013) && is_ascii_digit(next) {
+            if is_ascii_digit(before(text, i)) || !out.is_empty() && in_cs(out[out.len() - 1], ["heure", "heures"]) { out.push("à") }
+            else if !is_ascii_alpha(before(text, i)) { out.push("moins") }
+        } else if c == '+' { out.push("plus") }
+        else if c == '&' { out.push("et") }
+        else if c < 128 && is_kept_punct(c.to_u8()) { out.push(text[i..i + 1].clone()) }
+        else if c == 0x2014 || c == 0x2013 { out.push(",") }
+        i += ch.len
+    }
+    out
+}

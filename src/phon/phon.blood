@@ -1,0 +1,248 @@
+/// Public interface for `bie.phon`: text to KittenTTS 2 phoneme token IDs.
+///
+/// Loads `vocab.json` and, for English, the pronunciation dictionary (`cmu_misaki_us.json`), and an optional
+/// character-level BART G2P model (`config.json` + `model.safetensors`). Splits long inputs
+/// on sentence boundaries without breaking inside numbers or abbreviations, caps each spoken
+/// chunk at `MAX_PHON` phonemes, and wraps each chunk with `[0] + ids + [10, 0]`.
+namespace bie.phon
+
+/// Maximum phoneme characters per spoken chunk (matches KittenTTS 2 training p90).
+priv const MAX_PHON: u64 = 350
+
+/// Text-to-phoneme-id frontend for KittenTTS 2.
+pub struct Phonemizer {
+    priv language: Language = .English
+    priv vocab: Vocab
+    priv dict: Dict
+    priv bart: Option<BartG2P>
+}
+
+/// Builds a `Phonemizer` from the bytes of `vocab.json`, the dictionary (`cmu_misaki_us.json`),
+/// and an optional unknown-word model `(config_json_bytes, model_safetensors_bytes)`.
+pub fn Phonemizer.load(vocab: [u8], words: [u8], unknown: Option<([u8], [u8])>) -> Phonemizer fails { Error } {
+    let v = parse_vocab(vocab)?
+    let d = parse_dict(words)?
+    let b: Option<BartG2P> = match unknown {
+        .Some((cfg, weights)) => .Some(load_bart(cfg, weights)?)
+        .None => .None
+    }
+    Phonemizer { vocab: move v, dict: move d, bart: move b }
+}
+
+/// Converts `text` into phoneme ID sequences, one per spoken chunk (about a sentence, up to
+/// `MAX_PHON` phonemes), each framed with `[0] + phoneme_ids + [10, 0]`.
+pub fn Phonemizer.read(p: Phonemizer, text: str) -> Vec<Vec<u32>> {
+    let chunks = phonemize_chunks(p, text)
+    let out: Vec<Vec<u32>> = Vec.with_capacity(chunks.len())
+    for ps in chunks {
+        out.push(encode_phonemes(p.vocab, ps))
+    }
+    out
+}
+
+/// Converts `text` into phoneme strings, one per spoken chunk.
+priv fn phonemize_chunks(p: Phonemizer, text: str) -> Vec<str> {
+    if text.len() == 0 { return [] }
+    if p.language != .English { return romance_chunks(text, p.language) }
+    let norm = normalize(text)
+    if norm.len() == 0 { return [] }
+
+    let whole = phonemize_normalized(p.vocab, p.dict, p.bart, norm)
+    if whole.len() == 0 { return [] }
+    if char_count(whole) <= MAX_PHON {
+        return [whole]
+    }
+
+    // Long text: split normalized text at sentence boundaries (never inside numbers/abbreviations),
+    // phonemize each sentence, wrap any overlong sentence at spaces, and pack up to MAX_PHON.
+    let sents = split_sentences(norm)
+    if sents.len() == 1 && sents[0] == norm {
+        return wrap_phonemes(whole, MAX_PHON)
+    }
+    let chunks: Vec<str> = []
+    let cur = std.bytes.Bytes.with_capacity(MAX_PHON * 2)
+    let cur_chars: u64 = 0
+
+    for sent in sents {
+        let ps = phonemize_normalized(p.vocab, p.dict, p.bart, sent)
+        if ps.len() == 0 { continue }
+        let pieces = wrap_phonemes(ps, MAX_PHON)
+        for piece in pieces {
+            let plen = char_count(piece)
+            if cur_chars > 0 && cur_chars + 1 + plen > MAX_PHON {
+                let s = std.bytes.Bytes.into_str_lossy(move cur)
+                if s.len() > 0 { chunks.push(move s) }
+                cur = std.bytes.Bytes.with_capacity(MAX_PHON * 2)
+                cur.push_str(piece)
+                cur_chars = plen
+            } else {
+                if cur_chars > 0 {
+                    cur.push_byte(' ')
+                    cur_chars += 1
+                }
+                cur.push_str(piece)
+                cur_chars += plen
+            }
+        }
+    }
+    if cur_chars > 0 {
+        let s = std.bytes.Bytes.into_str_lossy(move cur)
+        if s.len() > 0 { chunks.push(move s) }
+    }
+    chunks
+}
+
+/// Encodes a phoneme string into `[0] + ids + [end_id, 0]`, mapping `(` and `)` to `,` if absent.
+priv fn encode_phonemes(v: Vocab, phonemes: str) -> Vec<u32> {
+    let ids: Vec<u32> = Vec.with_capacity(phonemes.len() + 3)
+    ids.push(0)
+    for ch in phonemes.chars() {
+        let cp = ch.to_u64().to_u32()
+        let id = vocab_lookup(v, cp)
+        if id != NO_ID {
+            ids.push(id)
+        } else if (cp == '(' || cp == ')') && v.comma_id != NO_ID {
+            ids.push(v.comma_id)
+        }
+    }
+    ids.push(v.end_id)
+    ids.push(0)
+    ids
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() { n += 1 }
+    n
+}
+
+/// Wraps a phoneme string longer than `limit` Unicode scalars at space boundaries.
+priv fn wrap_phonemes(ps: str, limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if limit == 0 { return out }
+    let s = ps.trim()
+    let b: [u8] = s
+    let n = b.len()
+    let pos: u64 = 0
+    while pos < n {
+        while pos < n && is_space_byte(b[pos]) { pos += 1 }
+        if pos >= n { break }
+        // Find byte offset of `limit`-th char and last space before it.
+        let at = pos
+        let count: u64 = 0
+        let last_space = pos
+        while at < n && count < limit {
+            let dec = std.text.decode_char(s, at)
+            if dec.c.to_u64() == ' ' { last_space = at }
+            at += dec.len
+            count += 1
+        }
+        if at == n {
+            let tail = s[pos..n].trim()
+            if tail.len() > 0 { out.push(tail) }
+            break
+        }
+        let cut = if last_space > pos { last_space } else { at }
+        let head = s[pos..cut].trim()
+        if head.len() > 0 { out.push(head) }
+        pos = cut
+    }
+    out
+}
+
+/// Splits English text into sentence-sized parts without ever splitting inside a number,
+/// decimal, version, URL, email, or abbreviation (such as `Dr.`, `Mr.`, `St.`, `e.g.`, `U.S.`).
+priv fn split_sentences(text: str) -> Vec<str> {
+    let b: [u8] = text
+    let n = b.len()
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+
+    while i < n {
+        let c = b[i]
+        // Handle UTF-8 ellipsis `…` (E2 80 A6) or CJK sentence terminators `。！？` (E3 80 82, EF BC 81, EF BC 9F).
+        let is_utf8_end = (i + 2 < n && b[i] == 0xe2 && b[i + 1] == 0x80 && b[i + 2] == 0xa6)
+        let is_cjk_end = (i + 2 < n && b[i] == 0xe3 && b[i + 1] == 0x80 && b[i + 2] == 0x82) ||
+                         (i + 2 < n && b[i] == 0xef && b[i + 1] == 0xbc && (b[i + 2] == 0x81 || b[i + 2] == 0x9f))
+        if is_cjk_end {
+            let seg = text[start..i + 3].trim()
+            if seg.len() > 0 { out.push(seg) }
+            i += 3
+            start = i
+            continue
+        }
+        if c == '.' || c == '!' || c == '?' || is_utf8_end {
+            let term_end = if is_utf8_end { i + 3 } else { i + 1 }
+            // Consume consecutive terminators like "...", "?!", "!!"
+            while term_end < n && (b[term_end] == '.' || b[term_end] == '!' || b[term_end] == '?') {
+                term_end += 1
+            }
+            // Include closing quote or parenthesis attached to the terminator.
+            let close_end = term_end
+            while close_end < n && (b[close_end] == '"' || b[close_end] == '\'' || b[close_end] == ')') {
+                close_end += 1
+            }
+            // Also handle UTF-8 closing double quote `”` (E2 80 9D).
+            if close_end + 2 < n && b[close_end] == 0xe2 && b[close_end + 1] == 0x80 && b[close_end + 2] == 0x9d {
+                close_end += 3
+            }
+
+            // Must be followed by whitespace (or end of string) to be a sentence boundary.
+            if close_end < n && is_space_byte(b[close_end]) {
+                let allow_split = true
+                if c == '.' && term_end == i + 1 {
+                    // Never split inside a number/decimal (`3.14` has no space, but guard anyway)
+                    // or after an abbreviation (`Dr.`, `Mr.`, `St.`, `Jan.`, `e.g.`, `U.S.`, `a.m.`).
+                    if is_abbrev_before_dot(b, i) {
+                        allow_split = false
+                    }
+                }
+                if allow_split {
+                    let seg = text[start..close_end].trim()
+                    if seg.len() > 0 { out.push(seg) }
+                    let ws = close_end
+                    while ws < n && is_space_byte(b[ws]) { ws += 1 }
+                    start = ws
+                    i = ws
+                    continue
+                }
+            }
+            i = close_end
+            continue
+        }
+        i += 1
+    }
+    if start < n {
+        let seg = text[start..n].trim()
+        if seg.len() > 0 { out.push(seg) }
+    }
+    out
+}
+
+/// Returns true when the `.` at `dot` terminates a known abbreviation or single-letter initial.
+priv fn is_abbrev_before_dot(b: [u8], dot: u64) -> bool {
+    if dot == 0 { return false }
+    // Digit immediately before dot (e.g. "No. 5" or list number).
+    if is_ascii_digit(b[dot - 1]) { return false }
+    let wstart = dot
+    while wstart > 0 && is_ascii_alpha(b[wstart - 1]) { wstart -= 1 }
+    if wstart == dot { return false }
+    let w = b[wstart..dot]
+    // Single letter initial (e.g., "J. K. Rowling", "U.S. Army", "e.g.").
+    if w.len() == 1 {
+        // If preceded by '.' (like "U.S." or "a.m." or "e.g."), definitely an abbreviation.
+        if wstart > 0 && b[wstart - 1] == '.' { return true }
+        // Single capital letter followed by space + word (e.g. "J. Smith").
+        if is_ascii_upper(w[0]) { return true }
+        return false
+    }
+    // Check common abbreviations (titles, streets, months, days, units, Latin).
+    if lookup_abbrev_ci(w).len() > 0 || lookup_day_month_abbr(w).len() > 0 || lookup_street_abbr(w).len() > 0 {
+        return true
+    }
+    in_ci(w, [
+        "dr", "ms", "st", "ste", "bldg", "no", "nos", "etc", "vs", "ph", "op", "p",
+        "tsp", "tbsp", "oz", "lb", "lbs", "pt", "qt", "cmdr",
+    ])
+}

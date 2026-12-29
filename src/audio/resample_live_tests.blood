@@ -1,0 +1,73 @@
+namespace bie.audio
+
+priv fn noise(n: u64) -> Vec<f32> {
+    let x: u64 = 88172645463325252
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        out.push((x % 2001).to_f32() / 1000.0 - 1.0)
+    }
+    out
+}
+
+priv fn same_bits(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].to_bits() != b[i].to_bits() { return false } }
+    true
+}
+
+test "sound in pieces comes out as the whole does, to the bit" {
+    let x = noise(5000)
+    for (from, to) in [(24000u32, 16000u32), (8000u32, 16000u32), (48000u32, 16000u32), (44100u32, 16000u32), (16000u32, 16000u32), (22050u32, 24000u32), (11025u32, 16000u32), (44101u32, 16000u32)] {
+        for n in [0u64, 1, 2, 38, 39, 40, 79, 80, 81, 1000, 5000] {
+            let whole = resample(x[..n], from, to)?
+            for size in [1u64, 7, 40, 333, 5000] {
+                let r = Resampler.for_file(from, to)?
+                // The second time it must have forgotten the first.
+                for _ in 0u64..2 {
+                    let out: Vec<f32> = []
+                    let at: u64 = 0
+                    while at < n {
+                        let to = std.num.min(at + size, n)
+                        r.push(x[at..to], mut out)
+                        r.push([], mut out)
+                        at = to
+                    }
+                    r.finish(mut out)
+                    assert same_bits(out, whole)
+                }
+            }
+        }
+    }
+}
+
+test "it holds back little and keeps little" {
+    let x = noise(4800)
+    let r = Resampler.new(24000, 16000)?
+    let out: Vec<f32> = []
+    for i in 1u64..=50 {
+        r.push(x, mut out)
+        assert out.len() <= i * 3200 && i * 3200 - out.len() < 32
+        assert r.kept.len() < 100
+    }
+}
+
+test "odd rates are refused" {
+    for (from, to) in [(3999u32, 16000u32), (16000u32, 3999u32), (768001u32, 16000u32), (16000u32, 15999u32)] {
+        assert (try Resampler.new(from, to)) is .Err(_)
+    }
+}
+
+test "a file may have an odd rate, but not one that needs weights without end" {
+    let x = noise(22050)
+    let r = Resampler.for_file(11025, 16000)?
+    let out: Vec<f32> = []
+    r.push(x, mut out)
+    r.finish(mut out)
+    // Each row once, however long the sound is.
+    assert out.len() == 32000 && r.bank.len() == 640 * (2 * r.half + 1)
+    for from in [655_349u32, 767_999] { assert (try resample([0.5], from, 16000)) is .Err(.BadRate { .. }) }
+    for from in [44_056u32, 47_952, 88_200, 176_224, 192_000, 705_600, 768_000] { assert (try resample([0.5], from, 16000)).is_ok() }
+}

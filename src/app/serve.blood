@@ -26,7 +26,7 @@ pub fn House.turn(mut h: House, s: Shelf, mut t: bie.server.Turn) needs { std.ta
     t.busy = h.writer.any({ w => w.engine.has_work() }) || h.ears.any({ e => e.has_work() }) || h.mouth.any({ m => m.has_work() })
 }
 
-priv fn House.cancel(mut h: House, id: u64) {
+fn House.cancel(mut h: House, id: u64) {
     let _ = h.lengths.remove(id)
     for w in mut h.writer { w.engine.cancel(id) }
     for e in mut h.ears { e.cancel(id) }
@@ -59,7 +59,7 @@ priv fn listen_turn(mut h: House, s: Shelf, mut t: bie.server.Turn) needs { std.
         match move e {
             .Text { id, text } => { t.replies.push(.Text { id, text }) }
             .Done { id, text, languages, prompt_tokens, completion_tokens } => {
-                t.replies.push(.Heard { id, text, language: std.text.join(languages, ", "), seconds: h.lengths.remove(id) ?? 0.0 })
+                t.replies.push(.Heard { id, text, words: [], language: std.text.join(languages, ", "), seconds: h.lengths.remove(id) ?? 0.0 })
                 t.replies.push(.Done { id, finish: .Stop, prompt_tokens, completion_tokens })
             }
         }
@@ -89,18 +89,29 @@ pub struct Desk {
     pub writer: Option<(bie.tok.Tokenizer, u64)> = .None
     pub ears: Option<bie.tok.Tokenizer> = .None
     pub mouth: Option<Script> = .None
+    /// SpeedASR listens instead of `ears`.
+    pub english: bool = false
+    /// Or Phonon or the original Parakeet does.
+    pub broad: bool = false
+    pub original: bool = false
 }
 
 /// What the engines have to do for `input`, or why they can't.
 pub fn Desk.read(d: Desk, input: bie.server.Input) -> Result<bie.server.Work, bie.server.Refusal> needs { std.sys.Clock } {
     match input {
+        .Recording { file, language, context } if d.english || d.broad => {
+            (if d.broad { check_spoken(if d.original { "Parakeet" } else { "Phonon" }, language, context)? } else { check_heard(language, context)? }) catch { Misread { param, message } => return .Err(.Bad { param, message: sentence(message) }) }
+            let samples = read_sound(file) catch { Failure { message } => return .Err(.Bad { param: "file", message: sentence(message) }) }
+            if d.broad && samples.any({ v => v.abs() > 16.0 }) { return .Err(.Bad { param: "file", message: "The recording's samples go far beyond full scale." }) }
+            .Ok(.Listen { samples, language: "", context: [] })
+        }
         .Recording { file, language, context } => {
             let .Some(tok) = d.ears else { return .Err(.Failed("no model listens")) }
             let samples = read_sound(file) catch { Failure { message } => return .Err(.Bad { param: "file", message: sentence(message) }) }
             let name = heard_language(language) catch { Failure { message } => return .Err(.Bad { param: "language", message: sentence(message) }) }
             .Ok(.Listen { samples, language: name ?? "", context: tok.encode(context, false) })
         }
-        .Script { text, voice, language, directions } => {
+        .Script { text, voice, language, directions, .. } => {
             let .Some(script) = d.mouth else { return .Err(.Failed("no model speaks")) }
             let Lines { opening, pieces, voice, language } = script.read(Part { text: text.clone(), voice: voice.clone(), language: language.clone(), directions: directions.clone() }) catch {
                 Misread { param, message } => return .Err(.Bad { param, message: sentence(message) })
@@ -136,7 +147,7 @@ pub fn read_input(tok: bie.tok.Tokenizer, ctx: u64, input: bie.server.Input) -> 
 }
 
 /// Queues a job with the engine it is for, or answers why it can't run.
-priv fn House.admit(mut h: House, move job: bie.server.Job) -> Option<bie.server.Refusal> {
+fn House.admit(mut h: House, move job: bie.server.Job) -> Option<bie.server.Refusal> {
     let id = job.id
     let seed = job.seed
     // The server only lets in what there is a model for.
@@ -150,6 +161,8 @@ priv fn House.admit(mut h: House, move job: bie.server.Job) -> Option<bie.server
             let lines = Lines { opening: opening.clone(), pieces: pieces.clone(), voice, language: language.clone() }
             if (try h.mouth[0].engine.submit(lines.request(id, seed))) is .Err(_) { return .Some(.Bad { param: "input", message: "The text can't be spoken." }) }
         }
+        // `beside_turn` takes these before they get here.
+        .Say { .. } => return .Some(.Failed("no model speaks"))
     }
     .None
 }
@@ -176,34 +189,51 @@ priv fn Runner.admit(mut r: Runner, move job: bie.server.Job) -> Option<bie.serv
     }
 }
 
+/// A round of the models that don't speak, on the CPUs that the sound workers left.
+priv fn turn_others(mut h: House, s: Shelf, left: u64, mut t: bie.server.Turn) needs { std.tasks.Tasks } {
+    provide { Threads(left) } {
+        if !h.ears.is_empty() { listen_turn(mut h, s, mut t) }
+        for x in mut h.writer { write_turn(mut x, s, mut t) }
+    }
+}
+
 /// Runs `bie.server.serve` with persistent background sound-decoder workers overlapped with the speech networks.
-/// Falls back to `House.turn` when there is no speech model or fewer than 4 CPUs.
-pub fn House.run_server(mut h: House, s: Shelf, options: bie.server.Options, desk: Desk) needs {
-    std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio
+/// Falls back to `House.turn` when there is no speech model or fewer than 4 CPUs. `hears` is the pool of SpeedASR or Phonon, if one of them listens.
+fn House.run_server(mut h: House, s: Shelf, options: bie.server.Options, desk: Desk, hears: [bie.hear.Pool], live: LivePool) needs {
+    std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio, bie.server.LiveEars
 } fails { std.sys.IoError } {
     let width = std.tasks.Tasks.width()
+    let hearing = Hearing {}
     if h.mouth.is_empty() || width < 4 {
-        bie.server.serve(options, { input => desk.read(input) }, { mut t => h.turn(s, mut t) })?
+        bie.server.serve_live(options, { input => desk.read(input) }, { mut t =>
+            hearing.take_jobs(hears, mut t)
+            h.turn(s, mut t)
+            hearing.end_round(hears, live.share(width, t.busy), false, mut t)
+        })?
         return
     }
     let .Some(mouth) = h.mouth.try_remove(0) else { return }
     let Mouth { engine, script, voices, slots } = move mouth
     let codec = voices.codec
-    let w = Workers.new(if slots > 1 { 2 } else { 1 }, slots, width)
-    let in_flight: Vec<u64> = []
-    let done: Vec<bie.speech.PendingDone> = []
+    let w = Workers.new(slots, width)
+    let speech = Overlap {}
+    let wait_until: u64 = 0
+    // Texts without a first sound yet.
+    let unsaid: Vec<u64> = []
     let err: Option<std.sys.IoError> = .None
     scope {
-        let one = fork { w.run(0, codec, s.codec) }
-        let two = fork { w.run(1, codec, s.codec) }
-        let res = try bie.server.serve(options, { input => desk.read(input) }) { mut t =>
+        let hands = fork { w.run(codec, s.codec) }
+        let res = try bie.server.serve_live(options, { input => desk.read(input) }) { mut t =>
+            hearing.take_jobs(hears, mut t)
+            let was_idle = !engine.has_work() && !speech.busy()
             for id in t.cancels {
                 h.cancel(id)
                 engine.cancel(id)
-                done.retain { d => d.id != id }
-                in_flight.retain { x => x != id }
+                speech.cancel(id)
                 w.forget(id)
             }
+            unsaid.retain { x => !t.cancels.contains(x) }
+            let added: u64 = 0
             for job in move std.mem.take(mut t.jobs) {
                 let id = job.id
                 let seed = job.seed
@@ -211,22 +241,54 @@ pub fn House.run_server(mut h: House, s: Shelf, options: bie.server.Options, des
                     let lines = Lines { opening: opening.clone(), pieces: pieces.clone(), voice, language: language.clone() }
                     if (try engine.submit(lines.request(id, seed))) is .Err(_) {
                         t.replies.push(.Refused { id, why: .Bad { param: "input", message: "The text can't be spoken." } })
+                    } else {
+                        added += 1
+                        unsaid.push(id)
                     }
                 } else if h.admit(move job) is .Some(why) {
                     t.replies.push(.Refused { id, why: move why })
                 }
             }
+            // Before the round, or a long recording would keep its threads during the first one of a new text.
+            let works = engine.has_work() || speech.busy() || h.has_work()
+            hearing.share(hears, live.share(width, works), if !unsaid.is_empty() { .FirstSound } else if works { .AtWork } else { .Idle })
+            // Wait up to 5 ms when idle so requests that arrive together share the first prefill round.
+            let now = std.perf.now_ns()
+            if was_idle && added > 0 && slots > 1 && engine.text_count() < slots {
+                wait_until = now + 5_000_000
+                std.tasks.sleep(std.time.nanos(900_000)) ?? ()
+                turn_others(mut h, s, w.left(), mut t)
+                t.busy = true
+                hearing.pass(hears, 0, mut t)
+                return
+            }
+            if wait_until > 0 {
+                if added > 0 && engine.text_count() < slots && now < wait_until {
+                    std.tasks.sleep(std.time.nanos(std.num.min(1_000_000, wait_until - now))) ?? ()
+                    turn_others(mut h, s, w.left(), mut t)
+                    t.busy = true
+                    hearing.pass(hears, 0, mut t)
+                    return
+                }
+                wait_until = 0
+            }
             let events: Vec<bie.speech.Event> = []
-            step_overlapped(mut engine, mut done, s.mouth, w, mut in_flight, mut events)
+            step_overlapped(mut engine, mut speech, s.mouth, w, mut events)
             reply_sounds(move events, mut t)
-            if !h.ears.is_empty() { listen_turn(mut h, s, mut t) }
-            for x in mut h.writer { write_turn(mut x, s, mut t) }
-            t.busy = h.writer.any({ x => x.engine.has_work() }) || h.ears.any({ e => e.has_work() }) || engine.has_work() || !done.is_empty() || !in_flight.is_empty()
+            turn_others(mut h, s, w.left(), mut t)
+            for r in t.replies {
+                match r {
+                    .Sound { id, .. } => unsaid.retain({ x => x != id })
+                    .Done { id, .. } => unsaid.retain({ x => x != id })
+                    _ => {}
+                }
+            }
+            t.busy = h.has_work() || engine.has_work() || speech.busy()
+            hearing.end_round(hears, live.share(width, t.busy), !unsaid.is_empty(), mut t)
         }
         if res is .Err(e) { err = .Some(e) }
         w.close()
-        std.tasks.Task.join_ok(move one)
-        std.tasks.Task.join_ok(move two)
+        std.tasks.Task.join_ok(move hands)
     }
     w.release()
     if err is .Some(e) { fail e }

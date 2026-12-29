@@ -1,0 +1,229 @@
+/// The folder of a Kitten model, from the command line and behind the server, with a made-up model.
+namespace bie.app
+
+/// Puts a model at `/k`. Its weights are noise, but complete.
+fn put_folder() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/k/g2p/g2p_bart_en_us")?
+    std.sys.Fs.write("/k/config.json", std.bytes.of_str(bie.say.MADE_UP_CONFIG))?
+    std.sys.Fs.write("/k/vocab.json", std.bytes.of_str(bie.say.made_up_vocab()))?
+    std.sys.Fs.write("/k/g2p/cmu_misaki_us.json", std.bytes.of_str(bie.say.made_up_dictionary()))?
+    let (config, weights) = bie.say.made_up_guesser()
+    std.sys.Fs.write("/k/g2p/g2p_bart_en_us/config.json", config)?
+    std.sys.Fs.write("/k/g2p/g2p_bart_en_us/model.safetensors", weights)?
+    std.sys.Fs.write("/k/made_up_en.safetensors", bie.say.made_up_weights())?
+    std.sys.Fs.write("/k/voices_en.npz", bie.say.made_up_voices())?
+}
+
+/// Hands need threads of their own.
+layer Threaded = {
+    std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+    std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Random.Live
+}
+
+test "speak with a folder writes a WAV file, the same as to a pipe but for its head" {
+    provide { Threaded } {
+        put_folder()?
+        let r = run_with(["speak", "/k/", "Hello world.", "Hello water!", "--voice", "Bob", "--speed", "2", "-o", "/m/x.wav"], "", false)?
+        assert r.code == 0 && r.out == "" && r.err.contains("times real time), first sound after ")
+        let file = std.sys.Fs.read("/m/x.wav")?
+        let sound = bie.audio.parse_wav(file)?
+        assert sound.rate == bie.say.RATE && sound.samples.len() * 2 + 44 == file.len() && sound.samples.len() > 4000
+        std.sys.Stdio.Capture.feed_text("")
+        let code = launch(["speak", "/k", "Hello world. Hello water!", "--voice", "bob", "--speed", "2", "--threads", "1"])
+        let piped = std.sys.Stdio.Capture.stdout_bytes()
+        assert code == 0 && piped[44..] == file[44..] && piped[..4] == file[..4]
+    }
+}
+
+test "--even-loudness leaves voices it doesn't know as they are, and is only for Kitten voices" {
+    provide { Threaded } {
+        put_folder()?
+        for (path, more) in [("/m/a.wav", false), ("/m/b.wav", true)] {
+            let args: Vec<str> = ["speak", "/k", "Hello world.", "-o", path.clone()]
+            if more { args.push("--even-loudness") }
+            assert run_with(args, "", false)?.code == 0
+        }
+        assert std.sys.Fs.read("/m/a.wav")? == std.sys.Fs.read("/m/b.wav")?
+        let others: Vec<Vec<str>> = [
+            ["speak", "/m/gone", "hi", "--codec", "/m/gone", "-o", "/m/x.wav", "--even-loudness"]
+            ["serve", "--tts", "/m/gone", "--codec", "/m/gone", "--even-loudness"]
+        ]
+        for args in mut others {
+            let r = run_with(args, "", false)?
+            assert r.code == 2 && r.err.starts_with("bie: only the Kitten voices take --even-loudness\n")
+            args[args.len() - 1] = "--fast-voice"
+            let r = run_with(args, "", false)?
+            assert r.code == 2 && r.err.starts_with("bie: only the Kitten voices take --fast-voice\n")
+        }
+    }
+}
+
+test "--fast-voice speaks, and not with the same samples" {
+    provide { Threaded } {
+        put_folder()?
+        for (path, more) in [("/m/a.wav", false), ("/m/b.wav", true)] {
+            let args: Vec<str> = ["speak", "/k", "Hello world.", "-o", path.clone()]
+            if more { args.push("--fast-voice") }
+            assert run_with(args, "", false)?.code == 0
+        }
+        let (exact, fast) = (std.sys.Fs.read("/m/a.wav")?, std.sys.Fs.read("/m/b.wav")?)
+        assert fast.len() > 44 && fast != exact
+    }
+}
+
+test "a Kitten WAV cannot replace the dictionary or its pronunciation model" {
+    provide { Threaded } {
+        put_folder()?
+        for name in ["cmu_misaki_us.json", "g2p_bart_en_us/config.json", "g2p_bart_en_us/model.safetensors"] {
+            let path = "/k/g2p/$name"
+            let before = std.sys.Fs.read(path)?
+            let r = run_with(["speak", "/k", "Hello world.", "-o", path.clone()], "", false)?
+            assert r.code == 1 && r.err == "bie: -o $path would overwrite $path\n"
+            assert std.sys.Fs.read(path)? == before
+        }
+    }
+}
+
+test "what a folder can't do is said in one line" {
+    provide { Sandbox } {
+        put_folder()?
+        let cases: Vec<(Vec<str>, u8, str)> = [
+            (["--codec", "/m/gone"], 2, "bie: /k makes its sound without a decoder: leave out --codec\n")
+            (["--seed", "3"], 2, "bie: a Kitten voice says a text the same way every time: leave out --seed\n")
+            (["--voice", "ryan"], 1, "bie: there is no voice \"ryan\", only ada, bob\n")
+            (["--instructions", "Sadly"], 1, "bie: this model can't be told how to speak\n")
+            (["--language", "de"], 1, "bie: the voices don't speak \"de\", only English\n")
+            (["--file", "/k/hindi"], 1, "bie: the voices only speak English, and most of this text is in another script\n")
+        ]
+        std.sys.Fs.write("/k/hindi", std.bytes.of_str("नमस्ते दुनिया नमस्ते दुनिया नमस्ते दुनिया"))?
+        for (args, code, message) in cases {
+            let all: Vec<str> = ["speak", "/k", "-o", "/m/x.wav", "hello"]
+            all.append_cloned(args)
+            let r = run_with(all, "", false)?
+            assert r.err.starts_with(message)
+            assert r.code == code && r.out == ""
+        }
+        for text in ["...", "🙂", " "] { assert run_with(["speak", "/k", "-o", "/m/x.wav", text.clone()], "", false)?.err == "bie: there is nothing to say in this text\n" }
+        assert !(std.sys.Fs.exists("/m/x.wav")?)
+        assert run_with(["speak", "/k", "hi", "-o", "/k/config.json"], "", false)?.err == "bie: -o /k/config.json would overwrite /k/config.json\n"
+        // The other model still needs its second file, before anything is opened.
+        let lost: Vec<Vec<str>> = [["speak", "/m/gone", "hi", "-o", "/m/x.wav"], ["serve", "--tts", "/m/gone"]]
+        for args in lost {
+            let r = run_with(args, "", false)?
+            assert r.code == 1 && r.err == "bie: there is no file or folder /m/gone\n"
+        }
+        let r = run_with(["speak", "/m/other.gguf", "hi", "-o", "/m/x.wav"], "", false)?
+        assert r.code == 2 && r.err.starts_with("bie: speak needs --codec, the file of the sound decoder\n")
+        let r = run_with(["serve", "--tts", "/m/other.gguf"], "", false)?
+        assert r.code == 2 && r.err.starts_with("bie: --tts and --codec go together: the model and its sound decoder\n")
+        let r = run_with(["speak", "/m/other.gguf", "hi", "--codec", "/m/gone", "--speed", "2", "-o", "/m/x.wav"], "", false)?
+        assert r.code == 2 && r.err.starts_with("bie: only the Kitten voices have a --speed\n")
+        for command in ["chat", "generate", "bench"] { assert run_with([command.clone(), "/k"], "hi", false)?.err == "bie: /k is a directory, not a GGUF file. It is a Kitten model, for `bie speak` and `bie serve --tts`\n" }
+    }
+}
+
+test "a folder with a part missing or damaged is refused by name" {
+    provide { Sandbox } {
+        put_folder()?
+        for name in ["vocab.json", "g2p/cmu_misaki_us.json", "g2p/g2p_bart_en_us/model.safetensors", "made_up_en.safetensors", "voices_en.npz"] {
+            let kept = std.sys.Fs.read("/k/$name")?
+            std.sys.Fs.remove("/k/$name")?
+            let r = run_with(["speak", "/k", "hi", "-o", "/m/x.wav"], "", false)?
+            assert r.err == "bie: there is no file /k/$name. A Kitten model needs its whole folder, see the README\n" && r.code == 1
+            std.sys.Fs.write("/k/$name", std.bytes.of_str("damaged"))?
+            let r = run_with(["speak", "/k", "hi", "-o", "/m/x.wav"], "", false)?
+            assert r.err.starts_with("bie: can't use /k: bad ") && r.err.ends_with(". The download may be incomplete\n") && !r.err.contains("Error") && r.code == 1
+            std.sys.Fs.write("/k/$name", kept)?
+        }
+        for (config, message) in [
+            ("{", "config.json is not that of a Kitten model"), ("{}", "config.json is not that of a Kitten model"), ("{\"languages\":{}}", "it has no English voices")
+            ("{\"languages\":{\"en\":{\"weights_file\":\"../w\",\"voices\":\"v\"}}}", "a bad file name in config.json")
+        ] {
+            std.sys.Fs.write("/k/config.json", std.bytes.of_str(config))?
+            assert run_with(["speak", "/k", "hi", "-o", "/m/x.wav"], "", false)?.err.starts_with("bie: can't use /k: $message")
+        }
+    }
+}
+
+test "inspect describes a folder" {
+    provide { Sandbox } {
+        put_folder()?
+        let r = run_with(["inspect", "/k", "--all"], "", false)?
+        assert r.code == 0 && r.err == "" && r.out.starts_with("/k: a Kitten model in a folder\n\nname           Made Up\n")
+        assert r.out.contains("runs here      yes, to speak English. Voices: ada, bob\n") && r.out.contains("\npredictor.F0_proj.weight ")
+        std.sys.Fs.write("/k/voices_en.npz", std.bytes.of_str("damaged"))?
+        assert run_with(["inspect", "/k"], "", false)?.out.contains("runs here      no: can't use /k: bad voices")
+    }
+}
+
+test "a folder is named by its last part" {
+    assert folder_id("/a/kitten-tts-2-pico//", "X") == "kitten-tts-2-pico" && folder_id("b", "") == "b"
+    assert folder_id(".", "Kitten TTS 2 Pico") == "kitten-tts-2-pico" && folder_id("../", "") == "kitten"
+}
+
+priv fn order(id: u64, move work: bie.server.Work) -> bie.server.Job {
+    bie.server.Job { id, work, max_tokens: 0, temperature: 0.0, top_p: 1.0, top_k: 0, seed: 0, stops: [] }
+}
+
+test "rounds of the server: sound in order, ends, and a cancelled text" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        put_folder()?
+        let kits: Vec<Kit> = [Kit.open("/k")?]
+        let desk = Desk {}
+        let read = read_beside(kits, desk, .Script { text: "Hello.", voice: "bob", language: "en-GB", directions: "", speed: 2.0 })
+        assert read == .Ok(.Say { text: "Hello.", voice: 1, speed: 2.0 })
+        assert read_beside(kits, desk, .Script { text: "?!", voice: "", language: "", directions: "", speed: 1.0 }) is .Err(.Bad { param: "input", .. })
+        assert read_beside(kits, desk, .Script { text: "Hi", voice: "x", language: "", directions: "", speed: 1.0 }) is .Err(.Bad { param: "voice", .. })
+        assert read_beside(kits, desk, .Text("Hi")) is .Err(.Failed(_))
+        let none: [u8] = []
+        let shelf = Shelf { writer: none, ears: none, encoder: none, mouth: none, codec: none }
+        let pools = Vec.new_linear<bie.say.Pool>()
+        let none_hears = Vec.new_linear<bie.hear.Pool>()
+        pools.push_linear(bie.say.Pool.new(3, true))
+        let bytes: Vec<u64> = [0, 0, 0, 0]
+        let done: Vec<u64> = []
+        let says = pools.view_linear()
+        let live = LivePool.new(3)
+        let rounds = Rounds.new(3, House {})
+        let hearing = Hearing {}
+        scope {
+            let others = fork { rounds.run(shelf) }
+            let hands = fork { says[0].run(kits[0].say) }
+            let t = bie.server.Turn {}
+            for id in 0..3 { t.jobs.push(order(id, .Say { text: if id == 1 { "Hello world. ".repeat(40) } else { "Hello world. The dog run." }, voice: 0, speed: 2.0 })) }
+            t.cancels = [9]
+            loop {
+                beside_turn(says, none_hears.view_linear(), live, rounds, mut hearing, 3, mut t)
+                for r in move std.mem.take(mut t.replies) {
+                    match r {
+                        .Sound { id, bytes: more, seconds } => {
+                            assert seconds > 0.0 && !done.contains(id)
+                            bytes[id] += more.len()
+                        }
+                        .Done { id, .. } => done.push(id)
+                        _ => { assert false }
+                    }
+                }
+                if !t.busy { break }
+                // The long one's client leaves once the others are served.
+                t.cancels = if done.len() == 2 { [1] } else { [] }
+            }
+            says[0].close()
+            rounds.close()
+            std.tasks.Task.join(move hands)
+            std.tasks.Task.join(move others)
+        }
+        rounds.release()
+        live.release()
+        none_hears.drain_with { move p => p.release() }
+        pools.drain_with { move p => p.release() }
+        std.slice.sort(mut done.view_of_mut())
+        assert done == [0, 2] && bytes[0] == bytes[2] && bytes[0] > 8000
+    }
+}
+
+test "who names no voice gets the best one" {
+    assert default_voice(["eleanor", "edith", "otis"]) == 1
+    assert default_voice(["eleanor", "serena", "iris", "edith"]) == 2
+    assert default_voice(["anna", "paul"]) == 0
+}

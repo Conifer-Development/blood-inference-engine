@@ -62,8 +62,10 @@ priv struct Plan {
     meta_start: u64
     meta_end: u64
     file_type: Option<FileTypeSpan>
+    out_file_type: Option<u32>
     tensors: Vec<TensorPlan>
     changed: u64
+    fallback: u64
 }
 
 /// Forward buffered reader over an open file descriptor's known size.
@@ -230,7 +232,7 @@ priv fn ggml_id(t: bie.kernel.DType) -> u32 {
         .Q5_K => 13
         .Q6_K => 14
         // Only in memory.
-        .Q8_0x16 | .Q8_0x16s | .Q4_0x16 => std.u32.MAX
+        .Q8_0x16 | .Q8_0x16s | .Q4_0x16 | .Q4_Kx16 | .Q5_Kx16 | .Q6_Kx16 => std.u32.MAX
     }
 }
 
@@ -267,14 +269,36 @@ priv fn is_kept_by_name(name: str) -> bool {
     false
 }
 
+/// The GGUF `general.file_type` id for an output target format.
+priv fn file_type_id(t: bie.kernel.DType) -> u32 {
+    match t {
+        .Q4_0 => 2
+        .Q4_K => 14
+        .Q5_K => 16
+        .Q8_0 => 7
+        _ => 0
+    }
+}
+
+/// Decides `(out_dtype, changed, fallback)` for one tensor under `target` and `only`.
+/// When `target` needs 256-weight super-blocks and `dims[0]` isn't a multiple of 256, falls back to Q8_0.
+priv fn plan_dtype(name: str, dims: [u64], dtype: bie.kernel.DType, target: bie.kernel.DType, only: str) -> (bie.kernel.DType, bool, bool) {
+    if only != "" && !name.contains(only) { return (dtype, false, false) }
+    if dims.len() != 2 { return (dtype, false, false) }
+    if dims[0] % BLOCK != 0 { return (dtype, false, false) }
+    if is_kept_by_name(name) { return (dtype, false, false) }
+    match target {
+        .Q4_0 | .Q4_K => if dtype is .Q4_0 || dtype is .Q4_K { return (dtype, false, false) }
+        .Q5_K => if dtype is .Q4_0 || dtype is .Q4_K || dtype is .Q5_0 || dtype is .Q5_K { return (dtype, false, false) }
+        _ => return (dtype, false, false)
+    }
+    if dims[0] % target.block_len() == 0 { return (target, true, false) }
+    if dtype is .Q8_0 || dtype is .Q5_0 { (dtype, false, true) } else { (.Q8_0, true, true) }
+}
+
 /// Whether a tensor with `name`, `dims`, and `dtype` should be converted to Q4_0 under `only`.
 priv fn should_quantize(name: str, dims: [u64], dtype: bie.kernel.DType, only: str) -> bool {
-    if only != "" && !name.contains(only) { return false }
-    if dims.len() != 2 { return false }
-    if dims[0] % BLOCK != 0 { return false }
-    if dtype is .Q4_0 || dtype is .Q4_K { return false }
-    if is_kept_by_name(name) { return false }
-    true
+    plan_dtype(name, dims, dtype, .Q4_0, only).1
 }
 
 priv fn sorted_by_name(n: u64, name: u64 -> view str) -> Vec<u32> {
@@ -300,7 +324,7 @@ priv fn align_up(at: u64, alignment: u64) -> Option<u64> {
 
 /// Scans and validates the GGUF header, metadata and tensor table from `fd` (of length `size`),
 /// returning the exact write plan without buffering metadata values or tensor payloads.
-priv fn scan_plan(fd: std.os.Fd, size: u64, only: str) -> Plan needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+priv fn scan_plan(fd: std.os.Fd, size: u64, target: bie.kernel.DType, only: str) -> Plan needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let r = Reader.new(size)
     if r.take_int(fd, 4, "the magic")? != 0x46554747 {
         fail Error { message: "not a GGUF file", at: .Some(0) }
@@ -361,6 +385,8 @@ priv fn scan_plan(fd: std.os.Fd, size: u64, only: str) -> Plan needs { std.sys.F
 
     let tensors: Vec<TensorPlan> = Vec.with_capacity(tensor_count)
     let changed: u64 = 0
+    let target_changed: u64 = 0
+    let fallback: u64 = 0
     let out_cursor: u64 = 0
 
     for _i in 0..tensor_count {
@@ -383,8 +409,7 @@ priv fn scan_plan(fd: std.os.Fd, size: u64, only: str) -> Plan needs { std.sys.F
         let .Some(in_bytes) = tensor_bytes(in_dtype, dims) else {
             fail Error { message: "tensor $name: its dimensions are zero or too large", at: .Some(start) }
         }
-        let q = should_quantize(name, dims, in_dtype, only)
-        let out_dtype: bie.kernel.DType = if q { .Q4_0 } else { in_dtype }
+        let (out_dtype, q, fb) = plan_dtype(name, dims, in_dtype, target, only)
         let .Some(out_bytes) = tensor_bytes(out_dtype, dims) else {
             fail Error { message: "tensor $name: output size overflows", at: .Some(start) }
         }
@@ -396,6 +421,8 @@ priv fn scan_plan(fd: std.os.Fd, size: u64, only: str) -> Plan needs { std.sys.F
         }
         out_cursor = aligned_out + out_bytes
         if q { changed += 1 }
+        if q && !fb { target_changed += 1 }
+        if fb { fallback += 1 }
         tensors.push(TensorPlan {
             name: move name
             dims: move dims
@@ -414,14 +441,22 @@ priv fn scan_plan(fd: std.os.Fd, size: u64, only: str) -> Plan needs { std.sys.F
         fail Error { message: "data section offset overflows", at: .Some(table_end) }
     }
     let room = if in_data <= size { size - in_data } else { 0 }
+    let spans: Vec<(u64, u64)> = Vec.with_capacity(tensor_count)
     for t in mut tensors {
         if t.in_abs_offset % alignment != 0 {
             fail Error { message: "tensor ${t.name}: offset ${t.in_abs_offset} is not a multiple of $alignment", at: .Some(table_end) }
         }
         if t.in_abs_offset > room || t.in_bytes > room - t.in_abs_offset {
-            fail Error { message: "tensor ${t.name}: its data runs past the end of the file", at: .Some(table_end) }
+            fail Error { message: "tensor ${t.name}: its data runs past the end of the file, so the download may be incomplete", at: .Some(table_end) }
         }
+        spans.push((t.in_abs_offset, t.in_bytes))
         t.in_abs_offset += in_data
+    }
+    spans.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    for i in 1..spans.len() {
+        if spans[i].0 < spans[i - 1].0 + spans[i - 1].1 {
+            fail Error { message: "overlapping tensor data in input file", at: .Some(table_end) }
+        }
     }
 
     let info_order = sorted_by_name(tensor_count) { i => tensors[i].name }
@@ -429,5 +464,15 @@ priv fn scan_plan(fd: std.os.Fd, size: u64, only: str) -> Plan needs { std.sys.F
         fail Error { message: "tensor ${tensors[i].name} is repeated", at: .Some(table_end) }
     }
 
-    Plan { version, alignment, kv_count, meta_start, meta_end, file_type, tensors: move tensors, changed }
+    let out_file_type: Option<u32> = if only != "" || changed == 0 {
+        .None
+    } else if target_changed >= fallback {
+        .Some(file_type_id(target))
+    } else if changed > target_changed {
+        .Some(file_type_id(.Q8_0))
+    } else {
+        .None
+    }
+
+    Plan { version, alignment, kv_count, meta_start, meta_end, file_type, out_file_type, tensors: move tensors, changed, fallback }
 }

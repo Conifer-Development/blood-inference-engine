@@ -4,6 +4,10 @@ namespace bie.server
 /// The most characters in one `input`, as in OpenAI's API.
 priv const MAX_SPEECH: u64 = 4096
 
+/// How slow and fast a speech can be, as in OpenAI's API.
+pub const SLOWEST: f64 = 0.25
+pub const FASTEST: f64 = 4.0
+
 /// The most bytes of `prompt` for a transcription. The engine takes about 1,000.
 priv const MAX_HINT: u64 = 8192
 
@@ -22,6 +26,8 @@ priv fn read_recording(media: str, body: [u8], o: Options) -> Ask fails { ApiErr
     let language = ""
     let context = ""
     let shape: Shape = .Json
+    let words = false
+    let segments = false
     let stream = false
     for f in read_form(media, body)? {
         let bytes = body[f.from..f.to]
@@ -37,11 +43,18 @@ priv fn read_recording(media: str, body: [u8], o: Options) -> Ask fails { ApiErr
             "language" => language = value
             "prompt" => context = value
             "stream" => stream = match value { "true" | "True" | "1" => true, "false" | "False" | "0" | "" => false, _ => fail bad("stream", "'stream' must be true or false.") }
+            "timestamp_granularities[]" => match value {
+                "word" => words = true
+                "segment" => segments = true
+                _ => fail bad(f.name, "'timestamp_granularities[]' must be word or segment.")
+            }
             "response_format" => shape = match value {
                 "json" => .Json
                 "verbose_json" => .Verbose
                 "text" => .Plain
-                _ => fail bad("response_format", "'response_format' must be json, verbose_json or text. This server can't tell when each word was said.")
+                "srt" => .Timed(.Srt)
+                "vtt" => .Timed(.Vtt)
+                _ => fail bad("response_format", "'response_format' must be json, verbose_json, text, srt or vtt.")
             }
             // The model always takes the likeliest word.
             "temperature" => if (std.num.parse_f64(value) ?? 1.0) != 0.0 { fail bad("temperature", "'temperature' can only be 0 here.") }
@@ -50,9 +63,22 @@ priv fn read_recording(media: str, body: [u8], o: Options) -> Ask fails { ApiErr
         }
     }
     let file = file ?? fail ApiError { message: "'file' is missing.", param: "file", code: "missing_required_parameter" }
-    // OpenAI's API doesn't stream these either: it sends events with the text alone.
+    if !o.timestamps && (words || segments || shape is .Timed(_)) {
+        let param = if words || segments { "timestamp_granularities[]" } else { "response_format" }
+        fail bad(param, "Qwen3-ASR has no timestamps. Use SpeedASR or Phonon for timed transcripts.")
+    }
+    if (words || segments) && !(shape is .Verbose) {
+        fail bad("timestamp_granularities[]", "'timestamp_granularities[]' requires 'response_format' set to verbose_json.")
+    }
+    if o.timestamps && shape is .Verbose {
+        shape = .Timed(.Verbose { words, segments: segments || !words })
+    }
+    let job = job_for(0)
+    job.timed = shape is .Timed(_)
+    // Like whisper-1, ignore stream for timed files. JSON events stay text-only.
+    if job.timed { stream = false }
     if stream && !(shape is .Json) { fail bad("response_format", "'response_format' must be json when 'stream' is true.") }
-    Ask { kind: .Listen, input: .Recording { file: move file, language, context }, job: job_for(0), n: 1, stream, shape }
+    Ask { kind: .Listen, input: .Recording { file: move file, language, context }, job, n: 1, stream, shape }
 }
 
 /// Reads the JSON of `/v1/audio/speech`.
@@ -66,6 +92,7 @@ priv fn read_script(body: [u8], o: Options, seed: u64) -> Ask fails { ApiError }
     let language = ""
     let directions = ""
     let wav = true
+    let speed: f32 = 1.0
     let own_seed = seed
     let it = root.fields()
     while it.next(root) is .Some(f) {
@@ -93,11 +120,16 @@ priv fn read_script(body: [u8], o: Options, seed: u64) -> Ask fails { ApiError }
                 "pcm" => false
                 _ => fail bad(key, "'response_format' must be wav or pcm. This server has no encoder for the others.")
             }
-            "speed" => if (v.as_f64() ?? 0.0) != 1.0 { fail bad(key, "'speed' can only be 1 here.") }
+            "speed" => {
+                let value = v.as_f64() ?? 0.0
+                if !o.speeds && value != 1.0 { fail bad(key, "'speed' can only be 1 here.") }
+                if !(value >= SLOWEST && value <= FASTEST) { fail bad(key, "'speed' must be a number from $SLOWEST to ${FASTEST}.") }
+                speed = value.to_f32()
+            }
             "stream_format" => if want_str(v, key)? != "audio" { fail bad(key, "'stream_format' must be audio.") }
             _ => fail unsupported(key)
         }
     }
     let text = text ?? fail ApiError { message: "'input' is missing.", param: "input", code: "missing_required_parameter" }
-    Ask { kind: .Speak, input: .Script { text, voice, language, directions }, job: job_for(own_seed), n: 1, stream: true, wav }
+    Ask { kind: .Speak, input: .Script { text, voice, language, directions, speed }, job: job_for(own_seed), n: 1, stream: true, wav }
 }

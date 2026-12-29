@@ -1,0 +1,416 @@
+/// Says many texts side by side. Each piece is the work of one hand, a task that has its own workspace.
+///
+/// Every piece may use all threads, so none is idle while there is work: a hand whose piece has a part for only one thread leaves the
+/// others to its neighbours.
+///
+/// Each language has a [[Speaker]] of its own, and all share the hands and take turns with their texts. The first is there from the start.
+/// Another one is loaded when someone asks for it, so it costs nothing before.
+namespace bie.say
+
+/// The caller's `Tasks` with a width that others may change at any time. Work that is under way keeps the one it started with.
+pub layer Share(move threads: std.sync.Shared<std.sync.Atomic<u64>>): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { std.num.max(1, threads.with { n => n.load(.Relaxed) }) }
+    ..
+}
+
+/// How long all workspaces may be together, by [[length]]. About 15
+/// letters take 2.5 MB with Pico or 3.6 MB with Nano. Nano also has
+/// larger weights, so keep less space for concurrent pieces.
+priv const ROOM: u64 = 512
+priv const NANO_ROOM: u64 = 256
+
+/// The sizes of workspaces are multiples of this, so that they fit more pieces.
+priv const GRAIN: u64 = 32
+
+/// Added to each piece, for the silence that the network puts around it.
+priv const AROUND: u64 = 6
+
+pub enum Event {
+    /// The next sound of text `id`: 16-bit samples, low byte first. A piece without anything to say has none.
+    Sound { id: u64, bytes: Vec<u8> }
+    Done { id: u64 }
+    /// It can't go on, and is forgotten.
+    Failed { id: u64, message: str }
+}
+
+/// A text that is being spoken.
+priv struct Text {
+    id: u64
+    generation: u64
+    speaker: u64
+    voice: u64
+    speed: f32
+    /// Pieces nobody has taken yet, the next one last.
+    todo: Vec<Piece> = []
+    /// Pieces that were taken, that came back, and that were sent on.
+    taken: u64 = 0
+    back: u64 = 0
+    sent: u64 = 0
+    /// Sound that waits for a piece before it, by place.
+    early: Map<u64, Vec<u8>> = Map.new()
+    /// No more pieces will come.
+    whole: bool = false
+    /// What it has had so far, compared with the others. The lowest is next.
+    turn: u64
+}
+
+/// A workspace, and the longest piece it is for.
+priv struct Space { size: u64, work: bie.kitten.Workspace }
+
+/// A piece in the hands of someone.
+struct Task {
+    id: u64, generation: u64, place: u64, piece: Piece, voice: u64, speed: f32
+    speaker: u64 = 0
+}
+
+/// A speaker that was loaded later than the first.
+priv linear struct Guest { place: u64, speaker: std.sync.Shared<Speaker> }
+
+/// Whether a speaker can be used.
+@derive(Eq, Show)
+pub enum Ready { Yes, Soon, No(str) }
+
+priv linear struct Board {
+    guests: Vec<Guest>
+    /// Speakers someone has asked for, the first of which is being loaded, and those that couldn't be, with the reason.
+    wanted: Vec<u64> = []
+    broken: Vec<(u64, str)> = []
+    texts: Vec<Text> = []
+    next_generation: u64 = 0
+    /// Workspaces that nobody uses, and the size of all there are.
+    idle: Vec<Space> = []
+    held: u64 = 0
+    room: u64 = ROOM
+    /// Hands at work.
+    busy: u64 = 0
+    /// The earliest turn for a newcomer.
+    clock: u64 = 0
+    /// Threads for all hands together.
+    limit: u64
+    ready: Vec<Event> = []
+    closed: bool = false
+}
+
+/// Whoever makes one runs [[Pool.run]] on another task, and calls [[Pool.close]] before joining it.
+pub struct Pool {
+    priv board: std.sync.Mutex<Board>
+    priv hands: u64
+    /// How many threads each hand may use.
+    priv width: std.sync.Shared<std.sync.Atomic<u64>>
+    /// Pieces of one text that may run at once.
+    priv each: u64
+    /// Wakes a hand, the one who loads speakers, and the one who waits for events.
+    priv bell: std.sync.Channel<bool>
+    priv call: std.sync.Channel<bool>
+    priv news: std.sync.Channel<bool>
+}
+
+/// `threads` is also the number of hands. With `spare`, a single text leaves some of them to whoever comes next.
+pub fn Pool.new(threads: u64, spare: bool) -> Pool {
+    let hands = std.num.clamp(threads, 1, 64)
+    Pool {
+        board: std.sync.Mutex.new(Board { guests: Vec.new_linear<Guest>(), limit: hands })
+        hands
+        width: std.sync.Shared.new_atomic(hands)
+        each: if spare { hands - hands / 4 } else { hands }
+        bell: std.sync.Channel.new<bool>(hands)
+        call: std.sync.Channel.new<bool>(1)
+        news: std.sync.Channel.new<bool>(1)
+    }
+}
+
+pub fn Pool.release(move p: Pool) {
+    let Pool { board, width, bell, call, news, .. } = move p
+    width.release_atomic()
+    let Board { guests, .. } = std.sync.Mutex.into_inner(move board)
+    guests.drain_with { move g =>
+        let Guest { speaker, .. } = move g
+        speaker.release()
+    }
+    bell.release()
+    call.release()
+    news.release()
+}
+
+/// Starts text `id`. Its pieces come with [[Pool.add]].
+pub fn Pool.open(p: Pool, id: u64, voice: u64, speed: f32) { p.open_as(id, 0, voice, speed) }
+
+/// [[Pool.open]] with another speaker than the first. It must be ready.
+pub fn Pool.open_as(p: Pool, id: u64, speaker: u64, voice: u64, speed: f32) {
+    p.board.with { mut b =>
+        if b.closed { return }
+        // As if it had been here all along: it's next, and has no more to catch up on than others.
+        b.next_generation += 1
+        b.texts.push(Text { id, generation: b.next_generation, speaker, voice, speed, turn: b.clock })
+    }
+}
+
+/// Asks for a speaker. If it isn't there yet, [[Pool.fetch]] loads it. One that couldn't be loaded is tried again.
+pub fn Pool.want(p: Pool, speaker: u64) -> Ready {
+    let ready = p.board.with { mut b =>
+        b.broken.retain { x => x.0 != speaker }
+        let ready = b.ready_for(speaker)
+        if ready is .Soon && !b.closed && !b.wanted.contains(speaker) { b.wanted.push(speaker) }
+        ready
+    }
+    if ready is .Soon { let _ = p.call.try_send(true) }
+    ready
+}
+
+/// What came of [[Pool.want]].
+pub fn Pool.ready(p: Pool, speaker: u64) -> Ready { p.board.with { b => b.ready_for(speaker) } }
+
+priv fn Board.ready_for(b: Board, speaker: u64) -> Ready {
+    if speaker == 0 || b.guests.view_linear().any({ g => g.place == speaker }) { return .Yes }
+    if b.broken.find({ x => x.0 == speaker }) is .Some((_, why)) { return .No(why.clone()) }
+    .Soon
+}
+
+/// Speaker `place`, if it was loaded. The caller releases it.
+priv fn Pool.guest(p: Pool, place: u64) -> Option<std.sync.Shared<Speaker>> {
+    p.board.with { mut b =>
+        let guests = b.guests.view_linear()
+        for i in 0..guests.len() { if guests[i].place == place { return .Some(guests[i].speaker.share()) } }
+        .None
+    }
+}
+
+/// [[Speaker.can_say]] for a speaker other than the first.
+pub fn Pool.can_say(p: Pool, speaker: u64, text: str) -> bool {
+    let .Some(s) = p.guest(speaker) else { return false }
+    let can = s.with { x => x.can_say(text) }
+    s.release()
+    can
+}
+
+/// The threads of all hands, for a [[Share]] of whoever loads a speaker.
+pub fn Pool.threads(p: Pool) -> std.sync.Shared<std.sync.Atomic<u64>> { p.width.share() }
+
+/// Adds the next pieces of text `id`. With `whole`, they are the last.
+pub fn Pool.add(p: Pool, id: u64, pieces: [Piece], whole: bool) {
+    p.board.with { mut b =>
+        let clock = b.clock
+        let .Some(i) = b.texts.find_index({ t => t.id == id }) else { return }
+        let todo: Vec<Piece> = [pieces[pieces.len() - 1 - k].clone() for k in 0..pieces.len()]
+        todo.append_move(std.mem.take(mut b.texts[i].todo))
+        if b.texts[i].todo.is_empty() { b.texts[i].turn = std.num.max(b.texts[i].turn, clock) }
+        b.texts[i].todo = move todo
+        b.texts[i].whole = whole
+        end_if_over(mut b, i)
+    }
+    let _ = p.bell.try_send(true)
+    let _ = p.news.try_send(true)
+}
+
+/// Forgets text `id`. What is being made of it still takes its time.
+pub fn Pool.cancel(p: Pool, id: u64) {
+    p.board.with { mut b =>
+        b.texts.retain { t => t.id != id }
+        b.ready.retain { e => match e { .Sound { id: x, .. } => x != id, .Done { id: x } => x != id, .Failed { id: x, .. } => x != id } }
+    }
+}
+
+/// Sets how many threads all hands together may use from now on.
+pub fn Pool.allow(p: Pool, threads: u64) {
+    let more = p.board.with { mut b =>
+        let more = threads > b.limit
+        b.limit = threads
+        more
+    }
+    p.width.with { n => n.store(threads, .Relaxed) }
+    if more { let _ = p.bell.try_send(true) }
+}
+
+/// Whether any text is still being spoken, or has news.
+pub fn Pool.has_work(p: Pool) -> bool { p.board.with { b => !b.texts.is_empty() || !b.ready.is_empty() || !b.wanted.is_empty() } }
+
+/// Whether a text hasn't had its first sound yet, or a speaker is still to come.
+pub fn Pool.someone_waits(p: Pool) -> bool { p.board.with { b => b.texts.any({ t => t.back == 0 }) || !b.wanted.is_empty() } }
+
+/// What has happened since the last call. If nothing has, waits for up to `wait_ns`.
+pub fn Pool.events(p: Pool, wait_ns: u64) -> Vec<Event> {
+    let found = p.board.with { mut b => std.mem.take(mut b.ready) }
+    if !found.is_empty() || wait_ns == 0 { return found }
+    let _ = p.news.recv_timeout(wait_ns)
+    p.board.with { mut b => std.mem.take(mut b.ready) }
+}
+
+/// Lets the hands go once they have finished what they are at.
+pub fn Pool.close(p: Pool) {
+    p.board.with { mut b =>
+        b.closed = true
+        b.texts.clear()
+        b.wanted.clear()
+    }
+    p.call.close()
+    p.bell.close()
+    p.news.close()
+}
+
+/// The work of all hands, until [[Pool.close]]. `s` is the first speaker, number 0.
+pub fn Pool.run(p: Pool, s: Speaker) needs { std.tasks.Tasks } {
+    p.board.with { mut b => b.room = if s.net.is_pico() { ROOM } else { NANO_ROOM } }
+    let hands: Vec<u64> = [i for i in 0..p.hands]
+    // Each needs a thread of its own, also where the caller has fewer to give.
+    provide { Share(std.sync.Shared.new_atomic(p.hands)) } {
+        std.tasks.par_for(hands) { _i =>
+            p.work { mut w, t, mut out =>
+                if t.speaker == 0 { return say_on(p.width, s, mut w, t, mut out) }
+                let .Some(guest) = p.guest(t.speaker) else { return .Some("this language isn't loaded") }
+                let why = guest.with { g => say_on(p.width, g, mut w, t, mut out) }
+                guest.release()
+                why
+            }
+        }
+    }
+}
+
+/// The loading of speaker `place` is over.
+priv fn Board.settle(mut b: Board, place: u64) {
+    b.busy -= 1
+    b.wanted.retain { x => x != place }
+}
+
+/// Loads the speakers that [[Pool.want]] asks for, one after the other, until [[Pool.close]]. It runs on a task of its own beside
+/// [[Pool.run]], and counts as one of the hands meanwhile.
+pub fn Pool.fetch(p: Pool, load: (u64) -> Result<Speaker, Error>) {
+    loop {
+        let next: Option<u64> = p.board.with { mut b =>
+            if b.closed || b.wanted.is_empty() { return .None }
+            b.busy += 1
+            .Some(b.wanted[0])
+        }
+        let .Some(place) = next else {
+            if (try p.call.recv()) is .Err(_) { return }
+            continue
+        }
+        match move load(place) {
+            .Ok(speaker) => {
+                let guest = Guest { place, speaker: std.sync.Shared.new(move speaker) }
+                p.board.with { mut b =>
+                    b.settle(place)
+                    b.guests.push_linear(move guest)
+                }
+            }
+            .Err(e) => {
+                p.board.with { mut b =>
+                    b.settle(place)
+                    b.broken.push((place, e.message.clone()))
+                }
+            }
+        }
+        let _ = p.bell.try_send(true)
+        let _ = p.news.try_send(true)
+    }
+}
+
+priv fn say_on(threads: std.sync.Shared<std.sync.Atomic<u64>>, s: Speaker, mut w: bie.kitten.Workspace, t: Task, mut out: Vec<f32>) -> Option<str> needs { std.tasks.Tasks } {
+    provide { Share(threads.share()) } {
+        match try s.say(mut w, t.piece, t.voice, t.speed, mut out) { .Ok(_) => .None, .Err(e) => .Some(e.message.clone()) }
+    }
+}
+
+/// The work of one hand. `say` appends the sound of a task, or answers why it can't.
+fn Pool.work(p: Pool, say: (mut bie.kitten.Workspace, Task, mut Vec<f32>) -> Option<str>) {
+    let sound: Vec<f32> = []
+    loop {
+        let .Some((task, space)) = p.take() else {
+            if (try p.bell.recv()) is .Err(_) { return }
+            continue
+        }
+        // There may be work for another hand too. It wakes the next one.
+        let _ = p.bell.try_send(true)
+        sound.clear()
+        let mine = move space
+        let why = say(mut mine.work, task, mut sound)
+        p.put_back(task, move mine, to_bytes(sound), why)
+    }
+}
+
+priv fn to_bytes(samples: [f32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(samples.len() * 2)
+    for x in samples { out.push_u16_le(std.f32.round(std.num.clamp(x, -1.0, 1.0) * 32767.0).to_i32().to_u16()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The piece a hand should work on now, if there is one.
+fn Pool.take(p: Pool) -> Option<(Task, Space)> {
+    p.board.with { mut b =>
+        if b.closed || b.busy >= b.limit { return .None }
+        let best: Option<u64> = .None
+        for k in 0..b.texts.len() {
+            let t = b.texts[k]
+            // Until its first sound is out, a text gets all it can use for that.
+            if t.todo.is_empty() || t.taken - t.back >= (if t.back == 0 { 1 } else { p.each }) { continue }
+            if best is .Some(j) && b.texts[j].turn <= t.turn { continue }
+            best = .Some(k)
+        }
+        let k = best ?? return .None
+        let last = b.texts[k].todo.len() - 1
+        let sp = b.texts[k].speed
+        let slow = if sp.is_finite() && sp >= 0.25 { std.num.min(sp, 1.0) } else { 0.25 }
+        let cost = ((length(b.texts[k].todo[last].text) + AROUND).to_f32() / slow).to_u64()
+        // Others don't slip past a piece that is too long for now, or it would never get its turn.
+        let space = b.take_space(cost) ?? return .None
+        let piece = b.texts[k].todo.pop() ?? return .None
+        // Charge at least the silence common to every piece before admitting more newcomers.
+        b.clock = std.num.max(b.clock, b.texts[k].turn + AROUND)
+        b.texts[k].turn += cost
+        let place = b.texts[k].taken
+        b.texts[k].taken += 1
+        b.busy += 1
+        .Some((Task { id: b.texts[k].id, generation: b.texts[k].generation, place, piece, voice: b.texts[k].voice, speed: b.texts[k].speed, speaker: b.texts[k].speaker }, space))
+    }
+}
+
+/// A workspace for a piece of `cost`: the smallest that is large enough, or else a new one. `.None` if the pieces under way leave no room.
+priv fn Board.take_space(mut b: Board, cost: u64) -> Option<Space> {
+    let best: Option<u64> = .None
+    for i in 0..b.idle.len() {
+        if b.idle[i].size >= cost && !(best is .Some(j) && b.idle[j].size <= b.idle[i].size) { best = .Some(i) }
+    }
+    if best is .Some(i) { return .Some(b.idle.swap_remove(i) ?? return .None) }
+    let size = std.u64.saturating_add(cost, GRAIN - 1) / GRAIN * GRAIN
+    let spare: u64 = 0
+    for s in b.idle { spare += s.size }
+    // A piece on its own may be as long as it likes.
+    if b.held > spare && b.held - spare + size > b.room { return .None }
+    while b.held + size > b.room {
+        let s = b.idle.pop() ?? break
+        b.held -= s.size
+    }
+    b.held += size
+    .Some(Space { size, work: bie.kitten.Workspace.new() })
+}
+
+fn Pool.put_back(p: Pool, t: Task, move space: Space, move sound: Vec<u8>, why: Option<str>) {
+    p.board.with { mut b =>
+        let id = t.id
+        b.idle.push(move space)
+        b.busy -= 1
+        // The caller may already have opened a different text with this id.
+        let .Some(k) = b.texts.find_index({ x => x.generation == t.generation }) else { return }
+        if why is .Some(message) {
+            b.texts.retain { t => t.id != id }
+            b.ready.push(.Failed { id, message: message.clone() })
+            return
+        }
+        b.texts[k].back += 1
+        b.texts[k].early.insert(t.place, move sound)
+        loop {
+            let next = b.texts[k].sent
+            let .Some(bytes) = b.texts[k].early.remove(next) else { break }
+            b.texts[k].sent += 1
+            b.ready.push(.Sound { id, bytes })
+        }
+        end_if_over(mut b, k)
+    }
+    let _ = p.news.try_send(true)
+}
+
+priv fn end_if_over(mut b: Board, k: u64) {
+    if !b.texts[k].whole || !b.texts[k].todo.is_empty() || b.texts[k].sent < b.texts[k].taken { return }
+    let id = b.texts[k].id
+    b.texts.retain { t => t.id != id }
+    b.ready.push(.Done { id })
+}

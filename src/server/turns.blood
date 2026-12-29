@@ -1,0 +1,160 @@
+/// Tells when somebody begins and stops talking, by how loud it is against the noise of the room.
+///
+/// The level is that of 100 ms of sound, in dB, with low tones turned down: most of what hums is low. The noise is the lowest level of the
+/// last few seconds. How far speech must rise above it also goes by how far it did lately, so a hiss or somebody else far away counts for
+/// less while the speaker is loud. The numbers were chosen on some meetings and noises and tried on others, see `docs/benchmarks.md`.
+///
+/// With a [[bie.vad.Net]], speech is what the network takes for it instead, unless it is far softer than the speaker usually is.
+namespace bie.server
+
+priv const FRAME_MS: u64 = 20
+priv const FRAME_BYTES: u64 = FRAME_MS * SOUND_BYTES / 1000
+
+/// Frames that a level is the mean of.
+priv const SMOOTH: u64 = 5
+
+/// No room counts as more silent than this. In dB of full scale, after the low tones are turned down.
+priv const LEAST_NOISE: f32 = -78.0
+
+/// Frames in a block, and the blocks whose lowest level is the noise.
+priv const BLOCK: u64 = 25
+priv const BLOCKS: u64 = 8
+
+/// Somebody begins to talk when this many of the last `RECENT` frames were loud.
+priv const LOUD: u64 = 5
+priv const RECENT: u64 = 7
+
+/// How far under the speaker's usual level something always counts as loud.
+priv const NEAR_DB: f32 = 12.0
+
+/// The network's word counts if a level came this close to the speaker's usual one within the last frames. Others in the room are softer.
+priv const OWN_DB: f32 = 20.0
+priv const OWN_FRAMES: u64 = 30
+
+/// How much less sure of speech the network may be while somebody talks. Its makers use the same.
+priv const SLACK: f32 = 0.15
+
+@derive(Eq, Show, Copy)
+enum Change { None, Began, Ended }
+
+struct TurnFinder {
+    /// How much louder than the noise speech has to be, 0 to 1. 0.5 is what the numbers here are for.
+    threshold: f32 = 0.5
+    /// How long somebody must be silent to have stopped.
+    silence_ms: u64 = 500
+    talking: bool = false
+    /// Of the frame under way.
+    energy: f64 = 0.0
+    bytes: u64 = 0
+    before: f32 = 0.0
+    /// Levels of the last frames.
+    levels: [f32; 5] = [0.0; 5]
+    /// Frames so far, and the last loud one.
+    frames: u64 = 0
+    last_loud: u64 = 0
+    /// The lowest level of the block under way, and of the last ones.
+    low: f32 = 0.0
+    lows: [f32; 8] = [0.0; 8]
+    /// How far speech has risen above the noise lately.
+    near: f32 = 0.0
+    peak: f32 = 0.0
+    /// The last frames, one bit for each, set if it was loud.
+    recent: u64 = 0
+    /// Only with a network: what it remembers, and the samples of the frame under way.
+    voice: Option<bie.vad.Voice> = .None
+    samples: Vec<f32> = []
+    /// How loud the speaker is, and the last frame that came close to it.
+    usual: f32 = -200.0
+    last_own: u64 = 0
+}
+
+/// Listens to `sound` from byte `at` on, up to its end or to the end of a frame that changes something.
+fn TurnFinder.next(mut f: TurnFinder, net: Option<bie.vad.Net>, sound: [u8], mut at: u64) -> Change {
+    while at + 1 < sound.len() {
+        let raw = sound[at].to_u16() | sound[at + 1].to_u16() << 8
+        let x = (if raw >= 32_768 { raw.to_f32() - 65_536.0 } else { raw.to_f32() }) / 32_768.0
+        let y = x - 0.95 * f.before
+        f.before = x
+        f.energy += (y * y).to_f64()
+        if net is .Some(_) { f.samples.push(x) }
+        f.bytes += 2
+        at += 2
+        if f.bytes == FRAME_BYTES {
+            let level = 10.0 * std.f64.log10(f.energy / (FRAME_BYTES / 2).to_f64() + 1.0e-10)
+            f.energy = 0.0
+            f.bytes = 0
+            let change = f.frame(net, level.to_f32())
+            if !(change is .None) { return change }
+        }
+    }
+    at = sound.len()
+    .None
+}
+
+/// Takes in the level of a frame.
+priv fn TurnFinder.frame(mut f: TurnFinder, net: Option<bie.vad.Net>, level: f32) -> Change {
+    f.levels[f.frames % SMOOTH] = level
+    f.frames += 1
+    let n = std.num.min(f.frames, SMOOTH)
+    let sum: f32 = 0.0
+    for i in 0..n { sum += f.levels[i] }
+    let mean = sum / n.to_f32()
+    let loud = if net is .Some(n) { f.is_voice(n, mean) } else { f.is_loud(mean) }
+    if f.talking {
+        if loud { f.last_loud = f.frames }
+        if (f.frames - f.last_loud) * FRAME_MS < f.silence_ms { return .None }
+        f.follow(false)
+        return .Ended
+    }
+    f.recent = (f.recent << 1 | (if loud { 1u64 } else { 0 })) & ((1 << RECENT) - 1)
+    if !loud || f.recent.popcount() < LOUD { return .None }
+    f.follow(true)
+    .Began
+}
+
+/// Whether a frame of this level counts as speech by its loudness alone.
+priv fn TurnFinder.is_loud(mut f: TurnFinder, mean: f32) -> bool {
+    if (f.frames - 1) % BLOCK == 0 {
+        if f.frames > 1 {
+            f.lows[((f.frames - 1) / BLOCK - 1) % BLOCKS] = f.low
+        }
+        f.low = mean
+    }
+    f.low = std.f32.min(f.low, mean)
+    let noise = f.low
+    for i in 0..std.num.min((f.frames - 1) / BLOCK, BLOCKS) { noise = std.f32.min(noise, f.lows[i]) }
+    let above = std.f32.max(mean - std.f32.max(noise, LEAST_NOISE), 0.0)
+    f.near += (above - f.near) * 0.3
+    // It forgets 1 dB each second.
+    f.peak = std.f32.max(f.near, f.peak - 0.001 * FRAME_MS.to_f32())
+    let least = f.threshold * (if f.talking { 8.0f32 } else { 14.0 })
+    let part = f.threshold * (if f.talking { 0.6f32 } else { 0.8 })
+    above > std.f32.max(least, std.f32.min(part * f.peak, f.peak - NEAR_DB))
+}
+
+/// The same with the network, which gets the sound of the frame.
+priv fn TurnFinder.is_voice(mut f: TurnFinder, net: bie.vad.Net, mean: f32) -> bool {
+    // It can't fail: the rate is a constant that fits.
+    if f.voice is .None { f.voice = (try bie.vad.Voice.new((SOUND_BYTES / 2).to_u32())).ok() }
+    let chance: f32 = 0.0
+    if std.mem.replace(mut f.voice, .None) is .Some(v) {
+        v.hear(net, f.samples)
+        chance = v.chance
+        f.voice = .Some(v)
+    }
+    f.samples.clear()
+    // It forgets half a dB each second.
+    f.usual -= 0.0005 * FRAME_MS.to_f32()
+    if chance > f.threshold { f.usual = std.f32.max(f.usual, mean) }
+    if mean > f.usual - OWN_DB { f.last_own = f.frames }
+    let least = if f.talking { std.f32.max(f.threshold - SLACK, std.f32.min(f.threshold, 0.01)) } else { f.threshold }
+    chance > least && f.frames - f.last_own < OWN_FRAMES
+}
+
+/// Goes by what others know about whether somebody talks.
+fn TurnFinder.follow(mut f: TurnFinder, talking: bool) {
+    if f.talking == talking { return }
+    f.talking = talking
+    f.recent = 0
+    f.last_loud = f.frames
+}

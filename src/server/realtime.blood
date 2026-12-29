@@ -1,0 +1,574 @@
+/// The part of OpenAI's realtime API that writes down speech while someone talks: JSON events over a WebSocket. A [[Session]] is one
+/// client. It reads what the client says, passes the sound on to [[LiveEars]], and tells the client what they hear.
+///
+/// The client's text is hostile. A bad event is answered with an `error` event and changes nothing.
+namespace bie.server
+
+/// The most sound of one client that may wait: 20 seconds. Until some of it is heard, the client is not read on. One message
+/// can go over it by its own length.
+priv const MAX_WAITING: u64 = 20 * SOUND_BYTES
+
+/// Bytes of a second of sound: 16-bit samples at 24 kHz, the only format there is.
+pub const SOUND_BYTES: u64 = 48_000
+
+/// The most turns of one client that may still be written down while it goes on.
+priv const MAX_ENDING: u64 = 4
+
+/// The longest `event_id`, as in OpenAI's API.
+priv const MAX_EVENT_ID: u64 = 512
+
+/// Adds events with the text that may still change. Not part of OpenAI's API.
+priv const TENTATIVE: str = "item.input_audio_transcription.tentative"
+
+/// How often a client gets news, by the name it gives as `delay`. A longer step costs less and settles on fewer mistakes.
+priv const DELAYS: [(str, u64); 5] = [("minimal", 100), ("low", 200), ("medium", 500), ("high", 1000), ("xhigh", 2000)]
+
+/// How the server finds the end of a turn, if the client doesn't tell. The defaults are those of OpenAI's API.
+@derive(Eq, Copy)
+struct TurnRule { threshold: f64 = 0.5, prefix_ms: u64 = 300, silence_ms: u64 = 500 }
+
+/// The longest `prefix_padding_ms` and `silence_duration_ms`, and the shortest of the latter.
+priv const MOST_MS: u64 = 10_000
+priv const LEAST_SILENCE_MS: u64 = 100
+
+/// What a client can choose.
+struct Wishes {
+    /// An index of `DELAYS`.
+    delay: u64 = 1
+    language: str = ""
+    languages: Vec<str> = []
+    tentative: bool = false
+    /// None if the client commits.
+    turns: Option<TurnRule> = .Some(TurnRule {})
+}
+
+/// A turn of a speaker: the sound up to a `commit`.
+struct Item {
+    /// Its stream, unique in the server.
+    stream: u64
+    name: str
+    /// Bytes of sound that came, and how many of them the ears have taken in.
+    came: u64 = 0
+    taken: u64 = 0
+    /// All that was settled.
+    said: str = ""
+    tentative: str = ""
+}
+
+struct Session {
+    /// Which client it is. The numbers of its streams begin with it, see [[caller_of]].
+    caller: u64
+    /// Makes names unique between sessions and between runs of the server.
+    salt: u64
+    named: u64 = 0
+    wishes: Wishes = Wishes {}
+    /// What is being said, once there is sound of it.
+    now: Option<Item> = .None
+    /// Turns that are over, oldest first, whose end isn't written down yet.
+    ending: Vec<Item> = []
+    /// The last item that was committed.
+    before: str = ""
+    finder: TurnFinder = TurnFinder {}
+    /// Bytes of sound that came.
+    came: u64 = 0
+    /// The last of them that no item has taken. Some of it belongs to the next turn.
+    held: Vec<u8> = []
+    /// Sound of the last message that the network has yet to hear, from byte `rest_at` on.
+    rest: Vec<u8> = []
+    rest_at: u64 = 0
+}
+
+priv fn Session.new_name(mut s: Session, kind: str) -> str {
+    s.named += 1
+    let out = std.bytes.Bytes.new()
+    out.push_str(kind)
+    out.push_hex(s.salt, 16, .Lower)
+    out.push_hex(s.named, 8, .Lower)
+    out.to_str() ?? ""
+}
+
+/// Starts an event of the server.
+priv fn Session.event(mut s: Session, kind: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":\"$kind\",\"event_id\":\"${s.new_name("event_")}\"")
+    out
+}
+
+/// The same for one about `item`.
+priv fn Session.item_event(mut s: Session, kind: str, item: str) -> std.bytes.Bytes {
+    let out = s.event("conversation.item.input_audio_transcription.$kind")
+    out.push_str(",\"item_id\":\"$item\",\"content_index\":0")
+    out
+}
+
+priv fn finish_event(mut w: Wire, move out: std.bytes.Bytes) {
+    out.push_str("}")
+    w.send(out)
+}
+
+/// Tells the client what holds: right after it came, and whenever it changes something.
+fn Session.describe(mut s: Session, o: Options, kind: str, mut w: Wire) {
+    let out = s.event(kind)
+    let id = "sess_"
+    id.push(s.wishes_id())
+    out.push_str(",\"session\":{\"type\":\"transcription\",\"object\":\"realtime.transcription_session\",\"id\":\"$id\",\"audio\":{\"input\":{")
+    out.push_str("\"format\":{\"type\":\"audio/pcm\",\"rate\":24000},\"transcription\":{\"model\":")
+    std.json.push_str(mut out, o.listener_id)
+    if s.wishes.language != "" {
+        out.push_str(",\"language\":")
+        std.json.push_str(mut out, s.wishes.language)
+    }
+    if !s.wishes.languages.is_empty() {
+        out.push_str(",\"languages\":[")
+        for i in 0..s.wishes.languages.len() {
+            if i > 0 { out.push_str(",") }
+            std.json.push_str(mut out, s.wishes.languages[i])
+        }
+        out.push_str("]")
+    }
+    out.push_str(",\"delay\":\"${DELAYS[s.wishes.delay].0}\"},\"noise_reduction\":null,\"turn_detection\":")
+    if s.wishes.turns is .Some(t) {
+        out.push_str("{\"type\":\"server_vad\",\"threshold\":${t.threshold},\"prefix_padding_ms\":${t.prefix_ms},\"silence_duration_ms\":${t.silence_ms}}")
+    } else { out.push_str("null") }
+    out.push_str("}},\"include\":")
+    out.push_str(if s.wishes.tentative { "[\"$TENTATIVE\"]}" } else { "null}" })
+    finish_event(mut w, move out)
+}
+
+priv fn Session.wishes_id(s: Session) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_hex(s.salt, 16, .Lower)
+    out.to_str() ?? ""
+}
+
+/// Whether the client should wait before it says more.
+fn Session.is_full(s: Session) -> bool {
+    let waiting = s.held.len()
+    if s.now is .Some(i) { waiting += i.came - i.taken }
+    for i in s.ending { waiting += i.came - i.taken }
+    waiting >= MAX_WAITING || s.ending.len() >= MAX_ENDING
+}
+
+/// The client that a stream belongs to.
+fn caller_of(stream: u64) -> u64 { stream >> 32 }
+
+/// Answers one message of the client.
+fn Session.take(mut s: Session, message: [u8], o: Options, mut w: Wire) needs { LiveEars } {
+    let event_id = ""
+    try {
+        let doc = std.json.Doc.parse_bytes(message) catch {
+            e => fail ApiError { message: "The event isn't valid JSON: ${e.format()}", code: "invalid_json" }
+        }
+        let root = doc.root()
+        if !root.is_object() { fail ApiError { message: "An event must be a JSON object.", code: "invalid_event" } }
+        if root.get("event_id") is .Some(v) && !v.is_null() {
+            let id = want_str(v, "event_id")?
+            if id.len() > MAX_EVENT_ID { fail bad("event_id", "'event_id' is over $MAX_EVENT_ID bytes.") }
+            event_id = id
+        }
+        let kind = want_str(root.get("type") ?? fail ApiError { message: "The 'type' field is missing.", param: "type", code: "invalid_event" }, "type")?
+        match kind {
+            "input_audio_buffer.append" => {
+                let sound = read_sound_field(root)?
+                s.hear(sound, o, mut w)
+            }
+            "input_audio_buffer.commit" => {
+                only_fields(root, [])?
+                if s.now is .None {
+                    fail ApiError {
+                        message: if s.wishes.turns is .Some(_) {
+                            "There is no speech to commit. The server commits every turn itself, unless 'turn_detection' is null."
+                        } else { "There is no sound to commit. Send some with input_audio_buffer.append first." }
+                        code: "input_audio_buffer_commit_empty"
+                    }
+                }
+                s.commit(mut w)
+            }
+            "input_audio_buffer.clear" => {
+                only_fields(root, [])?
+                if std.mem.replace(mut s.now, .None) is .Some(i) { LiveEars.forget(i.stream) }
+                s.held.clear()
+                finish_event(mut w, s.event("input_audio_buffer.cleared"))
+            }
+            "session.update" => {
+                only_fields(root, ["session"])?
+                s.wishes = read_session(root.get("session") ?? fail ApiError { message: "'session' is missing.", param: "session", code: "missing_required_parameter" }, o, s.wishes)?
+                s.describe(o, "session.updated", mut w)
+            }
+            "transcription_session.update" => fail ApiError {
+                message: "This event is from the beta of the API. Send 'session.update' with 'session.type' set to 'transcription'."
+                param: "type"
+                code: "unsupported_event"
+            }
+            _ => fail ApiError {
+                message: "'${short(kind)}' isn't supported. This server takes session.update, input_audio_buffer.append, input_audio_buffer.commit and input_audio_buffer.clear."
+                param: "type"
+                code: "unsupported_event"
+            }
+        }
+    } catch { e => s.complain(e, event_id, mut w) }
+}
+
+/// `text`, if it isn't too long to repeat.
+priv fn short(text: str) -> str { if text.len() <= 64 { text.clone() } else { "${text[..text.floor_char_boundary(64)]}..." } }
+
+/// Reports `e`, caused by the client's event `cause`, which may have no name.
+fn Session.complain(mut s: Session, e: ApiError, cause: str, mut w: Wire) {
+    let out = s.event("error")
+    out.push_str(",\"error\":{\"type\":")
+    std.json.push_str(mut out, e.kind)
+    out.push_str(",\"code\":")
+    push_or_null(mut out, e.code)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, e.message)
+    out.push_str(",\"param\":")
+    push_or_null(mut out, e.param)
+    out.push_str(",\"event_id\":")
+    push_or_null(mut out, cause)
+    out.push_str("}")
+    finish_event(mut w, move out)
+}
+
+/// Takes sound for the item under way, or for a new one.
+priv fn Session.hear(mut s: Session, sound: [u8], o: Options, mut w: Wire) needs { LiveEars } {
+    if sound.is_empty() { return }
+    // The network takes 1 ms for a second of sound, and a message can hold 16 seconds: others get their turn in between.
+    if o.voices is .Some(_) && s.wishes.turns is .Some(_) && sound.len() > SOUND_BYTES {
+        s.rest = sound.to_vec()
+        s.rest_at = 0
+        s.go_on(o, mut w)
+        return
+    }
+    let .Some(rule) = s.wishes.turns else {
+        s.came += sound.len()
+        if s.now is .None { s.begin() }
+        s.pass_on(sound)
+        return
+    }
+    s.finder.threshold = rule.threshold.to_f32()
+    s.finder.silence_ms = rule.silence_ms
+    let at: u64 = 0
+    while at < sound.len() {
+        // A `commit`, a `clear`, a failure or a new rule may have begun or ended the item.
+        s.finder.follow(s.now is .Some(_))
+        let from = at
+        let change = s.finder.next(o.voices, sound, mut at)
+        s.came += at - from
+        if s.now is .Some(_) { s.pass_on(sound[from..at]) } else { s.held.push_bytes(sound[from..at]) }
+        match change {
+            .Began => {
+                s.keep(rule.prefix_ms, 0)
+                let start = s.came - s.held.len()
+                s.begin()
+                s.tell_turn("speech_started", "audio_start_ms", start, mut w)
+            }
+            .Ended => {
+                s.tell_turn("speech_stopped", "audio_end_ms", s.came, mut w)
+                s.commit(mut w)
+            }
+            .None => if s.now is .None { s.keep(rule.prefix_ms, SOUND_BYTES) }
+        }
+    }
+}
+
+/// Whether sound of the last message is left. It comes before anything else the client said.
+fn Session.has_rest(s: Session) -> bool { s.rest_at < s.rest.len() }
+
+/// Hears the next second of it.
+fn Session.go_on(mut s: Session, o: Options, mut w: Wire) needs { LiveEars } {
+    let rest = std.mem.take(mut s.rest)
+    let to = std.num.min(s.rest_at + SOUND_BYTES, rest.len())
+    s.hear(rest[s.rest_at..to], o, mut w)
+    s.rest_at = to
+    if to < rest.len() { s.rest = rest }
+}
+
+/// Opens an item, with the held sound at its start.
+priv fn Session.begin(mut s: Session) needs { LiveEars } {
+    let name = s.new_name("item_")
+    let stream = s.caller << 32 | (s.named & 0xffff_ffff)
+    s.now = .Some(Item { stream, name })
+    LiveEars.open(stream, DELAYS[s.wishes.delay].1)
+    let held = std.mem.take(mut s.held)
+    s.pass_on(held)
+}
+
+/// Passes `sound` on to the ears, for the item under way.
+priv fn Session.pass_on(mut s: Session, sound: [u8]) needs { LiveEars } {
+    if sound.is_empty() { return }
+    if std.mem.replace(mut s.now, .None) is .Some(i) {
+        i.came += sound.len()
+        LiveEars.hear(i.stream, sound)
+        s.now = .Some(i)
+    }
+}
+
+/// Forgets the held sound but for what a turn that is noticed now begins with, once there are `spare` bytes too many. Doing it for every
+/// message would let a client that sends two bytes at a time have half a megabyte moved for each.
+priv fn Session.keep(mut s: Session, prefix_ms: u64, spare: u64) {
+    let most = (prefix_ms + RECENT * FRAME_MS) * SOUND_BYTES / 1000
+    if s.held.len() > most + spare { s.held = s.held[s.held.len() - most..].to_vec() }
+}
+
+/// Says that a turn began or ended after `at` bytes of all sound.
+priv fn Session.tell_turn(mut s: Session, kind: str, field: str, at: u64, mut w: Wire) {
+    let item = if s.now is .Some(i) { i.name.clone() } else { "" }
+    let out = s.event("input_audio_buffer.$kind")
+    out.push_str(",\"$field\":${at * 1000 / SOUND_BYTES},\"item_id\":\"$item\"")
+    finish_event(mut w, move out)
+}
+
+/// Ends the item under way, if there is one.
+priv fn Session.commit(mut s: Session, mut w: Wire) needs { LiveEars } {
+    let .Some(i) = std.mem.replace(mut s.now, .None) else { return }
+    LiveEars.end(i.stream)
+    let out = s.event("input_audio_buffer.committed")
+    out.push_str(",\"previous_item_id\":")
+    push_or_null(mut out, s.before)
+    out.push_str(",\"item_id\":\"${i.name}\"")
+    finish_event(mut w, move out)
+    s.before = i.name.clone()
+    s.ending.push(i)
+}
+
+/// Passes on what was heard. Answers with the seconds of an item that is done.
+fn Session.pass(mut s: Session, n: LiveNews, mut w: Wire) -> f64 {
+    let current = s.now is .Some(i) && i.stream == n.id
+    let at = s.ending.find_index({ i => i.stream == n.id })
+    let item: Option<Item> = if current { std.mem.replace(mut s.now, .None) } else if at is .Some(k) { (try s.ending.remove(k)).ok() } else { .None }
+    // Forgotten by a `clear`.
+    let .Some(i) = item else { return 0.0 }
+    i.taken = n.taken
+    if n.settled != "" {
+        i.said.push(n.settled)
+        let out = s.item_event("delta", i.name)
+        out.push_str(",\"delta\":")
+        std.json.push_str(mut out, n.settled)
+        finish_event(mut w, move out)
+    }
+    // It says the whole of it each time, so a client that doesn't keep up can do without some.
+    let changed = n.tentative != i.tentative || (n.settled != "" && n.tentative != "")
+    if s.wishes.tentative && changed && n.end is .Not && w.unsent() < TX_HIGH {
+        i.tentative = n.tentative.clone()
+        let out = s.item_event("tentative", i.name)
+        out.push_str(",\"text\":")
+        // Goes right behind what is settled, like a delta.
+        std.json.push_str(mut out, if i.said == "" || n.tentative == "" || n.tentative.starts_with(" ") { n.tentative.clone() } else { " ${n.tentative}" })
+        finish_event(mut w, move out)
+    }
+    match n.end {
+        .Not => {
+            if current { s.now = .Some(i) } else { s.ending.insert(at ?? 0, i) ?? () }
+            return 0.0
+        }
+        .Done => {
+            let out = s.item_event("completed", i.name)
+            out.push_str(",\"transcript\":")
+            std.json.push_str(mut out, i.said)
+            out.push_str(",\"usage\":{\"type\":\"duration\",\"seconds\":${sound_seconds(i.came)}}")
+            finish_event(mut w, move out)
+        }
+        .Failed(why) => {
+            let out = s.item_event("failed", i.name)
+            out.push_str(",\"error\":{\"type\":\"server_error\",\"code\":\"transcription_failed\",\"message\":")
+            std.json.push_str(mut out, why)
+            out.push_str(",\"param\":null}")
+            finish_event(mut w, move out)
+        }
+    }
+    sound_seconds(i.came)
+}
+
+priv fn sound_seconds(bytes: u64) -> f64 { bytes.to_f64() / SOUND_BYTES.to_f64() }
+
+/// Lets go of everything that is still being heard.
+fn Session.leave(mut s: Session) needs { LiveEars } {
+    s.rest.clear()
+    let all = std.mem.take(mut s.ending)
+    if std.mem.replace(mut s.now, .None) is .Some(i) { all.push(i) }
+    for i in all { LiveEars.forget(i.stream) }
+}
+
+/// Refuses an event with fields other than `known` and those that all have.
+priv fn only_fields(root: std.json.DocNode, known: Vec<str>) fails { ApiError } {
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        let key = f.key_str()
+        if key != "type" && key != "event_id" && !known.contains(key) && !f.value.is_null() { fail unsupported(short(key)) }
+    }
+}
+
+/// The samples of an `input_audio_buffer.append`.
+priv fn read_sound_field(root: std.json.DocNode) -> Vec<u8> fails { ApiError } {
+    only_fields(root, ["audio"])?
+    let v = root.get("audio") ?? fail ApiError { message: "'audio' is missing.", param: "audio", code: "missing_required_parameter" }
+    let text = v.as_str_bytes() ?? fail bad("audio", "'audio' must be a string.")
+    let sound = std.enc.base64_decode_vec(text, .Standard) catch { std.Malformed { .. } => fail bad("audio", "'audio' isn't valid base64.") }
+    if sound.len() % 2 != 0 { fail bad("audio", "'audio' must hold whole samples of 16 bits.") }
+    sound
+}
+
+/// `v` as an object, or nothing if it is null.
+priv fn want_object(v: std.json.DocNode, name: str) -> bool fails { ApiError } {
+    if v.is_null() { return false }
+    if !v.is_object() { fail bad(name, "'$name' must be an object.") }
+    true
+}
+
+/// Reads the `session` of an update. What it leaves out stays as in `old`.
+priv fn read_session(v: std.json.DocNode, o: Options, old: Wishes) -> Wishes needs { LiveEars } fails { ApiError } {
+    let wishes = old.clone()
+    if !v.is_object() { fail bad("session", "'session' must be an object.") }
+    let kind = want_str(v.get("type") ?? fail ApiError { message: "'session.type' is missing.", param: "session.type", code: "missing_required_parameter" }, "session.type")?
+    if kind != "transcription" { fail bad("session.type", "'session.type' must be transcription. This server doesn't hold conversations.") }
+    let it = v.fields()
+    while it.next(v) is .Some(f) {
+        match f.key_str() {
+            "type" => {}
+            "audio" => {
+                if !want_object(f.value, "session.audio")? { continue }
+                let parts = f.value.fields()
+                while parts.next(f.value) is .Some(p) {
+                    let key = p.key_str()
+                    if p.value.is_null() { continue }
+                    if key != "input" { fail unsupported("session.audio.${short(key)}") }
+                    read_input_settings(p.value, o, mut wishes)?
+                }
+            }
+            "include" => {
+                wishes.tentative = false
+                if f.value.is_null() { continue }
+                if !f.value.is_array() { fail bad("session.include", "'session.include' must be an array.") }
+                let all = f.value.elems()
+                while all.next(f.value) is .Some(x) {
+                    if want_str(x, "session.include")? != TENTATIVE { fail bad("session.include", "'session.include' can only hold $TENTATIVE here.") }
+                    wishes.tentative = true
+                }
+            }
+            key => if !f.value.is_null() { fail unsupported("session.${short(key)}") }
+        }
+    }
+    wishes
+}
+
+priv fn read_input_settings(v: std.json.DocNode, o: Options, mut wishes: Wishes) needs { LiveEars } fails { ApiError } {
+    let name = "session.audio.input"
+    let _ = want_object(v, name)?
+    let it = v.fields()
+    while it.next(v) is .Some(f) {
+        let key = f.key_str()
+        if key == "turn_detection" {
+            wishes.turns = read_turn_rule(f.value)?
+            continue
+        }
+        // `null` turns noise reduction off, and is the default for the others.
+        if f.value.is_null() { continue }
+        match key {
+            "format" => {
+                let kind = f.value.get("type")
+                let rate = f.value.get("rate")
+                let pcm = kind is .Some(k) && (k.as_str() ?? "") == "audio/pcm"
+                if !pcm || rate is .Some(r) && !r.is_null() && r.as_u64() != .Some(24000) {
+                    fail bad("$name.format", "'$name.format' must be {\"type\": \"audio/pcm\", \"rate\": 24000}: 16-bit little-endian mono samples.")
+                }
+            }
+            "transcription" => read_transcription(f.value, o, mut wishes)?
+            _ => fail unsupported("$name.${short(key)}")
+        }
+    }
+}
+
+/// Reads `turn_detection`. What it leaves out has its default, whatever held before.
+priv fn read_turn_rule(v: std.json.DocNode) -> Option<TurnRule> fails { ApiError } {
+    let name = "session.audio.input.turn_detection"
+    if !want_object(v, name)? { return .None }
+    let kind = want_str(v.get("type") ?? fail ApiError { message: "'$name.type' is missing.", param: "$name.type", code: "missing_required_parameter" }, "$name.type")?
+    if kind != "server_vad" {
+        fail ApiError {
+            message: "This server only knows server_vad, which goes by how long somebody is silent, or null."
+            param: "$name.type"
+            code: "unsupported_parameter"
+        }
+    }
+    let t = TurnRule {}
+    let it = v.fields()
+    while it.next(v) is .Some(f) {
+        let key = f.key_str()
+        if f.value.is_null() || key == "type" { continue }
+        let path = "$name.${short(key)}"
+        match key {
+            "threshold" => {
+                t.threshold = f.value.as_f64() ?? -1.0
+                if !(t.threshold >= 0.0 && t.threshold <= 1.0) { fail bad(path, "'$path' must be a number from 0 to 1.") }
+            }
+            "prefix_padding_ms" => t.prefix_ms = want_ms(f.value, path, 0)?
+            "silence_duration_ms" => t.silence_ms = want_ms(f.value, path, LEAST_SILENCE_MS)?
+            // Only for conversations, but clients send them along.
+            "create_response" | "interrupt_response" => if f.value.as_bool() is .None { fail bad(path, "'$path' must be a boolean.") }
+            _ => fail unsupported(path)
+        }
+    }
+    .Some(t)
+}
+
+priv fn want_ms(v: std.json.DocNode, path: str, least: u64) -> u64 fails { ApiError } {
+    let n = v.as_u64() ?? MOST_MS + 1
+    if n < least || n > MOST_MS { fail bad(path, "'$path' must be a whole number from $least to $MOST_MS.") }
+    n
+}
+
+priv fn read_transcription(v: std.json.DocNode, o: Options, mut wishes: Wishes) needs { LiveEars } fails { ApiError } {
+    let name = "session.audio.input.transcription"
+    let _ = want_object(v, name)?
+    let it = v.fields()
+    while it.next(v) is .Some(f) {
+        let key = f.key_str()
+        let path = "$name.${short(key)}"
+        if f.value.is_null() && key != "language" && key != "languages" { continue }
+        match key {
+            "model" => {
+                let model = want_str(f.value, path)?
+                if model != o.listener_id { fail no_such_model(short(model), o.listener_id) }
+            }
+            "delay" => {
+                let want = want_str(f.value, path)?
+                wishes.delay = for i in 0..DELAYS.len() {
+                    if DELAYS[i].0 == want { break i }
+                } else { fail bad(path, "'$path' must be minimal, low, medium, high or xhigh.") }
+            }
+            "language" => {
+                wishes.language = if f.value.is_null() { "" } else { want_str(f.value, path)? }
+                check_ears(wishes.language, "", path)?
+            }
+            "languages" => wishes.languages = read_names(f.value, path, true)?
+            "prompt" => check_ears("", want_str(f.value, path)?, path)?
+            "keywords" => check_ears("", std.text.join(read_names(f.value, path, false)?, ", "), path)?
+            _ => fail unsupported(path)
+        }
+    }
+    if wishes.language != "" && !wishes.languages.is_empty() { fail bad("$name.languages", "Set either 'language' or 'languages'.") }
+}
+
+/// A list of strings, each a language the ears must know if `spoken`.
+priv fn read_names(v: std.json.DocNode, path: str, spoken: bool) -> Vec<str> needs { LiveEars } fails { ApiError } {
+    let names: Vec<str> = []
+    if v.is_null() { return names }
+    if !v.is_array() || v.len() > 100 { fail bad(path, "'$path' must be an array of at most 100 strings.") }
+    let it = v.elems()
+    while it.next(v) is .Some(x) {
+        let one = want_str(x, path)?
+        if spoken { check_ears(one, "", path)? }
+        names.push(one)
+    }
+    names
+}
+
+/// Asks the ears whether they can go by that.
+priv fn check_ears(language: str, hint: str, path: str) needs { LiveEars } fails { ApiError } {
+    if language.len() + hint.len() > MAX_HINT { fail bad(path, "'$path' is over $MAX_HINT bytes.") }
+    match LiveEars.check(language, hint) {
+        .None => {}
+        .Some(.Bad { message, .. }) => fail bad(path, message)
+        .Some(why) => fail ApiError.refused(why, .Listen)
+    }
+}

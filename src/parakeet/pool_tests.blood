@@ -1,0 +1,268 @@
+/// The pool without the network: which part is next and with how many threads, and what comes of failures, cancels and hang-ups.
+namespace bie.parakeet
+
+priv fn sound(seconds: u64) -> Vec<f32> { Vec.filled<f32>(seconds * 16000, 0.25) }
+
+priv fn make_pool(threads: u64, lanes: u64) -> bie.hear.Pool {
+    bie.hear.Pool.new(threads, lanes, pool_config())
+}
+
+priv fn ask(p: bie.hear.Pool, id: u64, seconds: u64) { p.submit(bie.zipfront.Request { id, samples: sound(seconds) }) }
+
+/// The seconds of the part that `hand` gets, or 0.
+priv fn grab(p: bie.hear.Pool, hand: u64) -> u64 {
+    let (maybe, _) = p.take(hand) { pcm, from => from + cut(pcm[from..]) }
+    let .Some(part) = move maybe else { return 0 }
+    let span = (part.to - part.from) / 16000
+    part.consume { _ => () }
+    span
+}
+
+priv fn give(p: bie.hear.Pool, hand: u64, text: str) { p.put_back(hand, .Ok(bie.hear.Transcript { text: text.clone(), tokens: 1 })) }
+
+/// The threads of the first `n` hands.
+priv fn threads(p: bie.hear.Pool, n: u64) -> Vec<u64> { [p.widths.view_linear()[i].with { w => w.load(.Relaxed) } for i in 0..n] }
+
+priv fn end(move p: bie.hear.Pool) {
+    p.close()
+    p.release()
+}
+
+test "the first part of a recording gets nearly all threads, and the others stop for it" {
+    let p = make_pool(8, 8)
+    ask(p, 1, 120)
+    assert grab(p, 0) >= 14 && threads(p, 1) == [8]
+    // Nobody takes a later part while someone waits for first words, but for one that goes on.
+    assert grab(p, 1) == 14 && threads(p, 2) == [7, 1] && grab(p, 2) == 0
+    give(p, 0, "a")
+    assert threads(p, 2)[1] == 8 && p.events(0) == [.Text { id: 1, text: "a" }]
+    for hand in 2..8u64 { assert grab(p, hand) > 0 }
+    assert grab(p, 0) == 0 && threads(p, 8)[1..] == [2, 1, 1, 1, 1, 1, 1]
+    // A short recording comes. The oldest part keeps a thread.
+    ask(p, 2, 5)
+    assert grab(p, 0) == 5 && threads(p, 8) == [7, 1, 0, 0, 0, 0, 0, 0]
+    ask(p, 3, 5)
+    assert grab(p, 8) == 5 && threads(p, 9) == [4, 1, 0, 0, 0, 0, 0, 0, 3]
+    // Parts that are ready too soon wait for those before them.
+    give(p, 3, "d")
+    give(p, 0, "short")
+    give(p, 8, "other")
+    assert p.events(0) == [
+        .Text { id: 2, text: "short" }, .Done { id: 2, text: "short", languages: [], words: [], prompt_tokens: 0, completion_tokens: 1 }
+        .Text { id: 3, text: "other" }, .Done { id: 3, text: "other", languages: [], words: [], prompt_tokens: 0, completion_tokens: 1 }
+    ]
+    give(p, 2, "c")
+    give(p, 1, "b")
+    assert p.events(0) == [.Text { id: 1, text: " b" }, .Text { id: 1, text: " c" }, .Text { id: 1, text: " d" }] && p.has_work()
+    end(move p)
+}
+
+test "a change of the threads reaches parts that are under way" {
+    let p = make_pool(4, 4)
+    ask(p, 1, 200)
+    let _ = grab(p, 0)
+    give(p, 0, "a")
+    for hand in 0..4u64 { assert grab(p, hand) > 0 }
+    assert threads(p, 4) == [1, 1, 1, 1]
+    p.allow(1)
+    assert threads(p, 4) == [1, 0, 0, 0]
+    p.allow(0)
+    assert threads(p, 4) == [0, 0, 0, 0] && grab(p, 4) == 0
+    p.allow(9)
+    assert threads(p, 4) == [3, 2, 2, 2]
+    p.allow(0)
+    // Or nobody could join them.
+    p.close()
+    assert threads(p, 4) == [1, 1, 1, 1]
+    p.release()
+}
+
+test "few threads take turns between new recordings and an old one" {
+    for limit in [1u64, 2, 3] {
+        let p = make_pool(limit, limit)
+        ask(p, 0, 60)
+        assert grab(p, 0) > 0
+        give(p, 0, "a")
+        let of_old: u64 = 0
+        for id in 1..=20u64 {
+            ask(p, id, 5)
+            if grab(p, 0) != 5 { of_old += 1 }
+            give(p, 0, "b")
+        }
+        // The rest of the old one is three parts.
+        assert of_old == 3
+        end(move p)
+    }
+}
+
+test "several long recordings get later parts in turns" {
+    let p = make_pool(1, 1)
+    for id in 1..=3u64 { ask(p, id, 60) }
+    let order: Vec<u64> = []
+    for _ in 0..12 {
+        assert grab(p, 0) >= 14
+        give(p, 0, "x")
+        for e in move p.events(0) { if e is .Text { id, .. } { order.push(id) } }
+    }
+    assert order == [1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3] && !p.has_work()
+    end(move p)
+}
+
+test "a cancelled recording says nothing more, also when its id is used again" {
+    let p = make_pool(2, 2)
+    ask(p, 7, 60)
+    assert grab(p, 0) >= 14
+    p.cancel(7)
+    p.cancel(8)
+    assert !p.has_work()
+    ask(p, 7, 3)
+    assert grab(p, 1) == 3
+    give(p, 0, "old")
+    assert p.events(0) == []
+    give(p, 1, "new")
+    assert p.events(0) == [.Text { id: 7, text: "new" }, .Done { id: 7, text: "new", languages: [], words: [], prompt_tokens: 0, completion_tokens: 1 }]
+    // Also its news.
+    ask(p, 9, 3)
+    let _ = grab(p, 0)
+    give(p, 0, "gone")
+    p.cancel(9)
+    assert p.events(0) == [] && !p.has_work()
+    end(move p)
+}
+
+test "a failure ends one recording, and nothing is sent after it" {
+    let p = make_pool(3, 3)
+    ask(p, 1, 60)
+    ask(p, 2, 3)
+    let _ = grab(p, 0)
+    assert grab(p, 1) == 3
+    give(p, 0, "a")
+    give(p, 1, "b")
+    let _ = p.events(0)
+    assert grab(p, 0) > 0 && grab(p, 1) > 0
+    p.put_back(1, .Err("why"))
+    give(p, 0, "c")
+    assert p.events(0) == [.Failed { id: 1, message: "why" }] && !p.has_work() && grab(p, 0) == 0
+    end(move p)
+}
+
+/// What a stand-in for the network hears: the whole seconds of a part.
+priv fn made_up(width: std.sync.Shared<std.sync.Atomic<u64>>, pcm: [f32]) -> Result<(str, u64), Error> needs { std.tasks.Tasks } {
+    provide { bie.hear.Gate(width) } {
+        // A few steps, so that parts stop and go on.
+        for _ in 0..20 { if std.tasks.Tasks.width() == 0 { return .Err(Error { message: "no threads" }) } }
+    }
+    if pcm[0] > 1.0 { return .Err(Error { message: "too loud" }) }
+    .Ok(("${pcm.len() / 16000}", 1))
+}
+
+priv fn work_made_up(
+    p: bie.hear.Pool,
+    hand: u64,
+    hear: (std.sync.Shared<std.sync.Atomic<u64>>, [f32]) -> Result<(str, u64), Error> from {},
+) {
+    p.work(hand, { pcm, from => from + cut(pcm[from..]) }) { width, move part =>
+        let res: Result<bie.hear.Transcript, str> = .Ok(bie.hear.Transcript {})
+        part.consume { pcm =>
+            res = match try voiced(pcm) {
+                .Ok(true) => match hear(width, pcm) { .Ok((text, tokens)) => .Ok(bie.hear.Transcript { text, tokens }), .Err(e) => .Err(e.message.clone()) }
+                .Ok(false) => .Ok(bie.hear.Transcript {})
+                .Err(e) => .Err(e.message.clone())
+            }
+        }
+        res
+    }
+}
+
+/// [[run_pool]] with that.
+fn run_made_up(p: bie.hear.Pool) needs { std.tasks.Tasks } {
+    let hands: Vec<u64> = [i for i in 0..p.hands()]
+    let all = std.sync.Shared.new_atomic(hands.len())
+    provide { bie.hear.Gate(all) } {
+        std.tasks.par_for(hands) { i => work_made_up(p, i) { width, pcm => made_up(width, pcm) } }
+    }
+    all.release_atomic()
+}
+
+test "many recordings at once on real threads, with cancels and changing threads" {
+    provide { std.tasks.PoolTasks } {
+        let want = ""
+        for lanes in [1u64, 3, 8] {
+            let p = make_pool(lanes, lanes)
+            let whole: Map<u64, str> = Map.new()
+            let pieces: Map<u64, str> = Map.new()
+            let failed: Vec<u64> = []
+            scope {
+                let hands = fork { run_made_up(p) }
+                for id in 0..60u64 { ask(p, id, [1u64, 0, 40, 5, 130][id % 5]) }
+                let bad = sound(60)
+                bad[900_000] = std.f32.NAN
+                p.submit(bie.zipfront.Request { id: 100, samples: move bad })
+                p.submit(bie.zipfront.Request { id: 101, samples: Vec.filled<f32>(16000, 2.0) })
+                p.submit(bie.zipfront.Request { id: 102, samples: Vec.filled<f32>(900_000, 0.0001) })
+                for id in 30..40u64 { p.cancel(id) }
+                let round: u64 = 0
+                while p.has_work() {
+                    round += 1
+                    p.allow([0u64, lanes, 1, lanes + 2][round % 4])
+                    for e in move p.events(300_000) {
+                        match move e {
+                            .Text { id, text } => { pieces.insert(id, "${pieces.remove(id) ?? ""}$text") }
+                            .Done { id, text, .. } => { whole.insert(id, move text) }
+                            .Failed { id, .. } => failed.push(id)
+                        }
+                    }
+                }
+                p.close()
+                std.tasks.Task.join(move hands)
+            }
+            p.release()
+            failed.sort()
+            assert failed == [100, 101] && whole.len() == 51 && whole.get_cloned(102) == .Some("")
+            let all = ""
+            for id in 0..60u64 {
+                let text = whole.get_cloned(id) ?? "-"
+                assert (id >= 30 && id < 40) == (text == "-")
+                assert text == "-" || (pieces.get_cloned(id) ?? "") == text
+                all.push("$text|")
+            }
+            // The same parts whatever the threads are.
+            assert want == "" || want == all
+            want = all
+        }
+    }
+}
+
+test "overlapping first parts leave a turn for a queued later part" {
+    for limit in [2u64, 3] {
+        let p = make_pool(limit, limit)
+        ask(p, 0, 60)
+        assert grab(p, 0) > 0
+        give(p, 0, "a")
+        for id in 1..=8u64 { ask(p, id, 5) }
+        // Keep at least one first part running between arrivals.
+        assert grab(p, 0) == 5 && grab(p, 1) == 5
+        give(p, 0, "b")
+        assert grab(p, 0) == 5
+        give(p, 1, "c")
+        assert grab(p, 1) > 5
+        end(move p)
+    }
+}
+
+test "an already started later part resumes even if first parts keep coming" {
+    for limit in [1u64, 2, 3] {
+        let p = make_pool(limit, limit)
+        ask(p, 0, 30)
+        assert grab(p, 0) > 0
+        give(p, 0, "a")
+        assert grab(p, 0) > 0
+        for id in 1..=4u64 { ask(p, id, 5) }
+        for id in 1..=4u64 {
+            assert grab(p, 1) == 5
+            if id == 4 { assert threads(p, 2)[0] > 0 }
+            give(p, 1, "b")
+        }
+        end(move p)
+    }
+}

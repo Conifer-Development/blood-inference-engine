@@ -1,0 +1,173 @@
+/// Safetensors index. The file owns the decoded names and shapes, never the backing bytes.
+namespace bie.safe
+
+@derive(Show, Eq)
+pub struct Error { pub message: str }
+
+pub struct Tensor {
+    pub name: str
+    /// Outermost dimension first, scalar if empty.
+    pub shape: Vec<u64>
+    /// The safetensors spelling, for example "F32".
+    pub dtype: str
+    /// Byte range in the original file, including the header in the offset.
+    pub offset: u64
+    pub len: u64
+}
+
+pub struct File { priv entries: Vec<Tensor> }
+
+pub fn File.tensors(f: File) -> [Tensor] { f.entries }
+
+pub fn File.find(f: File, name: str) -> Option<Tensor> {
+    let lo: u64 = 0
+    let hi = f.entries.len()
+    while lo < hi {
+        let i = (lo + hi) / 2
+        match f.entries[i].name.cmp(name) {
+            .Less => { lo = i + 1 }
+            .Greater => { hi = i }
+            .Equal => { return .Some(f.entries[i].clone()) }
+        }
+    }
+    .None
+}
+
+pub fn parse(data: [u8]) -> File fails { Error } {
+    parse_header(data, data.len())?
+}
+
+/// Parses a safetensors header buffer given the total file length `size` without mapping the payload.
+pub fn parse_header(data: [u8], size: u64) -> File fails { Error } {
+    if data.len() < 9 || data[8] != '{' { fail Error { message: "missing safetensors header" } }
+    let n = std.bytes.load_u64_le(data, 0)
+    if n > data.len() - 8 || n > 100000000 || n + 8 > size { fail Error { message: "bad safetensors header size" } }
+    header(data[8..8+n], size) catch {
+        std.json.Bad { at, .. } => fail Error { message: "invalid safetensors JSON at $at" }
+        _ => ?
+    }
+}
+
+priv fn header(bytes: [u8], size: u64) -> File fails { Error, std.json.Bad } {
+    let root = std.json.Cursor.new(bytes)
+    let entries: Vec<Tensor> = []
+    let base = bytes.len() + 8
+    let metadata = false
+    while root.next_field()? is .Some(field) {
+        let name = field.key_str()?
+        if name == "__metadata__" {
+            if metadata { fail Error { message: "duplicate metadata" } }
+            metadata = true
+            let fields = field.value
+            while fields.next_field()? is .Some(pair) { let _ = pair.value.as_str()? }
+        } else {
+            entries.push(tensor(move name, field.value, base, size)?)
+        }
+    }
+    if !root.at_end() { fail Error { message: "trailing header data" } }
+    // Empty tensors must sort before non-empty ones at the same offset.
+    entries.sort_by { a, b => if a.offset == b.offset { a.len.cmp(b.len) } else { a.offset.cmp(b.offset) } }
+    let next = base
+    for t in entries {
+        if t.offset != next { fail Error { message: "gap or overlap at ${t.name}" } }
+        next += t.len
+    }
+    if next != size { fail Error { message: "unclaimed safetensors bytes" } }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for i in 1..entries.len() {
+        if entries[i - 1].name == entries[i].name { fail Error { message: "duplicate tensor name" } }
+    }
+    File { entries: move entries }
+}
+
+priv fn tensor(move name: str, obj: std.json.Cursor, base: u64, size: u64) -> Tensor fails { Error, std.json.Bad } {
+    let fields = obj
+    let seen: u8 = 0
+    while fields.next_field()? is .Some(field) {
+        let bit: u8 = match field.key_str()? {
+            "dtype" => 1
+            "shape" => 2
+            "data_offsets" => 4
+            _ => fail Error { message: "unknown field in $name" }
+        }
+        if seen & bit != 0 { fail Error { message: "duplicate field in $name" } }
+        seen |= bit
+    }
+    let dtype = obj.field("dtype")?.as_str()?
+    let length: u64 = match dtype {
+        "BOOL" | "I8" | "U8" | "F8_E4M3" | "F8_E5M2" => 1
+        "I16" | "U16" | "F16" | "BF16" => 2
+        "F32" | "I32" | "U32" => 4
+        "F64" | "I64" | "U64" => 8
+        _ => fail Error { message: "unsupported dtype $dtype for $name" }
+    }
+    let dims = obj.field("shape")?
+    let shape: Vec<u64> = []
+    while dims.next_elem()? is .Some(dim) {
+        let d = dim.as_u64()?
+        if shape.len() >= 64 || (d != 0 && length > std.u64.MAX / d) {
+            fail Error { message: "shape overflow in $name" }
+        }
+        length *= d
+        shape.push(d)
+    }
+    let offsets = obj.field("data_offsets")?
+    let .Some(a) = offsets.next_elem()? else { fail Error { message: "missing start of $name" } }
+    let start = a.as_u64()?
+    let .Some(b) = offsets.next_elem()? else { fail Error { message: "missing end of $name" } }
+    let end = b.as_u64()?
+    if offsets.next_elem()?.is_some() || start > end || end > size - base || end - start != length {
+        fail Error { message: "bad byte range for $name" }
+    }
+    Tensor { name: move name, shape: move shape, dtype: move dtype, offset: base + start, len: length }
+}
+
+/// Returns the index of the first non-finite little-endian `f32` in `raw` (or `0` if `raw.len() % 4 != 0`),
+/// or `.None` when all values are finite.
+pub fn check_f32(raw: [u8]) -> Option<u64> {
+    if raw.len() % 4 != 0 { return .Some(0) }
+    let n = raw.len() / 4
+    let max_f = std.simd.f32x8.splat(std.f32.MAX)
+    let blocks = n / 8
+    for b in 0..blocks {
+        let v = std.simd.f32x8.load(raw, b * 32)
+        if !(v.abs() <= max_f).all() {
+            for k in 0..8u64 {
+                let idx = b * 8 + k
+                if !std.f32.from_bits(std.bytes.load_u32_le(raw, idx * 4)).is_finite() { return .Some(idx) }
+            }
+        }
+    }
+    for i in blocks * 8..n {
+        if !std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4)).is_finite() { return .Some(i) }
+    }
+    .None
+}
+
+@derive(Copy, Show, Eq)
+pub struct NonFinite { pub at: u64 }
+
+/// Decodes little-endian `f32` bytes into a `Vec<f32>`, failing with the offending element index on non-finite data.
+pub fn floats(raw: [u8]) -> Vec<f32> fails { NonFinite } {
+    if raw.len() % 4 != 0 { fail NonFinite { at: 0 } }
+    let n = raw.len() / 4
+    let out = Vec.filled<f32>(n, 0.0)
+    let max_f = std.simd.f32x8.splat(std.f32.MAX)
+    let blocks = n / 8
+    for b in 0..blocks {
+        let v = std.simd.f32x8.load(raw, b * 32)
+        if !(v.abs() <= max_f).all() {
+            for k in 0..8u64 {
+                let idx = b * 8 + k
+                if !std.f32.from_bits(std.bytes.load_u32_le(raw, idx * 4)).is_finite() { fail NonFinite { at: idx } }
+            }
+        }
+        std.simd.f32x8.store_slice(v, mut out, b * 8)
+    }
+    for i in blocks * 8..n {
+        let v = std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4))
+        if !v.is_finite() { fail NonFinite { at: i } }
+        out[i] = v
+    }
+    out
+}

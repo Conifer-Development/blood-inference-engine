@@ -143,6 +143,11 @@ priv fn super_len(t: bie.kernel.DType) -> u64 {
     if bl > BLOCK { bl } else { BLOCK }
 }
 
+/// Weights in one independent conversion unit from `in_t` to `out_t`.
+priv fn convert_unit_len(in_t: bie.kernel.DType, out_t: bie.kernel.DType) -> u64 {
+    std.num.max(super_len(in_t), super_len(out_t))
+}
+
 /// Converts `src` (whole super-blocks in format `t`) into Q4_0 bytes in `dst`, without heap allocation.
 priv fn convert_to_q4_0(t: bie.kernel.DType, src: [u8], mut dst: [u8]) {
     let slen = super_len(t)
@@ -178,6 +183,29 @@ priv fn convert_to_q4_0(t: bie.kernel.DType, src: [u8], mut dst: [u8]) {
                 bie.kernel.dequantize(t, src[s * in_step..(s + 1) * in_step], mut tmp[0..slen])
                 quantize_q4_0_blocks(tmp[0..slen], mut dst[s * out_step..(s + 1) * out_step])
             }
+        }
+    }
+}
+
+/// Converts `src` (whole conversion units in format `in_t`) into `out_t` bytes in `dst`.
+priv fn convert_to(in_t: bie.kernel.DType, out_t: bie.kernel.DType, src: [u8], mut dst: [u8]) {
+    if out_t is .Q4_0 {
+        convert_to_q4_0(in_t, src, mut dst)
+        return
+    }
+    let slen = convert_unit_len(in_t, out_t)
+    let in_step = in_t.row_bytes(slen)
+    let out_step = out_t.row_bytes(slen)
+    assert src.len() % in_step == 0
+    let count = src.len() / in_step
+    assert dst.len() == count * out_step
+    let tmp: [f32; 256] = [0.0; 256]
+    for s in 0..count {
+        bie.kernel.dequantize(in_t, src[s * in_step..(s + 1) * in_step], mut tmp[0..slen])
+        match out_t {
+            .Q5_K => quantize_k_superblock(tmp, 31, mut dst[s * out_step..(s + 1) * out_step])
+            .Q4_K => quantize_k_superblock(tmp, 15, mut dst[s * out_step..(s + 1) * out_step])
+            _ => quantize_q8_0_blocks(tmp[0..slen], mut dst[s * out_step..(s + 1) * out_step])
         }
     }
 }

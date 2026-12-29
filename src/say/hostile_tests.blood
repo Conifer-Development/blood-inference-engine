@@ -1,0 +1,203 @@
+/// Systematic hostile and fuzz tests for `bie.say`:
+/// piece cutting, pause trimming, `Speaker.say` and `Pool` at speeds 0.25 and 4.0,
+/// and hostile speeds/texts/files.
+/// Default run stays well under 10 seconds; set `BIE_FUZZ=1` for longer fuzzing.
+namespace bie.say
+
+priv fn fuzz_long() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("BIE_FUZZ") ?? "") != ""
+}
+
+priv fn strip_ws(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let b: [u8] = s
+    for c in b {
+        if !is_space(c) { out.push_byte(c) }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+test "hostile say text.blood: 4096-char adversarial texts keep pieces bounded and lossless" {
+    let t0 = std.perf.now_ns()
+
+    let combining = std.bytes.Bytes.with_capacity(8192)
+    combining.push_byte('a')
+    for _ in 0..4095u64 { let _ = combining.push_scalar(0x0301) }
+
+    let controls = std.bytes.Bytes.with_capacity(4096)
+    for i in 0..4096u64 {
+        let c = (i % 32).to_u8()
+        if !is_space(c) { controls.push_byte(c) } else { controls.push_byte('x') }
+    }
+
+    let cases: Vec<str> = [
+        "",
+        " ".repeat(4096),
+        "\n".repeat(4096),
+        "9".repeat(4096),
+        "a".repeat(4096),
+        "é".repeat(4096),
+        "🎉".repeat(1024),
+        std.bytes.Bytes.into_str_lossy(move combining),
+        std.bytes.Bytes.into_str_lossy(move controls),
+        "\"'()[]”’…—.?!,:; ".repeat(200),
+        "Dr. Mr. U.S. e.g. 1. 2. 3. ".repeat(150),
+        "a${" ".repeat(300)}b${"\n\n".repeat(50)}c",
+        "Hello. ".repeat(580),
+        "Hello, ".repeat(580),
+        "1234567890 ".repeat(370),
+        "aБ中مअאα한 ".repeat(300),
+    ]
+
+    for text in cases {
+        let mem0 = std.perf.heap_bytes()
+        let ps = pieces(text)
+        let alloc = std.perf.heap_bytes() - mem0
+        assert alloc <= 1024 * 1024 + text.len() * 16
+        let joined = std.bytes.Bytes.with_capacity(text.len())
+        for i in 0..ps.len() {
+            let p = ps[i]
+            assert !p.text.is_empty()
+            assert p.text.trim() == p.text
+            assert length(p.text) <= MOST
+            if i + 1 == ps.len() { assert p.then is .End }
+            joined.push_str(p.text)
+        }
+        let jstr = std.bytes.Bytes.into_str_lossy(move joined)
+        assert strip_ws(jstr) == strip_ws(text)
+        let _ = is_foreign(text)
+    }
+
+    assert (std.perf.now_ns() - t0) / 1_000_000 < 5000
+}
+
+test "hostile say trim and pauses at speeds 0.25 and 4.0 and edge waveforms" {
+    // 1. Exact pause durations across all Stop kinds at speeds 0.25, 1.0, and 4.0.
+    let wave: Vec<f32> = Vec.filled(24000, 0.0)
+    for i in 9600..12000u64 { wave[i] = 0.5 }
+    for (speed, want_pauses) in [
+        (0.25f32, [0u64, 7200, 20640, 41760, 0]),
+        (1.0f32, [0u64, 1800, 5160, 10440, 0]),
+        (4.0f32, [0u64, 450, 1290, 2610, 0]),
+    ] {
+        let stops: [Stop; 5] = [.None, .Clause, .Sentence, .Paragraph, .End]
+        for idx in 0..5u64 {
+            let out: Vec<f32> = []
+            trim(wave, stops[idx], speed, mut out)
+            let base_kept: u64 = if stops[idx] is .End { 24000 - 9000 } else { 2400 + (BEFORE + AFTER) * STEP }
+            assert out.len() == base_kept + want_pauses[idx]
+            for v in out { assert v.is_finite() }
+        }
+    }
+
+    // 2. Edge waveforms: empty, < STEP, == STEP, all silent, loud at start/end, NaN.
+    let edge_waves: Vec<Vec<f32>> = [
+        [],
+        Vec.filled<f32>(1, 0.5),
+        Vec.filled<f32>(STEP - 1, 0.5),
+        Vec.filled<f32>(STEP, 0.5),
+        Vec.filled<f32>(STEP * 2, 0.0),
+        Vec.filled<f32>(STEP * 2, std.f32.NAN),
+    ]
+    for edge in edge_waves {
+        for speed in [0.25f32, 4.0f32] {
+            let out: Vec<f32> = []
+            trim(edge, .Sentence, speed, mut out)
+            for v in out { assert v.is_finite() }
+        }
+    }
+
+    // 3. Hostile speeds (0, negative, NaN, tiny 1e-10, +Inf) in trim must never trap or allocate unbounded zeros!
+    for bad_speed in [0.0f32, -1.0, std.f32.NAN, 1.0e-10, std.f32.INFINITY] {
+        let mem0 = std.perf.heap_bytes()
+        let out: Vec<f32> = []
+        trim(wave, .Paragraph, bad_speed, mut out)
+        assert out.len() <= wave.len() + 60_000
+        assert std.perf.heap_bytes() - mem0 <= 2 * 1024 * 1024
+    }
+}
+
+test "hostile say Speaker.say and Pool at speeds 0.25 and 4.0 and invalid speeds" {
+    provide { std.tasks.PoolTasks, std.sys.SystemEnv } {
+        let t0 = std.perf.now_ns()
+        let s = Speaker.load(Files {
+            config: MADE_UP_CONFIG, vocab: made_up_vocab(), dictionary: made_up_dictionary(),
+            unknown: .None, weights: made_up_weights(), voices: made_up_voices(),
+        })?
+
+        let w = bie.kitten.Workspace.new()
+        let p_short = Piece { text: "Hello.", then: .Sentence }
+        let p_para = Piece { text: "Cat.", then: .Paragraph }
+
+        // 1. Speeds 0.25 and 4.0 succeed, stay finite in [-1, 1], and 0.25 is substantially longer than 4.0.
+        let slow: Vec<f32> = []
+        s.say(mut w, p_short, 0, 0.25, mut slow)?
+        let fast: Vec<f32> = []
+        s.say(mut w, p_short, 0, 4.0, mut fast)?
+        assert !slow.is_empty() && !fast.is_empty()
+        assert slow.len() > fast.len() * 3
+        for v in slow { assert v.is_finite() && v >= -1.0 && v <= 1.0 }
+        for v in fast { assert v.is_finite() && v >= -1.0 && v <= 1.0 }
+
+        // 2. Longer multi-sentence piece at 0.25 and 4.0 in extended fuzz mode.
+        if fuzz_long() {
+            let long_piece = Piece { text: "Hello world one two three. ".repeat(3).trim(), then: .Clause }
+            assert length(long_piece.text) <= MOST
+            let slow_long: Vec<f32> = []
+            s.say(mut w, long_piece, 1, 0.25, mut slow_long)?
+            let fast_long: Vec<f32> = []
+            s.say(mut w, long_piece, 1, 4.0, mut fast_long)?
+            assert slow_long.len() > fast_long.len() * 2
+        }
+
+        // 3. Invalid voice and invalid speeds fail cleanly without trapping or runaway memory.
+        let dummy: Vec<f32> = []
+        assert (try s.say(mut w, p_short, 99, 1.0, mut dummy)).is_err()
+        for bad_speed in [0.0f32, -1.0, std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY, 1.0e-10] {
+            dummy.clear()
+            assert (try s.say(mut w, p_short, 0, bad_speed, mut dummy)).is_err()
+        }
+
+        // 4. Pool with concurrent speeds 0.25, 4.0, AND hostile speed 0.0 / -1.0 / NaN must not trap:
+        //    valid requests finish cleanly, invalid-speed requests fail with .Failed!
+        let pool = Pool.new(3, true)
+        let done: Vec<u64> = []
+        let failed: Vec<u64> = []
+        let bytes: Vec<u64> = Vec.filled<u64>(6, 0)
+        scope {
+            let hands = fork { pool.run(s) }
+            pool.open(0, 0, 0.25)
+            pool.add(0, [p_short.clone()], true)
+            pool.open(1, 1, 4.0)
+            pool.add(1, [p_short.clone(), p_para], true)
+            pool.open(2, 0, 0.0)
+            pool.add(2, [p_short.clone()], true)
+            pool.open(3, 0, -2.0)
+            pool.add(3, [p_short.clone()], true)
+            pool.open(4, 0, std.f32.NAN)
+            pool.add(4, [p_short.clone()], true)
+            pool.open(5, 0, 1.0e-10)
+            pool.add(5, [p_short.clone()], true)
+            while pool.has_work() {
+                for e in move pool.events(5_000_000) {
+                    match e {
+                        .Sound { id, bytes: more } => { bytes[id] += more.len() }
+                        .Done { id } => done.push(id)
+                        .Failed { id, .. } => failed.push(id)
+                    }
+                }
+            }
+            pool.close()
+            std.tasks.Task.join(move hands)
+        }
+        pool.release()
+        std.slice.sort(mut done.view_of_mut())
+        std.slice.sort(mut failed.view_of_mut())
+        assert done == [0u64, 1]
+        assert failed == [2u64, 3, 4, 5]
+        assert bytes[0] > 0 && bytes[1] > 0
+
+        let limit_ms: u64 = if fuzz_long() { 30000 } else { 9500 }
+        assert (std.perf.now_ns() - t0) / 1_000_000 < limit_ms
+    }
+}

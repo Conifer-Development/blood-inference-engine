@@ -1,0 +1,62 @@
+/// A listener for the tests of others: the real pool and decoder, with an encoder that hears the same word in every part of a length.
+namespace bie.zipfront
+
+/// `(front, weights)`.
+fn made_up_front() -> (Front, Vec<u8>) fails { Error } { identity_front()? }
+
+priv struct TestState {
+    scratch: Scratch
+    padded: Vec<f32> = []
+    features: Vec<f32> = []
+    rows: Vec<f32> = []
+    ids: Vec<u32> = []
+    frame_ids: Vec<u32> = []
+}
+
+priv fn extract_test(front: Front, move part: bie.hear.Part, mut st: TestState) -> (bool, Option<str>) {
+    let is_silent = false
+    let err: Option<str> = .None
+    part.consume { raw =>
+        if silent(raw) { is_silent = true } else { err = extract_raw(front, raw, mut st.padded, mut st.scratch, mut st.features) }
+    }
+    (is_silent, move err)
+}
+
+/// Runs a custom encoder callback on one hand of `p` (used by unit tests without weights).
+priv fn work_with(
+    p: bie.hear.Pool,
+    hand: u64,
+    front: Front,
+    weights: [u8],
+    run_enc: (u64, [f32], mut Vec<f32>) -> Result<u64, Error> from {},
+) needs { std.tasks.Tasks } {
+    let st = TestState { scratch: Scratch.new() }
+    p.work(hand, { pcm, from => next_cut(pcm, from) }) { width, move part =>
+        let (is_silent, feat_err) = extract_test(front, move part, mut st)
+        if feat_err is .Some(msg) { return .Err(move msg) }
+        if is_silent { return .Ok(bie.hear.Transcript {}) }
+        let w_now = width.with { n => n.load(.Relaxed) }
+        let res = try {
+            let t_rows = match run_enc(w_now, st.features, mut st.rows) {
+                .Ok(n) => n
+                .Err(e) => fail Error { message: e.message.clone() }
+            }
+            if st.rows.len() != t_rows * JOINER_DIM {
+                fail Error { message: "encoder returned ${st.rows.len()} floats for $t_rows rows" }
+            }
+            front.decode(weights, st.rows, mut st.scratch, mut st.ids, mut st.frame_ids)?
+            bie.hear.Transcript { text: front.text(st.ids)?, tokens: st.ids.len() }
+        }
+        match move res { .Ok(pair) => .Ok(move pair), .Err(Error { message }) => .Err(move message) }
+    }
+}
+
+/// [[run_pool]] with that encoder. Parts of up to 1.5 seconds are "hi", up to 15 seconds "olaf", and longer ones "thrall".
+fn run_made_up(p: bie.hear.Pool, front: Front, weights: [u8]) needs { std.tasks.Tasks } {
+    let hands: Vec<u64> = [i for i in 0..p.hands()]
+    let outer = std.sync.Shared.new_atomic(hands.len())
+    provide { bie.hear.Gate(outer) } {
+        std.tasks.par_for(hands) { i => work_with(p, i, front, weights) { _w, features, mut rows => fake_encode(features, mut rows) } }
+    }
+    outer.release_atomic()
+}

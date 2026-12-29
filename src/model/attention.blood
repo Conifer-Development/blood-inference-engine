@@ -134,21 +134,23 @@ priv fn outer_row(q: simd<f32, 8>, x0: simd<f32, 8>, x1: simd<f32, 8>, x2: simd<
 
 // Four consecutive queries share all but the causal fringe. Keep the prefix a
 // multiple of eight: score uses a different reduction for its last partial tile.
-priv fn attend_four(mut w: [f32], at: u64, stride: u64, scores: u64, pitch: u64, keys: [f32], vals: [f32], n: u64) {
+@inline(always)
+priv fn attend_four(hd: u64, mut w: [f32], at: u64, stride: u64, scores: u64, pitch: u64, keys: [f32], vals: [f32], n: u64) {
+    let scale = 1.0 / std.f32.sqrt(hd.to_f32())
     let common = n / 8 * 8
     let p: u64 = 0
     while p < common {
-        let rows = keys[p * 64..(p + 4) * 64]
+        let rows = keys[p * hd..(p + 4) * hd]
         let z = std.simd.f32x8.splat(0.0)
         let (a0, a1, a2, a3) = (z, z, z, z)
         let (b0, b1, b2, b3) = (z, z, z, z)
         let (c0, c1, c2, c3) = (z, z, z, z)
         let (d0, d1, d2, d3) = (z, z, z, z)
-        for j in 0..8 {
+        for j in 0..hd / 8 {
             let x0 = std.simd.f32x8.load_slice(rows, j * 8)
-            let x1 = std.simd.f32x8.load_slice(rows, 64 + j * 8)
-            let x2 = std.simd.f32x8.load_slice(rows, 128 + j * 8)
-            let x3 = std.simd.f32x8.load_slice(rows, 192 + j * 8)
+            let x1 = std.simd.f32x8.load_slice(rows, hd + j * 8)
+            let x2 = std.simd.f32x8.load_slice(rows, 2 * hd + j * 8)
+            let x3 = std.simd.f32x8.load_slice(rows, 3 * hd + j * 8)
             let q0 = std.simd.f32x8.load_slice(w, at + j * 8)
             let q1 = std.simd.f32x8.load_slice(w, at + stride + j * 8)
             let q2 = std.simd.f32x8.load_slice(w, at + 2 * stride + j * 8)
@@ -158,30 +160,30 @@ priv fn attend_four(mut w: [f32], at: u64, stride: u64, scores: u64, pitch: u64,
             outer_row(q2, x0, x1, x2, x3, mut c0, mut c1, mut c2, mut c3)
             outer_row(q3, x0, x1, x2, x3, mut d0, mut d1, mut d2, mut d3)
         }
-        put_scores(mut w, scores + p, a0, a1, a2, a3)
-        put_scores(mut w, scores + pitch + p, b0, b1, b2, b3)
-        put_scores(mut w, scores + 2 * pitch + p, c0, c1, c2, c3)
-        put_scores(mut w, scores + 3 * pitch + p, d0, d1, d2, d3)
+        put_scores(scale, mut w, scores + p, a0, a1, a2, a3)
+        put_scores(scale, mut w, scores + pitch + p, b0, b1, b2, b3)
+        put_scores(scale, mut w, scores + 2 * pitch + p, c0, c1, c2, c3)
+        put_scores(scale, mut w, scores + 3 * pitch + p, d0, d1, d2, d3)
         p += 4
     }
     for r in 0..4 {
         let start = scores + r * pitch
-        score(mut w, at + r * stride, start + common, keys[common * 64..(n + r) * 64], 64, 0.125)
+        score(mut w, at + r * stride, start + common, keys[common * hd..(n + r) * hd], hd, scale)
         bie.kernel.softmax(mut w[start..start + n + r])
     }
 
-    // Revisit the second half while the same 32 KiB of values is hot.
+    // Reuse the same 32 KiB of values across all groups of 32 columns.
     let first: u64 = 0
     while first < n {
-        let limit = std.num.min(n, first + 128)
-        // Each half of the four outputs stays in registers as values stream past.
-        for half in 0..2 {
-            let (a0, a1, a2, a3) = partial_mix(w, at + half * 32, first)
-            let (b0, b1, b2, b3) = partial_mix(w, at + stride + half * 32, first)
-            let (c0, c1, c2, c3) = partial_mix(w, at + 2 * stride + half * 32, first)
-            let (d0, d1, d2, d3) = partial_mix(w, at + 3 * stride + half * 32, first)
+        let limit = std.num.min(n, first + 8192 / hd)
+        // Each group of the four outputs stays in registers as values stream past.
+        for part in 0..hd / 32 {
+            let (a0, a1, a2, a3) = partial_mix(w, at + part * 32, first)
+            let (b0, b1, b2, b3) = partial_mix(w, at + stride + part * 32, first)
+            let (c0, c1, c2, c3) = partial_mix(w, at + 2 * stride + part * 32, first)
+            let (d0, d1, d2, d3) = partial_mix(w, at + 3 * stride + part * 32, first)
             for pos in first..limit {
-                let base = pos * 64 + half * 32
+                let base = pos * hd + part * 32
                 let row = vals[base..base + 32]
                 let x0 = std.simd.f32x8.load_slice(row, 0)
                 let x1 = std.simd.f32x8.load_slice(row, 8)
@@ -196,10 +198,10 @@ priv fn attend_four(mut w: [f32], at: u64, stride: u64, scores: u64, pitch: u64,
                 outer_row(q2, x0, x1, x2, x3, mut c0, mut c1, mut c2, mut c3)
                 outer_row(q3, x0, x1, x2, x3, mut d0, mut d1, mut d2, mut d3)
             }
-            put_mix(mut w, at + half * 32, a0, a1, a2, a3)
-            put_mix(mut w, at + stride + half * 32, b0, b1, b2, b3)
-            put_mix(mut w, at + 2 * stride + half * 32, c0, c1, c2, c3)
-            put_mix(mut w, at + 3 * stride + half * 32, d0, d1, d2, d3)
+            put_mix(mut w, at + part * 32, a0, a1, a2, a3)
+            put_mix(mut w, at + stride + part * 32, b0, b1, b2, b3)
+            put_mix(mut w, at + 2 * stride + part * 32, c0, c1, c2, c3)
+            put_mix(mut w, at + 3 * stride + part * 32, d0, d1, d2, d3)
         }
         first = limit
     }
@@ -207,12 +209,12 @@ priv fn attend_four(mut w: [f32], at: u64, stride: u64, scores: u64, pitch: u64,
         let out = at + r * stride
         for pos in n..n + r {
             let weight = w[scores + r * pitch + pos]
-            bie.kernel.axpy(weight, vals[pos * 64..(pos + 1) * 64], mut w[out..out + 64])
+            bie.kernel.axpy(weight, vals[pos * hd..(pos + 1) * hd], mut w[out..out + hd])
         }
     }
 }
 
-@inline priv fn put_scores(mut w: [f32], at: u64, a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8>) {
+@inline priv fn put_scores(scale: f32, mut w: [f32], at: u64, a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8>) {
     // Reduce four scores together, still adding each one's lanes in reduce_add order.
     let x = a.to_array()
     let y = b.to_array()
@@ -222,7 +224,7 @@ priv fn attend_four(mut w: [f32], at: u64, stride: u64, scores: u64, pitch: u64,
     for i in 1..8 {
         sum = sum + std.simd.f32x4.from_array([x[i], y[i], z[i], t[i]])
     }
-    std.simd.f32x4.store_slice(sum * std.simd.f32x4.splat(0.125), mut w, at)
+    std.simd.f32x4.store_slice(sum * std.simd.f32x4.splat(scale), mut w, at)
 }
 
 @inline(always)
@@ -272,7 +274,7 @@ fn attend(c: Cache, layer: u64, batch: [Step], q: [f32], cos: [f32], sin: [f32],
     // A chunk is `group` heads, stored as their vectors and then reusable score rows.
     let parts = if total * heads * hd * 2 < PAR_MIN { 1 } else { std.num.min(units, std.tasks.Tasks.width() * 4) }
     let group = (units + parts - 1) / parts
-    let blocked = hd == 64 && group >= 4 * heads
+    let blocked = (hd == 64 || hd == 128) && group >= 4 * heads
     if blocked { group = group / (4 * heads) * (4 * heads) }
     let chunks = (units + group - 1) / group
     let size = group * hd + longest * (if blocked { 4 } else { 1 })
@@ -296,7 +298,11 @@ fn attend(c: Cache, layer: u64, batch: [Step], q: [f32], cos: [f32], sin: [f32],
                 for h in 0..heads {
                     let base = c.head_at(layer, s.slot.to_u64(), h * c.shape.kv_heads / heads)
                     let end = base + (n + 3) * hd
-                    attend_four(mut chunk, at + h * hd, heads * hd, group * hd, longest, c.keys[base..end], c.vals[base..end], n)
+                    if hd == 64 {
+                        attend_four(64, mut chunk, at + h * hd, heads * hd, group * hd, longest, c.keys[base..end], c.vals[base..end], n)
+                    } else {
+                        attend_four(128, mut chunk, at + h * hd, heads * hd, group * hd, longest, c.keys[base..end], c.vals[base..end], n)
+                    }
                 }
                 u += 4 * heads
                 continue

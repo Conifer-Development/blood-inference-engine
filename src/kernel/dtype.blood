@@ -21,6 +21,12 @@ pub enum DType {
     Q8_0x16s
     /// Q4_0 in tiles.
     Q4_0x16
+    /// Q4_K in tiles.
+    Q4_Kx16
+    /// Q5_K in tiles.
+    Q5_Kx16
+    /// Q6_K in tiles.
+    Q6_Kx16
 }
 
 /// Weights per quantized block.
@@ -46,7 +52,7 @@ pub fn DType.block_len(t: DType) -> u64 {
     match t {
         .F32 | .F16 => 1
         .Q4_0 | .Q5_0 | .Q8_0 | .Q8_0x16 | .Q8_0x16s | .Q4_0x16 => BLOCK
-        .Q4_K | .Q5_K | .Q6_K => 256
+        .Q4_K | .Q5_K | .Q6_K | .Q4_Kx16 | .Q5_Kx16 | .Q6_Kx16 => 256
     }
 }
 
@@ -59,9 +65,9 @@ pub fn DType.block_bytes(t: DType) -> u64 {
         .Q4_0 | .Q4_0x16 => 18
         .Q8_0 | .Q8_0x16 | .Q8_0x16s => 34
         .Q5_0 => 22
-        .Q4_K => 144
-        .Q5_K => 176
-        .Q6_K => 210
+        .Q4_K | .Q4_Kx16 => 144
+        .Q5_K | .Q5_Kx16 => 176
+        .Q6_K | .Q6_Kx16 => 210
     }
 }
 

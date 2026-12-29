@@ -1,0 +1,33 @@
+/// A tool for `bench/live.py`. It hears each recording as a client's stream would be, but at once and alone, with the state and the
+/// steps that the server uses.
+///
+///     blood build --release bie.app.live_check.main -o live-check
+///     live-check FOLDER STEP_MS OUT_DIR FILE.wav...
+///
+/// Writes the sound of each as a client sends it, 24 kHz PCM16, to `OUT_DIR/NAME.pcm`. Prints a line of JSON for each, with the text
+/// and, from a pass over the whole recording, its words and when the network had heard each, in milliseconds.
+namespace bie.app.live_check
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let step = if args.len() < 4 { 0u64 } else { std.num.parse_u64(args[1]) ?? 0 }
+        if step == 0 {
+            std.sys.Stdio.eprintln("usage: live-check FOLDER STEP_MS OUT_DIR FILE.wav...")
+            return 2
+        }
+        try {
+            bie.app.check_live(args[0], step, args[2], args[3..])?
+            0
+        } catch {
+            bie.app.Failure { message } => {
+                std.sys.Stdio.eprintln("live-check: $message")
+                1
+            }
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("live-check: ${kind.message()}")
+                1
+            }
+        }
+    }
+}

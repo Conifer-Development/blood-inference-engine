@@ -1,0 +1,295 @@
+/// The Kitten voices: a model that comes as a folder, as it is on Hugging Face, and speaks many times faster than the others.
+namespace bie.app
+
+/// A folder whose first language is loaded. The others wait until somebody asks for them.
+pub struct Kit { priv folder: Folder, priv say: bie.say.Speaker, priv id: str, priv even: bool = false, priv fast: bool = false }
+
+/// Whether `path` is a folder with a Kitten model in it, or with some of one. Many models have a `config.json`, so that alone doesn't count.
+fn is_kitten(path: str) -> bool needs { std.sys.Fs } {
+    is_dir(path) && !is_phonon(path) && ["vocab.json", "voices_en.npz"].any({ f => std.sys.Fs.exists("$path/$f") ?? false })
+}
+
+/// Fails if `path` lacks the second file it needs, or has one it doesn't need.
+fn check_pair(path: str, codec: str, complaint: str) needs { std.sys.Fs } fails { Usage, Failure } {
+    if path == "" { return }
+    if is_speedasr(path) { fail Failure { message: "$path is SpeedASR, which listens and can't speak" } }
+    if is_phonon(path) {
+        let model = if is_original(path) { "Parakeet" } else { "Phonon" }
+        fail Failure { message: "$path is $model, which listens and can't speak" }
+    }
+    let folder = is_kitten(path)
+    if folder && codec != "" { fail Usage { message: "$path makes its sound without a decoder: leave out --codec" } }
+    // A folder of something else is refused later, by name.
+    if !folder && !is_dir(path) && codec == "" {
+        check_gguf(path)?
+        fail Usage { message: complaint.clone() }
+    }
+}
+
+/// Fails if `o` has an option that only a folder's voices know.
+fn check_only_kitten(o: Options) fails { Usage } {
+    for (name, given) in [("--even-loudness", o.even_loudness), ("--fast-voice", o.fast_voice)] {
+        if given { fail Usage { message: "only the Kitten voices take $name" } }
+    }
+}
+
+/// Maps the file `name` of the folder `dir`.
+priv fn open_part(dir: str, name: str) -> std.ReadMap needs { std.sys.Fs } fails { Failure } {
+    open_model("$dir/$name") catch { Failure { message } => fail Failure { message: "$message. A Kitten model needs its whole folder, see the README" } }
+}
+
+/// Drops the read pages of a mapped folder file and closes the map.
+fn close_part(move map: std.ReadMap) {
+    release(map)
+    std.ReadMap.close(move map) ?? ()
+}
+
+/// `a/kitten-tts-2-pico/` as `kitten-tts-2-pico`, and `.` by the name inside it.
+priv fn folder_id(dir: str, name: str) -> str {
+    let end = dir.len()
+    while end > 0 && dir.byte(end - 1) == '/' { end -= 1 }
+    let last = std.path.file_name(dir[..end]) ?? ""
+    if last != "" && last != "." && last != ".." { return last }
+    if name == "" { "kitten" } else { name.lower().replace(" ", "-") }
+}
+
+/// Opens the folder `dir` and loads its first language.
+fn Kit.open(dir: str) -> Kit needs { std.tasks.Tasks, std.sys.Fs } fails { Failure } {
+    let folder = Folder.open(dir)?
+    folder.check_rest()?
+    let say = folder.load(0)?
+    let id = folder.id.clone()
+    Kit { folder, say, id }
+}
+
+priv fn listed(names: [str]) -> str { std.text.join([n.clone() for n in names], ", ") }
+
+/// The voice for those who name none. Of Nano's voices Iris was the clearest and the most even, and of Pico's Edith, who isn't in the
+/// first place either. Anything else speaks with its first voice.
+priv fn default_voice(names: [str]) -> u64 {
+    names.find_index({ v => v == "iris" }) ?? names.find_index({ v => v == "edith" }) ?? 0
+}
+
+/// The place of a voice among those of all languages: this times the place of its language, and its place there.
+const VOICES: u64 = 256
+
+/// Checks a request to speak, except for what only the text's own language can tell. Answers the places of the language and the voice.
+fn Folder.read(f: Folder, part: Part) -> (u64, u64) fails { Misread } {
+    let Part { text, voice, language, directions } = part
+    let (k, at) = f.pick(voice, language)?
+    if directions != "" { fail Misread { param: "instructions", message: "this model can't be told how to speak" } }
+    if bie.say.is_foreign(text) {
+        let who = if f.tongues.count({ t => t.missing.is_empty() }) < 2 { "the voices" } else { "this voice" }
+        let verb = if who == "the voices" { "speak" } else { "speaks" }
+        fail Misread { param: "input", message: "$who only $verb ${f.tongues[k].name}, and most of this text is in another script" }
+    }
+    (k, at)
+}
+
+/// Said of a text without words.
+fn silent() -> Misread { Misread { param: "input", message: "there is nothing to say in this text" } }
+
+/// Checks a request to speak. Answers the voice, as [[VOICES]] says. In a language that isn't loaded, `beside_turn` looks at the text later.
+fn Kit.read(k: Kit, part: Part) -> u64 fails { Misread } {
+    let (tongue, at) = k.folder.read(part)?
+    if tongue == 0 && !k.say.can_say(part.text) { fail silent() }
+    tongue * VOICES + at
+}
+
+/// Makes all voices about equally loud, also those of languages that are loaded later.
+fn Kit.even_out(mut k: Kit) {
+    k.even = true
+    k.say.even_out()
+}
+
+/// Gives all voices 8-bit weights, also those of languages that are loaded later.
+fn Kit.quantize(mut k: Kit) needs { std.tasks.Tasks } {
+    k.fast = true
+    k.say.quantize()
+}
+
+/// Whether there is more than the first language.
+fn Kit.has_more(k: Kit) -> bool { k.folder.tongues[1..].any({ t => t.missing.is_empty() }) }
+
+/// Loads another language for `pool`. The reason why it can't goes to the terminal, since it has paths in it that are no client's business.
+fn Kit.fetch(k: Kit, pool: bie.say.Pool, tongue: u64) -> Result<bie.say.Speaker, bie.say.Error> needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    provide { bie.say.Share(pool.threads()) } {
+        match try k.folder.load(tongue) {
+            .Ok(s) => {
+                let speaker = move s
+                if k.even { speaker.even_out() }
+                if k.fast { speaker.quantize() }
+                .Ok(speaker)
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bie: ${harmless(e.message)}")
+                .Err(bie.say.Error { message: "the files for ${k.folder.tongues[tongue].name} can't be used" })
+            }
+        }
+    }
+}
+
+fn sound_length(bytes: u64) -> f64 { bytes.to_f64() / 2.0 / bie.say.RATE.to_f64() }
+
+/// Where the sound of `bie speak` goes: into a file, or to standard output.
+priv linear struct Tape { file: Option<std.os.Fd> }
+
+priv fn Tape.new(path: str) -> Tape needs { std.sys.Fs } fails { std.sys.IoError } {
+    Tape { file: if path == "" { .None } else { .Some(std.sys.Fs.open(path, .Truncate)?) } }
+}
+
+priv fn Tape.write(t: Tape, bytes: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if t.file is .Some(fd) { std.sys.Fs.write_all(fd, bytes)? } else { std.sys.Stdio.write_out(bytes)? }
+}
+
+/// Puts the length into the head of a file, which is only known now.
+priv fn Tape.end(t: Tape, samples: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(fd) = t.file else { return }
+    let head = bie.audio.wav_header(bie.say.RATE, .Some(samples))
+    let done: u64 = 0
+    while done < head.len() { done += std.sys.Fs.write_at(fd, done, head[done..])? }
+}
+
+priv fn Tape.close(move t: Tape) needs { std.sys.Fs } {
+    let Tape { file } = move t
+    if move file is .Some(fd) { std.sys.Fs.close(move fd) ?? () }
+}
+
+/// What came of `bie speak`.
+priv struct Played { bytes: u64 = 0, first: f64 = 0.0, failed: str = "" }
+
+/// Feeds `text` to the pool a few pieces ahead of what is out, so that memory doesn't grow with it.
+priv fn play(p: bie.say.Pool, text: str, ahead: u64, start: u64, t: Tape) -> Played needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let r = Played {}
+    let c = bie.say.Cutter.new()
+    let out: u64 = 0
+    let whole = false
+    t.write(bie.audio.wav_header(bie.say.RATE, .None))?
+    loop {
+        while !whole && out < ahead {
+            if c.next(text) is .Some(piece) {
+                out += 1
+                p.add(0, [piece], false)
+            } else {
+                whole = true
+                p.add(0, [], true)
+            }
+        }
+        for e in move p.events(100_000_000) {
+            match e {
+                .Sound { bytes, .. } => {
+                    out -= 1
+                    if bytes.is_empty() { continue }
+                    if r.bytes == 0 { r.first = seconds(start) }
+                    r.bytes += bytes.len()
+                    t.write(bytes)?
+                }
+                .Done { .. } => return r
+                .Failed { message, .. } => {
+                    r.failed = message
+                    return r
+                }
+            }
+        }
+    }
+}
+
+/// `speak` with a folder.
+fn speak_kitten(o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Usage, Failure } {
+    let to_file = o.output != "" && o.output != "-"
+    if o.output == "" && std.sys.Stdio.is_tty(1) { fail Usage { message: "speak needs -o FILE.wav, or a program to pipe the sound to" } }
+    if o.seed != 0 { fail Usage { message: "a Kitten voice says a text the same way every time: leave out --seed" } }
+    if to_file {
+        let inputs: Vec<str> = [o.file.clone()]
+        for e in std.sys.Fs.list(o.model) ?? [] { inputs.push("${o.model}/${e.name}") }
+        keep_inputs(o.output, inputs)?
+    }
+    let text = read_prompt(o)?
+    let folder = Folder.open(o.model)?
+    if to_file {
+        let (words, settings, guess) = folder.reading()
+        keep_inputs(o.output, ["${o.model}/$words", "${o.model}/$settings", "${o.model}/$guess"])?
+    }
+    let (tongue, voice) = folder.read(Part { text: text.clone(), voice: o.voice.clone(), language: o.language.clone(), directions: o.directions.clone() }) catch { Misread { message, .. } => fail Failure { message } }
+    let speaker = folder.load(tongue)?
+    if o.even_loudness { speaker.even_out() }
+    if o.fast_voice { speaker.quantize() }
+    if !speaker.can_say(text) { fail Failure { message: silent().message } }
+    let start = std.perf.now_ns()
+    let tape = Tape.new(if to_file { o.output } else { "" })?
+    let width = std.tasks.Tasks.width()
+    let pool = bie.say.Pool.new(width, false)
+    pool.open(0, voice, o.speed)
+    let played = Played {}
+    let err: Option<std.sys.IoError> = .None
+    scope {
+        let hands = fork { pool.run(speaker) }
+        match try play(pool, text, 2 * width, start, tape) {
+            .Ok(r) => { played = r }
+            .Err(e) => { err = .Some(e) }
+        }
+        pool.close()
+        std.tasks.Task.join(move hands)
+    }
+    pool.release()
+    if err is .None && (try tape.end(played.bytes / 2)) is .Err(e) { err = .Some(e) }
+    tape.close()
+    if err is .Some(e) { fail e }
+    if played.failed != "" { fail Failure { message: "can't speak this text: ${played.failed}" } }
+    let took = seconds(start)
+    let long = sound_length(played.bytes)
+    note("${fixed(long)} s of speech in ${std.text.fmt_f64_fixed(took, 2)} s (${fixed(long / took)} times real time), first sound after ${fixed(played.first * 1000.0)} ms")
+}
+
+/// `inspect` with a folder.
+fn inspect_kitten(o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Failure } {
+    let folder = Folder.open(o.model)?
+    let file = folder.tongues[0].pack.weights
+    let (f, weights_len) = {
+        let weights = open_part(o.model, file)?
+        defer close_part(move weights)
+        let bytes = weights.view_of()
+        let parsed = bie.safe.parse(bytes) catch { bie.safe.Error { message } => fail Failure { message: "can't use ${o.model}/$file: $message" } }
+        (move parsed, bytes.len())
+    }
+    let out = "${o.model}: a Kitten model in a folder\n\n"
+    line(mut out, "name", folder.name)
+    line(mut out, "weights", "${tensor_count(f)}, ${size_text(weights_len)}${if folder.tongues.count({ t => t.missing.is_empty() }) > 1 { " for each language" } else { "" }}")
+    // What each language can do, or why it can't.
+    let rows: Vec<(str, str)> = []
+    let works: Vec<str> = []
+    for k in 0..folder.tongues.len() {
+        let t = folder.tongues[k]
+        let says = if !t.missing.is_empty() { "needs ${std.text.join(t.missing, " and ")}" } else {
+            try {
+                let speaker = folder.load(k)?
+                works.push(t.name.clone())
+                listed(speaker.voices())
+            } catch { Failure { message } => "no: $message" }
+        }
+        rows.push((t.name.clone(), says))
+    }
+    if folder.tongues.count({ t => t.missing.is_empty() }) < 2 {
+        let (_, says) = rows.remove(0) ?? ("", "")
+        line(mut out, "runs here", if works.is_empty() { says } else { "yes, to speak ${works[0]}. Voices: $says" })
+    } else {
+        line(mut out, "runs here", if works.is_empty() { "no" } else { "yes, to speak ${std.text.join(works, ", ")}" })
+    }
+    for (name, says) in rows { line(mut out, name, says) }
+    std.sys.Stdio.write_out(out)?
+    if o.all { std.sys.Stdio.write_out("\n${tensor_table(f)}")? }
+}
+
+fn tensor_count(f: bie.safe.File) -> str {
+    let values: u64 = 0
+    for t in f.tensors() {
+        let n: u64 = 1
+        for d in t.shape { n *= d }
+        values += n
+    }
+    "${count_text(values)} in ${many(f.tensors().len(), "tensor")}"
+}
+
+fn tensor_table(f: bie.safe.File) -> str {
+    table([[one_line(t.name), one_line(t.dtype), std.text.join(["$d" for d in t.shape], " x "), size_text(t.len)] for t in f.tensors()])
+}

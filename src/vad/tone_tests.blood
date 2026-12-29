@@ -1,0 +1,36 @@
+/// A stand-in for the real network, which isn't part of the repository.
+namespace bie.vad
+
+/// Takes a tone of 1000 Hz for speech, however soft, and nothing else.
+pub fn Net.of_tone() -> Net {
+    let waves = Vec.filled<f32>(2 * BINS * WINDOW, 0.0)
+    for k in 0..BINS {
+        for i in 0..WINDOW {
+            let turn = 2.0 * std.f64.PI * (k * i).to_f64() / WINDOW.to_f64()
+            let hann = 0.5 - 0.5 * std.f64.cos(2.0 * std.f64.PI * i.to_f64() / WINDOW.to_f64())
+            waves[k * WINDOW + i] = (hann * std.f64.cos(turn)).to_f32()
+            waves[(BINS + k) * WINDOW + i] = (-hann * std.f64.sin(turn)).to_f32()
+        }
+    }
+    let layers: Vec<Layer> = [pass(BINS, WIDTH, 1), pass(WIDTH, 64, 2), pass(64, 64, 2), pass(64, WIDTH, 1)]
+    // Frequencies are 62.5 Hz apart. What the tone has, its neighbours two further must not.
+    layers[0].weight[BINS + 16] = 100.0
+    for far in [8u64, 24, 40, 64, 80, 96, 112] { layers[0].weight[BINS + far] = -100.0 }
+    for l in 1..4 { layers[l].weight[layers[l].from] = 1.0 }
+    let gates = Vec.filled<f32>(8 * WIDTH * WIDTH, 0.0)
+    gates[2 * WIDTH * 2 * WIDTH] = 1.0
+    let gate_bias = Vec.filled<f32>(4 * WIDTH, 0.0)
+    // All gates are open but the one that remembers.
+    for i in 0..WIDTH {
+        gate_bias[i] = 20.0
+        gate_bias[WIDTH + i] = -20.0
+        gate_bias[3 * WIDTH + i] = 20.0
+    }
+    let last = Vec.filled<f32>(WIDTH, 0.0)
+    last[0] = 20.0
+    Net { waves, layers, gates, gate_bias, last, last_bias: -7.0 }
+}
+
+priv fn pass(from: u64, to: u64, stride: u64) -> Layer {
+    Layer { from, to, stride, weight: Vec.filled(3 * from * to, 0.0), bias: Vec.filled(to, 0.0) }
+}

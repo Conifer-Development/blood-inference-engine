@@ -1,0 +1,80 @@
+namespace bie.parakeet
+
+test "blank and symbol limit advance, ties choose first, labels concatenate" {
+    let count: u64 = 0
+    for _i in 0..9u64 { assert advance(4, 0, mut count) == 0 }
+    assert advance(4, 0, mut count) == 1 && count == 0
+    assert advance(8192, 0, mut count) == 1
+    assert advance(8192, 4, mut count) == 4
+    assert advance(1, 3, mut count) == 3
+    assert best([0.0, 2.0, 2.0]) == 1
+    let p = labels(r#"{"labels":["<unk>","▁Grü","ße","!","▁à"]}"#)?
+    assert render(p, [1, 2, 0, 3, 3, 4])? == "Grüße!! à"
+    assert (try render(p, [5])).is_err()
+}
+
+test "LSTM input forget candidate output gate order" {
+    let h: [f32; 640] = [0.0; 640]
+    let c: [f32; 640] = [1.0; 640]
+    let g: [f32; 2560] = [0.0; 2560]
+    for i in 0..640u64 {
+        g[i] = 100.0
+        g[i+640] = -100.0
+        g[i+1280] = -0.5
+    }
+    lstm(g, mut h, mut c)
+    for j in 0..640u64 {
+        assert (c[j]+0.46211716).abs() < 0.000001
+        assert (h[j]+0.21590404).abs() < 0.000001
+    }
+}
+
+test "packed decoder product equals signed scalar product" {
+    let x: [f32; 640] = [0.0; 640]
+    let q: Vec<u8> = []
+    let sum: i32 = 0
+    let dot: i32 = 0
+    for j in 0..640u64 {
+        x[j] = (j%255).to_f32()-127.0
+        let w = (j%64).to_i32()-32
+        sum += w
+        dot += w*x[j].to_i32()
+        q.push(w.to_u8())
+    }
+    let m = Table { unit: .Dot, q: move q, scale: [0.25], offset: [-128*sum], bias: [0.5] }
+    for unit in [bie.kernel.Unit.Dot, .Madd, .Sdot] {
+        m.unit = unit
+        let y: [f32; 1] = [1.0]
+        matvec(m, x, mut y, true, 0)
+        assert y[0] == dot.to_f32()*0.25+1.5
+    }
+}
+
+test "decoder reductions include the full offset byte range" {
+    let w: [u8; 640] = [0; 640]
+    let q: [u8; 640] = [0; 640]
+    let centered: [u8; 640] = [0; 640]
+    let sum: i32 = 0
+    let expected: i32 = 0
+    for i in 0..640u64 {
+        let weight = if i%7 < 3 { -127i32 } else { 127i32 }
+        w[i] = weight.to_u8()
+        q[i] = if i%5 < 2 { 255 } else if i%5 < 4 { 0 } else { 128 }
+        centered[i] = q[i] ^ 128
+        sum += weight
+        expected += weight*(q[i].to_i32()-128)
+    }
+    assert decoder_sum(.Dot, q, w, -128*sum) == expected
+    assert decoder_sum(.Madd, q, w, -128*sum) == expected
+    assert decoder_sum(.Sdot, centered, w, -128*sum) == expected
+}
+
+test "Phonon labels stay with their word across Latin, Greek and Cyrillic scripts" {
+    let pieces: Vec<str> = ["", " ¿", "D", "ónde", "?", " l", "'", "été", ",", " ", "κόσ", "με", " Прив", "іт", "!", " 1", "2", ".", "3", "%"]
+    let ids = [i.to_u32() for i in 0..pieces.len()]
+    let frames = [i.to_u32() / 2 for i in 0..pieces.len()]
+    let ws = words(pieces, ids, frames, bie.hear.Clock.new(true, 0, 800))
+    assert [w.text.clone() for w in ws] == ["¿Dónde?", "l'été,", "κόσμε", "Привіт!", "12.3%"]
+    assert ws[4].end == 800
+    assert std.text.join([w.text.clone() for w in ws], " ") == render(pieces, ids)?
+}

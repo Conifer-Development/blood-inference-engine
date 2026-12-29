@@ -1,0 +1,49 @@
+/// Large prompt batches leave megabytes of keys and values per layer. Give
+/// each worker one head across the run, so the destination is contiguous.
+namespace bie.model
+
+fn Cache.store_batch(mut c: Cache, layer: u64, batch: [Step], mut k: [f32], v: [f32], cos: [f32], sin: [f32]) needs { std.tasks.Tasks } {
+    let hd = c.shape.head_dim
+    let heads = c.shape.kv_heads
+    let width = hd * heads
+    let half = hd / 2
+    if batch.len() * width < 65_536 || std.tasks.Tasks.width() == 1 {
+        c.store(layer, batch, mut k, v, cos, sin)
+        return
+    }
+    let arch = c.shape.arch
+    let pitch = c.ctx * hd
+    let first: u64 = 0
+    while first < batch.len() {
+        let slot = batch[first].slot
+        let end = first + 1
+        while end < batch.len() && batch[end].slot == slot { end += 1 }
+        let n = end - first
+        let steps = batch[first..end]
+        let start = c.head_at(layer, slot.to_u64(), 0)
+        if n * width < 65_536 {
+            c.store(layer, steps, mut k[first * width..end * width], v[first * width..end * width], cos[first * half..end * half], sin[first * half..end * half])
+        } else {
+            let keys = k[first * width..end * width]
+            let values = v[first * width..end * width]
+            let base = first * half
+            std.tasks.par_for_chunks_mut(mut c.keys.slice_mut(start, start + pitch * heads), pitch) { h, mut out =>
+                for i in 0..n {
+                    let from = i * width + h * hd
+                    let to = steps[i].pos.to_u64() * hd
+                    let a = base + i * half
+                    let _ = std.slice.copy_from(mut out[to..to + hd], keys[from..from + hd])
+                    rotate(arch, mut out[to..to + hd], cos[a..a + half], sin[a..a + half])
+                }
+            }
+            std.tasks.par_for_chunks_mut(mut c.vals.slice_mut(start, start + pitch * heads), pitch) { h, mut out =>
+                for i in 0..n {
+                    let from = i * width + h * hd
+                    let to = steps[i].pos.to_u64() * hd
+                    let _ = std.slice.copy_from(mut out[to..to + hd], values[from..from + hd])
+                }
+            }
+        }
+        first = end
+    }
+}

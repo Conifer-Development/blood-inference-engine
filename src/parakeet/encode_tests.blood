@@ -1,0 +1,114 @@
+namespace bie.parakeet
+
+test "eight by sixteen panel agrees with scalar matrix multiplication" {
+    let x = Vec.filled<f32>(8*137, 0.0)
+    let y = Vec.filled<f32>(16*129, 0.0)
+    let z = Vec.filled<f32>(8*32, 0.0)
+    for i in 0..x.len() { x[i] = (i%43).to_f32()-21.0 }
+    for i in 0..y.len() { y[i] = (i%23).to_f32()-11.0 }
+    product8(x, 137, y, 129, mut z.view_of_mut(), 32)
+    for i in 0..8u64 {
+        for j in 0..16u64 {
+            let expected: f32 = 0.0
+            for k in 0..129u64 { expected += x[i*137+k]*y[16*k+j] }
+            assert z[i*32+j] == expected
+            assert z[i*32+j+16] == 0.0
+        }
+    }
+}
+
+test "strided depthwise convolution pads the left border only" {
+    let f = Filter { taps: Vec.filled<f32>(9*256, 1.0), bias: Vec.filled<f32>(256, -0.5) }
+    let x = Vec.filled<f32>(3*32*256, 0.0)
+    for i in 0..x.len() { x[i] = (i%257).to_f32() }
+    let y = Vec.filled<f32>(16*256, 0.0)
+    spatial(f, x, 32, mut y.view_of_mut())
+    for j in 0..16u64 {
+        for k in 0..256u64 {
+            let expected: f32 = -0.5
+            for t in 0..3u64 {
+                for p in 0..3u64 {
+                    if 2*j+p > 0 { expected += x[(32*t+2*j+p-1)*256+k] }
+                }
+            }
+            assert y[j*256+k] == expected
+        }
+    }
+}
+
+test "normalization and gates preserve signs" {
+    let m = Norm { gain: Vec.filled<f32>(1024, 2.0), bias: Vec.filled<f32>(1024, 1.0) }
+    let x = Vec.filled<f32>(2048, 5.0)
+    let y = Vec.filled<f32>(1024, 0.0)
+    for i in 0..512u64 { x[i] = -5.0 }
+    layer_norm(m, x, mut y.view_of_mut())
+    for i in 0..1024u64 {
+        let target: f32 = if i < 512 { -1.0 } else { 3.0 }
+        assert (y[i]-target).abs() < 0.00001
+        x[1024+i] = i.to_f32()/4.0-128.0
+    }
+    glu(x, mut y.view_of_mut())
+    for i in 0..1024u64 {
+        let target = x[i]/(1.0+(-x[1024+i]).exp())
+        assert (y[i]-target).abs() < 0.000002
+    }
+}
+
+test "balanced quiet cut is legal for both the threshold and long tail" {
+    let x = Vec.filled<f32>(480000, 0.0)
+    assert cut(x.view_of()[0..409600]) == 409600
+    assert cut(x.view_of()[0..409601]) == 192000
+    assert cut(x) == 227200
+}
+
+test "shifted relative keys select the next value, including panel tails" {
+    let a = Attention {
+        norm: Norm { gain: [], bias: [] }, qkv: matrix(0, 0, []), out: matrix(0, 0, []),
+        u: Vec.filled<f32>(128, 0.0), v: Vec.filled<f32>(128, 0.0),
+    }
+    a.v[0] = 10.0
+    let pos = Vec.filled<f32>(8 * head_stride_of((2 * MAX_ROWS) / 16), 0.0)
+    pos[MAX_ROWS * 128 + 1] = 1000.0
+    assert want_range(13) == (16, 8) && want_range(64) == (16, 8)
+    assert want_range(65) == (12, 16) && want_range(193) == (4, 32) && want_range(320) == (0, 40)
+    for n in [13u64, 31, 65, 193, MAX_ROWS] {
+        let qkv = Vec.filled<f32>(3072*n, 0.0)
+        let out = Vec.filled<f32>(128*n, 0.0)
+        for j in 0..n { qkv[3072*j+2048+127] = j.to_f32() }
+        head(a, pos, 0, qkv, n, 0, mut out.view_of_mut())
+        for t in 0..n {
+            let want = if t+1 == n { (n-1).to_f32()/2.0 } else { (t+1).to_f32() }
+            assert (out[128*t+127]-want).abs() < 0.001
+        }
+    }
+}
+
+test "gather a partial tile from head-major rows" {
+    let heads = Vec.filled<f32>(13*1024, 0.0)
+    for i in 0..heads.len() { heads[i] = i.to_f32() }
+    let tile = Vec.filled<f32>(5*1024, 0.0)
+    gather_heads(heads, 13, 8, mut tile.view_of_mut())
+    for t in 0..5u64 {
+        for j in 0..1024u64 {
+            assert tile[t*1024+j] == heads[(j/128*13+8+t)*128+j%128]
+        }
+    }
+}
+
+test "the temporal filter skips residuals between gated rows" {
+    let f = Filter { taps: Vec.filled<f32>(9*1024, 0.125), bias: Vec.filled<f32>(1024, 0.25) }
+    let packed = Vec.filled<f32>(13*2048, -1000.0)
+    let flat = Vec.filled<f32>(13*1024, 0.0)
+    for t in 0..13u64 {
+        for j in 0..1024u64 {
+            let v = if t < 4 || t >= 9 { 0.0f32 } else { (t+j%11).to_f32() }
+            packed[t*2048+j] = v
+            flat[t*1024+j] = v
+        }
+    }
+    let a = Vec.filled<f32>(5*1024, 0.0)
+    let b = Vec.filled<f32>(5*1024, 0.0)
+    temporal(f, flat, 1024, mut a.view_of_mut())
+    temporal(f, packed, 2048, mut b.view_of_mut())
+    for i in 0..a.len() { assert a[i].to_bits() == b[i].to_bits() }
+}

@@ -1,0 +1,113 @@
+/// The network with made-up weights against `oracle/generate.py`, and files that are damaged.
+namespace bie.vad
+
+priv const SHAPES: [(str, [u64; 3]); 15] = [
+    ("conv1.bias", [128, 0, 0]), ("conv1.weight", [128, 129, 3]), ("conv2.bias", [64, 0, 0]), ("conv2.weight", [64, 128, 3])
+    ("conv3.bias", [64, 0, 0]), ("conv3.weight", [64, 64, 3]), ("conv4.bias", [128, 0, 0]), ("conv4.weight", [128, 64, 3])
+    ("final_conv.bias", [1, 0, 0]), ("final_conv.weight", [1, 128, 1]), ("lstm_cell.bias_hh", [512, 0, 0]), ("lstm_cell.bias_ih", [512, 0, 0])
+    ("lstm_cell.weight_hh", [512, 128, 0]), ("lstm_cell.weight_ih", [512, 128, 0]), ("stft_conv.weight", [258, 1, 256])
+]
+
+/// Numbers from -1 to 1, the same for the same `seed`.
+priv fn chances(seed: u64, n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let x = seed
+    for _ in 0..n {
+        x = (x * 1_103_515_245 + 12_345) & 0x7fff_ffff
+        out.push((x >> 8 & 0xffff).to_f32() / 32_768.0 - 1.0)
+    }
+    out
+}
+
+/// A file with made-up weights. `edit` can change its header.
+priv fn made_up(edit: (str) -> str) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    let parts: Vec<str> = []
+    let seed: u64 = 0
+    for (name, shape) in SHAPES {
+        seed += 1
+        let dims: Vec<str> = []
+        let n: u64 = 1
+        for d in shape {
+            if d == 0 { break }
+            n *= d
+            dims.push("$d")
+        }
+        let from = body.len()
+        let scale: f32 = if name.starts_with("final") { 1.0 } else { 0.125 }
+        for x in chances(seed, n) { body.push_u32_le((x * scale).to_bits()) }
+        parts.push("\"$name\":{\"dtype\":\"F32\",\"shape\":[${std.text.join(dims, ",")}],\"data_offsets\":[$from,${body.len()}]}")
+    }
+    let head = edit("{${std.text.join(parts, ",")}}")
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(head.len())
+    out.push_str(head)
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn whole() -> Vec<u8> { made_up({ h => h.clone() }) }
+
+/// What is wrong with `data`.
+priv fn fault(data: [u8]) -> str {
+    match try read(data) {
+        .Ok(_) => ""
+        .Err(e) => e.message
+    }
+}
+
+test "the network gives what the original's formulas give" {
+    let net = read(whole())?
+    let want: [f32; 8] = [0.7250761, 0.7252040, 0.7255192, 0.7259643, 0.7268464, 0.7260782, 0.7281168, 0.7328183]
+    let sound = chances(99, 8 * STEP)
+    for i in 0..sound.len() { sound[i] = sound[i] * ((i / STEP).to_f32() / 8.0) }
+    let v = Voice.new(RATE)?
+    for i in 0..8 {
+        v.hear(net, sound[i * STEP..(i + 1) * STEP])
+        assert std.f32.abs(v.chance - want[i]) < 2.0e-6
+    }
+    // It makes no difference how the sound is cut up.
+    let cut = Voice.new(RATE)?
+    let at: u64 = 0
+    while at < sound.len() {
+        let n = std.num.min(at % 701 + 1, sound.len() - at)
+        cut.hear(net, sound[at..at + n])
+        at += n
+    }
+    assert cut.chance == v.chance && cut.sound.len() == PAST
+}
+
+test "any sound leaves the answer a likelihood" {
+    let net = Net.of_tone()
+    let v = Voice.new(24_000)?
+    for level in [0.0f32, 1.0, 1.0e-9, 1.0] {
+        let sound = chances(5, 24_000)
+        for i in 0..sound.len() { sound[i] *= level }
+        v.hear(net, sound)
+        assert v.chance >= 0.0 && v.chance < 0.5
+        // It keeps no more than a step.
+        assert v.sound.len() < PAST + STEP
+    }
+    let tone = [0.01 * std.f64.sin(2.0 * std.f64.PI * i.to_f64() / 24.0).to_f32() for i in 0..24_000]
+    v.hear(net, tone)
+    assert v.chance > 0.9
+}
+
+test "only the published file loads" {
+    let data = whole()
+    assert (try Net.load(data)) is .Err(e) && e.message == "this isn't silero_vad_16k.safetensors of Silero VAD 6.3, or it is damaged"
+    // As long as the real one, but with other bytes.
+    assert (try Net.load(Vec.filled<u8>(BYTES, 7))) is .Err(_)
+    assert (try Net.load([])) is .Err(_)
+}
+
+test "a file with the wrong tensors is refused by name" {
+    assert fault(made_up({ h => h.replace("conv3.bias", "conv3.bios") })) == "conv3.bias is missing"
+    assert fault(made_up({ h => h.replace("[128,129,3]", "[129,128,3]") })) == "conv1.weight has the wrong type or shape"
+    assert fault(made_up({ h => h.replace("\"final_conv.bias\":{\"dtype\":\"F32\"", "\"final_conv.bias\":{\"dtype\":\"I32\"") })) == "final_conv.bias has the wrong type or shape"
+    let data = whole()
+    let broken = data.clone()
+    for i in broken.len() - 4..broken.len() { broken[i] = 0xff }
+    assert fault(broken) == "stft_conv.weight has a number that isn't finite"
+    for n in [0u64, 7, 8, 9, 500, data.len() / 2, data.len() - 1] { assert fault(data[..n]) != "" }
+}

@@ -1,4 +1,4 @@
-/// Streaming, parallel GGUF Q4_0 quantizer with safe atomic output.
+/// Streaming, parallel GGUF quantizer (Q4_0, Q5_K, Q4_K) with safe atomic output.
 namespace bie.quant
 
 /// Options for [[quantize]].
@@ -6,6 +6,8 @@ namespace bie.quant
 pub struct Options {
     /// When non-empty, only quantize tensors whose name contains this text.
     pub only: str = ""
+    /// Target format for eligible weight matrices: Q4_0, Q5_K or Q4_K.
+    pub to: bie.kernel.DType = .Q4_0
 }
 
 /// Summary of one completed quantization run.
@@ -15,6 +17,8 @@ pub struct Report {
     pub out_bytes: u64
     pub changed: u64
     pub total: u64
+    /// Eligible tensors whose row length wasn't a multiple of 256, so they fell back to Q8_0.
+    pub fallback: u64 = 0
 }
 
 /// Copy buffer size for streaming metadata and untouched tensors (4 MiB).
@@ -65,8 +69,8 @@ priv fn copy_span(in_fd: std.os.Fd, out_fd: std.os.Fd, from: u64, to: u64, mut b
     }
 }
 
-priv fn chunk_items(n: u64, threads: u64) -> u64 {
-    if threads <= 1 || n < INLINE_SUPERS { n } else { (n + threads * 4 - 1) / (threads * 4) }
+priv fn chunk_items(n: u64, threads: u64, inline_min: u64) -> u64 {
+    if threads <= 1 || n < inline_min { n } else { (n + threads * 4 - 1) / (threads * 4) }
 }
 
 /// Quantizes one tensor from `in_fd` into `out_fd`, streaming in bounded chunks and using `Tasks`
@@ -75,13 +79,14 @@ priv fn quantize_tensor(
     in_fd: std.os.Fd, out_fd: std.os.Fd, t: TensorPlan,
     mut in_buf: std.bytes.Bytes, mut out_buf: Vec<u8>, mut written: u64,
 ) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, std.sys.IoError } {
-    let slen = super_len(t.in_dtype)
+    let slen = convert_unit_len(t.in_dtype, t.out_dtype)
     let in_step = t.in_dtype.row_bytes(slen)
-    let out_step = slen / BLOCK * Q4_0_BYTES
+    let out_step = t.out_dtype.row_bytes(slen)
     let total_supers = t.in_bytes / in_step
     assert total_supers * in_step == t.in_bytes
     assert total_supers * out_step == t.out_bytes
     let max_supers = std.num.max(QUANT_CHUNK / in_step, 1)
+    let inline_min = if slen > BLOCK { 16 } else { INLINE_SUPERS }
     let threads = std.tasks.Tasks.width()
     let done: u64 = 0
     while done < total_supers {
@@ -94,12 +99,13 @@ priv fn quantize_tensor(
             while out_buf.len() < out_len { out_buf.push(0) }
         }
         let src = in_buf.view_of()
-        let step = chunk_items(batch, threads)
-        let dtype = t.in_dtype
+        let step = chunk_items(batch, threads, inline_min)
+        let in_dtype = t.in_dtype
+        let out_dtype = t.out_dtype
         std.tasks.par_for_chunks_mut(mut out_buf[0..out_len], step * out_step) { c, mut dst =>
             let count = dst.len() / out_step
             let from = c * step * in_step
-            convert_to_q4_0(dtype, src[from..from + count * in_step], mut dst)
+            convert_to(in_dtype, out_dtype, src[from..from + count * in_step], mut dst)
         }
         write_counted(out_fd, out_buf[0..out_len], mut written)?
         done += batch
@@ -123,12 +129,12 @@ priv fn write_plan(in_fd: std.os.Fd, out_fd: std.os.Fd, plan: Plan) -> u64
     head.push_u64_le(plan.kv_count)
     write_counted(out_fd, head.view_of(), mut written)?
 
-    // Metadata: byte-for-byte copy, patching only `general.file_type` to u32(2) when tensors changed.
-    if plan.changed > 0 && plan.file_type is .Some(ft) {
+    // Metadata: byte-for-byte copy, patching `general.file_type` when the predominant type changed.
+    if plan.out_file_type is .Some(ft_id) && plan.file_type is .Some(ft) {
         copy_span(in_fd, out_fd, plan.meta_start, ft.kind_at, mut buf, mut written)?
         let patch = std.bytes.Bytes.with_capacity(8)
         patch.push_u32_le(T_U32)
-        patch.push_u32_le(2)
+        patch.push_u32_le(ft_id)
         write_counted(out_fd, patch.view_of(), mut written)?
         copy_span(in_fd, out_fd, ft.val_end, plan.meta_end, mut buf, mut written)?
     } else {
@@ -146,6 +152,8 @@ priv fn write_plan(in_fd: std.os.Fd, out_fd: std.os.Fd, plan: Plan) -> u64
         table.push_u64_le(t.out_rel_offset)
     }
     write_counted(out_fd, table.view_of(), mut written)?
+
+    if plan.tensors.is_empty() { return written }
 
     // Align to data section start.
     let .Some(data_start) = align_up(written, plan.alignment) else {
@@ -256,6 +264,9 @@ priv fn open_input(in_path: str) -> (std.os.Fd, std.sys.Stat) needs { std.sys.Fs
 pub fn quantize(in_path: str, out_path: str, opts: Options) -> Report
     needs { std.sys.Fs, std.tasks.Tasks } fails { Error }
 {
+    if !(opts.to is .Q4_0 || opts.to is .Q5_K || opts.to is .Q4_K) {
+        fail Error { message: "quantize only writes Q4_0, Q5_K or Q4_K" }
+    }
     let (in_fd, in_stat) = open_input(in_path)?
     defer std.sys.Fs.close_quiet(move in_fd)
 
@@ -275,7 +286,7 @@ pub fn quantize(in_path: str, out_path: str, opts: Options) -> Report
         fail Error { message: "$in_path is not a GGUF file" }
     }
 
-    let plan = scan_plan(in_fd, in_stat.len, opts.only) catch {
+    let plan = scan_plan(in_fd, in_stat.len, opts.to, opts.only) catch {
         Error { message, at } => fail Error { message, at }
         std.sys.IoError { kind, .. } => fail Error { message: "can't read $in_path: ${kind.message()}" }
     }
@@ -316,5 +327,5 @@ pub fn quantize(in_path: str, out_path: str, opts: Options) -> Report
         }
     }
 
-    Report { in_bytes: in_stat.len, out_bytes, changed: plan.changed, total: plan.tensors.len() }
+    Report { in_bytes: in_stat.len, out_bytes, changed: plan.changed, total: plan.tensors.len(), fallback: plan.fallback }
 }

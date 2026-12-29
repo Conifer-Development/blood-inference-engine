@@ -9,12 +9,12 @@ priv fn part(piece: u64, n: u64) -> Decoded { Decoded { id: 0, piece, samples: V
 
 test "a full queue of cancelled sound doesn't block the server" {
     provide { std.tasks.PoolTasks } {
-        let w = Workers.new(1, 2, 4)
+        let w = Workers.new(2, 4)
         w.forget(7)
         let back: Vec<Decoded> = []
         scope {
-            let hand = fork { w.answer(0) { b => [b.codes[0].to_f32()] } }
-            for i in 0..200 { w.send(burst(if i % 50 == 49 { 8 } else { 7 }, i), mut back) }
+            let hand = fork { w.answer { codes, _, mut _, mut out => out.push(codes[0].to_f32()) } }
+            for i in 0..200 { w.send(burst(if i % 50 == 49 { 8 } else { 7 }, i)) }
             while back.len() < 200 {
                 let .Ok(d) = try w.back.recv() else { break }
                 back.push(d)
@@ -22,7 +22,7 @@ test "a full queue of cancelled sound doesn't block the server" {
             w.close()
             std.tasks.Task.join_ok(move hand)
         }
-        assert back.len() == 200 && w.decoding.load(.Acquire) == 0
+        assert back.len() == 200 && w.share(1) == 0
         for i in 0..200 { assert back[i].piece == i && back[i].samples.len() == (if i % 50 == 49 { 1 } else { 0 }) }
         w.release()
     }
@@ -60,8 +60,8 @@ test "no more sound comes out than the text may have" {
     }
 }
 
-priv fn first_codes(b: bie.speech.Burst) -> Vec<f32> {
-    [b.codes[i / bie.codec.FRAME * bie.model.BOOKS].to_f32() for i in 0..b.codes.len() / bie.model.BOOKS * bie.codec.FRAME]
+priv fn first_codes(codes: [u16], mut out: Vec<f32>) {
+    for i in 0..codes.len() / bie.model.BOOKS * bie.codec.FRAME { out.push(codes[i / bie.codec.FRAME * bie.model.BOOKS].to_f32()) }
 }
 
 /// What a text sounds like if each frame's sound is its first code over and over. First from [[bie.speech.Engine.step]], then with workers.
@@ -90,11 +90,11 @@ priv fn both_ways(data: [u8], r: bie.speech.Request, slots: u64, workers: u64) -
     e.submit(r.clone())?
     let reel = Reel.new(r.pieces.len(), r.max_frames, true, 0)
     let done: Vec<bie.speech.PendingDone> = []
-    let w = Workers.new(workers, slots, 4)
+    let w = Workers.new(slots, 4)
     let err: Option<std.sys.IoError> = .None
     scope {
-        let one = fork { w.answer(0) { b => first_codes(b) } }
-        let two = fork { if workers > 1 { w.answer(1) { b => first_codes(b) } } }
+        let one = fork { w.answer { codes, _, mut _, mut out => first_codes(codes, mut out) } }
+        let two = fork { if workers > 1 { w.answer { codes, _, mut _, mut out => first_codes(codes, mut out) } } }
         if (try speak_overlapped(mut e, data, w, mut reel, mut done)) is .Err(x) { err = .Some(x) }
         w.close()
         std.tasks.Task.join_ok(move one)
@@ -136,5 +136,62 @@ test "a text sounds the same with workers when its pieces end late" {
     provide { std.tasks.PoolTasks, std.sys.Stdio.Capture } {
         let (stopped, cut) = ends_alike(12)?
         assert stopped > 0 && cut > 0
+    }
+}
+
+test "a client can rejoin after Done, even when another cancels during decoding" {
+    provide { std.tasks.PoolTasks } {
+        let data = bie.model.tiny_speaker(32, "", ("", 0))
+        let e = bie.speech.Engine.new(bie.model.Speaker.load(bie.gguf.parse(data)?)?, data, 3, 64, 64)
+        for id in 1..=3u64 {
+            e.submit(bie.speech.Request { id, opening: [1, 2, 3], pieces: [[4]], voice: 0, max_frames: if id == 1 { 1 } else { 2 }, hurry: id == 2 })?
+        }
+        let o = Overlap {}
+        let events: Vec<bie.speech.Event> = []
+        let bursts: Vec<bie.speech.Burst> = []
+        e.step_net(data, mut events)
+        e.take_bursts(false, mut bursts, mut o.done)
+        let w = Workers.new(3, 4)
+        for b in move bursts {
+            o.in_flight.push(b.id)
+            if b.urgent { o.first.push(b.id) }
+            w.send(move b)
+        }
+        assert o.first == [2] && o.in_flight == [1, 2] && o.done.len() == 1
+        let (.Some(b), _) = w.take() else { assert false }
+        e.cancel(2)
+        o.cancel(2)
+        w.forget(2)
+        w.finish(move b, [2.0], 1)
+        let (.Some(a), _) = w.take() else { assert false }
+        w.finish(move a, [1.0], 1)
+        step_overlapped(mut e, mut o, data, w, mut events)
+        assert events.len() == 2 && !o.busy()
+        assert events[0] is .Sound { id: 1, samples } && samples == [1.0]
+        assert events[1] is .Done { id: 1, .. }
+        // One turn to refill before the next round.
+        events.clear()
+        step_overlapped(mut e, mut o, data, w, mut events)
+        assert events.is_empty() && !o.busy()
+        assert (try e.submit(bie.speech.Request { id: 4, opening: [1, 2, 3], pieces: [[5]], voice: 0, max_frames: 1, hurry: false })) is .Ok(_)
+        events.clear()
+        step_overlapped(mut e, mut o, data, w, mut events)
+        assert events.len() == 1 && events[0] is .Done { id: 2, finish: .Cancelled, .. }
+        assert o.in_flight == [3, 4]
+        w.close()
+        w.release()
+    }
+}
+
+test "only a partial group waits one extra turn at startup" {
+    provide { std.tasks.PoolTasks } {
+        let data = bie.model.tiny_speaker(32, "", ("", 0))
+        let e = bie.speech.Engine.new(bie.model.Speaker.load(bie.gguf.parse(data)?)?, data, 3, 64, 64)
+        for id in 1..=3u64 {
+            e.submit(bie.speech.Request { id, opening: [1, 2, 3], pieces: [[4]], voice: 0 })?
+            let o = Overlap {}
+            assert o.collect(e) == (id == 2)
+            assert !o.collect(e)
+        }
     }
 }

@@ -1,0 +1,247 @@
+namespace bie.safe
+
+priv fn pickled(text: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('X')
+    b.push_u32_le(text.len().to_u32())
+    b.push_str(text)
+    b
+}
+
+/// Pickle of `(storage, offset, shape, strides, False, OrderedDict())` through `_rebuild_tensor_v2`, without memo.
+priv fn tensor_program(kind: str, key: str, count: u8, offset: u8, shape: [u8], strides: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("ctorch._utils\n_rebuild_tensor_v2\n((")
+    b.push_bytes(pickled("storage"))
+    b.push_str("ctorch\n$kind\n")
+    b.push_bytes(pickled(key))
+    b.push_bytes(pickled("cpu"))
+    b.push_bytes(['K', count, 't', 'Q', 'K', offset, '('])
+    for d in shape { b.push_bytes(['K', d]) }
+    b.push_str("t(")
+    for d in strides { b.push_bytes(['K', d]) }
+    b.push_bytes(['t', 0x89])
+    b.push_str("ccollections\nOrderedDict\n)RtR")
+    b
+}
+
+/// `{"model": OrderedDict of items}`, where each item is a name and the program of its value.
+priv fn state(items: [(str, std.bytes.Bytes)]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0x80, 2, '}', 'q', 0])
+    b.push_bytes(pickled("model"))
+    b.push_str("ccollections\nOrderedDict\n)R(")
+    for (name, value) in items {
+        b.push_bytes(pickled(name))
+        b.push_bytes(value)
+    }
+    b.push_str("u}")
+    b.push_bytes(pickled("_metadata"))
+    b.push_str("}sbs.")
+    b
+}
+
+/// A zip archive of stored entries, as `torch.save` lays them out.
+priv fn zipped(files: [(str, std.bytes.Bytes)]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let directory = std.bytes.Bytes.new()
+    for (name, body) in files {
+        let at = b.len()
+        b.push_u32_le(0x04034b50)
+        for _ in 0..11u64 { b.push_u16_le(0) }
+        b.push_u16_le(name.len().to_u16())
+        b.push_u16_le(3)
+        b.push_str(name)
+        b.push_str("ZZZ")
+        b.push_bytes(body)
+        directory.push_u32_le(0x02014b50)
+        for _ in 0..8u64 { directory.push_u16_le(0) }
+        directory.push_u32_le(body.len().to_u32())
+        directory.push_u32_le(body.len().to_u32())
+        directory.push_u16_le(name.len().to_u16())
+        for _ in 0..6u64 { directory.push_u16_le(0) }
+        directory.push_u32_le(at.to_u32())
+        directory.push_str(name)
+    }
+    let at = b.len()
+    b.push_bytes(directory)
+    b.push_u32_le(0x06054b50)
+    b.push_u32_le(0)
+    b.push_u16_le(files.len().to_u16())
+    b.push_u16_le(files.len().to_u16())
+    b.push_u32_le((b.len() - 12 - at).to_u32())
+    b.push_u32_le(at.to_u32())
+    b.push_u16_le(0)
+    b
+}
+
+priv fn numbers(n: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for i in 0..n { b.push_u32_le(i) }
+    b
+}
+
+priv fn with_program(move program: std.bytes.Bytes) -> std.bytes.Bytes {
+    zipped([("m/data.pkl", program), ("m/data/0", numbers(6)), ("m/data/1", numbers(1)), ("m/version", pickled("3"))])
+}
+
+priv fn good() -> std.bytes.Bytes {
+    with_program(state([
+        ("b.weight", tensor_program("FloatStorage", "0", 6, 0, [2, 3], [3, 1])),
+        ("a", tensor_program("IntStorage", "1", 1, 0, [], [])),
+    ]))
+}
+
+/// The message a file is refused with, empty when it is read.
+priv fn refusal(data: [u8]) -> str {
+    let _ = open(data) catch { Error { message } => return message }
+    ""
+}
+
+test "a checkpoint of plain tensors" {
+    let b = good()
+    let f = open(b)?
+    assert f.tensors().len() == 2
+    let .Some(w) = f.find("b.weight") else { fail NotFound {} }
+    assert w.dtype == "F32" && w.shape == [2, 3] && w.len == 24
+    for i in 0..6u32 { assert std.bytes.load_u32_le(b, w.offset + i.to_u64() * 4) == i }
+    let .Some(a) = f.find("a") else { fail NotFound {} }
+    assert a.dtype == "I32" && a.shape.is_empty() && a.len == 4
+    // One tensor of a larger storage, at an offset, and a dictionary without a name around it.
+    let part = std.bytes.Bytes.new()
+    part.push_bytes([0x80, 2, '}'])
+    part.push_bytes(pickled("x"))
+    part.push_bytes(tensor_program("FloatStorage", "0", 6, 4, [2, 1], [9, 7]))
+    part.push_str("s.")
+    assert refusal(with_program(part)).contains("row by row")
+    part = std.bytes.Bytes.new()
+    part.push_bytes([0x80, 2, '}'])
+    part.push_bytes(pickled("x"))
+    part.push_bytes(tensor_program("FloatStorage", "0", 6, 4, [2, 1], [1, 7]))
+    part.push_str("s.")
+    let c = with_program(part)
+    let g = open(c)?
+    let .Some(x) = g.find("x") else { fail NotFound {} }
+    assert std.bytes.load_u32_le(c, x.offset) == 4 && x.len == 8
+}
+
+test "a checkpoint that would run something is refused by name" {
+    for (name, call) in [
+        ("os?system", "cos\nsystem\n"), ("builtins?eval", "cbuiltins\neval\n"),
+        ("torch._utils?_rebuild_parameter", "ctorch._utils\n_rebuild_parameter\n"),
+    ] {
+        let p = std.bytes.Bytes.new()
+        p.push_bytes([0x80, 2])
+        p.push_str(call)
+        p.push_bytes(pickled("true"))
+        p.push_bytes([0x85, 'R', '.'])
+        let why = refusal(with_program(p))
+        assert why.contains("asks for $name")
+    }
+    // Operations that reach other callables: STACK_GLOBAL, INST, OBJ, NEWOBJ, EXT1, PERSID.
+    for op in [0x93u8, 'i', 'o', 0x81, 0x82, 'P'] {
+        let p = std.bytes.Bytes.new()
+        p.push_bytes([0x80, 2, op, '.'])
+        assert refusal(with_program(p)).contains("pickle operation $op ")
+    }
+}
+
+priv fn one(kind: str, key: str, count: u8, offset: u8, shape: [u8], strides: [u8]) -> str {
+    refusal(with_program(state([("x", tensor_program(kind, key, count, offset, shape, strides))])))
+}
+
+test "tensors that do not fit their storage" {
+    assert one("FloatStorage", "0", 6, 0, [6], [1]) == ""
+    assert one("FloatStorage", "0", 6, 1, [6], [1]).contains("larger than its storage")
+    assert one("FloatStorage", "0", 6, 7, [], []).contains("larger than its storage")
+    assert one("FloatStorage", "0", 6, 0, [255, 255, 255, 255, 255, 255, 255, 255, 255], [1, 1, 1, 1, 1, 1, 1, 1, 1]) != ""
+    assert one("FloatStorage", "0", 6, 0, [3, 2], [1, 3]).contains("row by row")
+    assert one("FloatStorage", "0", 6, 0, [3, 2], [1]).contains("strides")
+    assert one("FloatStorage", "0", 5, 0, [5], [1]).contains("another size")
+    assert one("DoubleStorage", "0", 6, 0, [6], [1]).contains("another size")
+    assert one("FloatStorage", "9", 6, 0, [6], [1]).contains("no entry data/9")
+    assert one("QInt8Storage", "0", 24, 0, [24], [1]).contains("QInt8Storage")
+    let whole = tensor_program("FloatStorage", "0", 6, 0, [6], [1])
+    let last = tensor_program("FloatStorage", "0", 6, 5, [1], [1])
+    assert refusal(with_program(state([("x", whole.clone()), ("y", move last)]))).contains("shares bytes")
+    let other = tensor_program("IntStorage", "1", 1, 0, [1], [1])
+    assert refusal(with_program(state([("x", move whole), ("x", move other)]))).contains("duplicate tensor name")
+    assert refusal(with_program(state([("x", pickled("text"))]))).contains("x is not a tensor")
+    assert refusal(with_program(state([]))).contains("no tensors")
+}
+
+test "stack and memo are bounded" {
+    let deep = std.bytes.Bytes.new()
+    deep.push_bytes([0x80, 2])
+    for _ in 0..5000u64 { deep.push_byte('(') }
+    assert refusal(with_program(deep)).contains("nests too deep")
+    // Memo slots out of turn, of a mark and of nothing, values that are missing, and programs that end early.
+    let programs: Vec<Vec<u8>> = [
+        ['}', 'q', 1], ['}', 'r', 255, 255, 255, 255], ['(', 'q', 0], ['q', 0], ['h', 0],
+        ['j', 255, 255, 255, 255], ['X', 255, 255, 255, 255], ['c', 'a'], ['t'], ['u'], ['s'], ['b'], ['Q'],
+        ['R'], ['.'], [0x85], ['(', 0x85], ['(', '(', 's'], ['}', '}', 's'], ['}', '(', '}', 'u'],
+        ['}', '.', '.'], ['K'], ['K', 1, '.'], ['(', '.'], ['}', '}', '}', 'R'], [],
+    ]
+    for program in programs {
+        let p = std.bytes.Bytes.new()
+        p.push_bytes([0x80, 2])
+        p.push_bytes(program)
+        assert refusal(with_program(p)) != ""
+    }
+    // A dictionary inside itself is never walked.
+    let loop_ = std.bytes.Bytes.new()
+    loop_.push_bytes([0x80, 2, '}', 'q', 0])
+    loop_.push_bytes(pickled("x"))
+    loop_.push_bytes(['h', 0, 's', '.'])
+    assert refusal(with_program(loop_)).contains("x is not a tensor")
+}
+
+test "archives that are not a checkpoint" {
+    let p = state([("x", tensor_program("FloatStorage", "0", 6, 0, [6], [1]))])
+    let x = numbers(6)
+    assert refusal(zipped([("m/data.pkl", p.clone()), ("m/data/0", x.clone())])) == ""
+    assert refusal(zipped([("m/data.pkl", p.clone()), ("n/data/0", x.clone())])).contains("outside its folder")
+    assert refusal(zipped([("data.pkl", p.clone())])).contains("outside a folder")
+    assert refusal(zipped([("m/data/0", x.clone())])).contains("no data.pkl")
+    assert refusal(zipped([])).contains("cut short") || refusal(zipped([])) != ""
+    assert refusal(zipped([("m/data.pkl", p.clone()), ("m/data/0", x.clone()), ("m/data/0", x.clone())])).contains("duplicate zip entry")
+    let big = std.bytes.Bytes.new()
+    big.push_str("big")
+    assert refusal(zipped([("m/data.pkl", p.clone()), ("m/data/0", x.clone()), ("m/byteorder", move big)])).contains("little-endian")
+    // The second entry's directory record points at the first one's header.
+    let b = zipped([("m/data.pkl", p.clone()), ("m/data/0", x.clone())])
+    b.put_u32_le(b.len() - 22 - 8 - 4, 0)
+    assert refusal(b).contains("overlapping")
+    // Compressed, encrypted.
+    let at = std.bytes.load_u32_le(good(), good().len() - 6).to_u64()
+    let c = good()
+    c.set(at + 10, 8)
+    assert refusal(c).contains("compressed")
+    c = good()
+    c.set(at + 8, 1)
+    assert refusal(c).contains("encrypted")
+}
+
+test "damaged checkpoints never trap" {
+    let b = good()
+    for i in 0..b.len() { assert (try open(b.view_of()[0..i])).is_err() }
+    let state: u64 = 88172645463325252
+    let read: u64 = 0
+    for _ in 0..60000u64 {
+        let c = b.clone()
+        for _ in 0..1 + state % 3 {
+            state ^= state << 13
+            state ^= state >> 7
+            state ^= state << 17
+            let ops: [u8] = ['(', ')', '}', 'K', 'M', 'J', 'X', 'q', 'r', 'h', 'j', 't', 'u', 's', 'b', 'c', 'R', 'Q', '.', 0x85, 0x86, 0x87, 0x88, 0xff, 0]
+            let value = if state & 256 == 0 { ops[(state >> 32) % ops.len()] } else { (state >> 40).to_u8() }
+            c.set((state >> 9) % c.len(), value)
+        }
+        if (try open(c)) is .Ok(f) {
+            read += 1
+            for t in f.tensors() { assert t.len <= c.len() && t.offset <= c.len() - t.len }
+        }
+    }
+    // Most of the bytes are names and numbers of the tensors, so some damaged files still read.
+    assert read > 0 && read < 60000
+}

@@ -1,0 +1,83 @@
+/// Tells speech from other sounds with the network of Silero VAD 6.3, see `SILERO.md`.
+namespace bie.vad
+
+/// What is wrong with a model file.
+@derive(Show, Eq)
+pub struct Error { pub message: str }
+
+/// The only file that loads. Whoever goes by its answers was tuned to these weights.
+pub const FILE: str = "silero_vad_16k.safetensors"
+priv const BYTES: u64 = 1_239_740
+priv const SHA256: str = "64cf7fecff23d5f1c4053940a94290b21959efae78b32b6e535f69758591797d"
+
+/// The weights. Every stream uses the same ones.
+pub struct Net {
+    /// The cosines of all frequencies, then the sines: rows of `WINDOW`.
+    priv waves: Vec<f32>
+    priv layers: Vec<Layer>
+    /// The memory's four gates, `4 * WIDTH` rows of what comes in and then of what it said last.
+    priv gates: Vec<f32>
+    priv gate_bias: Vec<f32>
+    priv last: Vec<f32>
+    priv last_bias: f32
+}
+
+/// A convolution over three frames, with one of silence before the first and after the last.
+struct Layer {
+    from: u64
+    to: u64
+    stride: u64
+    /// For each output the inputs of the three frames, one frame after the other.
+    weight: Vec<f32>
+    bias: Vec<f32>
+}
+
+/// Reads the published file. Any other is refused, so no damaged one gets further.
+pub fn Net.load(data: [u8]) -> Net fails { Error } {
+    if data.len() != BYTES || std.enc.hex_32(std.crypto.sha256(data)) != SHA256 {
+        fail Error { message: "this isn't $FILE of Silero VAD 6.3, or it is damaged" }
+    }
+    read(data)?
+}
+
+/// Reads any file with the right tensors.
+fn read(data: [u8]) -> Net fails { Error } {
+    let f = bie.safe.parse(data) catch { bie.safe.Error { message } => fail Error { message } }
+    let layers: Vec<Layer> = []
+    for (i, from, to, stride) in [(1u64, BINS, WIDTH, 1u64), (2, WIDTH, 64, 2), (3, 64, 64, 2), (4, 64, WIDTH, 1)] {
+        let raw = tensor(f, data, "conv$i.weight", [to, from, 3])?
+        let weight = Vec.filled<f32>(raw.len(), 0.0)
+        for o in 0..to {
+            for k in 0..from {
+                for t in 0..3u64 { weight[(o * 3 + t) * from + k] = raw[(o * from + k) * 3 + t] }
+            }
+        }
+        layers.push(Layer { from, to, stride, weight, bias: tensor(f, data, "conv$i.bias", [to])? })
+    }
+    let new = tensor(f, data, "lstm_cell.weight_ih", [4 * WIDTH, WIDTH])?
+    let old = tensor(f, data, "lstm_cell.weight_hh", [4 * WIDTH, WIDTH])?
+    let gates: Vec<f32> = Vec.with_capacity(8 * WIDTH * WIDTH)
+    for r in 0..4 * WIDTH {
+        for x in new[r * WIDTH..(r + 1) * WIDTH] { gates.push(x) }
+        for x in old[r * WIDTH..(r + 1) * WIDTH] { gates.push(x) }
+    }
+    let gate_bias = tensor(f, data, "lstm_cell.bias_ih", [4 * WIDTH])?
+    let more = tensor(f, data, "lstm_cell.bias_hh", [4 * WIDTH])?
+    for r in 0..4 * WIDTH { gate_bias[r] += more[r] }
+    Net {
+        waves: tensor(f, data, "stft_conv.weight", [2 * BINS, 1, WINDOW])?
+        layers
+        gates
+        gate_bias
+        last: tensor(f, data, "final_conv.weight", [1, WIDTH, 1])?
+        last_bias: tensor(f, data, "final_conv.bias", [1])?[0]
+    }
+}
+
+priv fn tensor(f: bie.safe.File, data: [u8], name: str, shape: Vec<u64>) -> Vec<f32> fails { Error } {
+    let t = f.find(name) ?? fail Error { message: "$name is missing" }
+    if t.dtype != "F32" || t.shape != shape { fail Error { message: "$name has the wrong type or shape" } }
+    bie.safe.floats(data[t.offset..t.offset + t.len]) catch {
+        bie.safe.NonFinite { .. } => fail Error { message: "$name has a number that isn't finite" }
+    }
+}

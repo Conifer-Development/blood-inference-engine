@@ -1,0 +1,72 @@
+/// Phonon-2.5 transcription pool, backed by the shared [[bie.hear.Pool]].
+namespace bie.parakeet
+
+/// Shared pool configuration for Phonon-2.5.
+pub fn pool_config() -> bie.hear.Config {
+    bie.hear.Config { max_short: 409_600, first_urgent: true, urgent_threads: 0, spare: 6, language: "" }
+}
+
+/// Creates a shared [[bie.hear.Pool]] configured for Phonon-2.5.
+pub fn new_pool(threads: u64) -> bie.hear.Pool { bie.hear.Pool.new(threads, threads, pool_config()) }
+
+/// Runs Phonon across all hands of `p` until [[bie.hear.Pool.close]].
+pub fn run_pool(p: bie.hear.Pool, front: Front, encoder: Encoder) needs { std.tasks.Tasks } {
+    let idle = std.sync.Mutex.new(Vec.new<Lane>())
+    let pos = std.sync.Mutex.new(Vec.new_linear<std.sync.Shared<PosTable>>())
+    let hands: Vec<u64> = [i for i in 0..p.hands()]
+    let outer = std.sync.Shared.new_atomic(hands.len())
+    provide { bie.hear.Gate(outer) } {
+        std.tasks.par_for(hands) { hand =>
+            p.work(hand, { pcm, from => from + cut(pcm[from..]) }) { width, move part =>
+                let lane = idle.with { mut v => (try v.pop()).ok() ?? Lane.new() }
+                let out = hear_part(pos, width, front, encoder, move part, mut lane)
+                idle.with { mut v => v.push(move lane) }
+                out
+            }
+        }
+    }
+    outer.release_atomic()
+    std.sync.Mutex.into_inner(move pos).drain_with { move b => b.release() }
+    let _ = std.sync.Mutex.into_inner(move idle)
+}
+
+priv fn hear_part(
+    pos: view std.sync.Mutex<Vec<std.sync.Shared<PosTable>>>,
+    width: std.sync.Shared<std.sync.Atomic<u64>>,
+    front: Front,
+    encoder: Encoder,
+    move part: bie.hear.Part,
+    mut lane: Lane,
+) -> Result<bie.hear.Transcript, str> needs { std.tasks.Tasks } {
+    let clock = part.clock()
+    let is_voiced = false
+    let err: Option<str> = .None
+    part.consume { pcm =>
+        clock.listen(pcm)
+        match try voiced(pcm) {
+            .Ok(true) => match try front.features(pcm, mut lane.scratch, mut lane.features) {
+                .Ok(_) => { is_voiced = true }
+                .Err(e) => { err = .Some(e.message.clone()) }
+            }
+            .Ok(false) => {}
+            .Err(e) => { err = .Some(e.message.clone()) }
+        }
+    }
+    if err is .Some(msg) { return .Err(msg.clone()) }
+    if !is_voiced { return .Ok(bie.hear.Transcript {}) }
+    provide { bie.hear.Gate(width) } {
+        let res = try {
+            let _ = encode_shared(encoder, pos, lane.features, mut lane.workspace, mut lane.rows)?
+            let (ids, frames): (Vec<u32>, Vec<u32>) = ([], [])
+            lane.scratch.scoring = clock.timed
+            front.decode(lane.rows, mut lane.scratch, mut ids, mut frames)?
+            let out = bie.hear.Transcript { text: front.text(ids)?, tokens: ids.len() }
+            if clock.timed {
+                out.words = words(front.pieces, ids, frames, clock)
+                bie.hear.score(mut out.words, lane.scratch.scores)
+            }
+            out
+        }
+        match move res { .Ok(pair) => .Ok(move pair), .Err(Error { message }) => .Err(move message) }
+    }
+}

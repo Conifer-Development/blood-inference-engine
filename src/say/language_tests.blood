@@ -1,0 +1,48 @@
+namespace bie.say
+
+test "Kitten language selects only its own pair of local files" {
+    let config = r#"{"languages":{"en":{"weights_file":"en.bin","voices":"en.npz"},"es":{"weights_file":"es.bin","voices":"es.npz"}}}"#
+    let packs = r#"{"languages":{"pt":{"weights_file":"pt.bin","voices":"pt.npz"},"de":{"weights_file":"de.bin","voices":"de.npz"},"fr":{"weights_file":"fr.bin","voices":"fr.npz"}}}"#
+    for tag in ["pt", "PT-BR", "português", "Portuguese"] {
+        let br = pack(packs, tag)?
+        assert br.language == .Portuguese && br.weights == "pt.bin" && br.voices == "pt.npz"
+    }
+    assert (try pack(config, "pt")).is_err()
+    let fr = pack(packs, "fr-FR")?
+    assert fr.language == .French && fr.weights == "fr.bin" && fr.voices == "fr.npz"
+    assert (try pack(config, "fr")).is_err()
+    let de = pack(packs, "de-DE")?
+    assert de.language == .German && de.weights == "de.bin" && de.voices == "de.npz"
+    assert (try pack(config, "de")).is_err()
+    let p = pack(config, "Spanish")?
+    assert p.language == .Spanish && p.weights == "es.bin" && p.voices == "es.npz"
+    assert pack(config, "")?.language == .English
+    assert (try pack(config, "it")).is_err()
+    assert (try pack(config, "unknown")).is_err()
+    assert (try pack(r#"{"languages":{"it":{"weights_file":"a"}}}"#, "it")).is_err()
+    for name in ["", ".hidden", "../escape", "sub/path", "sub\\path", "zero\0byte"] {
+        let encoded = std.json.encode(name)
+        assert (try pack("{\"languages\":{\"it\":{\"weights_file\":$encoded,\"voices\":\"v\"}}}", "it")).is_err()
+    }
+}
+
+test "Non-English speakers require real voices and weights, skip English assets" {
+    provide { std.tasks.PoolTasks } {
+        let config = r#"{"family":"pico","sample_rate":24000,"languages":{"es":{"weights_file":"es.bin","voices":"es.npz"},"it":{"weights_file":"it.bin","voices":"it.npz"},"pt":{"weights_file":"pt.bin","voices":"pt.npz"},"de":{"weights_file":"de.bin","voices":"de.npz"},"fr":{"weights_file":"fr.bin","voices":"fr.npz"}}}"#
+        let weights = made_up_weights()
+        let voices = made_up_voices()
+        for l in [bie.phon.Language.Spanish, .Italian, .Portuguese, .German, .French] {
+            let f = Files { language: l, config: config, vocab: made_up_vocab(), dictionary: [], unknown: .None,
+                            weights: weights.view_of(), voices: voices.view_of() }
+            let s = Speaker.load(f)?
+            assert (try Speaker.load(Files { language: l, config: MADE_UP_CONFIG, vocab: made_up_vocab(), dictionary: [], unknown: .None,
+                                             weights: weights.view_of(), voices: voices.view_of() })).is_err()
+            assert (try Speaker.load(Files { language: l, config: config, vocab: made_up_vocab(), dictionary: [], unknown: .None,
+                                             weights: [], voices: voices.view_of() })).is_err()
+            assert (try Speaker.load(Files { language: l, config: config, vocab: made_up_vocab(), dictionary: [], unknown: .None,
+                                             weights: weights.view_of(), voices: [] })).is_err()
+            assert s.can_say("Casa") && !s.can_say("!?")
+            assert !say_all(s, "Casa", 1.0)?.is_empty()
+        }
+    }
+}

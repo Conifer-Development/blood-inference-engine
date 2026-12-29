@@ -1,0 +1,153 @@
+namespace bie.zipasr
+
+/// The first filter has a single input channel and a padded frequency
+/// axis. Work directly on the feature rows without an im2col buffer.
+priv fn first(m: Matrix, features: [f32], n: u64, mut y: Vec<f32>) needs { std.tasks.Tasks } {
+    grow(mut y, n*640)
+    std.tasks.par_for_chunks_mut(mut y.slice_mut(0, n*640), 16*640) { part, mut dst =>
+        for i in 0..dst.len()/640 {
+            let at = (part*16+i)*80
+            let x = features[at..at+240]
+            for j in 0..80u64 {
+                let v = load8(m.bias, 0)
+                for k in 0..3u64 {
+                    let a = k*80+j
+                    if j > 0 { v = madd(broadcast(x[a-1]), load8(m.w, k*24), v) }
+                    v = madd(broadcast(x[a]), load8(m.w, k*24+8), v)
+                    if j < 79 { v = madd(broadcast(x[a+1]), load8(m.w, k*24+16), v) }
+                }
+                store8(mut dst, i*640+j*8, swoosh8(v, false))
+            }
+        }
+    }
+}
+
+/// At most 30 spatial locations at once. The middle layer strides by two
+/// in both directions, the last layer by two in frequency only.
+@overflow(wrap)
+priv fn patches(m: Matrix, x: [f32], width: u64, cols: u64, step: u64, first: u64, mut dst: [f32]) {
+    let patch: [f32; 9216] = [0.0; 9216]
+    let channels = m.c/9
+    let count = dst.len()/m.d
+    for i in 0..count {
+        let row = (first+i)/cols * step
+        let col = (first+i)%cols
+        for t in 0..3u64 {
+            let at = ((row+t)*width+col*2)*channels
+            let to = i*m.c+t*3*channels
+            for r in 0..3*channels/8 { store8(mut patch, to+8*r, load8(x, at+8*r)) }
+        }
+    }
+    apply(m, patch[0..m.c*count], mut dst, false)
+    activate(mut dst, false)
+}
+
+priv fn reduce(m: Matrix, x: [f32], width: u64, rows: u64, cols: u64, step: u64, mut y: Vec<f32>) needs { std.tasks.Tasks } {
+    let size = rows*cols*m.d
+    grow(mut y, size)
+    let tile: u64 = 30*16
+    std.tasks.par_for_chunks_mut(mut y.slice_mut(0, size), tile*m.d) { part, mut dest =>
+        let count = dest.len()/m.d
+        for p in 0..(count+29)/30 {
+            patches(m, x, width, cols, step, part*tile+p*30, mut dest[p*30*m.d..std.num.min((p+1)*30, count)*m.d])
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn spatial(f: Depth, x: [f32], n: u64, i: u64, j: u64, mut y: [f32]) {
+    let s0 = load8(f.bias, 0)
+    let s1 = load8(f.bias, 8)
+    let s2 = load8(f.bias, 16)
+    let s3 = load8(f.bias, 24)
+    let s4 = load8(f.bias, 32)
+    let s5 = load8(f.bias, 40)
+    let s6 = load8(f.bias, 48)
+    let s7 = load8(f.bias, 56)
+    let s8 = load8(f.bias, 64)
+    let s9 = load8(f.bias, 72)
+    let s10 = load8(f.bias, 80)
+    let s11 = load8(f.bias, 88)
+    let s12 = load8(f.bias, 96)
+    let s13 = load8(f.bias, 104)
+    let s14 = load8(f.bias, 112)
+    let s15 = load8(f.bias, 120)
+    for t in 0..7u64 {
+        let r = i+t-3
+        if r >= n { continue }
+        for k in 0..7u64 {
+            let col = j+k-3
+            if col >= 19 { continue }
+            let a = (r*19+col)*128
+            let b = (t*7+k)*128
+            let values = x[a..a+128]
+            let taps = f.taps.view_of()[b..b+128]
+            s0 = madd(load8(values, 0), load8(taps, 0), s0)
+            s1 = madd(load8(values, 8), load8(taps, 8), s1)
+            s2 = madd(load8(values, 16), load8(taps, 16), s2)
+            s3 = madd(load8(values, 24), load8(taps, 24), s3)
+            s4 = madd(load8(values, 32), load8(taps, 32), s4)
+            s5 = madd(load8(values, 40), load8(taps, 40), s5)
+            s6 = madd(load8(values, 48), load8(taps, 48), s6)
+            s7 = madd(load8(values, 56), load8(taps, 56), s7)
+            s8 = madd(load8(values, 64), load8(taps, 64), s8)
+            s9 = madd(load8(values, 72), load8(taps, 72), s9)
+            s10 = madd(load8(values, 80), load8(taps, 80), s10)
+            s11 = madd(load8(values, 88), load8(taps, 88), s11)
+            s12 = madd(load8(values, 96), load8(taps, 96), s12)
+            s13 = madd(load8(values, 104), load8(taps, 104), s13)
+            s14 = madd(load8(values, 112), load8(taps, 112), s14)
+            s15 = madd(load8(values, 120), load8(taps, 120), s15)
+        }
+    }
+    store8(mut y, 0, s0)
+    store8(mut y, 8, s1)
+    store8(mut y, 16, s2)
+    store8(mut y, 24, s3)
+    store8(mut y, 32, s4)
+    store8(mut y, 40, s5)
+    store8(mut y, 48, s6)
+    store8(mut y, 56, s7)
+    store8(mut y, 64, s8)
+    store8(mut y, 72, s9)
+    store8(mut y, 80, s10)
+    store8(mut y, 88, s11)
+    store8(mut y, 96, s12)
+    store8(mut y, 104, s13)
+    store8(mut y, 112, s14)
+    store8(mut y, 120, s15)
+}
+
+/// The pointwise expansion never leaves a worker's scratch. Flatten the
+/// result directly into the channel-major layout expected by embed.out.
+priv fn next_row(m: Embed, x: [f32], n: u64, i: u64, mut y: [f32]) {
+    let tmp: [f32; 2432] = [0.0; 2432]
+    let wide: [f32; 7296] = [0.0; 7296]
+    for j in 0..19u64 { spatial(m.depth, x, n, i, j, mut tmp[j*128..j*128+128]) }
+    apply(m.point.up, tmp, mut wide, false)
+    activate(mut wide, true)
+    apply(m.point.down, wide, mut tmp, false)
+    for j in 0..19u64 {
+        for c in 0..128u64 { y[c*19+j] = x[i*2432+j*128+c]+tmp[j*128+c] }
+    }
+}
+
+priv fn embed(m: Embed, features: [f32], frames: u64, n: u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    // The activation volume before flattening is larger than any
+    // transformer projection. Reuse the still-idle attention storage.
+    grow(mut w.scores, std.num.max(n*2432, 4*n*n))
+    grow(mut w.b, n*2432)
+    first(m.conv[0], features, frames-2, mut w.scores)
+    reduce(m.conv[1], w.scores, 80, (frames-3)/2, 39, 2, mut w.b)
+    reduce(m.conv[2], w.b, 39, n, 19, 1, mut w.scores)
+    let x = w.scores.view_of()
+    for band in 0..(n + 127) / 128 {
+        let base = band * 128
+        let stop = std.num.min(base + 128, n)
+        std.tasks.par_for_chunks_mut(mut w.b.slice_mut(base*2432, stop*2432), 8*2432) { part, mut dst =>
+            for i in 0..dst.len()/2432 { next_row(m, x, n, base+part*8+i, mut dst[i*2432..(i+1)*2432]) }
+        }
+    }
+    project(m.out, w.b, n, mut w.x, false, .None)
+    normalize(m.norm, n, mut w.x)
+}

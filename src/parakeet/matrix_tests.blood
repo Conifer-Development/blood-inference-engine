@@ -1,0 +1,375 @@
+namespace bie.parakeet
+
+test "Parakeet rejects untrusted files before parsing any length" {
+    let bad = Vec.filled<u8>(16, 255)
+    assert (try check_config(bad)).is_err()
+    let parsed: Option<Index> = try parse_index(bad, bad.len())
+    assert parsed.is_none()
+    assert (try five(bad, 16, 32, 1.0, .Dot, five_luts())).is_err()
+}
+
+test "offset binary int6 spans byte boundaries" {
+    let b: [u8; 5] = [192, 31, 130, 0, 0]
+    assert six(b, 0) == -32
+    assert six(b, 1) == 31
+    assert six(b, 2) == 1
+    assert six(b, 3) == 0
+}
+
+test "five-value sign trits, packed magnitudes, per-row scale and partial tiles" {
+    // Each row uses 16 signs (- + 0 - +) repeated and a final minus.
+    let b = std.bytes.Bytes.new()
+    for _i in 0..32u64 {
+        for _j in 0..3u64 { b.push_byte(177) }
+        b.push_byte(0)
+    }
+    for _j in 0..52u64 { b.push_byte(170) }
+    for v in [1.0f32, 3.0f32] {
+        for _i in 0..32u64 { b.push_u16_le(v.to_f16().to_bits()) }
+    }
+    let m = five(b.view_of(), 16, 32, 0.5, .Dot, five_luts())?
+    let x = Vec.filled<f32>(35*16, 0.0)
+    let y = Vec.filled<f32>(35*32, 0.25)
+    for i in 0..34u64 {
+        x[i*16] = 127.0
+        x[i*16+1] = i.to_f32()
+    }
+    run_int(m, x, mut y.view_of_mut(), true)
+    for i in 0..35u64 {
+        for r in 0..32u64 {
+            let expected = if i == 34 { 0.0 } else if r%2 == 0 {
+                -127.0+3.0*i.to_f32()
+            } else { -381.0+i.to_f32() }
+            assert y[i*32+r] == 0.25+expected*0.5
+        }
+    }
+}
+
+test "invalid trits and truncated or trailing magnitude planes are rejected" {
+    let luts = five_luts()
+    let b = Vec.filled<u8>(256, 121)
+    b[0] = 243
+    assert (try five(b, 16, 32, 1.0, .Dot, luts)).is_err()
+    b[0] = 120
+    assert (try five(b, 16, 32, 1.0, .Dot, luts)).is_err()
+    b[0] = 121
+    b.push(0)
+    assert (try five(b, 16, 32, 1.0, .Dot, luts)).is_err()
+}
+
+test "all five-value tiles match scalar products at both extremes and on tails" {
+    // Five equal signs per trit byte. Adjacent outer magnitudes collide
+    // with 255 activation bytes, overflowing a saturating i16 pair sum.
+    let b = std.bytes.Bytes.new()
+    for r in 0..32u64 {
+        for j in 0..16u64 { b.push_byte(if (j+r)%3 == 0 { 0 } else { 242 }) }
+    }
+    for _i in 0..320u64 { b.push_byte(15) }
+    for r in 0..32u64 { b.push_u16_le((r+1).to_f32().to_f16().to_bits()) }
+    for _i in 0..32u64 { b.push_u16_le(127.0f32.to_f16().to_bits()) }
+    let x = Vec.filled<f32>(11*80, 0.0)
+    for t in 0..11u64 {
+        for k in 0..80u64 {
+            x[80*t+k] = if t == 0 || (k+t)%7 < 3 { 127.0 } else if (k+t)%7 < 6 { -127.0 } else { 0.0 }
+        }
+    }
+    let luts = five_luts()
+    for unit in [bie.kernel.Unit.Dot, .Madd, .Sdot] {
+        let m = five(b.view_of(), 80, 32, 1.0, unit, luts)?
+        let y = Vec.filled<f32>(11*32, 0.25)
+        run_int(m, x, mut y.view_of_mut(), true)
+        for t in 0..11u64 {
+            for r in 0..32u64 {
+                let sum: i32 = 0
+                for k in 0..80u64 {
+                    let w = if k%8 < 4 { 127i32 } else { (r+1).to_i32() }
+                    let sign = if (k/5+r)%3 == 0 { -1i32 } else { 1i32 }
+                    sum += sign*w*x[t*80+k].to_i32()
+                }
+                assert y[t*32+r] == sum.to_f32()+0.25
+            }
+        }
+    }
+}
+
+test "int6 projections match signed scalar products on every panel width" {
+    let data = std.bytes.Bytes.new()
+    for i in 0..384u64 { data.push_byte((i*73+19).to_u8()) }
+    for _r in 0..32u64 { data.push_u16_le(1.0f32.to_f16().to_bits()) }
+    for _r in 0..32u64 { data.push_u16_le(0.5f32.to_f16().to_bits()) }
+    let x = Vec.filled<f32>(9*16, 0.0)
+    for i in 0..x.len() { x[i] = if i%3 == 0 { 127.0 } else { -127.0 } }
+    for unit in [bie.kernel.Unit.Dot, .Madd, .Sdot] {
+        let f = Index { unit, records: Map.new() }
+        f.records.insert("w.weight", Record { at: 0, end: 448 })
+        f.records.insert("w.bias", Record { at: 448, end: 512 })
+        let m = linear(f, data.view_of(), "w", 16, 32)?
+        let y = Vec.filled<f32>(9*32, -1.0)
+        run_int(m, x, mut y.view_of_mut(), false)
+        for t in 0..9u64 {
+            for r in 0..32u64 {
+                let sum: i32 = 0
+                for k in 0..16u64 { sum += six(data.view_of(), r*16+k)*x[t*16+k].to_i32() }
+                assert y[t*32+r] == sum.to_f32()+0.5
+            }
+        }
+    }
+}
+
+test "nonfinite projections reach the Phonon output check on both input layouts" {
+    let x: [f32; 16] = [1.0; 16]
+    let q: [u8; 16] = [0; 16]
+    x[0] = std.f32.from_bits(0x7fc00180)
+    for signed in [true, false] {
+        assert encode_row(x, mut q, signed).is_nan()
+    }
+}
+
+priv fn plain_five(b: [u8], c: u64, d: u64, factor: f32, unit: bie.kernel.Unit) -> Matrix fails { Error } {
+    let panel = panel_width(unit) / 2
+    if c == 0 || d == 0 || c % 4 != 0 || d % (2 * panel) != 0 { fail Error { message: "invalid five-value shape" } }
+    let stride = (c + 4) / 5
+    let start = stride * d
+    if b.len() < start + 4 * d { fail Error { message: "short five-value table" } }
+    let end = b.len() - 4 * d
+    let bit: u64 = 0
+    let m = Matrix {
+        unit, c, d,
+        bytes: Vec.filled<u8>(c * d / 2, 0),
+        codes: Vec.filled<u8>(d * 4, 0),
+        offset: Vec.filled<i32>(d, 0),
+        scale: Vec.filled<f32>(d, 0.0),
+        bias: Vec.filled<f32>(d, 0.0),
+    }
+    for r in 0..d {
+        let lo_f = half(b, end + 2 * r)
+        let hi_f = half(b, end + 2 * (d + r))
+        if !lo_f.is_finite() || !hi_f.is_finite() { fail Error { message: "non-finite five-value scale" } }
+        let (lo, hi, s) = levels(lo_f, hi_f)
+        m.scale[r] = s * factor
+        let base = r / 4 * 16
+        let inner = std.num.min(lo.abs(), hi.abs())
+        let slot = 7 + 2 * (r % 4)
+        for j in 0..3u64 {
+            m.codes[base + 1 + 2 * j] = (125 + j).to_u8()
+            m.codes[base + 2 + 2 * j] = (131 - j).to_u8()
+        }
+        m.codes[base + slot] = inner.to_u8()
+        m.codes[base + slot + 1] = (-inner).to_u8()
+        let sum: i32 = 0
+        for j in 0..stride {
+            let trits = b[r * stride + j]
+            if trits >= 243 { fail Error { message: "invalid sign trits" } }
+            for k in 0..std.num.min(5u64, c - j * 5) {
+                let sign = (trits % 3).to_i32() - 1
+                trits /= 3
+                if sign != 0 {
+                    let at = start + bit / 8
+                    if at >= end { fail Error { message: "short magnitude plane" } }
+                    let q = sign * (if (b[at] >> (bit % 8).to_u8()) & 1 == 0 { lo } else { hi })
+                    bit += 1
+                    let i = j * 5 + k
+                    let addr = r / (2 * panel) * panel * c + i / 4 * (panel * 4) + r % panel * 4 + i % 4
+                    let code = (if q.abs() >= 125 { (1 + 2 * (q.abs() - 125)).to_u8() } else { slot.to_u8() }) + (if q < 0 { 1u8 } else { 0u8 })
+                    m.bytes[addr] |= code << ((r / panel % 2) * 4).to_u8()
+                    sum += q
+                }
+            }
+        }
+        m.offset[r] = -128 * sum
+    }
+    if start + (bit + 7) / 8 != end { fail Error { message: "trailing magnitudes" } }
+    m
+}
+
+test "branchless five matches plain reference bit for bit across units, tail columns, zero rows, and bad planes" {
+    for c in [64u64, 80u64] {
+        let d: u64 = 64
+        let stride = (c + 4) / 5
+        let b = std.bytes.Bytes.new()
+        let nz_bits: u64 = 0
+        for r in 0..d {
+            for j in 0..stride {
+                let t: u8 = if r == 3 {
+                    121u8
+                } else {
+                    ((r * 53 + j * 97 + 11) % 243).to_u8()
+                }
+                b.push_byte(t)
+                let rem = std.num.min(5u64, c - j * 5)
+                let v = t.to_u64()
+                for _k in 0..rem {
+                    if v % 3 != 1 { nz_bits += 1 }
+                    v /= 3
+                }
+            }
+        }
+        let mag_bytes = (nz_bits + 7) / 8
+        for i in 0..mag_bytes {
+            let byte: u8 = if i + 1 == mag_bytes && nz_bits % 8 != 0 {
+                (((i * 131 + 29) & 0xff) & ((1u64 << (nz_bits % 8).to_u32()) - 1)).to_u8()
+            } else {
+                ((i * 131 + 29) & 0xff).to_u8()
+            }
+            b.push_byte(byte)
+        }
+        for r in 0..d {
+            let lo: f32 = if r == 0 { 0.0 } else { ((r % 17).to_f32() - 8.0) * 0.25 }
+            b.push_u16_le(lo.to_f16().to_bits())
+        }
+        for r in 0..d {
+            let hi: f32 = if r == 0 { 0.0 } else { (120.0 + (r % 9).to_f32()) * 0.5 }
+            b.push_u16_le(hi.to_f16().to_bits())
+        }
+        let luts = five_luts()
+        for unit in [bie.kernel.Unit.Dot, .Madd, .Sdot] {
+            let ref_m = plain_five(b.view_of(), c, d, 0.5, unit)?
+            let fast_m = five(b.view_of(), c, d, 0.5, unit, luts)?
+            assert fast_m.bytes == ref_m.bytes
+            assert fast_m.codes == ref_m.codes
+            assert fast_m.offset == ref_m.offset
+            for r in 0..d {
+                assert fast_m.scale[r].to_bits() == ref_m.scale[r].to_bits()
+            }
+        }
+    }
+    let luts = five_luts()
+    let bad = Vec.filled<u8>(256, 121)
+    bad[0] = 243
+    assert (try five(bad, 16, 32, 1.0, .Dot, luts)).is_err()
+    bad[0] = 120
+    assert (try five(bad, 16, 32, 1.0, .Dot, luts)).is_err()
+    bad[0] = 121
+    bad.push(0)
+    assert (try five(bad, 16, 32, 1.0, .Dot, luts)).is_err()
+}
+
+priv fn make_random_five(c: u64, d: u64, seed: u64, all_zero: bool) -> Vec<u8> {
+    let rng = std.rand.seeded(seed)
+    let stride = (c + 4) / 5
+    let b = std.bytes.Bytes.new()
+    let nz_bits: u64 = 0
+    for r in 0..d {
+        // Force odd bit offsets and all-zero / all-nonzero rows alongside random trits.
+        for j in 0..stride {
+            let t: u8 = if all_zero {
+                121u8
+            } else if r % 11 == 1 {
+                121u8
+            } else if r % 11 == 2 && j == 0 {
+                120u8 // single non-zero trit -> forces odd bit offset +1
+            } else if r % 11 == 3 && j == 0 {
+                0u8 // all 5 non-zero -> odd bit offset +5
+            } else if j % 9 == 4 {
+                121u8 // all-zero group inside a mixed row
+            } else {
+                rng.below(243).to_u8()
+            }
+            b.push_byte(t)
+            let rem = std.num.min(5u64, c - j * 5)
+            let v = t.to_u64()
+            for _k in 0..rem {
+                if v % 3 != 1 { nz_bits += 1 }
+                v /= 3
+            }
+        }
+    }
+    let mag_bytes = (nz_bits + 7) / 8
+    for i in 0..mag_bytes {
+        let raw = rng.next() & 0xff
+        let byte: u8 = if i + 1 == mag_bytes && nz_bits % 8 != 0 {
+            (raw & ((1u64 << (nz_bits % 8).to_u32()) - 1)).to_u8()
+        } else {
+            raw.to_u8()
+        }
+        b.push_byte(byte)
+    }
+    for r in 0..d {
+        let lo: f32 = if r % 13 == 0 { 0.0 } else { (rng.below(200).to_f32() - 100.0) * 0.125 }
+        b.push_u16_le(lo.to_f16().to_bits())
+    }
+    for r in 0..d {
+        let hi: f32 = if r % 13 == 0 { 0.0 } else { (rng.below(240).to_f32() + 10.0) * 0.25 }
+        b.push_u16_le(hi.to_f16().to_bits())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "five and five_into match plain reference on random data, all panels, odd bit offsets, tails, and errors" {
+    let luts = five_luts()
+    let widths: [u64; 11] = [4, 12, 16, 20, 40, 44, 64, 80, 1024, 4096, 4128]
+    for idx in 0..widths.len() {
+        let c = widths[idx]
+        let d: u64 = if c >= 1024 { 32 } else { 64 }
+        for all_zero in [false, true] {
+            if all_zero && c > 80 { continue }
+            let raw = make_random_five(c, d, 0x51a7_0001 + idx * 97 + (if all_zero { 1 } else { 0 }), all_zero)
+            for unit in [bie.kernel.Unit.Dot, .Madd, .Sdot] {
+                let ref_m = plain_five(raw, c, d, 0.5, unit)?
+                let fast_m = five(raw, c, d, 0.5, unit, luts)?
+                assert fast_m.bytes == ref_m.bytes
+                assert fast_m.codes == ref_m.codes
+                assert fast_m.offset == ref_m.offset
+                for r in 0..d {
+                    assert fast_m.scale[r].to_bits() == ref_m.scale[r].to_bits()
+                }
+            }
+            // Corruptions: too short, too long, invalid trits at start/middle/tail, and non-finite scales.
+            if !all_zero {
+                let short = raw.clone()
+                short.truncate(raw.len() - 1)
+                assert (try five(short, c, d, 1.0, .Dot, luts)).is_err()
+
+                // Extra byte inside magnitude plane -> trailing magnitudes.
+                let end = raw.len() - 4 * d
+                let long = std.bytes.Bytes.with_capacity(raw.len() + 1)
+                long.push_bytes(raw.view_of()[0..end])
+                long.push_byte(0)
+                long.push_bytes(raw.view_of()[end..raw.len()])
+                assert (try five(long.view_of(), c, d, 1.0, .Dot, luts)).is_err()
+
+                // Invalid trit byte (243 and 255) at first byte, middle byte, and last row's tail byte.
+                let stride = (c + 4) / 5
+                for pos in [0u64, (d / 2) * stride + stride / 2, d * stride - 1] {
+                    for bad_trit in [243u8, 255u8] {
+                        let m = raw.clone()
+                        m[pos] = bad_trit
+                        assert (try five(m, c, d, 1.0, .Dot, luts)).is_err()
+                    }
+                }
+            }
+        }
+    }
+
+    // Stacked `five_into` with non-zero `row_offset` (as in QKV) matches independent `plain_five` panels.
+    for unit in [bie.kernel.Unit.Dot, .Madd, .Sdot] {
+        let block_d: u64 = 32
+        let c: u64 = 84
+        let parts: Vec<Vec<u8>> = [
+            make_random_five(c, block_d, 0xaa01, false),
+            make_random_five(c, block_d, 0xaa02, true),
+            make_random_five(c, block_d, 0xaa03, false),
+        ]
+        let combined = Matrix {
+            unit, c, d: block_d * 3,
+            bytes: Vec.filled<u8>(c * block_d * 3 / 2, 0),
+            codes: Vec.filled<u8>(block_d * 3 * 4, 0),
+            offset: Vec.filled<i32>(block_d * 3, 0),
+            scale: Vec.filled<f32>(block_d * 3, 0.0),
+            bias: Vec.filled<f32>(block_d * 3, 0.0),
+        }
+        let panel_bytes = c * block_d / 2
+        for p in 0..3u64 {
+            five_into(parts[p], c, block_d, 1.0, p * block_d, luts, mut combined)?
+        }
+        for p in 0..3u64 {
+            let ref_m = plain_five(parts[p], c, block_d, 1.0, unit)?
+            assert combined.bytes.view_of()[p * panel_bytes..(p + 1) * panel_bytes] == ref_m.bytes.view_of()
+            assert combined.codes.view_of()[p * block_d * 4..(p + 1) * block_d * 4] == ref_m.codes.view_of()
+            assert combined.offset.view_of()[p * block_d..(p + 1) * block_d] == ref_m.offset.view_of()
+            for r in 0..block_d {
+                assert combined.scale[p * block_d + r].to_bits() == ref_m.scale[r].to_bits()
+            }
+        }
+    }
+}

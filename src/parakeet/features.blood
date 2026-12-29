@@ -1,0 +1,124 @@
+/// NeMo filterbank. Only bins 1..255 contribute to the Slaney triangles.
+/// Centering the 400-sample frame within the FFT changes phase only.
+namespace bie.parakeet
+
+priv struct Band { start: u64, weights: Vec<f32> }
+priv struct Bank {
+    window: Vec<f32>, bands: Vec<Band>, re: Vec<f32>, im: Vec<f32>, reverse: Vec<u64>
+}
+
+priv fn hz(i: u64) -> f64 {
+    let m = (15.0+27.0*(8.0f64).ln()/(6.4f64).ln())*i.to_f64()/129.0
+    if m < 15.0 { m*200.0/3.0 } else { 1000.0*((m-15.0)*(6.4f64).ln()/27.0).exp() }
+}
+
+priv fn bank() -> Bank {
+    let window: Vec<f32> = []
+    let bands: Vec<Band> = []
+    let re: Vec<f32> = []
+    let im: Vec<f32> = []
+    let reverse: Vec<u64> = []
+    for i in 0..400u64 {
+        window.push((0.5-0.5*(std.f64.TAU*i.to_f64()/399.0).cos()).to_f32())
+    }
+    for k in 0..256u64 {
+        let angle = -std.f64.TAU*k.to_f64()/512.0
+        re.push(angle.cos().to_f32())
+        im.push(angle.sin().to_f32())
+        let j: u64 = 0
+        for b in 0..8u64 { j = 2*j+((k >> b)&1) }
+        reverse.push(j)
+    }
+    for i in 0..128u64 {
+        let (l, m, r) = (hz(i), hz(i+1), hz(i+2))
+        let weights: Vec<f32> = []
+        let start: u64 = 0
+        for k in 1..256u64 {
+            let f = k.to_f64()*31.25
+            if f > l && f < r {
+                if weights.is_empty() { start = k }
+                weights.push((std.num.min((f-l)/(m-l), (r-f)/(r-m))*2.0/(r-l)).to_f32())
+            }
+        }
+        bands.push(Band { start, weights: move weights })
+    }
+    Bank { window: move window, bands: move bands, re: move re, im: move im, reverse: move reverse }
+}
+
+/// FFT of the even and odd samples packed as real and imaginary parts.
+/// Recover each pair of bins from Z[k] and conjugate(Z[256-k]).
+@overflow(wrap)
+priv fn spectrum(b: Bank, x: [f32], mut power: [f32]) {
+    let re: [f32; 256] = [0.0; 256]
+    let im: [f32; 256] = [0.0; 256]
+    for j in 0..200u64 {
+        re[b.reverse[j]] = x[2*j]*b.window[2*j]
+        im[b.reverse[j]] = x[2*j+1]*b.window[2*j+1]
+    }
+    let m: u64 = 1
+    while m < 256 {
+        let stride = 256/m
+        for group in 0..128/m {
+            for k in 0..m {
+                let i = group*m*2+k
+                let (c, s) = (b.re[k*stride], b.im[k*stride])
+                let a = c*re[i+m]-s*im[i+m]
+                let d = c*im[i+m]+s*re[i+m]
+                re[i+m] = re[i]-a
+                im[i+m] = im[i]-d
+                re[i] += a
+                im[i] += d
+            }
+        }
+        m *= 2
+    }
+    for k in 1..=128u64 {
+        let j = 256-k
+        let (a, d) = (re[k]+re[j], im[k]-im[j])
+        let (u, v) = (im[k]+im[j], re[j]-re[k])
+        let (p, q) = (b.re[k]*u-b.im[k]*v, b.im[k]*u+b.re[k]*v)
+        power[k] = 0.25*((a+p)*(a+p)+(d+q)*(d+q))
+        power[j] = 0.25*((a-p)*(a-p)+(d-q)*(d-q))
+    }
+}
+
+priv fn normalize(mut x: [f32], n: u64) {
+    for k in 0..128u64 {
+        let sum: f64 = 0.0
+        for i in 0..n { sum += x[128*i+k].to_f64() }
+        let mean = (sum/n.to_f64()).to_f32()
+        let squares: f32 = 0.0
+        for i in 0..n {
+            let d = x[128*i+k]-mean
+            squares += d*d
+        }
+        let scale = 1.0/((squares/(n-1).to_f32()).sqrt()+0.00001)
+        for i in 0..n { x[128*i+k] = (x[128*i+k]-mean)*scale }
+    }
+}
+
+priv fn analyze(b: Bank, pcm: [f32], mut padded: Vec<f32>, mut out: Vec<f32>) fails { Error } {
+    out.clear()
+    if pcm.is_empty() || pcm.len() > 409600 { fail Error { message: "expected 1 to 409600 mono samples" } }
+    let n = std.num.max(16000u64, pcm.len())
+    let frames = n/160
+    grow(mut padded, n+400)
+    for i in 0..n+400 { padded[i] = 0.0 }
+    let prev: f32 = 0.0
+    for i in 0..pcm.len() {
+        if !(pcm[i].abs() <= 16.0) { fail Error { message: "invalid normalized audio" } }
+        padded[200+i] = pcm[i]-0.97*prev
+        prev = pcm[i]
+    }
+    if pcm.len() < n { padded[200+pcm.len()] = -0.97*prev }
+    let power: [f32; 256] = [0.0; 256]
+    for t in 0..frames {
+        spectrum(b, padded.view_of()[160*t..160*t+400], mut power)
+        for band in b.bands {
+            let v: f32 = 0.000000059604644775390625
+            for j in 0..band.weights.len() { v += power[band.start+j]*band.weights[j] }
+            out.push(v.ln())
+        }
+    }
+    normalize(mut out.view_of_mut(), frames)
+}

@@ -1,0 +1,280 @@
+/// Read punctuation and words before applying each language's sound rules.
+/// Lookahead is bounded even on a long run of digits or combining marks.
+namespace bie.phon
+
+priv fn title(word: str, l: Language) -> str {
+    if word == "tel" { return match l { .Spanish => "teléfono", .Italian => "telefono", _ => "telefone" } }
+    if word == "ext" || word == "int" {
+        if l == .Italian { return if word == "int" { "interno" } else { "esterno" } }
+        if l == .Portuguese { return if word == "int" { "interno" } else { "ramal" } }
+        return if word == "int" { "interior" } else { "extensión" }
+    }
+    if l == .Portuguese {
+        return match word {
+            "sr" => "senhor", "sra" => "senhora", "srta" => "senhorita", "dr" => "doutor", "dra" => "doutora"
+            "prof" => "professor", "profa" => "professora", "av" => "avenida", "r" => "rua", "etc" => "etcétera"
+            "pág" => "página", "núm" => "número", _ => ""
+        }
+    }
+    if l == .Spanish {
+        return match word {
+            "sr" => "señor", "sra" => "señora", "srta" => "señorita"
+            "dr" => "doctor", "dra" => "doctora", "prof" => "profesor", "profa" => "profesora"
+            "ud" => "usted", "uds" => "ustedes", "av" | "avda" => "avenida"
+            "etc" => "etcétera", "ej" => "ejemplo", "pág" => "página", "núm" => "número"
+            _ => ""
+        }
+    }
+    match word {
+        "p.za" => "piazza", "sig" => "signor", "sig.ra" => "signora", "sig.na" => "signorina"
+        "dott" | "dr" => "dottor", "dott.ssa" => "dottoressa", "prof" => "professor", "prof.ssa" => "professoressa"
+        "ecc" => "eccetera", "es" => "esempio", "pag" => "pagina", "n" => "numero"
+        _ => ""
+    }
+}
+
+priv fn latin_letter(c: u64) -> bool {
+    (c < 128 && is_ascii_alpha(c.to_u8())) || (c >= 0xc0 && c <= 0xff && c != 0xd7 && c != 0xf7) ||
+        c == 0x300 || c == 0x301 || c == 0x302 || c == 0x327 || c == 0x303 || c == 0x308
+}
+
+/// Spell an initialism without turning ordinary capitalized words into letters.
+/// Short forms with no vowel, or no pronounceable onset or coda, are the common case.
+priv fn spell_letters(word: str, es: bool) -> bool {
+    if word.is_empty() || word.len() > 6 { return false }
+    if word.len() == 1 {
+        let c = word.byte(0)
+        return is_ascii_alpha(c) && (es || is_ascii_upper(c)) && !vowel(ascii_lower_byte(c)) && ascii_lower_byte(c) != 'y'
+    }
+    let bytes: [u8] = word
+    for b in bytes { if !is_ascii_upper(b) { return false } }
+    !has_vowel_bytes(word) || in_cs(word, ["DNI", "USB", "ADN", "DNA", "CPU", "API", "URL", "UE", "IA", "AI"])
+}
+
+priv fn spell_out(word: str, l: Language, mut out: Vec<str>) {
+    let names = if l == .Portuguese {
+        ["a", "bê", "cê", "dê", "é", "efe", "gê", "agá", "i", "jota", "cá", "ele", "eme", "ene", "ó",
+         "pê", "quê", "erre", "esse", "tê", "u", "vê", "dáblio", "xis", "ípsilon", "zê"]
+    } else if l == .Spanish {
+        ["a", "be", "ce", "de", "e", "efe", "ge", "hache", "i", "jota", "ka", "ele", "eme",
+         "ene", "o", "pe", "cu", "erre", "ese", "te", "u", "uve", "uve doble", "equis", "ye", "zeta"]
+    } else {
+        ["a", "bi", "ci", "di", "e", "effe", "gi", "acca", "i", "i lunga", "cappa", "elle", "emme",
+         "enne", "o", "pi", "cu", "erre", "esse", "ti", "u", "vu", "doppia vu", "ics", "ipsilon", "zeta"]
+    }
+    for i in 0..word.len() {
+        let c = ascii_lower_byte(word.byte(i))
+        if is_ascii_lower(c) { out.append_move(names[(c - 'a').to_u64()].split(" ")) }
+    }
+}
+
+/// A web or mail address is one run. Only announce separators inside it.
+priv fn address_end(text: str, start: u64, l: Language, mut out: Vec<str>) -> u64 {
+    let i = start
+    let es = l == .Spanish
+    let pt = l == .Portuguese
+    let url = text[start..].starts_with("www.")
+    if text[start..].starts_with("https://") { i += 8
+        url = true }
+    else if text[start..].starts_with("http://") { i += 7
+        url = true }
+    let from = i
+    let mail = false
+    while i < text.len() && i - start < 256 {
+        let c = text.byte(i)
+        if c == '@' { mail = true }
+        else if !is_ascii_alnum(c) && c != '.' && c != '-' && c != '_' && c != '/' && c != '+' { break }
+        i += 1
+    }
+    if !mail && !url { return start }
+    while i > from && text.byte(i - 1) == '.' { i -= 1 }
+    if i <= from { return start }
+    let end = i
+    i = from
+    while i < end {
+        let c = text.byte(i)
+        if is_ascii_alpha(c) {
+            let a = i
+            while i < end && is_ascii_alpha(text.byte(i)) && i - a < 96 { i += 1 }
+            let label = text[a..i].lower()
+            if label == "www" {
+                if es || pt { spell_out(label, l, mut out) } else { out.append_move(["vu", "vu", "vu"]) }
+            } else { out.push(move label) }
+            continue
+        }
+        if is_ascii_digit(c) { out.push(cardinal((c - '0').to_u64(), l, false)) }
+        else {
+            let separator = match c {
+                '@' => if es || pt { "arroba" } else { "chiocciola" }
+                '.' => if pt { "ponto" } else { "punto" }
+                '-' => if pt { "hífen" } else if es { "guion" } else { "trattino" }
+                '_' => if pt { "sublinhado" } else if es { "guion bajo" } else { "trattino basso" }
+                '+' => if l == .Portuguese { "mais" } else if l == .Spanish { "más" } else { "più" }
+                _ => "barra"
+            }
+            out.append_move(separator.split(" "))
+        }
+        i += 1
+    }
+    end
+}
+
+priv fn phone_end(text: str, start: u64, l: Language, mut out: Vec<str>) -> u64 {
+    let i = start + 1
+    let digits = ""
+    while i < text.len() && i - start < 40 {
+        let c = text.byte(i)
+        if is_ascii_digit(c) { digits.push(text[i..i + 1]) }
+        else if c != ' ' && c != '-' && c != '(' && c != ')' { break }
+        i += 1
+    }
+    out.push(if l == .Portuguese { "mais" } else if l == .Spanish { "más" } else { "più" })
+    if digits.len() < 7 || digits.len() > 15 { return start + 1 }
+    say_digits(digits, l, mut out)
+    i
+}
+
+priv fn weekday(c: u8, l: Language) -> str {
+    if l == .Spanish {
+        return match c {
+            'L' => "lunes", 'M' => "martes", 'X' => "miércoles", 'J' => "jueves", 'V' => "viernes", 'S' => "sábado", 'D' => "domingo", _ => ""
+        }
+    }
+    if l == .Italian {
+        return match c {
+            'L' => "lunedì", 'M' => "martedì", 'G' => "giovedì", 'V' => "venerdì", 'S' => "sabato", 'D' => "domenica", _ => ""
+        }
+    }
+    ""
+}
+
+priv fn romance_tokens(text: str, l: Language) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let es = l == .Spanish
+    let title_left: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        let c = d.c.to_u64()
+        if !latin_letter(c) && !is_space_byte(text.byte(i)) && c != '-' { title_left = 0 }
+        if (i == 0 || is_space_byte(text.byte(i - 1)) || text.byte(i - 1) == '(') && is_ascii_alnum(text.byte(i)) {
+            let end = address_end(text, i, l, mut out)
+            if end > i { i = end
+                continue }
+        }
+        if (c == 'x' || c == 'X' || c == 0xd7) && i > 0 && is_ascii_digit(before(text, i)) && is_ascii_digit(letter(text, i + d.len)) {
+            out.push(if l == .Italian { "per" } else { "por" })
+            i += d.len
+            continue
+        }
+        let real = l == .Portuguese && (c == 'r' || c == 'R') && letter(text, i + 1) == 36 &&
+                   is_ascii_digit(letter(text, if letter(text, i + 2) == ' ' { i + 3 } else { i + 2 }))
+        if latin_letter(c) && !real {
+            let from = i
+            let word = ""
+            while i < text.len() && i - from < 96 {
+                let ch = std.text.decode_char(text, i)
+                let cp = ch.c.to_u64()
+                if l == .Italian && (cp == 39 || cp == 0x2019) {
+                    i += ch.len
+                    if i < text.len() && latin_letter(std.text.decode_char(text, i).c.to_u64()) { word.push("'") }
+                    continue }
+                if !latin_letter(cp) { break }
+                word.push(text[i..i + ch.len])
+                i += ch.len
+            }
+            let lower = word.lower()
+            // A title licenses a single Roman letter through one or two
+            // names (papa Giovanni Paolo I), never across a sentence.
+            let titled = title_left > 0
+            if in_cs(lower, ["papa", "rey", "rei", "re", "emperador", "imperatore", "l'imperatore",
+                             "imperador", "san", "santo", "são", "dom", "reina", "regina", "rainha"]) {
+                title_left = 3
+            } else if titled && word.len() > 1 && word != lower { title_left -= 1 }
+            else { title_left = 0 }
+            if word.len() == 1 && letter(text, i) == '-' && !is_ascii_alnum(letter(text, i + 2)) {
+                let day = weekday(word.byte(0), l)
+                let last = weekday(letter(text, i + 1), l)
+                if day != "" && last != "" { out.append_move([move day, "a", move last])
+                    i += 2
+                    continue }
+            }
+            if es && lower == "c" && letter(text, i) == '/' { out.push("calle")
+                i += 1
+                continue }
+            if l == .Italian && (lower == "dx" || lower == "sx") {
+                out.push(if lower == "dx" { "destra" } else { "sinistra" })
+                if letter(text, i) == '.' { i += 1 }
+                continue
+            }
+            let prev = if out.is_empty() { "" } else { out[out.len() - 1].clone() }
+            let numeral = roman(word, prev, l, titled)
+            if numeral != "" { out.append_move(numeral.split(" "))
+                title_left = 0
+                continue }
+            if lower == "n" {
+                let j = if letter(text, i) == '.' { i + 1 } else { i }
+                if text[j..].starts_with("º") || text[j..].starts_with("°") {
+                    out.push(if l != .Italian { "número" } else { "numero" })
+                    i = j + 2
+                    continue
+                }
+            }
+            if letter(text, i) == '.' {
+                if es && lower == "ee" {
+                    let j = if letter(text, i + 1) == ' ' { i + 2 } else { i + 1 }
+                    if ascii_lower_byte(letter(text, j)) == 'u' && ascii_lower_byte(letter(text, j + 1)) == 'u' && letter(text, j + 2) == '.' {
+                        out.append_move(["estados", "unidos"])
+                        i = j + 3
+                        continue
+                    }
+                }
+                if l == .Italian && in_cs(lower, ["sig", "dott", "prof", "p"]) {
+                    for suffix in [".ra", ".na", ".ssa", ".za"] {
+                        if text[i..].starts_with(suffix) { lower.push(suffix)
+                            i += suffix.len()
+                            break }
+                    }
+                }
+                let full = title(lower, l)
+                if full != "" {
+                    out.push(move full)
+                    if letter(text, i) == '.' { i += 1 }
+                    continue
+                }
+            }
+            if word.len() == i - from && (spell_letters(word, es) || l == .Portuguese && in_cs(word, ["CEP", "IBGE"])) { spell_out(word, l, mut out) }
+            else { out.push(move lower) }
+            continue
+        }
+        if c == '+' { i = phone_end(text, i, l, mut out)
+            continue }
+        // A hyphen attached to a name or code isn't a unary minus.
+        if (c == '-' || c == 0x2013) && i > 0 && (is_ascii_alnum(text.byte(i - 1)) || text.byte(i - 1) >= 128) {
+            if is_ascii_digit(text.byte(i - 1)) && is_ascii_digit(letter(text, i + d.len)) { out.push("a") }
+            i += d.len
+            continue
+        }
+        if real || is_ascii_digit(text.byte(i)) || c == 0x20ac || c == 36 || c == '-' || c == 0x2212 {
+            let values: Vec<str> = []
+            let prev = if out.is_empty() { "" } else { out[out.len() - 1].clone() }
+            let end = read_quantity(text, i, l, prev, mut values)
+            // An apostrophe binds an Italian article or preposition to the
+            // first spoken word of the number just as it does to a noun.
+            if l == .Italian && !values.is_empty() && in_cs(prev, ["l", "d", "all", "dall", "dell", "nell", "sull", "un"]) &&
+               (text[..i].ends_with("'") || text[..i].ends_with("’")) {
+                let prefix = out.pop() ?? ""
+                values[0] = "${prefix}'${values[0]}"
+            }
+            for value in values { out.append_move(value.split(" ")) }
+            if end > i { i = end
+                continue }
+        }
+        if c < 128 && is_kept_punct(c.to_u8()) { out.push(text[i..i + 1].clone()) }
+        else if c == 0x2026 { out.push(".") }
+        else if c == 0x2014 || c == 0x2013 { out.push(",") }
+        else if c == '&' { out.push(if es { "y" } else { "e" }) }
+        i += d.len
+    }
+    out
+}

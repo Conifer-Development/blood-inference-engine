@@ -1,0 +1,282 @@
+/// Time-major direct convolution. Each 16-output panel is contiguous in tap,
+/// input channel, output lane order. A dense layer is a single tap.
+namespace bie.kitten
+
+priv struct Filter {
+    c: u64, d: u64, taps: u64, dilation: u64
+    weights: Vec<f32>, bias: Vec<f32>
+    packed: Option<ByteFilter> = .None
+}
+
+priv fn pack(move raw: Vec<f32>, move bias: Vec<f32>, c: u64, d: u64, taps: u64, dilation: u64) -> Filter needs { std.tasks.Tasks } fails { Error } {
+    if raw.len() != c * d * taps { fail Error { message: "wrong filter size" } }
+    let panels = (d + 15) / 16
+    let span = c * taps * 16
+    let weights = Vec.filled<f32>(panels * span, 0.0)
+    let width = if raw.len() < 65536 { 1u64 } else { std.tasks.Tasks.width() }
+    let per = (panels + width - 1) / width
+    std.tasks.par_for_chunks_mut(mut weights.slice_mut(0, panels * span), per * span) { chunk, mut w =>
+        for p in 0..w.len() / span {
+            let first = (chunk * per + p) * 16
+            for lane in 0..std.num.min(16, d - first) {
+                for i in 0..c {
+                    for j in 0..taps {
+                        w[p * span + (j * c + i) * 16 + lane] = raw[((first + lane) * c + i) * taps + j]
+                    }
+                }
+            }
+        }
+    }
+    Filter { c, d, taps, dilation, weights: move weights, bias: move bias }
+}
+
+/// Scratch only. Every caller overwrites the requested prefix in full.
+priv fn grow(mut v: Vec<f32>, size: u64) {
+    if v.len() < size {
+        v = Vec.filled<f32>(size, 0.0)
+    }
+}
+
+@inline(always)
+priv fn get8(x: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(x, at) }
+@inline(always)
+priv fn splat(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always)
+priv fn fma(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.fma(a, b, c) }
+@inline(always)
+priv fn put8(mut x: [f32], at: u64, value: simd<f32, 8>) { std.simd.f32x8.store_slice(value, mut x, at) }
+
+/// Six consecutive output times share every weight load. The caller handles
+/// partial tiles and zero padding separately, so no tests inside the dot product.
+@inline(never)
+@overflow(wrap)
+priv fn tile(x: [f32], w: [f32], c: u64, taps: u64, dilation: u64, step: u64,
+    a: simd<f32, 8>, b: simd<f32, 8>, d: u64, add: bool, mut y: [f32]) {
+    let (a0, b0) = (a, b)
+    let (a1, b1) = (a, b)
+    let (a2, b2) = (a, b)
+    let (a3, b3) = (a, b)
+    let (a4, b4) = (a, b)
+    let (a5, b5) = (a, b)
+    for j in 0..taps {
+        let off = j * c * dilation
+        let z = j * c * 16
+        let x0 = x[off..off+c]
+        let x1 = x[off+step..off+step+c]
+        let x2 = x[off+2*step..off+2*step+c]
+        let x3 = x[off+3*step..off+3*step+c]
+        let x4 = x[off+4*step..off+4*step+c]
+        let x5 = x[off+5*step..off+5*step+c]
+        let weights = w[z..z+c*16]
+        for i in 0..c {
+            let u = get8(weights, i * 16)
+            let v = get8(weights, i * 16 + 8)
+            let s0 = splat(x0[i])
+            a0 = fma(s0, u, a0)
+            b0 = fma(s0, v, b0)
+            let s1 = splat(x1[i])
+            a1 = fma(s1, u, a1)
+            b1 = fma(s1, v, b1)
+            let s2 = splat(x2[i])
+            a2 = fma(s2, u, a2)
+            b2 = fma(s2, v, b2)
+            let s3 = splat(x3[i])
+            a3 = fma(s3, u, a3)
+            b3 = fma(s3, v, b3)
+            let s4 = splat(x4[i])
+            a4 = fma(s4, u, a4)
+            b4 = fma(s4, v, b4)
+            let s5 = splat(x5[i])
+            a5 = fma(s5, u, a5)
+            b5 = fma(s5, v, b5)
+        }
+    }
+    // Add the skip only after the final FMA, preserving its rounding.
+    if add {
+        a0 = get8(y, 0) + a0
+        b0 = get8(y, 8) + b0
+        a1 = get8(y, d) + a1
+        b1 = get8(y, d + 8) + b1
+        a2 = get8(y, 2 * d) + a2
+        b2 = get8(y, 2 * d + 8) + b2
+        a3 = get8(y, 3 * d) + a3
+        b3 = get8(y, 3 * d + 8) + b3
+        a4 = get8(y, 4 * d) + a4
+        b4 = get8(y, 4 * d + 8) + b4
+        a5 = get8(y, 5 * d) + a5
+        b5 = get8(y, 5 * d + 8) + b5
+    }
+    put8(mut y, 0, a0)
+    put8(mut y, 8, b0)
+    put8(mut y, d, a1)
+    put8(mut y, d + 8, b1)
+    put8(mut y, 2 * d, a2)
+    put8(mut y, 2 * d + 8, b2)
+    put8(mut y, 3 * d, a3)
+    put8(mut y, 3 * d + 8, b3)
+    put8(mut y, 4 * d, a4)
+    put8(mut y, 4 * d + 8, b4)
+    put8(mut y, 5 * d, a5)
+    put8(mut y, 5 * d + 8, b5)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn accumulate(x: [f32], w: [f32], a: simd<f32, 8>, b: simd<f32, 8>) -> (simd<f32, 8>, simd<f32, 8>) {
+    let (u, v) = (a, b)
+    for i in 0..x.len() {
+        let s = splat(x[i])
+        u = fma(s, get8(w, i * 16), u)
+        v = fma(s, get8(w, i * 16 + 8), v)
+    }
+    (u, v)
+}
+
+@overflow(wrap)
+priv fn range(m: Filter, x: [f32], n: u64, stride: u64, pad: u64, start: u64, add: bool, mut y: [f32]) {
+    if m.packed is .Some(p) {
+        byte_range(m, p, x, n, stride, pad, start, add, mut y)
+        return
+    }
+    let (c, d) = (m.c, m.d)
+    let rows = y.len() / d
+    // Adjacent taps are one contiguous dot. Dilation still needs a
+    // separate slice per tap, with the same channel order.
+    let taps = if m.dilation == 1 { 1u64 } else { m.taps }
+    let width = if m.dilation == 1 { m.taps * c } else { c }
+    let span = c * m.taps * 16
+    // Exclusive end of the complete windows in this worker's slice.
+    let reach = (m.taps - 1) * m.dilation
+    let stop = (n + pad - std.num.min(n + pad, reach) + stride - 1) / stride
+    let end = std.num.min(rows, stop - std.num.min(start, stop))
+    for p in 0..(d + 15) / 16 {
+        let oc = p * 16
+        let w = m.weights.view_of()[p*span..(p+1)*span]
+        let partial = d - oc < 16
+        let bias: [f32; 16] = [0.0; 16]
+        if !m.bias.is_empty() {
+            for i in 0..std.num.min(16, d - oc) { bias[i] = m.bias[(oc + i) % m.bias.len()] }
+        }
+        let (a, b) = (get8(bias, 0), get8(bias, 8))
+        let r: u64 = 0
+        while r < rows {
+            let t = (start + r) * stride
+            let at = r * d + oc
+            if r + 6 <= end && t >= pad {
+                let input = x[(t-pad)*c..n*c]
+                if partial {
+                    let tail: [f32; 96] = [0.0; 96]
+                    tile(input, w, width, taps, m.dilation, stride*c, a, b, 16, false, mut tail)
+                    for u in 0..6u64 {
+                        for i in 0..d-oc {
+                            let k = at + u*d+i
+                            y[k] = if add { y[k] + tail[u*16+i] } else { tail[u*16+i] }
+                        }
+                    }
+                } else {
+                    tile(input, w, width, taps, m.dilation, stride*c, a, b, d, add, mut y[at..rows*d])
+                }
+                r += 6
+                // Finish two to five rows with one overlapping tile. The
+                // repeated rows are identical unless we add a residual.
+                if !add && r + 1 < end && r + 6 > end { r = end - 6 }
+            } else {
+                let (lo, hi) = (a, b)
+                for j in 0..m.taps {
+                    let pos = t + j * m.dilation - pad
+                    if pos < n {
+                        let pair = accumulate(x[pos*c..(pos+1)*c], w[j*c*16..(j+1)*c*16], lo, hi)
+                        lo = pair.0
+                        hi = pair.1
+                    }
+                }
+                if partial {
+                    let (l, h) = (lo.to_array(), hi.to_array())
+                    for i in 0..d - oc {
+                        let z = if i < 8 { l[i] } else { h[i - 8] }
+                        y[at + i] = if add { y[at + i] + z } else { z }
+                    }
+                } else {
+                    if add {
+                        lo = get8(y, at) + lo
+                        hi = get8(y, at+8) + hi
+                    }
+                    put8(mut y, at, lo)
+                    put8(mut y, at + 8, hi)
+                }
+                r += 1
+            }
+        }
+    }
+}
+
+priv fn apply(m: Filter, x: [f32], n: u64, mut y: Vec<f32>) needs { std.tasks.Tasks } {
+    convolve(m, x, n, n, 1, m.taps / 2 * m.dilation, mut y)
+}
+
+priv fn convolve(m: Filter, x: [f32], n: u64, rows: u64, stride: u64, pad: u64, mut y: Vec<f32>) needs { std.tasks.Tasks } {
+    let size = rows * m.d
+    grow(mut y, size)
+    let width = std.tasks.Tasks.width()
+    if width <= 1 || size * m.c * m.taps < 160000 {
+        range(m, x, n, stride, pad, 0, false, mut y.slice_mut(0, size))
+        return
+    }
+    // A few blocks per worker keep slow cores off the critical path.
+    let workers = if rows >= 512 { width * 4 } else { width }
+    let tile_rows = if m.packed.is_some() { 8u64 } else { 6u64 }
+    let chunk = (rows + workers * tile_rows - 1) / (workers * tile_rows) * tile_rows
+    std.tasks.par_for_chunks_mut(mut y.slice_mut(0, size), chunk * m.d) { part, mut out =>
+        range(m, x, n, stride, pad, part * chunk, false, mut out)
+    }
+}
+
+/// The wide ALBERT matrices can exceed the private caches. For short
+/// sequences give each worker a slice of the weights and all the times.
+/// Transposing the small result costs less than reloading the weights.
+priv fn project(m: Filter, x: [f32], n: u64, mut panels: Vec<f32>, mut y: Vec<f32>) needs { std.tasks.Tasks } {
+    project_rows(m, x, n, false, mut panels, mut y)
+}
+
+priv fn project_rows(m: Filter, x: [f32], n: u64, expand: bool, mut panels: Vec<f32>, mut y: Vec<f32>) needs { std.tasks.Tasks } {
+    let width = std.tasks.Tasks.width()
+    if m.packed.is_some() || width == 1 || n > 128 || m.c * m.d < 65536 {
+        apply(m, x, n, mut y)
+        if expand { gelu(mut y.slice_mut(0, n*m.d)) }
+        return
+    }
+    let (c, d) = (m.c, m.d)
+    grow(mut panels, n*d)
+    grow(mut y, n*d)
+    std.tasks.par_for_chunks_mut(mut panels.slice_mut(0, n*d), n * 16) { part, mut dst =>
+        let off = part * 16
+        let w = m.weights.view_of()[off*c..(off+16)*c]
+        let (a, b) = (get8(m.bias, off), get8(m.bias, off+8))
+        let r: u64 = 0
+        while r + 6 <= n {
+            tile(x[r*c..(r+6)*c], w, c, 1, 1, c, a, b, 16, false, mut dst[r*16..(r+6)*16])
+            r += 6
+        }
+        // Recompute a few rows of a partial tile instead of streaming
+        // the matrix another one to five times for individual rows.
+        if n >= 6 && r < n {
+            tile(x[(n-6)*c..n*c], w, c, 1, 1, c, a, b, 16, false, mut dst[(n-6)*16..n*16])
+            r = n
+        }
+        while r < n {
+            let (lo, hi) = accumulate(x[r*c..(r+1)*c], w, a, b)
+            put8(mut dst, r*16, lo)
+            put8(mut dst, r*16+8, hi)
+            r += 1
+        }
+        if expand { gelu(mut dst) }
+    }
+    for t in 0..n {
+        for p in 0..d/16 {
+            let src = (p*n+t)*16
+            let at = t*d+p*16
+            put8(mut y.view_of_mut(), at, get8(panels, src))
+            put8(mut y.view_of_mut(), at+8, get8(panels, src+8))
+        }
+    }
+}

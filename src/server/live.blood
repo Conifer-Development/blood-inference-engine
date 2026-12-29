@@ -1,0 +1,399 @@
+/// Speech that is written down while someone talks. A client comes in as an HTTP request, and then its connection belongs to
+/// [[run_live]], a task of its own that serves all of them.
+namespace bie.server
+
+/// What transcribes live streams, on threads of its own. No call waits for it.
+pub shareable service LiveEars {
+    /// How many streams it takes at once. None if there is no model that can.
+    fn room() -> u64
+    /// Why it can't listen for a language or go by a hint, if it can't. Both may be empty.
+    fn check(language: str, hint: str) -> Option<Refusal>
+    /// Whom to wake when there is news.
+    fn claim(move wake: std.sys.Waker)
+    /// A new stream, which wants news after every `step_ms` of sound.
+    fn open(id: u64, step_ms: u64)
+    /// More sound: 16-bit little-endian mono samples at 24 kHz.
+    fn hear(id: u64, sound: [u8])
+    /// All the sound is there. The last news of the stream follows.
+    fn end(id: u64)
+    /// Nobody wants to hear more of it. Unknown ones are ignored.
+    fn forget(id: u64)
+    /// What was heard since the last call, for each stream in order.
+    fn news() -> Vec<LiveNews>
+}
+
+pub struct LiveNews {
+    pub id: u64
+    /// More of the text, which won't change any more.
+    pub settled: str = ""
+    /// What follows it as far as one can tell.
+    pub tentative: str = ""
+    /// Bytes of sound taken in since the stream began.
+    pub taken: u64 = 0
+    pub end: LiveEnd = .Not
+}
+
+@derive(Eq, Show)
+pub enum LiveEnd { Not, Done, Failed(str) }
+
+/// For a server that can't transcribe live.
+pub layer LiveEars.None: LiveEars {
+    fn room() -> u64 { 0 }
+    fn check(_language: str, _hint: str) -> Option<Refusal> { .None }
+    fn claim(move wake: std.sys.Waker) { wake.release() }
+    fn open(_id: u64, _step_ms: u64) {}
+    fn hear(_id: u64, _sound: [u8]) {}
+    fn end(_id: u64) {}
+    fn forget(_id: u64) {}
+    fn news() -> Vec<LiveNews> { [] }
+}
+
+/// Where the HTTP reactor leaves connections for [[run_live]].
+struct Lobby {
+    /// How many there may be. None if the server can't transcribe live.
+    room: u64
+    door: std.sync.Channel<http.DetachedConn>
+    /// Those in the lobby and those being served.
+    inside: std.sync.Atomic<u64>
+    heard_ms: std.sync.Atomic<u64>
+    wake: std.sync.Mutex<Option<std.sys.Waker>>
+}
+
+fn Lobby.new(room: u64) -> Lobby {
+    Lobby { room, door: std.sync.Channel.unbounded(), inside: std.sync.Atomic.new(0u64), heard_ms: std.sync.Atomic.new(0u64), wake: std.sync.Mutex.new(Option<std.sys.Waker>.None) }
+}
+
+fn Lobby.release(move l: Lobby) needs { std.sys.Net } {
+    let Lobby { door, wake, .. } = move l
+    door.close_drain { move d => d.close() }
+    if std.sync.Mutex.into_inner(move wake) is .Some(w) { w.release() }
+}
+
+fn Lobby.count(l: Lobby) -> u64 { l.inside.load(.Relaxed) }
+
+fn Lobby.is_full(l: Lobby) -> bool { l.inside.load(.Relaxed) >= l.room }
+
+/// Takes over a connection, or gives it back if the server stops. It has been let in already, so if others came at the same moment and
+/// there is no room after all, [[run_live]] has to tell it.
+fn Lobby.enter(l: Lobby, move d: http.DetachedConn) -> Option<http.DetachedConn> {
+    let _ = l.inside.fetch_add(1, .Relaxed)
+    match move l.door.try_send(move d) {
+        .Ok(_) => {
+            l.ring()
+            .None
+        }
+        .Err(.Full { item } | .Closed { item }) => {
+            let _ = l.inside.fetch_sub(1, .Relaxed)
+            .Some(move item)
+        }
+    }
+}
+
+priv fn Lobby.ring(l: Lobby) {
+    let w = std.sync.Mutex.with(l.wake) { mut w => if w is .Some(x) { Option.Some(x.share()) } else { Option<std.sys.Waker>.None } }
+    if move w is .Some(w) {
+        w.wake()
+        w.release()
+    }
+}
+
+/// The reactor is done, so the live connections end too.
+fn Lobby.close(l: Lobby) {
+    l.door.close()
+    l.ring()
+}
+
+/// Seconds of sound heard since the last call.
+fn Lobby.heard(l: Lobby) -> f64 {
+    let ms = l.heard_ms.load(.Relaxed)
+    let _ = l.heard_ms.fetch_sub(ms, .Relaxed)
+    ms.to_f64() / 1000.0
+}
+
+/// The head of the reply to a request for a live stream, or why it can't have one.
+fn Lobby.admit(l: Lobby, req: http.Request, o: Options) -> http.ResponseHead fails { ApiError } {
+    if o.listener_id == "" { fail no_model("transcribes", "--asr") }
+    if l.room == 0 {
+        fail ApiError { status: 404, message: "'${o.listener_id}' can't transcribe while someone talks. Send whole recordings to /v1/audio/transcriptions.", param: "model", code: "model_not_found" }
+    }
+    let query = std.text.from_utf8_lossy(req.query())
+    let intent = query_value(query, "intent")
+    let model = query_value(query, "model")
+    if model != "" && model != o.listener_id { fail no_such_model(short(model), o.listener_id) }
+    if intent != "transcription" && (intent != "" || model == "") {
+        fail bad("intent", "This server doesn't hold conversations, it only transcribes. Connect to /v1/realtime?intent=transcription.")
+    }
+    let head = shake_hands(req)?
+    if l.is_full() { fail ApiError.busy() }
+    head
+}
+
+priv fn query_value(query: str, key: str) -> str { std.url.query_param(query, key) ?? "" }
+
+/// How long a client may say nothing, not even to a ping, before it counts as gone. It gets a ping after half of that.
+priv const SILENCE_MS: u64 = 40_000
+
+/// How long it may stay without sending an event.
+priv const IDLE_LIVE_MS: u64 = 600_000
+
+/// How long it may take to read anything of what waits for it.
+priv const STUCK_MS: u64 = 10_000
+
+/// How long it may take to hang up after a goodbye. Closing at once could cost it the last bytes.
+priv const LINGER_MS: u64 = 2_000
+
+/// Bytes read from one client before the others get their turn.
+priv const READ_BYTES: u64 = 65_536
+
+/// How long the messages of one client are answered before the others get their turn.
+priv const TURN_NS: u64 = 2_000_000
+
+/// How often the times above are checked.
+priv const TICK_NS: u64 = 1_000_000_000
+
+/// A client with its connection. The socket is edge-triggered: a notice comes once, so `more` remembers what is left to do.
+struct Caller {
+    fd: i32
+    wire: Wire = Wire {}
+    session: Session
+    /// The socket may have bytes to read.
+    more: bool = true
+    /// Something it said is unanswered. No more is read until then, so what waits stays small.
+    behind: bool = false
+    /// When bytes last came, when an event did, and when the last ping went out.
+    seen: u64
+    asked: u64
+    pinged: u64 = 0
+    /// When it last took bytes, or had nothing to take.
+    took: u64
+    /// Set after the goodbye is sent: when the wait for the client's end is over.
+    until: u64 = 0
+}
+
+/// All clients.
+struct Hall {
+    callers: Map<u64, Caller> = Map.new()
+    next_caller: u64 = 1
+}
+
+/// Serves live streams until the reactor is done.
+fn run_live(o: Options, l: Lobby) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, LiveEars } fails { std.sys.IoError } {
+    // If it ends early, nobody else is let in.
+    defer { let _ = l.door.close() }
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let wake = poller.waker(std.sys.Token { raw: 0 })?
+    LiveEars.claim(wake.share())
+    std.sync.Mutex.with(l.wake) { mut w =>
+        // It was empty until now.
+        let _ = std.mem.replace(mut w, .Some(move wake)) is .Some(old) && { old.release(); true }
+    }
+    let hall = Hall {}
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
+    let checked: u64 = 0
+    loop {
+        let closed = l.door.is_closed()
+        // Those who hung up make room for those who come.
+        for e in events {
+            if hall.callers.contains(e.token.raw) { hall.note(mut poller, l, e) }
+        }
+        while l.door.try_recv().ok() is .Some(d) { hall.welcome(mut poller, o, l, move d) }
+        if closed {
+            hall.say_goodbye(mut poller, l)
+            return
+        }
+        for n in LiveEars.news() { hall.pass(n, l) }
+        let now = now_ms()
+        let more = hall.serve(mut poller, o, l, now)
+        if now >= checked + 1000 {
+            hall.look_after(mut poller, l, now)
+            checked = now
+        }
+        let wait: Option<u64> = if more { .Some(0) } else if hall.callers.is_empty() { .None } else { .Some(TICK_NS) }
+        let _ = std.sys.Poll.wait(mut poller, mut events, wait)?
+    }
+}
+
+priv fn now_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
+
+/// Starts to serve a connection, or to end it if every place is taken.
+fn Hall.welcome(mut h: Hall, mut p: std.sys.Poller, o: Options, l: Lobby, move d: http.DetachedConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let (_, fd, early) = http.DetachedConn.into_raw(move d)
+    let id = h.next_caller
+    h.next_caller += 1
+    let now = now_ms()
+    let c = Caller { fd, session: Session { caller: id, salt: random_u64() }, seen: now, asked: now, took: now }
+    if h.callers.len() < l.room {
+        c.wire.rx = early
+        c.session.describe(o, "session.created", mut c.wire)
+    } else { c.wire.close(CLOSE_BUSY, "Too many live connections. Try again later.") }
+    let both = std.sys.Interest.of(.Readable).with(.Writable).with(.Edge)
+    if (try std.sys.Poll.register(mut p, fd, std.sys.Token { raw: id }, both)) is .Err(_) {
+        close_raw(fd)
+        let _ = l.inside.fetch_sub(1, .Relaxed)
+        return
+    }
+    h.callers.insert(id, move c)
+}
+
+priv fn close_raw(fd: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(move std.os.from_raw(fd)) }
+
+/// Ends the connection of a client that is no longer in `callers`.
+fn Hall.drop(mut h: Hall, mut p: std.sys.Poller, l: Lobby, move c: Caller) needs { std.sys.Net, std.sys.Poll, LiveEars } {
+    c.session.leave()
+    std.sys.Poll.deregister(mut p, c.fd) ?? ()
+    close_raw(c.fd)
+    let _ = l.inside.fetch_sub(1, .Relaxed)
+}
+
+/// Takes in a notice about a socket. Whoever hung up is gone at once, whatever it still said.
+fn Hall.note(mut h: Hall, mut p: std.sys.Poller, l: Lobby, e: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll, LiveEars } {
+    if e.hangup || e.error {
+        if h.callers.remove(e.token.raw) is .Some(c) { h.drop(mut p, l, move c) }
+        return
+    }
+    if e.readable { let _ = h.callers.modify(e.token.raw, { mut c => c.more = true }) }
+}
+
+/// Passes news on to the client it is for.
+fn Hall.pass(mut h: Hall, n: LiveNews, l: Lobby) {
+    let _ = h.callers.modify(caller_of(n.id)) { mut c =>
+        let seconds = c.session.pass(n, mut c.wire)
+        let _ = l.heard_ms.fetch_add((seconds * 1000.0).to_u64(), .Relaxed)
+    }
+}
+
+/// Reads, answers and writes for every client that has something to do. Answers whether one has more.
+fn Hall.serve(mut h: Hall, mut p: std.sys.Poller, o: Options, l: Lobby, now: u64) -> bool needs { std.sys.Net, std.sys.Poll, LiveEars } {
+    let more = false
+    for id in h.callers.keys() {
+        let .Some(c) = h.callers.remove(id) else { continue }
+        match c.step(o, now) {
+            .Gone => h.drop(mut p, l, move c)
+            .Waits => h.callers.insert(id, move c)
+            .Goes => {
+                more = true
+                h.callers.insert(id, move c)
+            }
+        }
+    }
+    more
+}
+
+@derive(Copy)
+enum Step { Gone, Waits, Goes }
+
+/// One turn of a client: at most `READ_BYTES` in, and all it has asked for so far answered.
+fn Caller.step(mut c: Caller, o: Options, now: u64) -> Step needs { std.sys.Net, LiveEars } {
+    let paused = !c.wire.over && (c.session.is_full() || c.wire.unsent() > TX_HIGH)
+    if c.more && !paused && (c.wire.over || !c.behind) {
+        match read_some(c.fd, mut c.wire.rx) {
+            .Moved(n) => {
+                c.seen = now
+                c.more = n == READ_BYTES
+                if c.wire.over { c.wire.rx.clear() }
+            }
+            .Blocked => c.more = false
+            .Over => return .Gone
+        }
+    }
+    let was_over = c.wire.over
+    // The ears may have made room for what came before the pause.
+    let answered = false
+    let start = std.perf.now_ns()
+    while !c.session.is_full() && c.wire.unsent() <= TX_HIGH && std.perf.now_ns() - start < TURN_NS {
+        if c.session.has_rest() {
+            c.session.go_on(o, mut c.wire)
+            continue
+        }
+        let .Some(message) = c.wire.next() else {
+            answered = true
+            break
+        }
+        c.asked = now
+        c.session.take(message, o, mut c.wire)
+    }
+    c.behind = !answered
+    if c.wire.over && !was_over { c.session.leave() }
+    c.wire.answer_ping()
+    if c.wire.unsent() == 0 { c.took = now }
+    while c.wire.unsent() > 0 {
+        match write_some(c.fd, c.wire) {
+            .Moved(n) => {
+                c.wire.count_sent(n)
+                c.took = now
+            }
+            .Blocked => break
+            .Over => return .Gone
+        }
+    }
+    if c.wire.over && c.wire.unsent() == 0 && c.until == 0 {
+        c.until = now + LINGER_MS
+        shut_writes(c.fd)
+    }
+    // With no room, it goes on when the ears have news or the socket takes more, and both wake this task.
+    let room = !c.session.is_full() && c.wire.unsent() <= TX_HIGH
+    // After a goodbye, what still comes is read and dropped.
+    if c.wire.over && c.more || room && !c.wire.over && (c.more || !answered) { .Goes } else { .Waits }
+}
+
+/// What came of an attempt to read or write.
+@derive(Copy)
+priv enum Flow { Moved(u64), Blocked, Over }
+
+priv fn flow(r: Result<u64, std.sys.IoError>, zero: Flow) -> Flow {
+    match r {
+        .Ok(0) => zero
+        .Ok(n) => .Moved(n)
+        .Err(e) => if e.kind is .WouldBlock { .Blocked } else { .Over }
+    }
+}
+
+priv fn read_some(fd: i32, mut rx: std.bytes.Bytes) -> Flow needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move f) }
+    flow(try std.sys.Net.recv_upto(f, mut rx, READ_BYTES), .Over)
+}
+
+priv fn write_some(fd: i32, w: Wire) -> Flow needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move f) }
+    flow(try std.sys.Net.send_from(f, w.tx, w.sent), .Blocked)
+}
+
+priv fn shut_writes(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move f) }
+    std.sys.Net.shutdown_write(f) ?? ()
+}
+
+/// Pings the silent, and ends those who are gone, don't read, or have asked for nothing in a long time.
+fn Hall.look_after(mut h: Hall, mut p: std.sys.Poller, l: Lobby, now: u64) needs { std.sys.Net, std.sys.Poll, LiveEars } {
+    for id in h.callers.keys() {
+        let .Some(c) = h.callers.remove(id) else { continue }
+        // Its own doing if it isn't read at the moment, so it can't be told from one that is gone.
+        let paused = c.session.is_full()
+        if (c.until > 0 && now >= c.until) || now >= c.took + STUCK_MS || (!paused && now >= c.seen + SILENCE_MS) {
+            h.drop(mut p, l, move c)
+            continue
+        }
+        if !c.wire.over && now >= c.asked + IDLE_LIVE_MS {
+            c.wire.close(CLOSE_POLICY, "No events for ten minutes.")
+            c.session.leave()
+        } else if now >= std.num.max(c.seen, c.pinged) + SILENCE_MS / 2 {
+            c.pinged = now
+            c.wire.send_ping()
+        }
+        h.callers.insert(id, move c)
+    }
+}
+
+/// Ends all connections because the server stops. What doesn't fit in a socket's buffer is lost.
+fn Hall.say_goodbye(mut h: Hall, mut p: std.sys.Poller, l: Lobby) needs { std.sys.Net, std.sys.Poll, LiveEars } {
+    for id in h.callers.keys() {
+        let .Some(c) = h.callers.remove(id) else { continue }
+        c.wire.close(CLOSE_GOING, "The server is shutting down.")
+        if write_some(c.fd, c.wire) is .Moved(_) { shut_writes(c.fd) }
+        h.drop(mut p, l, move c)
+    }
+}

@@ -56,18 +56,30 @@ pub struct Options {
     pub encoder: str = ""
     pub speaker: str = ""
     pub codec: str = ""
+    /// `serve`: the network that tells speech from noise in live transcription. Empty is none.
+    pub voices: str = ""
     /// `speak`: who speaks. Empty is the model's first voice.
     pub voice: str = ""
     /// Empty lets the model tell.
     pub language: str = ""
     /// `speak`: how to say it, for models that listen to that.
     pub directions: str = ""
+    /// `speak`: how fast, for the Kitten voices.
+    pub speed: f32 = 1.0
+    /// Make all Kitten voices about equally loud.
+    pub even_loudness: bool = false
+    /// Use the Kitten voices with 8-bit weights.
+    pub fast_voice: bool = false
     /// `speak`: the sound file to write. Empty is none, `-` is standard output.
     pub output: str = ""
     /// `transcribe`: names and terms that may come up.
     pub context: str = ""
+    /// With a folder, optionally write subtitles or JSON with word and segment times.
+    pub format: Option<bie.hear.Format> = .None
     /// `quantize`: limit conversion to tensors whose name contains this text. Empty is all eligible.
     pub only: str = ""
+    /// `quantize`: target format for eligible weight matrices.
+    pub to: bie.kernel.DType = .Q4_0
     /// `bench`: tokens in the prompt, sequences at once, and how often to measure.
     pub prompt_tokens: u64 = 512
     pub parallel: u64 = 1
@@ -82,35 +94,49 @@ pub struct Usage { pub message: str }
 /// The version in package.blood.
 pub const VERSION: str = "0.3.0"
 
-pub const HELP: str = "usage: bie <command> MODEL.gguf [text] [options]
+pub const HELP: str = "usage: bie <command> MODEL [text] [options]
+
+MODEL is a .gguf file. For speak, serve --tts and inspect it can also be the folder of a Kitten model,
+and for transcribe, serve --asr and inspect that of SpeedASR, Phonon-2.5 or Parakeet TDT 0.6B v3.
 
 commands
   speak      say a text with a speech model
-  transcribe write down what is said in a WAV file
+  transcribe write down what is said in a WAV, FLAC or MP3 file
   chat       type with the model
   generate   answer one text and exit
   serve      run an OpenAI-compatible HTTP server for text and speech
   bench      measure prompt processing and generation
   inspect    say what is in the file
   tokenize   print the token ids of a text
-  quantize   convert a model's weight matrices to Q4_0
+  quantize   convert a model's weight matrices to Q4_0, Q5_K or Q4_K
   help       print this
   version    print the version
 
 speak MODEL.gguf --codec FILE [text]
-  --codec FILE      the decoder that makes sound of what the model says
+speak KITTEN-FOLDER [text]
+  --codec FILE      the decoder that makes sound of what the model says; a Kitten folder has its own
   -o FILE           write a WAV file; without it, the sound goes to standard output as it is made
   --voice NAME      a wrong name lists them all (the first)
-  --language NAME   (the model tells by the text)
+  --language NAME   (the model tells by the text); Kitten voices speak English unless this
+                    or the voice says otherwise, and need the files of each language
+  --speed X         from 0.25 to 4, for Kitten voices (1)
+  --even-loudness   make all Kitten voices about equally loud; also for serve --tts
+  --fast-voice      Kitten voices in 8 bits: faster, and a slightly different sound; also for serve --tts
   --instructions T  how to say it, for the 1.7B model
-  --seed N          the same seed gives the same speech (0)
-  --slots N         parts of a long text that are made at once (4)
+  --seed N          the same seed gives the same speech (0); Kitten voices have none
+  --slots N         parts of a long text that are made at once (4); Kitten voices use all threads
 
-transcribe MODEL.gguf SOUND.wav --mmproj FILE
-  --mmproj FILE     the audio encoder that belongs to the model
-  --language NAME   the language spoken, such as English or en (the model tells)
-  --context TEXT    names and terms that may come up
-  --slots N         parts of a long recording that run at once (4)
+transcribe MODEL.gguf SOUND --mmproj FILE
+transcribe SPEEDASR-FOLDER SOUND
+transcribe PHONON-FOLDER SOUND
+transcribe PARAKEET-FOLDER SOUND
+  SOUND             a WAV, FLAC or MP3 file; - is standard input
+  --mmproj FILE     the audio encoder that belongs to the model; the folders have their own
+  --language NAME   the language spoken, such as English or en (the model tells); SpeedASR only
+                    knows English. Phonon and Parakeet find the language among their 25
+  --format FORMAT   text (default), srt, vtt or json with word and segment times (folders only)
+  --context TEXT    names and terms that may come up; not for the folders
+  --slots N         parts of a long recording that run at once (4); the folders use all threads
 
 the text of speak, generate and tokenize
   Words after the model. Without any, or where a word is -, standard input.
@@ -138,8 +164,11 @@ bench
   --json            print one JSON object
 
 serve [MODEL.gguf]
-  --asr FILE        also transcribe, with this model and its --mmproj FILE
-  --tts FILE        also speak, with this model and its --codec FILE
+  --asr MODEL       also transcribe, with this model and its --mmproj FILE, or with a SpeedASR,
+                    Phonon or Parakeet folder alone
+  --tts MODEL       also speak, with this model and its --codec FILE, or with a Kitten folder alone
+  --vad FILE        find the turns of live speech in noisy rooms too, with silero_vad_16k.safetensors;
+                    needs SpeedASR as --asr
   --max-audio N     largest recording in MiB (25)
   --host ADDRESS    (127.0.0.1)
   --port N          0 picks a free one (8080)
@@ -155,6 +184,7 @@ inspect
   --all             list every key and tensor too
 
 quantize IN.gguf OUT.gguf
+  --to FORMAT       Q4_0, Q5_K or Q4_K (Q4_0; use Q5_K for speech)
   --only TEXT       only quantize tensors whose name contains TEXT
 
 every command that runs the model
@@ -169,15 +199,20 @@ In a chat, Ctrl-C stops the answer, and at the prompt it leaves. So does Ctrl-D,
 priv const COMMANDS: [str; 9] = ["chat", "generate", "serve", "bench", "inspect", "tokenize", "speak", "transcribe", "quantize"]
 
 /// Each option, and the commands that take it.
-priv const TAKERS: [(str, str); 41] = [
+priv const TAKERS: [(str, str); 47] = [
     ("--codec", "speak serve")
     ("-o", "speak")
     ("--voice", "speak")
     ("--language", "speak transcribe")
     ("--instructions", "speak")
+    ("--speed", "speak")
+    ("--even-loudness", "speak serve")
+    ("--fast-voice", "speak serve")
     ("--mmproj", "transcribe serve")
     ("--context", "transcribe")
+    ("--format", "transcribe")
     ("--asr", "serve")
+    ("--vad", "serve")
     ("--tts", "serve")
     ("--max-audio", "serve")
     ("--output", "speak")
@@ -203,6 +238,7 @@ priv const TAKERS: [(str, str); 41] = [
     ("--id", "serve")
     ("--all", "inspect")
     ("--only", "quantize")
+    ("--to", "quantize")
     ("--ctx", "chat generate serve bench")
     ("--batch", "chat generate serve bench speak transcribe")
     ("--threads", "chat generate serve bench speak transcribe quantize")
@@ -232,8 +268,11 @@ priv fn real(name: str, value: str, most: f32) -> f32 fails { Usage } {
 priv fn guess(word: str, known: [str]) -> str {
     let best = ""
     let least: u64 = 3
+    // The start of one alone, such as --lang.
+    let begun: Vec<str> = [k.clone() for k in known if word.len() > 3 && k.starts_with(word)]
+    if begun.len() == 1 { return ", did you mean ${begun[0]}?" }
     for k in known {
-        if std.text.damerau_levenshtein(word, k, 2) is .Some(d) && d < least && d < word.len() {
+        if std.text.damerau_levenshtein(word, k, 2) is .Some(d) && d < least && d + 1 < word.len() {
             best = k.clone()
             least = d
         }
@@ -284,7 +323,7 @@ pub fn parse_args(args: [str]) -> Options fails { Usage } {
         let equals: Option<u64> = if arg.starts_with("--") { (try arg.find("=")).ok() } else { .None }
         let name = arg[..equals ?? arg.len()]
         check_taken(command, name)?
-        if name == "--raw" || name == "--no-think" || name == "--lookup" || name == "--isolate" || name == "--stats" || name == "--json" || name == "--all" {
+        if name == "--raw" || name == "--no-think" || name == "--lookup" || name == "--isolate" || name == "--stats" || name == "--json" || name == "--all" || name == "--even-loudness" || name == "--fast-voice" {
             if equals.is_some() { fail Usage { message: "$name takes no value" } }
             match name {
                 "--raw" => { o.raw = true }
@@ -293,6 +332,8 @@ pub fn parse_args(args: [str]) -> Options fails { Usage } {
                 "--isolate" => { o.isolate = true }
                 "--stats" => { o.stats = true }
                 "--json" => { o.json = true }
+                "--even-loudness" => { o.even_loudness = true }
+                "--fast-voice" => { o.fast_voice = true }
                 _ => { o.all = true }
             }
             continue
@@ -303,16 +344,32 @@ pub fn parse_args(args: [str]) -> Options fails { Usage } {
             args[i - 1].clone()
         }
         match name {
+            "--format" => o.format = match value {
+                "text" => .None
+                "srt" => .Some(.Srt)
+                "vtt" => .Some(.Vtt)
+                "json" => .Some(.Verbose { words: true, segments: true })
+                _ => fail Usage { message: "--format must be text, srt, vtt or json" }
+            }
             "--file" => { o.file = some_text(name, value)? }
             "--asr" => { o.listener = some_text(name, value)? }
+            "--vad" => { o.voices = some_text(name, value)? }
             "--mmproj" => { o.encoder = some_text(name, value)? }
             "--tts" => { o.speaker = some_text(name, value)? }
             "--codec" => { o.codec = some_text(name, value)? }
             "--voice" => { o.voice = some_text(name, value)? }
             "--language" => { o.language = some_text(name, value)? }
             "--instructions" => { o.directions = some_text(name, value)? }
+            "--speed" => {
+                let speed = std.num.parse_f64(value) ?? 0.0
+                if !(speed >= bie.server.SLOWEST && speed <= bie.server.FASTEST) {
+                    fail Usage { message: "--speed needs a number from ${bie.server.SLOWEST} to ${bie.server.FASTEST}, not \"$value\"" }
+                }
+                o.speed = speed.to_f32()
+            }
             "--context" => { o.context = some_text(name, value)? }
             "--only" => { o.only = some_text(name, value)? }
+            "--to" => { o.to = parse_quant_format(value)? }
             "-o" | "--output" => { o.output = some_text(name, value)? }
             "--max-audio" => {
                 o.max_audio = count(name, value, 1)?
@@ -334,7 +391,7 @@ pub fn parse_args(args: [str]) -> Options fails { Usage } {
             "--threads" => { o.threads = count(name, value, 1)? }
             "--host" => { o.host = some_text(name, value)? }
             "--port" => {
-                let port = count(name, value, 0)?
+                let port = std.num.parse_u64(value) ?? std.u64.MAX
                 if port > 65535 { fail Usage { message: "--port needs a number from 0 to 65535, not \"$value\"" } }
                 o.port = port.to_u16()
             }
@@ -353,14 +410,15 @@ pub fn parse_args(args: [str]) -> Options fails { Usage } {
         }
     }
     if command == "serve" {
-        if (o.listener == "") != (o.encoder == "") { fail Usage { message: "--asr and --mmproj go together: the model and its audio encoder" } }
-        if (o.speaker == "") != (o.codec == "") { fail Usage { message: "--tts and --codec go together: the model and its sound decoder" } }
+        // Whether --asr needs an --mmproj and --tts a --codec is known once the model is seen.
+        if o.listener == "" && o.encoder != "" { fail Usage { message: "--asr and --mmproj go together: the model and its audio encoder" } }
+        if o.speaker == "" && o.codec != "" { fail Usage { message: "--tts and --codec go together: the model and its sound decoder" } }
         if words.is_empty() && (o.listener != "" || o.speaker != "") { return o }
     }
-    if words.is_empty() { fail Usage { message: "$command needs a model file" } }
-    if command == "speak" && o.codec == "" { fail Usage { message: "speak needs --codec, the file of the sound decoder" } }
+    if words.is_empty() {
+        fail Usage { message: if command == "serve" { "serve needs a model: a .gguf file that chats, --asr or --tts" } else { "$command needs a model" } }
+    }
     if command == "transcribe" {
-        if o.encoder == "" { fail Usage { message: "transcribe needs --mmproj, the file of the audio encoder" } }
         if words.len() != 2 { fail Usage { message: "transcribe takes a model file and one sound file" } }
     }
     if command == "quantize" && words.len() != 2 {
@@ -379,4 +437,13 @@ pub fn parse_args(args: [str]) -> Options fails { Usage } {
 priv fn some_text(name: str, value: str) -> str fails { Usage } {
     if value == "" { fail Usage { message: "$name needs some text" } }
     value.clone()
+}
+
+priv fn parse_quant_format(value: str) -> bie.kernel.DType fails { Usage } {
+    match std.text.ascii_lower_str(value) {
+        "q4_0" => .Q4_0
+        "q5_k" => .Q5_K
+        "q4_k" => .Q4_K
+        _ => fail Usage { message: "--to takes Q4_0, Q5_K or Q4_K, not \"$value\"" }
+    }
 }

@@ -1,0 +1,103 @@
+/// Word boundaries in milliseconds on the original recording.
+namespace bie.hear
+
+@derive(Eq, Show)
+pub struct Word {
+    pub text: str
+    pub start: u64
+    pub end: u64
+    pub tokens: Vec<u32> = []
+    pub logprob: f64 = 0.0
+}
+
+/// A hand gives back its samples before decoding. Keep only the spans of sound,
+/// and only on request. A transducer can emit a word well inside a pause.
+pub struct Clock {
+    pub timed: bool
+    pub from: u64
+    pub to: u64
+    priv sound: Vec<(u64, u64)> = []
+}
+
+pub fn Clock.new(timed: bool, from: u64, to: u64) -> Clock { Clock { timed, from, to } }
+
+/// Resampling rounds the sample count up. The last sample itself is always
+/// inside the source, even when its exclusive end falls just past the file.
+pub fn Part.clock(p: Part) -> Clock { Clock.new(p.timed, p.from / 16, (p.to - 1) / 16) }
+
+/// Peak level in 10 ms blocks. Sound is what stands out from the loudest block and from steady
+/// noise, which the quietest tenth shows. Bridge the quiet between syllables, up to 320 ms.
+pub fn Clock.listen(mut c: Clock, pcm: [f32]) {
+    if !c.timed { return }
+    let peaks: Vec<f32> = []
+    let loud: f32 = 0.0
+    for i in 0..(pcm.len() + 159) / 160 {
+        let peak: f32 = 0.0
+        for x in pcm[i * 160..std.num.min(pcm.len(), (i + 1) * 160)] { peak = std.num.max(peak, x.abs()) }
+        peaks.push(peak)
+        loud = std.num.max(loud, peak)
+    }
+    if peaks.is_empty() { return }
+    let sorted = peaks.clone()
+    std.slice.sort_f32(mut sorted.view_of_mut())
+    let least = std.num.max(loud * 0.015, std.num.min(sorted[sorted.len() / 10] * 2.0, loud * 0.15))
+    for i in 0..peaks.len() {
+        if peaks[i] <= least { continue }
+        let at = c.from + i * 10
+        let end = std.num.min(at + 10, c.to)
+        if c.sound.is_empty() || at > c.sound[c.sound.len() - 1].1 + 320 {
+            c.sound.push((at, end))
+        } else {
+            let last = c.sound.len() - 1
+            c.sound[last] = (c.sound[last].0, end)
+        }
+    }
+}
+
+priv fn ends_sentence(text: str) -> bool { text.ends_with(".") || text.ends_with("?") || text.ends_with("!") || text.ends_with("…") }
+
+priv fn marked(text: str) -> bool { ends_sentence(text) || text.ends_with(",") || text.ends_with(":") || text.ends_with(";") }
+
+/// The first and last spoken tokens give the anchors, with one signed correction
+/// per model. End at the next word, or allow up to 320 ms for the final token.
+/// Leave room even for several labels on one frame and a padded last frame.
+pub fn Clock.place(c: Clock, mut words: Vec<Word>, shift: i64) {
+    let span: u64 = 0
+    let limit = if c.sound.is_empty() { c.to } else { c.sound[c.sound.len() - 1].1 }
+    let earliest = c.from
+    for i in 0..words.len() {
+        let start = std.num.max(earliest, c.from + std.num.max(0i64, words[i].start.to_i64() + shift).to_u64())
+        // Around the end of a sound, a word that closes a clause was said before the pause, though its
+        // label may come up to 200 ms late. Any other is early and belongs to the next sound.
+        let closes = marked(words[i].text) && i > 0 && !ends_sentence(words[i - 1].text)
+        let seen = if closes { std.num.max(earliest, std.u64.saturating_sub(start, 200)) } else { start + 60 }
+        while span + 1 < c.sound.len() && seen >= c.sound[span].1 { span += 1 }
+        let (lo, hi) = if c.sound.is_empty() { (c.from, c.to) } else { c.sound[span] }
+        let room = std.num.min(words.len() - i, limit - c.from)
+        start = std.num.min(std.num.max(lo, start), limit - room)
+        // Leave the last word before a pause some time to be read.
+        if start + 60 > hi { start = std.num.min(start, std.num.max(std.num.max(earliest, lo), std.u64.saturating_sub(hi, 60))) }
+        let end = std.num.max(start, c.from + std.num.max(0i64, words[i].end.to_i64() + shift).to_u64()) + 320
+        if i > 0 { words[i - 1].end = std.num.min(words[i - 1].end, start) }
+        words[i].start = start
+        words[i].end = std.num.min(limit, std.num.max(start + 1, std.num.min(hi, end)))
+        earliest = start + 60
+    }
+}
+
+/// Log softmax at the winning label. Exclude the separate TDT duration head.
+pub fn logprob(logits: [f32], winner: u64) -> f64 {
+    let z: f64 = 0.0
+    for x in logits { z += (x - logits[winner]).exp().to_f64() }
+    if z >= 1.0 { -z.ln() } else { 0.0 }
+}
+
+pub fn score(mut words: Vec<Word>, scores: [f64]) {
+    let at: u64 = 0
+    for w in mut words {
+        for _ in w.tokens {
+            w.logprob += scores[at]
+            at += 1
+        }
+    }
+}

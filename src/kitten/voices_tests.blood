@@ -1,0 +1,69 @@
+namespace bie.kitten
+
+priv fn voice_example() -> std.bytes.Bytes {
+    let a = std.bytes.Bytes.new()
+    a.push_u32_le(0x4d554e93)
+    a.push_u32_le(0x15950)
+    a.push_u16_le(118)
+    a.push_str("{'descr': '<f4', 'fortran_order': False, 'shape': (1, 256), }")
+    while a.len() < 127 { a.push_byte(32) }
+    a.push_byte(10)
+    for _i in 0..256 { a.push_u32_le(0x3f800000) }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(0x04034b50)
+    b.push_u16_le(20)
+    b.push_u64_le(0)
+    b.push_u32_le(std.hash.crc32(a))
+    b.push_u32_le(a.len().to_u32())
+    b.push_u32_le(a.len().to_u32())
+    b.push_u32_le(5)
+    b.push_str("a.npy")
+    b.push_bytes(a)
+    let start = b.len().to_u32()
+    b.push_u32_le(0x02014b50)
+    b.push_u16_le(20)
+    b.push_u16_le(20)
+    b.push_u64_le(0)
+    b.push_u32_le(std.hash.crc32(a))
+    b.push_u32_le(a.len().to_u32())
+    b.push_u32_le(a.len().to_u32())
+    b.push_u16_le(5)
+    b.push_u64_le(0)
+    b.push_u64_le(0)
+    b.push_str("a.npy")
+    b.push_u32_le(0x06054b50)
+    b.push_u32_le(0)
+    b.push_u32_le(0x10001)
+    b.push_u32_le(51)
+    b.push_u32_le(start)
+    b.push_u16_le(0)
+    b
+}
+
+test "stored NPZ voice, corrupt CRC, forged sizes and truncation" {
+    let b = voice_example()
+    let v = Voices.load(b)?
+    assert v.names().len() == 1 && v.find("a") == .Some(0)
+    assert v.packs[0][255] == 1.0
+    for i in 0..b.len() { assert (try Voices.load(b.view_of()[0..i])).is_err() }
+    b.put_u32_le(200, 0)
+    assert (try Voices.load(b)).is_err()
+    b.put_u32_le(18, std.u32.MAX)
+    assert (try Voices.load(b)).is_err()
+}
+
+test "the names of voices come from the directory alone, whatever it says" {
+    let b = voice_example()
+    assert voice_names(b)? == ["a"]
+    let whole = b.view_of()
+    for i in 0..whole.len() { assert (try voice_names(whole[0..i])).is_err() }
+    // Any one damaged byte gives names or an error, and never more names than there are.
+    for i in 0..b.len() {
+        let old = b.byte(i)
+        for x in [0u8, 1, 0x7f, 0xff] {
+            b.set(i, x)
+            if (try voice_names(b)) is .Ok(names) { assert names.len() == 1 }
+        }
+        b.set(i, old)
+    }
+}

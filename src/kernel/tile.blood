@@ -463,11 +463,23 @@ priv fn tile_run(u: Unit, weights: [u8], scales: [f32], x: [u8], stride: u64, n:
 }
 
 priv fn tile_unit(u: Unit, q4: bool) -> Unit {
+    // Offset Q8 bytes can reach 255, so even one pair can exceed i16.
+    if !q4 && u is .Pairs { return .Madd }
     if q4 && u is .Madd { .Pairs } else { u }
 }
 
+/// Zero-vector barriers (`v + 0` saturating) so LLVM keeps the clamp and even/odd shuffles
+/// required to emit `vpmaddubsw` even when weights are masked to 4–6 bits or inputs are broadcast in-register.
 @inline(always)
-priv fn clamp_pair(x: i32) -> i16 { std.num.clamp(x, -32768, 32767).to_i16() }
+priv fn opaque_u8(v: simd<u8, 32>, z: simd<u8, 32>) -> simd<u8, 32> { std.simd.u8x32.sat_add(v, z) }
+
+@inline(always)
+priv fn opaque_i8(v: simd<i8, 32>, z: simd<i8, 32>) -> simd<i8, 32> { std.simd.i8x32.sat_add(v, z) }
+
+@inline(always)
+priv fn clamp_pair(x: i32) -> i16 {
+    (if x < -32768 { -32768 } else if x > 32767 { 32767 } else { x }).to_i16()
+}
 
 // LLVM matches vpmaddubsw on a clamped i32 sum truncated to i16, not on i16 sat_add.
 // Eight pairs fit without saturation or wrap: 8 * 2 * 15 * 127 = 30480.
@@ -509,12 +521,12 @@ priv fn byte_pairs(x: simd<i8, 32>, w: simd<u8, 32>) -> simd<i16, 16> {
     ])
 }
 
-/// Q4_0 only. The compact copy before the broadcasts serves single inputs and partial tiles.
+/// Q4_0 only, reading the compact 1-byte/weight layout via in-register `spread_four` broadcasts.
 @inline(never)
 @overflow(wrap)
 priv fn tile4_pairs(weights: [u8], scales: [f32], x: [u8], stride: u64, blocks: u64, mut out: [f32], step: u64) {
     let fix = blocks * 4
-    let q = blocks * 40
+    let q = blocks * 8
     let x0 = x[0..stride]
     let x1 = x[stride..2 * stride]
     let x2 = x[2 * stride..3 * stride]
@@ -523,31 +535,33 @@ priv fn tile4_pairs(weights: [u8], scales: [f32], x: [u8], stride: u64, blocks: 
     let l1 = Lanes16.zero()
     let l2 = Lanes16.zero()
     let l3 = Lanes16.zero()
+    let zi0 = std.simd.i8x32.splat(0i8.black_box())
+    let zi1 = std.simd.i8x32.splat(0i8.black_box())
     for b in 0..blocks {
         let wb = weights[b * 512..b * 512 + 512]
         let z = std.simd.i16x16.splat(0)
         let (s0, s1, s2, s3) = (z, z, z, z)
         let (t0, t1, t2, t3) = (s0, s1, s2, s3)
-        let from = q + b * 256
-        let q0 = x0[from..from + 256]
-        let q1 = x1[from..from + 256]
-        let q2 = x2[from..from + 256]
-        let q3 = x3[from..from + 256]
+        let from = q + b * 32
+        let q0 = x0[from..from + 32 + ROW_PAD]
+        let q1 = x1[from..from + 32 + ROW_PAD]
+        let q2 = x2[from..from + 32 + ROW_PAD]
+        let q3 = x3[from..from + 32 + ROW_PAD]
         for g in 0..8 {
             let v = std.simd.u8x32.load(wb, g * 64)
             let w = std.simd.u8x32.load(wb, g * 64 + 32)
-            let p0 = std.simd.i8x32.load(q0, g * 32)
-            s0 = s0 + byte_pairs(p0, v)
-            t0 = t0 + byte_pairs(p0, w)
-            let p1 = std.simd.i8x32.load(q1, g * 32)
-            s1 = s1 + byte_pairs(p1, v)
-            t1 = t1 + byte_pairs(p1, w)
-            let p2 = std.simd.i8x32.load(q2, g * 32)
-            s2 = s2 + byte_pairs(p2, v)
-            t2 = t2 + byte_pairs(p2, w)
-            let p3 = std.simd.i8x32.load(q3, g * 32)
-            s3 = s3 + byte_pairs(p3, v)
-            t3 = t3 + byte_pairs(p3, w)
+            let p0 = spread_four(q0, g * 4)
+            s0 = s0 + byte_pairs(opaque_i8(p0, zi0), v)
+            t0 = t0 + byte_pairs(opaque_i8(p0, zi1), w)
+            let p1 = spread_four(q1, g * 4)
+            s1 = s1 + byte_pairs(opaque_i8(p1, zi0), v)
+            t1 = t1 + byte_pairs(opaque_i8(p1, zi1), w)
+            let p2 = spread_four(q2, g * 4)
+            s2 = s2 + byte_pairs(opaque_i8(p2, zi0), v)
+            t2 = t2 + byte_pairs(opaque_i8(p2, zi1), w)
+            let p3 = spread_four(q3, g * 4)
+            s3 = s3 + byte_pairs(opaque_i8(p3, zi0), v)
+            t3 = t3 + byte_pairs(opaque_i8(p3, zi1), w)
         }
         let ones = std.simd.i16x16.splat(1)
         let sb = scales[b * 16..b * 16 + 16]

@@ -1,0 +1,177 @@
+/// The non-English Kitten models use stressed IPA from the v1 vocabulary.
+/// The rules here operate on spelling. They need neither English model nor dictionary.
+namespace bie.phon
+
+@derive(Copy, Eq, Show)
+pub enum Language { English, Spanish, Italian, Portuguese, German, French }
+
+/// Accept names and regional tags, but always return a language we can actually read.
+pub fn language(name: str) -> Language fails { Error } {
+    let l = name.trim().lower()
+    if l == "" || l == "auto" || l == "en" || l == "english" || l.starts_with("en-") { return .English }
+    if l == "es" || l == "spanish" || l == "español" || l.starts_with("es-") { return .Spanish }
+    if l == "it" || l == "italian" || l == "italiano" || l.starts_with("it-") { return .Italian }
+    if in_cs(l, ["pt", "pt-br", "portuguese", "português", "brazilian portuguese"]) { return .Portuguese }
+    if in_cs(l, ["de", "german", "deutsch"]) || l.starts_with("de-") { return .German }
+    if in_cs(l, ["fr", "french", "français", "francais"]) || l.starts_with("fr-") { return .French }
+    fail Error { message: "unsupported Kitten language (expected en, es, it, pt, de or fr)" }
+}
+
+pub fn Language.code(l: Language) -> str {
+    match l { .English => "en", .Spanish => "es", .Italian => "it", .Portuguese => "pt", .German => "de", .French => "fr" }
+}
+
+pub fn Phonemizer.load_language(l: Language, vocab: [u8], words: [u8], unknown: Option<([u8], [u8])>) -> Phonemizer fails { Error } {
+    if l == .English { return Phonemizer.load(vocab, words, unknown)? }
+    Phonemizer { language: l, vocab: parse_vocab(vocab)?, dict: empty_dict(), bart: .None }
+}
+
+/// One byte per letter, for simple lookahead and stress placement. Keep written
+/// stress separate, N for ñ and U for a pronounced ü after g. Accept combining marks.
+priv struct Spelling {
+    letters: str
+    accent: u64 = std.u64.MAX
+    elision: u64 = 0
+    open: bool = false
+}
+
+priv fn spelling(word: str) -> Spelling { spell_latin(word, false) }
+
+/// In Portuguese, preserve nasal A/O and soft C. The grave marks a
+/// contraction, while acute and circumflex mark stress and vowel quality.
+priv fn spell_latin(word: str, pt: bool) -> Spelling {
+    let b: Vec<u8> = []
+    let accent = std.u64.MAX
+    let elision: u64 = 0
+    let open = false
+    for ch in word.chars() {
+        let c = ch.to_u64()
+        if c == 39 || c == 0x2019 {
+            elision = b.len()
+            continue
+        }
+        if pt && c == 0x300 { continue }
+        if c == 0x300 || c == 0x301 || pt && c == 0x302 {
+            if b.len() > 0 { accent = b.len() - 1
+                open = if pt { c == 0x301 } else { c == 0x300 } }
+            continue
+        }
+        if c == 0x303 || c == 0x308 || c == 0x327 {
+            if b.len() > 0 {
+                let at = b.len() - 1
+                if pt && c == 0x327 && b[at] == 'c' { b[at] = 'C' }
+                if pt && c == 0x303 && (b[at] == 'a' || b[at] == 'o') { b[at] -= 32 }
+                if c == 0x303 && b[at] == 'n' { b[at] = 'N' }
+                if c == 0x308 && b[at] == 'u' { b[at] = 'U' }
+            }
+            continue
+        }
+        if c < 128 { b.push(ascii_lower_byte(c.to_u8()))
+            continue }
+        let cp = if c >= 0xc0 && c <= 0xde { c + 32 } else { c }
+        let plain: u8 = match cp {
+            0xe3 if pt => 'A'
+            0xf5 if pt => 'O'
+            0xe7 if pt => 'C'
+            0xe0 | 0xe1 | 0xe2 | 0xe3 | 0xe4 | 0xe5 => 'a'
+            0xe6 | 0xe8 | 0xe9 | 0xea | 0xeb => 'e'
+            0xec | 0xed | 0xee | 0xef => 'i'
+            0xf0 => 'd'
+            0xf2 | 0xf3 | 0xf4 | 0xf5 | 0xf6 | 0xf8 => 'o'
+            0xf9 | 0xfa | 0xfb => 'u'
+            0xfc => 'U'
+            0xf1 => 'N'
+            0xe7 | 0xdf => 's'
+            0xfd | 0xff => 'y'
+            0xfe => 't'
+            _ => 0
+        }
+        if plain == 0 { continue }
+        if pt && (cp == 0xe2 || cp == 0xea || cp == 0xf4 || cp == 0xe1 || cp == 0xe9 || cp == 0xed || cp == 0xf3 || cp == 0xfa) {
+            accent = b.len()
+            open = cp != 0xe2 && cp != 0xea && cp != 0xf4
+        } else if !pt && (cp == 0xe0 || cp == 0xe1 || cp == 0xe8 || cp == 0xe9 || cp == 0xec || cp == 0xed ||
+           cp == 0xf2 || cp == 0xf3 || cp == 0xf9 || cp == 0xfa) {
+            accent = b.len()
+            open = cp == 0xe8 || cp == 0xf2
+        }
+        b.push(plain)
+    }
+    Spelling { letters: b.to_str() ?? "", accent, elision, open }
+}
+
+priv fn letter(w: str, i: u64) -> u8 { if i < w.len() { w.byte(i) } else { 0 } }
+priv fn before(w: str, i: u64) -> u8 { if i > 0 { w.byte(i - 1) } else { 0 } }
+priv fn front(c: u8) -> bool { c == 'e' || c == 'i' }
+priv fn strong(c: u8) -> bool { c == 'a' || c == 'e' || c == 'o' }
+priv fn vowel(c: u8) -> bool { strong(c) || c == 'i' || c == 'u' || c == 'U' }
+
+/// A few frequent foreign spellings, shared across languages. Otherwise a
+/// name follows the receiving language's rules, as a loanword would.
+priv fn loan(w: str) -> str {
+    match w {
+        "john" => "ʤˈɔn", "james" => "ʤˈAmz", "george" => "ʤˈɔrʤ", "michael" => "mˈIkəl"
+        "mary" => "mˈɛri", "william" => "wˈiljam", "smith" => "smˈiθ", "washington" => "wˈaʃiŋton"
+        "new" => "njˈu", "york" => "jˈɔrk", "london" => "lˈondon"
+        "google" => "ɡˈuɡəl", "apple" => "ˈapəl", "microsoft" => "mˈIkɾosoft"
+        "software" => "sˈoftwer", "hardware" => "hˈardwer", "online" => "onlˈIn"
+        "email" => "ˈimAl", "mail" => "mˈAl", "internet" => "ˌinteɾnˈet", "web" => "wˈeb"
+        "whatsapp" => "wˈatsap", "youtube" => "jˈutub", "wifi" => "wˈifi"
+        "byte" => "bˈajt", "megabyte" => "mˈeɡabajt", "gigabyte" => "ʤˈiɡabajt", "terabyte" => "tˈeɾabajt"
+        "megabytes" => "mˈeɡabajts", "gigabytes" => "ʤˈiɡabajts", "terabytes" => "tˈeɾabajts"
+        "hello" => "helˈo", "world" => "wˈɜrld", "please" => "plˈiz", "thanks" => "θˈaŋks"
+        "ok" => "okˈA", "team" => "tˈim", "meeting" => "mˈitiŋ", "cool" => "kˈul"
+        _ => ""
+    }
+}
+
+/// Pack the normalized tokens in a single pass. Even an unbroken run of
+/// letters or digits takes linear time. Punctuation attaches to the word before.
+priv fn romance_chunks(raw: str, l: Language) -> Vec<str> {
+    // Prices and units are often set with a space that doesn't break: 1 250 €, R$ 5.
+    let text = raw.replace("\u{a0}", " ").replace("\u{202f}", " ")
+    let tokens = if l == .German { german_tokens(text) } else if l == .French { french_tokens(text) } else { romance_tokens(text, l) }
+    let out: Vec<str> = []
+    let cur = ""
+    let count: u64 = 0
+    let last: u8 = 0
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if t.is_empty() { continue }
+        let mark = t.len() == 1 && is_kept_punct(t.byte(0))
+        let ps = if mark { t.clone() } else if l == .German { german(t) } else if l == .French {
+            let percent = t == "cent" && i > 0 && tokens[i - 1] == "pour"
+            let phones = french(t, if !percent && i + 1 < tokens.len() { tokens[i + 1] } else { "" })
+            // Letters that are silent in a word, such as h, say their name when they stand alone.
+            if phones.is_empty() { "ˈaʃ" } else { move phones }
+        } else {
+            let w = spell_latin(t, l == .Portuguese)
+            if w.letters.is_empty() { continue }
+            let foreign = loan(w.letters)
+            let next = if i + 1 < tokens.len() { letter(tokens[i + 1], 0) } else { 0 }
+            let phones = if foreign != "" {
+                // Spanish lacks the open /ɔ/ of Italian and English. Using it
+                // for a name like John can change the vowel beyond recognition.
+                if l == .Spanish { foreign.replace("ɔ", "o") } else { move foreign }
+            } else if l == .Spanish {
+                spanish(w, last, next)
+            } else if l == .Portuguese { portuguese(w, next) }
+            else { italian(w) }
+            last = w.letters.byte(w.letters.len() - 1)
+            if phones.is_empty() { "h" } else { move phones }
+        }
+        if mark { last = 0 }
+        if ps.is_empty() { continue }
+        let size = char_count(ps)
+        if count > 0 && count + 1 + size > MAX_PHON {
+            out.push(std.mem.take(mut cur))
+            count = 0
+        }
+        if count > 0 && !mark { cur.push(" ")
+            count += 1 }
+        cur.push(ps)
+        count += size
+    }
+    if !cur.is_empty() { out.push(move cur) }
+    out
+}

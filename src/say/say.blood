@@ -1,0 +1,141 @@
+/// Says text with the preset voices of KittenTTS 2: `bie.phon` turns a piece of text into phonemes, `bie.kitten` makes the sound of
+/// the whole piece at once, and this module gives the piece the pause that belongs after it.
+namespace bie.say
+
+/// Samples per second.
+pub const RATE: u32 = 24000
+
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+/// A loaded model. Any number of pieces may be spoken with it at once, each with a [[bie.kitten.Workspace]] of its own.
+pub struct Speaker {
+    priv words: bie.phon.Phonemizer
+    priv net: bie.kitten.Kitten
+    priv voices: bie.kitten.Voices
+}
+
+/// Assembles a [[Speaker]] whose parts were loaded and unmapped one by one.
+pub fn Speaker.from_parts(move words: bie.phon.Phonemizer, move net: bie.kitten.Kitten, move voices: bie.kitten.Voices) -> Speaker {
+    Speaker { words, net, voices }
+}
+
+/// Names of the voices. A voice is known by its place in this list.
+pub fn Speaker.voices(s: Speaker) -> [str] { s.voices.names() }
+
+/// Phoneme ids up to this one are marks and spaces.
+priv const LAST_MARK: u32 = 16
+priv const SPACE: u32 = 16
+
+priv fn has_sound(ids: [u32]) -> bool { ids.any { x => x > LAST_MARK } }
+
+/// Makes all voices about equally loud, before anything is said. See [[bie.kitten.Voices.even_out]].
+pub fn Speaker.even_out(mut s: Speaker) { s.voices.even_out() }
+
+/// Speaks faster with 8-bit weights, before anything is said. That changes the sound a little. See [[bie.kitten.Kitten.quantize]].
+pub fn Speaker.quantize(mut s: Speaker) needs { std.tasks.Tasks } { s.net.quantize() }
+
+/// Whether there is anything to hear in `text`. Looks no further than it must.
+pub fn Speaker.can_say(s: Speaker, text: str) -> bool {
+    let c = Cutter {}
+    while c.next(text) is .Some(p) {
+        for ids in s.words.read(p.text) { if has_sound(ids) { return true } }
+    }
+    false
+}
+
+/// Appends the sound of `p` and of the pause after it. The same bits for any number of threads, also if that number changes meanwhile.
+pub fn Speaker.say(s: Speaker, mut w: bie.kitten.Workspace, p: Piece, voice: u64, speed: f32, mut out: Vec<f32>) needs { std.tasks.Tasks } fails { Error } {
+    if !speed.is_finite() || speed < 0.25 || speed > 4.0 { fail Error { message: "speed must be from 0.25 to 4" } }
+    if voice >= s.voices.names().len() { fail Error { message: "invalid voice" } }
+    let parts: Vec<Vec<u32>> = []
+    for ids in s.words.read(p.text) { if has_sound(ids) { parts.push(ids.clone()) } }
+    for i in 0..parts.len() {
+        // Phonemes that don't fit in one go were cut at a space.
+        let then: Stop = if i + 1 < parts.len() { .None } else { p.then }
+        s.utter(mut w, parts[i], then, voice, speed, mut out)?
+    }
+}
+
+/// Slow speech of a long piece can pass what the network makes in one go, which it only finds out on the way. Then each half is said alone.
+fn Speaker.utter(s: Speaker, mut w: bie.kitten.Workspace, ids: [u32], then: Stop, voice: u64, speed: f32, mut out: Vec<f32>) needs { std.tasks.Tasks } fails { Error } {
+    let raw: Vec<f32> = []
+    if (try s.net.speak(mut w, ids, s.voices, voice, speed, mut raw)) is .Err(e) {
+        let .Some((a, b)) = halves(ids) else { fail Error { message: e.message.clone() } }
+        s.utter(mut w, a, .None, voice, speed, mut out)?
+        s.utter(mut w, b, then, voice, speed, mut out)?
+        return
+    }
+    let gain = s.voices.gain(voice)
+    trim(raw, then, speed, mut out, FAINT * gain * gain)
+}
+
+/// `ids` cut at the space nearest to the middle. The frame stays around both: one mark before, two after.
+priv fn halves(ids: [u32]) -> Option<(Vec<u32>, Vec<u32>)> {
+    if ids.len() < 32 { return .None }
+    let middle = ids.len() / 2
+    let at = middle
+    for off in 0..middle - 8 {
+        if ids[middle - off] == SPACE { at = middle - off
+            break }
+        if ids[middle + off] == SPACE { at = middle + off
+            break }
+    }
+    let n = ids.len()
+    let a = ids[..at].to_vec()
+    for x in ids[n - 2..] { a.push(x) }
+    let b: Vec<u32> = [ids[0]]
+    for x in ids[at + (if ids[at] == SPACE { 1 } else { 0 })..] { b.push(x) }
+    .Some((a, b))
+}
+
+/// Samples in 5 ms, the step in which sound is told from silence.
+priv const STEP: u64 = 120
+
+/// The power of the faintest sound that counts, -48 dB. Breath at the start of a word is above it, the network's silence is below.
+priv const FAINT: f32 = 0.000016
+
+/// Steps kept before the first sound and after the last one, since sounds start and end softly.
+priv const BEFORE: u64 = 5
+priv const AFTER: u64 = 8
+
+/// Milliseconds of silence between two pieces, about what the network makes at the same marks inside a piece.
+priv fn pause(then: Stop) -> u64 {
+    match then { .None => 40, .Clause => 140, .Sentence => 280, .Paragraph => 500, .End => 0 }
+}
+
+priv fn is_loud(x: [f32], faint: f32) -> bool {
+    let sum: f32 = 0.0
+    for v in x { sum += v * v }
+    sum > faint * x.len().to_f32()
+}
+
+/// Appends `x` without most of the silence around it, about 0.3 s before and 0.15 s after, and with the pause for `then`. Sound has
+/// more power than `faint`.
+priv fn trim(x: [f32], then: Stop, speed: f32, mut out: Vec<f32>, faint: f32 = FAINT) {
+    let steps = x.len() / STEP
+    let from: u64 = 0
+    while from < steps && !is_loud(x[from * STEP..(from + 1) * STEP], faint) { from += 1 }
+    if from == steps { return }
+    let to = steps
+    while !is_loud(x[(to - 1) * STEP..to * STEP], faint) { to -= 1 }
+    let lo = std.u64.saturating_sub(from, BEFORE) * STEP
+    // The very end fades by itself.
+    let hi = if then is .End { x.len() } else { std.num.min((to + AFTER) * STEP, x.len()) }
+    let at = out.len()
+    out.reserve(hi - lo)
+    for v in x[lo..hi] { out.push(v) }
+    // A cut in the hiss of a pause must not click.
+    for i in 0..STEP {
+        let level = i.to_f32() / STEP.to_f32()
+        out[at + i] *= level
+        let last = out.len() - 1 - i
+        out[last] *= level
+    }
+    let kept = (BEFORE + AFTER) * 5
+    let want = pause(then)
+    let rate = if speed.is_finite() && speed >= 0.25 { speed } else { 0.25 }
+    let quiet = if want > kept { ((want - kept).to_f32() * 24.0 / rate).to_u64() } else { 0 }
+    out.reserve(quiet)
+    for _ in 0..quiet { out.push(0.0) }
+}

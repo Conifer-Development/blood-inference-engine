@@ -1,0 +1,200 @@
+/// End-to-end hostile HTTP tests for `/v1/audio/speech` backed by a Kitten folder
+/// (`House.run_kitten`), plus hostile `config.json` path-safety tests for `Kit.open`.
+namespace bie.app
+
+/// Intercepts the server's startup line to hand the bound ephemeral port to the test client.
+layer PortCatcher(port_ch: std.sync.Channel<u16>): std.sys.Stdio needs { std.sys.Stdio } {
+    fn eprintln(s: str) {
+        let prefix = "Listening on http://127.0.0.1:"
+        if s.starts_with(prefix) {
+            if (std.num.parse_u64(s[prefix.len()..s.len()]) ?? 0) > 0 {
+                let _ = port_ch.try_send((std.num.parse_u64(s[prefix.len()..s.len()]) ?? 0).to_u16())
+            }
+        }
+    }
+    ..
+}
+
+fn send_http(port: u16, raw: [u8]) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, raw)?
+    let got = std.bytes.Bytes.new()
+    while (std.sys.Net.recv(fd, mut got) ?? 0) > 0 {}
+    std.bytes.Bytes.into_vec(move got)
+}
+
+fn post_speech(body: [u8]) -> Vec<u8> {
+    let req = std.bytes.Bytes.with_capacity(body.len() + 128)
+    req.push_str("POST /v1/audio/speech HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n")
+    req.push_bytes(body)
+    std.bytes.Bytes.into_vec(move req)
+}
+
+fn head_str(resp: [u8]) -> str {
+    let n = std.num.min(resp.len(), 256)
+    std.text.from_utf8_lossy(resp[0..n])
+}
+
+fn has_bytes(hay: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() || needle.len() > hay.len() { return false }
+    for i in 0..=hay.len() - needle.len() {
+        let ok = true
+        for j in 0..needle.len() {
+            if hay[i + j] != needle[j] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+test "hostile Kitten folder config.json path traversal and malformed manifests" {
+    provide { Sandbox } {
+        put_folder()?
+        let bad_configs: [str; 12] = [
+            "",
+            "{",
+            "[]",
+            "{\"languages\":{\"en\":{\"weights_file\":\"\",\"voices\":\"voices_en.npz\"}}}",
+            "{\"languages\":{\"en\":{\"weights_file\":\".secret\",\"voices\":\"voices_en.npz\"}}}",
+            "{\"languages\":{\"en\":{\"weights_file\":\"../outside\",\"voices\":\"voices_en.npz\"}}}",
+            "{\"languages\":{\"en\":{\"weights_file\":\"sub/file\",\"voices\":\"voices_en.npz\"}}}",
+            "{\"languages\":{\"en\":{\"weights_file\":\"sub\\\\file\",\"voices\":\"voices_en.npz\"}}}",
+            "{\"vocab\":\"../vocab.json\",\"languages\":{\"en\":{\"weights_file\":\"made_up_en.safetensors\",\"voices\":\"voices_en.npz\"}}}",
+            "{\"g2p_dir\":\"../g2p\",\"languages\":{\"en\":{\"weights_file\":\"made_up_en.safetensors\",\"voices\":\"voices_en.npz\"}}}",
+            "{\"languages\":{\"en\":{\"weights_file\":\"made_up_en.safetensors\",\"voices\":\"../voices.npz\"}}}",
+            "{\"languages\":{\"de\":{\"weights_file\":\"w\",\"voices\":\"v\"}}}",
+        ]
+        for cfg in bad_configs {
+            std.sys.Fs.write("/k/config.json", std.bytes.of_str(cfg))?
+            assert (try Kit.open("/k")).is_err()
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "hostile HTTP speech paths with a Kitten folder: speeds 0.25 & 4, odd requests, disconnects" {
+    provide {
+        std.sys.MemFs, std.sys.Stdio.Null, std.sys.Env.Test, std.tasks.PoolTasks,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.sys.Signals.Test, std.sys.Random.Live
+    } {
+        put_folder()?
+        let kit = Kit.open("/k")?
+        let h = House {}
+        let none: [u8] = []
+        let shelf = Shelf { writer: none, ears: none, encoder: none, mouth: none, codec: none }
+        let desk = Desk {}
+        let options = bie.server.Options {
+            host: "127.0.0.1"
+            port: 0
+            slots: 4
+            speaker_id: kit.id.clone()
+            wav_head: bie.audio.wav_header(bie.say.RATE, .None)
+            speeds: true
+            max_body: 65536
+        }
+        let port_ch = std.sync.Channel.new<u16>(1)
+        defer port_ch.release()
+
+        scope {
+            let client = fork {
+                defer std.sys.Signals.Test.inject(.Int)
+                let port = port_ch.recv() ?? 0u16
+                assert port > 0
+
+                // 1. Valid speeches at speeds 0.25, 1.0, and 4.0 (WAV & PCM, named voices, en-US).
+                let r_slow = send_http(port, post_speech(std.bytes.of_str(r#"{"input":"Hello world.","voice":"ada","speed":0.25,"response_format":"wav"}"#)))?
+                assert head_str(r_slow).starts_with("HTTP/1.1 200")
+                assert has_bytes(r_slow, b"audio/wav") && has_bytes(r_slow, b"RIFF") && has_bytes(r_slow, b"0\r\n\r\n")
+
+                let r_fast = send_http(port, post_speech(std.bytes.of_str(r#"{"input":"Hello world.","voice":"Bob","language":"en-US","speed":4.0,"response_format":"pcm","instructions":null}"#)))?
+                assert head_str(r_fast).starts_with("HTTP/1.1 200")
+                assert has_bytes(r_fast, b"audio/pcm") && !has_bytes(r_fast, b"RIFF") && has_bytes(r_fast, b"0\r\n\r\n")
+                assert r_slow.len() > r_fast.len() * 2
+
+                // 2. Hostile / odd JSON requests -> clean 400 / 404 / 413 JSON errors.
+                let bad_400: Vec<str> = [
+                    r#"{}"#,
+                    r#"[]"#,
+                    r#"{"input":"#,
+                    r#"{"input":""}"#,
+                    r#"{"input":"   \n\t  "}"#,
+                    r#"{"input":"... !!! ???"}"#,
+                    r#"{"input":"🙂🎉"}"#,
+                    r#"{"input":"你好世界你好世界你好世界"}"#,
+                    r#"{"input":"Hello","speed":0.249}"#,
+                    r#"{"input":"Hello","speed":4.001}"#,
+                    r#"{"input":"Hello","speed":0}"#,
+                    r#"{"input":"Hello","speed":-1}"#,
+                    r#"{"input":"Hello","speed":1e308}"#,
+                    r#"{"input":"Hello","speed":"1.0"}"#,
+                    r#"{"input":"Hello","speed":true}"#,
+                    r#"{"input":"Hello","voice":"nonexistent"}"#,
+                    r#"{"input":"Hello","voice":"../etc"}"#,
+                    r#"{"input":"Hello","voice":7}"#,
+                    r#"{"input":"Hello","language":"fr"}"#,
+                    r#"{"input":"Hello","instructions":"whisper"}"#,
+                    r#"{"input":"Hello","response_format":"mp3"}"#,
+                    r#"{"input":"Hello","stream_format":"sse"}"#,
+                    r#"{"input":"Hello","unknown_field":1}"#,
+                ]
+                for body in bad_400 {
+                    let resp = send_http(port, post_speech(std.bytes.of_str(body)))?
+                    assert head_str(resp).starts_with("HTTP/1.1 400")
+                    assert has_bytes(resp, b"\"error\"")
+                }
+
+                // Wrong model -> 404
+                let r_404 = send_http(port, post_speech(std.bytes.of_str(r#"{"input":"Hello","model":"wrong-model"}"#)))?
+                assert head_str(r_404).starts_with("HTTP/1.1 404")
+
+                // 4097 characters (> MAX_SPEECH 4096) -> 400
+                let over = "a".repeat(4097)
+                let r_over = send_http(port, post_speech(std.bytes.of_str("{\"input\":\"$over\"}")))?
+                assert head_str(r_over).starts_with("HTTP/1.1 400")
+
+                // Deeply nested JSON -> 400
+                let deep = std.bytes.Bytes.new()
+                for _ in 0..1000u64 { deep.push_byte('[') }
+                deep.push_byte('1')
+                for _ in 0..1000u64 { deep.push_byte(']') }
+                let r_deep = send_http(port, post_speech(deep.view_of()))?
+                assert head_str(r_deep).starts_with("HTTP/1.1 400")
+
+                // Invalid UTF-8 body -> 400
+                let bad_utf8: Vec<u8> = ['{', '"', 'i', 'n', 'p', 'u', 't', '"', ':', '"', 0xff, '"', '}']
+                let r_utf8 = send_http(port, post_speech(bad_utf8))?
+                assert head_str(r_utf8).starts_with("HTTP/1.1 400")
+
+                // Oversized body (> max_body 65536) -> 413
+                let big = "a".repeat(70000)
+                let r_413 = send_http(port, post_speech(std.bytes.of_str("{\"input\":\"$big\"}")))?
+                assert head_str(r_413).starts_with("HTTP/1.1 413")
+
+                // 3. Client disconnect mid-speech (cancel path), followed by healthy request.
+                {
+                    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+                    defer std.sys.Net.close_quiet(move fd)
+                    std.sys.Net.send(fd, post_speech(std.bytes.of_str("{\"input\":\"${"Hello world. ".repeat(30)}\",\"speed\":1.0}")))?
+                }
+
+                // 4. Max-length 4096-character speech request succeeds cleanly (using non-spoken padding + word to stay fast).
+                let pad = " ".repeat(4080)
+                let r_max = send_http(port, post_speech(std.bytes.of_str("{\"input\":\"Hello world.${pad}\",\"speed\":4.0}")))?
+                assert head_str(r_max).starts_with("HTTP/1.1 200") && has_bytes(r_max, b"0\r\n\r\n")
+
+                // 5. Server health and model listing remain healthy after all hostile requests.
+                let r_health = send_http(port, std.bytes.of_str("GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))?
+                assert head_str(r_health).starts_with("HTTP/1.1 200")
+                let r_models = send_http(port, std.bytes.of_str("GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))?
+                assert head_str(r_models).starts_with("HTTP/1.1 200") && has_bytes(r_models, b"\"k\"")
+            }
+            let served = provide { PortCatcher(port_ch) } {
+                try h.run_beside(shelf, options, desk, [move kit], [], [])
+            }
+            std.tasks.Task.join(move client)?
+            assert served is .Ok(_)
+        }
+    }
+}

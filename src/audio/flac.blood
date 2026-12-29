@@ -1,0 +1,438 @@
+/// RFC 9639 FLAC decoder.
+///
+/// Supports 4 to 32 bits per sample (including 33-bit side subframes), 1 to 8 channels,
+/// independent and stereo-decorrelated modes (left/side, side/right, mid/side), wasted bits,
+/// constant/verbatim/fixed(0..4)/LPC(1..32) subframes, 4-bit and 5-bit Rice partitions with
+/// escapes, frame header CRC-8 and frame footer CRC-16. The MD5 of the whole is not checked: the CRCs find damage, and a
+/// recording that some program changed without a new MD5 is still worth hearing.
+namespace bie.audio
+
+@derive(Copy)
+priv struct StreamInfo {
+    rate: u32
+    channels: u32
+    bps: u32
+    total_samples: u64
+}
+
+priv fn flac_crc8(data: [u8]) -> u8 {
+    let crc: u8 = 0
+    for b in data {
+        crc = crc ^ b
+        for _ in 0..8 {
+            crc = if (crc & 0x80) != 0 { ((crc << 1) ^ 0x07) } else { crc << 1 }
+        }
+    }
+    crc
+}
+
+priv fn make_crc16_table() -> [u16; 256] {
+    let tbl = [0u16; 256]
+    for i in 0..256u64 {
+        let c = (i.to_u16()) << 8
+        for _ in 0..8 {
+            c = if (c & 0x8000) != 0 { (c << 1) ^ 0x8005 } else { c << 1 }
+        }
+        tbl[i] = c
+    }
+    tbl
+}
+
+/// With the polynomial 0x8005, as FLAC and MP3 have it.
+priv fn crc16(tbl: [u16; 256], init: u16, data: [u8]) -> u16 {
+    let crc = init
+    for b in data {
+        let idx = ((crc >> 8) ^ b.to_u16()) & 0xff
+        crc = (crc << 8) ^ tbl[idx.to_u64()]
+    }
+    crc
+}
+
+@derive(Copy)
+priv struct FlacBits {
+    byte_pos: u64
+    acc: u64
+    avail: u64
+}
+
+priv fn FlacBits.new(at: u64) -> FlacBits {
+    FlacBits { byte_pos: at, acc: 0, avail: 0 }
+}
+
+@inline(always)
+priv fn FlacBits.refill(mut b: FlacBits, data: [u8]) {
+    if b.avail <= 32 && b.byte_pos + 4 <= data.len() {
+        let p = b.byte_pos
+        let w = (data[p].to_u64() << 24) | (data[p + 1].to_u64() << 16) | (data[p + 2].to_u64() << 8) | data[p + 3].to_u64()
+        b.acc = (b.acc << 32) | w
+        b.byte_pos += 4
+        b.avail += 32
+    }
+    while b.avail <= 56 && b.byte_pos < data.len() {
+        b.acc = (b.acc << 8) | data[b.byte_pos].to_u64()
+        b.byte_pos += 1
+        b.avail += 8
+    }
+}
+
+@inline(always)
+priv fn FlacBits.read_u64(mut b: FlacBits, data: [u8], n: u64) -> u64 fails { Error } {
+    if n == 0 { return 0 }
+    b.refill(data)
+    if b.avail < n { fail .BadFlac { message: "unexpected end of FLAC frame" } }
+    b.avail -= n
+    let mask = if n == 64 { std.u64.MAX } else { (1u64 << n) - 1 }
+    (b.acc >> b.avail) & mask
+}
+
+@inline(always)
+priv fn FlacBits.read_i64(mut b: FlacBits, data: [u8], n: u64) -> i64 fails { Error } {
+    let u = b.read_u64(data, n)?
+    let sign = 1u64 << (n - 1)
+    (u ^ sign).to_i64() - sign.to_i64()
+}
+
+@inline(always)
+priv fn FlacBits.read_unary(mut b: FlacBits, data: [u8]) -> u64 fails { Error } {
+    let q: u64 = 0
+    loop {
+        b.refill(data)
+        if b.avail == 0 { fail .BadFlac { message: "unexpected end of FLAC unary code" } }
+        let top = b.acc << (64 - b.avail)
+        if top != 0 {
+            let z = top.leading_zeros()
+            b.avail -= z + 1
+            return q + z
+        }
+        q += b.avail
+        b.avail = 0
+        if q > (1u64 << 24) { fail .BadFlac { message: "FLAC Rice quotient overflow" } }
+    }
+}
+
+priv fn parse_metadata(b: [u8]) -> (StreamInfo, u64) fails { Error } {
+    let pos: u64 = 0
+    if pos + 8 > b.len() || b[pos] != 'f' || b[pos + 1] != 'L' || b[pos + 2] != 'a' || b[pos + 3] != 'C' {
+        fail .BadFlac { message: "missing fLaC stream marker" }
+    }
+    pos += 4
+    let info: Option<StreamInfo> = .None
+    loop {
+        if pos + 4 > b.len() { fail .BadFlac { message: "truncated FLAC metadata header" } }
+        let last = (b[pos] & 0x80) != 0
+        let kind = b[pos] & 0x7f
+        if kind == 127 { fail .BadFlac { message: "invalid FLAC metadata block type 127" } }
+        let len = (b[pos + 1].to_u64() << 16) | (b[pos + 2].to_u64() << 8) | b[pos + 3].to_u64()
+        pos += 4
+        if pos + len > b.len() { fail .BadFlac { message: "truncated FLAC metadata block" } }
+        if info.is_none() && kind != 0 { fail .BadFlac { message: "FLAC stream must start with STREAMINFO" } }
+        if kind == 0 {
+            if info.is_some() { fail .BadFlac { message: "duplicate FLAC STREAMINFO block" } }
+            if len != 34 { fail .BadFlac { message: "FLAC STREAMINFO length is $len, expected 34" } }
+            let hi = (b[pos + 10].to_u64() << 24) | (b[pos + 11].to_u64() << 16) | (b[pos + 12].to_u64() << 8) | b[pos + 13].to_u64()
+            let lo = (b[pos + 14].to_u64() << 24) | (b[pos + 15].to_u64() << 16) | (b[pos + 16].to_u64() << 8) | b[pos + 17].to_u64()
+            let packed = (hi << 32) | lo
+            let rate = ((packed >> 44) & 0xfffff).to_u32()
+            let channels = (((packed >> 41) & 0x7) + 1).to_u32()
+            let bps = (((packed >> 36) & 0x1f) + 1).to_u32()
+            let total_samples = packed & 0xfffffffff
+            if rate == 0 || rate > 655350 { fail .BadFlac { message: "invalid FLAC sample rate $rate" } }
+            if bps < 4 || bps > 32 { fail .BadFlac { message: "unsupported FLAC bit depth $bps" } }
+            info = .Some(StreamInfo { rate, channels, bps, total_samples })
+        }
+        pos += len
+        if last { break }
+    }
+    let .Some(si) = info else { fail .BadFlac { message: "missing FLAC STREAMINFO" } }
+    (si, pos)
+}
+
+@derive(Copy)
+priv struct FrameHeader {
+    block_size: u64
+    chan_mode: u8
+    header_end: u64
+}
+
+priv const FLAC_BPS_TABLE: [u32; 8] = [0, 8, 12, 0, 16, 20, 24, 32]
+priv const FLAC_RATE_TABLE: [u32; 12] = [0, 88200, 176400, 192000, 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000]
+
+priv fn parse_coded_number(b: [u8], at: u64, variable: bool) -> u64 fails { Error } {
+    if at >= b.len() { fail .BadFlac { message: "truncated FLAC coded frame number" } }
+    let ones = ((b[at] ^ 0xff).to_u64() << 56).leading_zeros()
+    let max_ones: u64 = if variable { 7 } else { 6 }
+    if ones == 1 || ones > max_ones { fail .BadFlac { message: "invalid FLAC coded number lead byte" } }
+    let len = if ones == 0 { 1 } else { ones }
+    if at + len > b.len() { fail .BadFlac { message: "truncated FLAC coded number" } }
+    for i in 1..len {
+        if (b[at + i] & 0xc0) != 0x80 { fail .BadFlac { message: "invalid FLAC coded number continuation" } }
+    }
+    at + len
+}
+
+priv fn parse_frame_header(b: [u8], start: u64, si: StreamInfo) -> FrameHeader fails { Error } {
+    if start + 6 > b.len() || b[start] != 0xff || (b[start + 1] & 0xfc) != 0xf8 {
+        fail .BadFlac { message: "missing FLAC frame sync code" }
+    }
+    let variable = (b[start + 1] & 1) != 0
+    let bs_code = b[start + 2] >> 4
+    let sr_code = b[start + 2] & 0x0f
+    let chan_mode = b[start + 3] >> 4
+    let bps_code = (b[start + 3] >> 1) & 0x07
+    if (b[start + 3] & 1) != 0 || bs_code == 0 || sr_code == 15 || chan_mode > 10 || bps_code == 3 {
+        fail .BadFlac { message: "invalid FLAC frame header field" }
+    }
+    let frame_ch: u32 = if chan_mode < 8 { (chan_mode + 1).to_u32() } else { 2 }
+    let bps = if bps_code == 0 { si.bps } else { FLAC_BPS_TABLE[bps_code.to_u64()] }
+    if frame_ch != si.channels || bps != si.bps {
+        fail .BadFlac { message: "FLAC frame parameters disagree with STREAMINFO" }
+    }
+
+    let pos = parse_coded_number(b, start + 4, variable)?
+    let block_size: u64 = if bs_code == 1 {
+        192
+    } else if bs_code <= 5 {
+        576u64 << (bs_code - 2).to_u64()
+    } else if bs_code == 6 {
+        if pos >= b.len() { fail .BadFlac { message: "truncated FLAC 8-bit block size" } }
+        pos += 1
+        b[pos - 1].to_u64() + 1
+    } else if bs_code == 7 {
+        if pos + 2 > b.len() { fail .BadFlac { message: "truncated FLAC 16-bit block size" } }
+        pos += 2
+        ((b[pos - 2].to_u64() << 8) | b[pos - 1].to_u64()) + 1
+    } else {
+        256u64 << (bs_code - 8).to_u64()
+    }
+
+    let rate: u32 = if sr_code == 0 {
+        si.rate
+    } else if sr_code < 12 {
+        FLAC_RATE_TABLE[sr_code.to_u64()]
+    } else if sr_code == 12 {
+        if pos >= b.len() { fail .BadFlac { message: "truncated FLAC 8-bit sample rate" } }
+        pos += 1
+        b[pos - 1].to_u32() * 1000
+    } else {
+        if pos + 2 > b.len() { fail .BadFlac { message: "truncated FLAC 16-bit sample rate" } }
+        pos += 2
+        let r16 = (b[pos - 2].to_u32() << 8) | b[pos - 1].to_u32()
+        if sr_code == 13 { r16 } else { r16 * 10 }
+    }
+    if rate != si.rate || pos >= b.len() || flac_crc8(b[start..pos]) != b[pos] {
+        fail .BadFlac { message: "FLAC frame header rate or CRC-8 mismatch" }
+    }
+    FrameHeader { block_size, chan_mode, header_end: pos + 1 }
+}
+
+priv fn decode_residuals(mut bits: FlacBits, data: [u8], block_size: u64, pred_order: u64, mut out: [i64]) fails { Error } {
+    let method = bits.read_u64(data, 2)?
+    if method > 1 { fail .BadFlac { message: "reserved FLAC residual coding method $method" } }
+    let porder = bits.read_u64(data, 4)?
+    let num_parts = 1u64 << porder
+    if (block_size & (num_parts - 1)) != 0 {
+        fail .BadFlac { message: "FLAC partition order $porder does not divide block size $block_size" }
+    }
+    let part_samples = block_size >> porder
+    if part_samples < pred_order {
+        fail .BadFlac { message: "FLAC partition smaller than predictor order" }
+    }
+    let param_bits: u64 = if method == 0 { 4 } else { 5 }
+    let escape: u64 = if method == 0 { 15 } else { 31 }
+    let idx = pred_order
+    for p in 0..num_parts {
+        let count = if p == 0 { part_samples - pred_order } else { part_samples }
+        let k = bits.read_u64(data, param_bits)?
+        if k == escape {
+            let raw_bits = bits.read_u64(data, 5)?
+            if raw_bits == 0 {
+                for _ in 0..count {
+                    out[idx] = 0
+                    idx += 1
+                }
+            } else {
+                for _ in 0..count {
+                    out[idx] = bits.read_i64(data, raw_bits)?
+                    idx += 1
+                }
+            }
+        } else {
+            let max_q = 1u64 << (35 - k)
+            let r_mask = if k == 0 { 0u64 } else { (1u64 << k) - 1 }
+            for _ in 0..count {
+                bits.refill(data)
+                let top = if bits.avail > 0 { bits.acc << (64 - bits.avail) } else { 0 }
+                let z = top.leading_zeros()
+                let u: u64 = if top != 0 && z + 1 + k <= bits.avail && z <= max_q {
+                    bits.avail -= z + 1 + k
+                    let r = if k == 0 { 0 } else { (bits.acc >> bits.avail) & r_mask }
+                    (z << k) | r
+                } else {
+                    let q = bits.read_unary(data)?
+                    if q > max_q { fail .BadFlac { message: "FLAC Rice residual out of range" } }
+                    let r = if k == 0 { 0 } else { bits.read_u64(data, k)? }
+                    (q << k) | r
+                }
+                out[idx] = (u >> 1).to_i64() ^ (-((u & 1).to_i64()))
+                idx += 1
+            }
+        }
+    }
+}
+
+priv fn decode_subframe(mut bits: FlacBits, data: [u8], block_size: u64, sub_bps: u64, mut out: [i64]) fails { Error } {
+    let hdr = bits.read_u64(data, 8)?
+    if (hdr & 0x80) != 0 { fail .BadFlac { message: "non-zero subframe padding bit" } }
+    let sub_type = (hdr >> 1) & 0x3f
+    let wasted: u64 = if (hdr & 1) != 0 { bits.read_unary(data)? + 1 } else { 0 }
+    if wasted >= sub_bps { fail .BadFlac { message: "FLAC wasted bits ($wasted) >= subframe bps ($sub_bps)" } }
+    let eff_bps = sub_bps - wasted
+    let min_val = -(1i64 << (eff_bps - 1).to_i64())
+    let max_val = (1i64 << (eff_bps - 1).to_i64()) - 1
+
+    if sub_type == 0 {
+        let v = bits.read_i64(data, eff_bps)?
+        for i in 0..block_size { out[i] = v }
+    } else if sub_type == 1 {
+        for i in 0..block_size { out[i] = bits.read_i64(data, eff_bps)? }
+    } else if sub_type >= 8 && sub_type <= 12 {
+        let order = sub_type - 8
+        if order > block_size { fail .BadFlac { message: "FLAC fixed predictor order exceeds block size" } }
+        for i in 0..order { out[i] = bits.read_i64(data, eff_bps)? }
+        decode_residuals(mut bits, data, block_size, order, mut out)?
+        for i in order..block_size {
+            let pred: i64 = match order {
+                0 => 0
+                1 => out[i - 1]
+                2 => 2 * out[i - 1] - out[i - 2]
+                3 => 3 * out[i - 1] - 3 * out[i - 2] + out[i - 3]
+                _ => 4 * out[i - 1] - 6 * out[i - 2] + 4 * out[i - 3] - out[i - 4]
+            }
+            let s = pred + out[i]
+            if s < min_val || s > max_val { fail .BadFlac { message: "FLAC fixed predictor sample overflow" } }
+            out[i] = s
+        }
+    } else if sub_type >= 32 {
+        let order = sub_type - 31
+        if order > block_size { fail .BadFlac { message: "FLAC LPC order exceeds block size" } }
+        for i in 0..order { out[i] = bits.read_i64(data, eff_bps)? }
+        let prec_code = bits.read_u64(data, 4)?
+        if prec_code == 15 { fail .BadFlac { message: "invalid FLAC QLP precision 15" } }
+        let prec = prec_code + 1
+        let shift = bits.read_i64(data, 5)?
+        if shift < 0 { fail .BadFlac { message: "negative FLAC QLP shift $shift" } }
+        let coeffs = [0i64; 32]
+        for j in 0..order { coeffs[j] = bits.read_i64(data, prec)? }
+        decode_residuals(mut bits, data, block_size, order, mut out)?
+        for i in order..block_size {
+            let sum: i64 = 0
+            let j: u64 = 0
+            while j + 4 <= order {
+                sum += coeffs[j] * out[i - 1 - j] + coeffs[j + 1] * out[i - 2 - j] + coeffs[j + 2] * out[i - 3 - j] + coeffs[j + 3] * out[i - 4 - j]
+                j += 4
+            }
+            while j < order {
+                sum += coeffs[j] * out[i - 1 - j]
+                j += 1
+            }
+            let s = (sum >> shift) + out[i]
+            if s < min_val || s > max_val { fail .BadFlac { message: "FLAC LPC sample overflow" } }
+            out[i] = s
+        }
+    } else {
+        fail .BadFlac { message: "reserved FLAC subframe type $sub_type" }
+    }
+
+    if wasted > 0 {
+        let w = wasted.to_i64()
+        for i in 0..block_size { out[i] = out[i] << w }
+    }
+}
+
+/// Whether a frame begins somewhere after `pos`.
+priv fn has_flac_frame(b: [u8], pos: u64, si: StreamInfo) -> bool {
+    for at in pos + 1..b.len() {
+        if b[at] == 0xff && (try parse_frame_header(b, at, si)).is_ok() { return true }
+    }
+    false
+}
+
+/// Gives each block to `on_block(info, samples, stride, size)`. Sample `i` of channel `c` is `samples[c * stride + i]`.
+/// What follows the last whole frame is left out, so a recording that was cut is heard as far as it goes. Damage before that is an error.
+priv fn decode_flac_blocks<E>(bytes: [u8], on_block: (StreamInfo, [i64], u64, u64) -> () fails E) fails { Error, E } {
+    let (si, first) = parse_metadata(bytes)?
+    let pos = first
+    let crc16_tbl = make_crc16_table()
+    let ch_buf: Vec<i64> = []
+    let stride: u64 = 0
+    let decoded: u64 = 0
+    while pos < bytes.len() {
+        let (next, size) = decode_flac_frame(bytes, pos, si, crc16_tbl, mut ch_buf, mut stride) catch {
+            e => {
+                if pos == first { fail e }
+                if has_flac_frame(bytes, pos, si) { fail .BadFlac { message: "the FLAC file is damaged ${decoded / si.rate.to_u64()} seconds in" } }
+                return
+            }
+        }
+        pos = next
+        decoded += size
+        on_block(si, ch_buf, stride, size)?
+    }
+}
+
+/// Decodes the frame at `pos`. Returns where the next one begins, and the samples in each channel.
+priv fn decode_flac_frame(bytes: [u8], pos: u64, si: StreamInfo, crc16_tbl: [u16; 256], mut ch_buf: Vec<i64>, mut stride: u64) -> (u64, u64) fails { Error } {
+    let fh = parse_frame_header(bytes, pos, si)?
+    let bs = fh.block_size
+    let channels = si.channels.to_u64()
+    let frame_min = -(1i64 << (si.bps - 1).to_i64())
+    let frame_max = -(frame_min + 1)
+    if bs > stride {
+        stride = bs
+        ch_buf = Vec.filled(channels * stride, 0)
+    }
+    let bits = FlacBits.new(fh.header_end)
+    for c in 0..channels {
+        // A difference of two channels takes a bit more.
+        let extra: u64 = if fh.chan_mode >= 8 && c == (if fh.chan_mode == 9 { 0 } else { 1 }) { 1 } else { 0 }
+        decode_subframe(mut bits, bytes, bs, si.bps.to_u64() + extra, mut ch_buf.slice_mut(c * stride, c * stride + bs))?
+    }
+    let rem = bits.avail % 8
+    if rem > 0 && bits.read_u64(bytes, rem)? != 0 {
+        fail .BadFlac { message: "non-zero padding bits before FLAC frame CRC-16" }
+    }
+    let body_end = bits.byte_pos - (bits.avail / 8)
+    if body_end + 2 > bytes.len() { fail .BadFlac { message: "truncated FLAC frame CRC-16" } }
+    let want_crc16 = (bytes[body_end].to_u16() << 8) | bytes[body_end + 1].to_u16()
+    if crc16(crc16_tbl, 0, bytes[pos..body_end]) != want_crc16 {
+        fail .BadFlac { message: "FLAC frame CRC-16 mismatch" }
+    }
+    if fh.chan_mode >= 8 {
+        for i in 0..bs {
+            let (a, b) = (ch_buf[i], ch_buf[stride + i])
+            let (l, r) = if fh.chan_mode == 8 { (a, a - b) } else if fh.chan_mode == 9 { (a + b, b) } else {
+                let m = (a << 1) | (b & 1)
+                ((m + b) >> 1, (m - b) >> 1)
+            }
+            if l < frame_min || l > frame_max || r < frame_min || r > frame_max { fail .BadFlac { message: "FLAC stereo overflow" } }
+            ch_buf[i] = l
+            ch_buf[stride + i] = r
+        }
+    }
+    (body_end + 2, bs)
+}
+
+priv fn mix_flac_block_mono(si: StreamInfo, ch_buf: [i64], stride: u64, bs: u64, mut mono: Vec<f32>) {
+    let scale = 1.0 / (1u64 << (si.bps - 1).to_u64()).to_f64()
+    let ch = si.channels.to_u64()
+    if ch == 1 {
+        for i in 0..bs { mono.push((ch_buf[i].to_f64() * scale).to_f32()) }
+    } else {
+        let inv = scale / ch.to_f64()
+        for i in 0..bs {
+            let sum: f64 = 0.0
+            for c in 0..ch { sum += ch_buf[c * stride + i].to_f64() }
+            mono.push((sum * inv).to_f32())
+        }
+    }
+}

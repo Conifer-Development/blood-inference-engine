@@ -1,0 +1,95 @@
+namespace bie.kitten
+
+test "validate the entire config and reject ambiguous model settings" {
+    assert family(r#"{"sample_rate":24000,"family":"nano","languages":{"en":{}}}"#)? == "nano"
+    assert family(r#"{"sample_rate":24000,"family":"nano"}null"#)?.is_empty()
+    assert family(r#"{"sample_rate":24000,"family":"nano","family":"pico"}"#)?.is_empty()
+    assert family(r#"{"sample_rate":24000,"family":"pico","sample_rate":16000}"#)?.is_empty()
+    assert (try family(r#"{"sample_rate":24000,"family":"nano","other":}"#)).is_err()
+}
+
+test "refuse malformed configs and incomplete tiny weight files" {
+    provide { std.tasks.PoolTasks } {
+        let header = r#"{"text_encoder.cnn.0.0.weight_v":{"shape":[1,1,1],"dtype":"F32","data_offsets":[0,4]}}"#
+        let b = std.bytes.Bytes.new()
+        b.push_u64_le(header.len())
+        b.push_str(header)
+        b.push_u32_le(0)
+        let config = r#"{"sample_rate":24000,"family":"pico"}"#
+        assert (try Kitten.load(config, b)).is_err()
+        assert (try Kitten.load(config, [])).is_err()
+        assert (try Kitten.load("{}", b)).is_err()
+        assert (try Kitten.load(r#"{"sample_rate":24000,"family":"other"}"#, b)).is_err()
+    }
+}
+
+/// Set BIE_KITTEN_DIR to a release directory containing config.json,
+/// voices_en.npz and kitten_tts_2_<family>_en.safetensors.
+test "Kitten release: identical float samples and no caller allocations after warmup" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        check_release()?
+    }
+}
+
+priv fn check_release() needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { Error, std.sys.IoError, std.json.Bad } {
+    let .Some(dir) = std.sys.Env.var("BIE_KITTEN_DIR") else { return }
+    let config = std.sys.Fs.read("$dir/config.json")?
+    let model = family(config)?
+    let voices = Voices.load(std.sys.Fs.read("$dir/voices_en.npz")?)?
+    let k = Kitten.load(config, std.sys.Fs.read("$dir/kitten_tts_2_${model}_en.safetensors")?)?
+    let w = Workspace.new()
+    let ids: [u32; 9] = [0, 50, 83, 54, 156, 31, 4, 10, 0]
+    let baseline: Vec<f32> = [0.125]
+    provide { Workers(1) } { k.speak(mut w, ids, voices, 0, 1.0, mut baseline)? }
+    assert baseline[0] == 0.125 && baseline.len() > 1200
+    let out: Vec<f32> = []
+    // One warm-up is enough even on Nano, whose odd number of CNN
+    // layers swaps the encoder's two working vectors on every call.
+    out.reserve(baseline.len())
+    provide { Workers(1) } {
+        let before = std.perf.heap_allocs()
+        k.speak(mut w, ids, voices, 0, 1.0, mut out)?
+        assert std.perf.heap_allocs() == before
+    }
+    for width in [4u64, 8u64, 1u64] {
+        provide { Workers(width) } {
+            out.clear()
+            k.speak(mut w, ids, voices, 0, 1.0, mut out)?
+            out.clear()
+            let before = std.perf.heap_allocs()
+            k.speak(mut w, ids, voices, 0, 1.0, mut out)?
+            assert std.perf.heap_allocs() == before
+            assert out.len() + 1 == baseline.len()
+            for i in 0..out.len() { assert out[i].to_bits() == baseline[i+1].to_bits() }
+        }
+    }
+    // Reuse a larger workspace for a shorter utterance. No stale
+    // projection, skip, spectrum or wave tail may reach the caller.
+    out.clear()
+    k.speak(mut w, ids, voices, 0, 0.5, mut out)?
+    assert out.len() > baseline.len()
+    out.clear()
+    k.speak(mut w, ids, voices, 0, 1.0, mut out)?
+    assert out.len() + 1 == baseline.len()
+    for i in 0..out.len() { assert out[i].to_bits() == baseline[i+1].to_bits() }
+    assert (try k.speak(mut w, [0, 178], voices, 0, 1.0, mut out)).is_err()
+    assert (try k.speak(mut w, ids, voices, 0, 0.0, mut out)).is_err()
+    assert (try k.speak(mut w, ids, voices, voices.names().len(), 1.0, mut out)).is_err()
+
+    k.quantize()
+    baseline.clear()
+    provide { Workers(1) } { k.speak(mut w, ids, voices, 0, 1.0, mut baseline)? }
+    assert baseline.len() > 1200
+    for width in [8u64, 4u64, 1u64] {
+        provide { Workers(width) } {
+            out.clear()
+            k.speak(mut w, ids, voices, 0, 1.0, mut out)?
+            out.clear()
+            let before = std.perf.heap_allocs()
+            k.speak(mut w, ids, voices, 0, 1.0, mut out)?
+            assert std.perf.heap_allocs() == before
+            assert out.len() == baseline.len()
+            for i in 0..out.len() { assert out[i].to_bits() == baseline[i].to_bits() }
+        }
+    }
+}

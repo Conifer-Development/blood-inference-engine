@@ -1,0 +1,25 @@
+/// What the network says about a recording, to compare it with the original, and how long it takes.
+///
+///   blood build bie.vad.bench -o bie-vad && ./bie-vad silero_vad_16k.safetensors SOUND.wav > chances
+namespace bie.vad.bench
+
+pub fn main() fails { std.sys.IoError, bie.vad.Error, bie.audio.Error } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let net = bie.vad.Net.load(std.sys.Fs.read(args[0])?)?
+        let sound = bie.audio.parse_wav(std.sys.Fs.read(args[1])?)?
+        let v = bie.vad.Voice.new(sound.rate)?
+        let out = ""
+        let n = (sound.rate / 50).to_u64()
+        let steps: u64 = 0
+        let start = std.perf.now_ns()
+        for i in 0..sound.samples.len() / n {
+            v.hear(net, sound.samples[i * n..(i + 1) * n])
+            out.push("${v.chance}\n")
+            steps += 1
+        }
+        let took = std.perf.now_ns() - start
+        std.sys.Stdio.write_out(out)?
+        std.sys.Stdio.eprintln("${took / std.num.max(steps, 1)} ns for each 20 ms of sound")
+    }
+}

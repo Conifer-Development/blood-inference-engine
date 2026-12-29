@@ -1,0 +1,747 @@
+/// Stored 16-row tiles for GGUF K-quant superblocks (`Q4_K`, `Q5_K`, `Q6_K`), taking the exact bytes
+/// of the 16 rows they replace. Every 64-byte weight vector is 64-byte aligned when the tile is.
+///
+/// Layouts per 256-column superblock across 16 rows:
+/// - `Q4_Kx16` (2304 B = 36 * 64 B): `0..32` `f16` `d`, `32..64` `f16` `dmin`, `64..128` `sc_lo`,
+///   `128..192` `mn_lo`, `192..256` `sm_hi`, `256..2304` 4 chunks x 8 groups x 64 B transposed nibbles.
+/// - `Q5_Kx16` (2816 B = 44 * 64 B): `0..256` as `Q4_Kx16`, `256..768` 8x64 B `qh`, `768..2816` nibbles.
+/// - `Q6_Kx16` (3360 B/sb, paired into 6720 B = 105 * 64 B): paired `0..32` `d0`, `32..64` `d1`,
+///   `64..3392` body 0, `3392..6720` body 1; lone tail `0..32` `d`, `32..3360` body.
+///   Each 3328 B body: `+0..+256` 16x16 `i8` scales, `+256..+1280` 2 halves x 8x64 B `qh`,
+///   `+1280..+3328` 4 chunks x 8x64 B `ql` repacked so chunk `c` holds low = group `2c`, high = `2c + 1`.
+namespace bie.kernel
+
+/// Transposes `words` 4-byte words (multiple of 4) from 4 rows at `src_off` into 64-byte group columns.
+@inline(always)
+priv fn transpose_words4(a: [[u8]; 4], src_off: u64, words: u64, q: u64, mut out: [u8], dst_off: u64) {
+    for h in 0..words / 4 {
+        let v0 = std.simd.u32x4.load(a[0], src_off + h * 16).to_array()
+        let v1 = std.simd.u32x4.load(a[1], src_off + h * 16).to_array()
+        let v2 = std.simd.u32x4.load(a[2], src_off + h * 16).to_array()
+        let v3 = std.simd.u32x4.load(a[3], src_off + h * 16).to_array()
+        let at = dst_off + h * 256 + q * 16
+        std.simd.u32x4.from_array([v0[0], v1[0], v2[0], v3[0]]).store(mut out, at)
+        std.simd.u32x4.from_array([v0[1], v1[1], v2[1], v3[1]]).store(mut out, at + 64)
+        std.simd.u32x4.from_array([v0[2], v1[2], v2[2], v3[2]]).store(mut out, at + 128)
+        std.simd.u32x4.from_array([v0[3], v1[3], v2[3], v3[3]]).store(mut out, at + 192)
+    }
+}
+
+@inline(always)
+priv fn quad_rows(w: [u8], row: u64, sb: u64, size: u64, q: u64) -> [[u8]; 4] {
+    [w[(q * 4) * row + sb * size..(q * 4) * row + (sb + 1) * size],
+     w[(q * 4 + 1) * row + sb * size..(q * 4 + 1) * row + (sb + 1) * size],
+     w[(q * 4 + 2) * row + sb * size..(q * 4 + 2) * row + (sb + 1) * size],
+     w[(q * 4 + 3) * row + sb * size..(q * 4 + 3) * row + (sb + 1) * size]]
+}
+
+/// Rearranges one 16-row K-quant tile from GGUF layout into `out`.
+priv fn store_k_tile(t: DType, w: [u8], row: u64, mut out: [u8]) {
+    match t {
+        .Q4_Kx16 => store_q45k_tile(false, w, row, mut out)
+        .Q5_Kx16 => store_q45k_tile(true, w, row, mut out)
+        .Q6_Kx16 => store_q6k_tile(w, row, mut out)
+        _ => {}
+    }
+}
+
+priv fn store_q45k_tile(q5: bool, w: [u8], row: u64, mut out: [u8]) {
+    let size: u64 = if q5 { 176 } else { 144 }
+    let sb_out: u64 = if q5 { 2816 } else { 2304 }
+    for sb in 0..row / size {
+        let dst = sb * sb_out
+        for r in 0..TILE {
+            let src = w[r * row + sb * size..r * row + (sb + 1) * size]
+            out[dst + r * 2] = src[0]; out[dst + r * 2 + 1] = src[1]
+            out[dst + 32 + r * 2] = src[2]; out[dst + 32 + r * 2 + 1] = src[3]
+            for j in 0..4 {
+                out[dst + 64 + j * 16 + r] = src[4 + j]
+                out[dst + 128 + j * 16 + r] = src[8 + j]
+                out[dst + 192 + j * 16 + r] = src[12 + j]
+            }
+        }
+        for q in 0..TILE / 4 {
+            let a = quad_rows(w, row, sb, size, q)
+            if q5 { transpose_words4(a, 16, 8, q, mut out, dst + 256) }
+            transpose_words4(a, if q5 { 48 } else { 16 }, 32, q, mut out, dst + (if q5 { 768 } else { 256 }))
+        }
+    }
+}
+
+/// Repacks one row's 64-byte half of `Q6_K` `ql` from `(g0|g2, g1|g3)` into `(g0|g1, g2|g3)`.
+@inline(always) @overflow(wrap)
+priv fn repack_q6k_half(src: [u8], off: u64, mut p0: [u8], mut p1: [u8]) {
+    let (a, b) = (std.simd.u8x32.load(src, off), std.simd.u8x32.load(src, off + 32))
+    let lo = std.simd.u8x32.splat(0x0F)
+    std.simd.u8x32.store((a & lo) | ((b & lo) << std.simd.u8x32.splat(4)), mut p0, 0)
+    std.simd.u8x32.store(((a >> std.simd.u8x32.splat(4)) & lo) | (b & std.simd.u8x32.splat(0xF0)), mut p1, 0)
+}
+
+priv fn store_q6k_one(w: [u8], row: u64, sb: u64, d_at: u64, body_at: u64, mut out: [u8]) {
+    for r in 0..TILE {
+        let src = w[r * row + sb * 210..r * row + (sb + 1) * 210]
+        out[d_at + r * 2] = src[208]; out[d_at + r * 2 + 1] = src[209]
+        for sg in 0..16 { out[body_at + sg * 16 + r] = src[192 + sg] }
+    }
+    let (p00, p01, p02, p03): ([u8; 32], [u8; 32], [u8; 32], [u8; 32]) = ([0; 32], [0; 32], [0; 32], [0; 32])
+    let (p10, p11, p12, p13): ([u8; 32], [u8; 32], [u8; 32], [u8; 32]) = ([0; 32], [0; 32], [0; 32], [0; 32])
+    for q in 0..TILE / 4 {
+        let a = quad_rows(w, row, sb, 210, q)
+        transpose_words4(a, 128, 16, q, mut out, body_at + 256)
+        for h in 0..2 {
+            repack_q6k_half(a[0], h * 64, mut p00, mut p10); repack_q6k_half(a[1], h * 64, mut p01, mut p11)
+            repack_q6k_half(a[2], h * 64, mut p02, mut p12); repack_q6k_half(a[3], h * 64, mut p03, mut p13)
+            transpose_words4([p00, p01, p02, p03], 0, 8, q, mut out, body_at + 1280 + (2 * h) * 512)
+            transpose_words4([p10, p11, p12, p13], 0, 8, q, mut out, body_at + 1280 + (2 * h + 1) * 512)
+        }
+    }
+}
+
+priv fn store_q6k_tile(w: [u8], row: u64, mut out: [u8]) {
+    let sbs = row / 210
+    let p: u64 = 0
+    while p + 2 <= sbs {
+        let pair = p * 3360
+        store_q6k_one(w, row, p, pair, pair + 64, mut out)
+        store_q6k_one(w, row, p + 1, pair + 32, pair + 3392, mut out)
+        p += 2
+    }
+    if p < sbs { store_q6k_one(w, row, p, p * 3360, p * 3360 + 32, mut out) }
+}
+
+// --- Shared scale, bit-extraction and reader helpers ---
+
+@inline(always)
+priv fn u8x8_half_f32(v: simd<u8, 16>, side: u64) -> simd<f32, 8> {
+    let tmp: [u8; 32] = [0; 32]
+    std.simd.i16x16.store(std.simd.i16x16.widen_u8(v), mut tmp, 0)
+    std.simd.i32x8.widen_i16(std.simd.i16x8.load(tmp, side * 16)).to_f32()
+}
+@inline(always)
+priv fn i8x8_half_f32(v: simd<i8, 16>, side: u64) -> simd<f32, 8> {
+    let tmp: [u8; 32] = [0; 32]
+    std.simd.i16x16.store(std.simd.i16x16.widen_i8(v), mut tmp, 0)
+    std.simd.i32x8.widen_i16(std.simd.i16x8.load(tmp, side * 16)).to_f32()
+}
+
+/// Decodes 16 rows' `(scale, min)` 6-bit integers for group `g` (`0..8`) of `Q4_Kx16`/`Q5_Kx16`.
+@inline(always) @overflow(wrap)
+priv fn q45k_sm(wb: [u8], g: u64) -> (simd<u8, 16>, simd<u8, 16>) {
+    if g < 4 {
+        let m6 = std.simd.u8x16.splat(63)
+        return (std.simd.u8x16.load(wb, 64 + g * 16) & m6, std.simd.u8x16.load(wb, 128 + g * 16) & m6)
+    }
+    let j = g - 4
+    let (a, b, c) = (std.simd.u8x16.load(wb, 64 + j * 16), std.simd.u8x16.load(wb, 128 + j * 16), std.simd.u8x16.load(wb, 192 + j * 16))
+    ((c & std.simd.u8x16.splat(15)) | ((a >> std.simd.u8x16.splat(6)) << std.simd.u8x16.splat(4)),
+     (c >> std.simd.u8x16.splat(4)) | ((b >> std.simd.u8x16.splat(6)) << std.simd.u8x16.splat(4)))
+}
+
+@inline(always)
+priv fn apply_q45k_16(l: Lanes16, lo: simd<i32, 8>, hi: simd<i32, 8>, wb: [u8], g: u64,
+    d0: simd<f32, 8>, d1: simd<f32, 8>, dm0: simd<f32, 8>, dm1: simd<f32, 8>, sc: [u8], fx: [u8]) -> Lanes16
+{
+    let (s, m) = q45k_sm(wb, g)
+    let (sx, ns) = (spread_f32(sc, g * 4), std.simd.f32x8.splat(fix_word(fx, g * 4).to_f32()))
+    Lanes16 {
+        a0: std.simd.f32x8.fma((d0 * u8x8_half_f32(s, 0)) * sx, lo.to_f32(), l.a0)
+        a1: std.simd.f32x8.fma((dm0 * u8x8_half_f32(m, 0)) * sx, ns, l.a1)
+        b0: std.simd.f32x8.fma((d1 * u8x8_half_f32(s, 1)) * sx, hi.to_f32(), l.b0)
+        b1: std.simd.f32x8.fma((dm1 * u8x8_half_f32(m, 1)) * sx, ns, l.b1)
+    }
+}
+
+@inline(always)
+priv fn apply_q45k_8(l: Lanes8, sum: simd<i32, 8>, wb: [u8], g: u64, side: u64,
+    d: simd<f32, 8>, dm: simd<f32, 8>, sc: [u8], fx: [u8]) -> Lanes8
+{
+    let (s, m) = q45k_sm(wb, g)
+    let (sx, ns) = (spread_f32(sc, g * 4), std.simd.f32x8.splat(fix_word(fx, g * 4).to_f32()))
+    Lanes8 { even: std.simd.f32x8.fma((d * u8x8_half_f32(s, side)) * sx, sum.to_f32(), l.even), odd: std.simd.f32x8.fma((dm * u8x8_half_f32(m, side)) * sx, ns, l.odd) }
+}
+
+@inline(always)
+priv fn apply_q6k_16(l: Lanes16, sum_lo: simd<i32, 16>, sum_hi: simd<i32, 16>, body: [u8], g: u64,
+    d0: simd<f32, 8>, d1: simd<f32, 8>, sc: [u8]) -> Lanes16
+{
+    let (sl, sh, sx) = (std.simd.i8x16.load(body, g * 32), std.simd.i8x16.load(body, g * 32 + 16), spread_f32(sc, g * 4))
+    Lanes16 {
+        a0: std.simd.f32x8.fma((d0 * i8x8_half_f32(sl, 0)) * sx, low_half(sum_lo).to_f32(), l.a0)
+        a1: std.simd.f32x8.fma((d0 * i8x8_half_f32(sh, 0)) * sx, low_half(sum_hi).to_f32(), l.a1)
+        b0: std.simd.f32x8.fma((d1 * i8x8_half_f32(sl, 1)) * sx, high_half(sum_lo).to_f32(), l.b0)
+        b1: std.simd.f32x8.fma((d1 * i8x8_half_f32(sh, 1)) * sx, high_half(sum_hi).to_f32(), l.b1)
+    }
+}
+
+@inline(always)
+priv fn apply_q6k_8(l: Lanes8, sum_lo: simd<i32, 8>, sum_hi: simd<i32, 8>, body: [u8], g: u64, side: u64,
+    d: simd<f32, 8>, sc: [u8]) -> Lanes8
+{
+    let (sl, sh, sx) = (i8x8_half_f32(std.simd.i8x16.load(body, g * 32), side), i8x8_half_f32(std.simd.i8x16.load(body, g * 32 + 16), side), spread_f32(sc, g * 4))
+    Lanes8 { even: std.simd.f32x8.fma((d * sl) * sx, sum_lo.to_f32(), l.even), odd: std.simd.f32x8.fma((d * sh) * sx, sum_hi.to_f32(), l.odd) }
+}
+
+@inline(always) @overflow(wrap) priv fn bit4_u64(h: simd<u8, 64>, g: u64) -> simd<u8, 64> { (if g <= 4 { h << std.simd.u8x64.splat((4 - g).to_u8()) } else { h >> std.simd.u8x64.splat((g - 4).to_u8()) }) & std.simd.u8x64.splat(16) }
+@inline(always) @overflow(wrap) priv fn bit4_u32(h: simd<u8, 32>, g: u64) -> simd<u8, 32> { (if g <= 4 { h << std.simd.u8x32.splat((4 - g).to_u8()) } else { h >> std.simd.u8x32.splat((g - 4).to_u8()) }) & std.simd.u8x32.splat(16) }
+@inline(always) @overflow(wrap) priv fn bit4_i32(h: simd<i8, 32>, g: u64) -> simd<i8, 32> { (if g <= 4 { h << std.simd.i8x32.splat((4 - g).to_i8()) } else { h >> std.simd.i8x32.splat((g - 4).to_i8()) }) & std.simd.i8x32.splat(16) }
+@inline(always) @overflow(wrap) priv fn bits54_u64(h: simd<u8, 64>, p: u64) -> simd<u8, 64> { (if p <= 2 { h << std.simd.u8x64.splat((4 - 2 * p).to_u8()) } else { h >> std.simd.u8x64.splat(2) }) & std.simd.u8x64.splat(48) }
+@inline(always) @overflow(wrap) priv fn bits54_u32(h: simd<u8, 32>, p: u64) -> simd<u8, 32> { (if p <= 2 { h << std.simd.u8x32.splat((4 - 2 * p).to_u8()) } else { h >> std.simd.u8x32.splat(2) }) & std.simd.u8x32.splat(48) }
+@inline(always) @overflow(wrap) priv fn bits54_i32(h: simd<i8, 32>, p: u64) -> simd<i8, 32> { (if p <= 2 { h << std.simd.i8x32.splat((4 - 2 * p).to_i8()) } else { h >> std.simd.i8x32.splat(2) }) & std.simd.i8x32.splat(48) }
+
+@derive(Copy)
+priv struct Q6Reader { scales: [u8], fixes: [u8], values: [u8] }
+
+@inline(always) @overflow(trap)
+priv fn q6_reader(x: [u8], blocks: u64) -> Q6Reader { Q6Reader { scales: x[0..blocks * 4 + 12], fixes: x[blocks * 4..blocks * 12 + 12], values: x[blocks * 12..] } }
+@inline(always) @overflow(trap)
+priv fn Q6Reader.skip(r: Q6Reader, count: u64) -> Q6Reader { Q6Reader { scales: r.scales[count * 4..], fixes: r.fixes[count * 8..], values: r.values[count * 32..] } }
+
+@inline(always)
+priv fn readers4(x: [u8], stride: u64, blocks: u64) -> [Reader; 4] {
+    [reader(x[0..stride], blocks), reader(x[stride..2 * stride], blocks), reader(x[2 * stride..3 * stride], blocks), reader(x[3 * stride..4 * stride], blocks)]
+}
+@inline(always)
+priv fn q6_readers4(x: [u8], stride: u64, blocks: u64) -> [Q6Reader; 4] {
+    [q6_reader(x[0..stride], blocks), q6_reader(x[stride..2 * stride], blocks), q6_reader(x[2 * stride..3 * stride], blocks), q6_reader(x[3 * stride..4 * stride], blocks)]
+}
+@inline(always) @overflow(trap)
+priv fn q45_slices4(r: [Reader; 4]) -> ([[u8]; 4], [[u8]; 4], [[u8]; 4]) {
+    ([r[0].values[0..256 + ROW_PAD], r[1].values[0..256 + ROW_PAD], r[2].values[0..256 + ROW_PAD], r[3].values[0..256 + ROW_PAD]],
+     [r[0].scales[0..44], r[1].scales[0..44], r[2].scales[0..44], r[3].scales[0..44]],
+     [r[0].fixes[0..44], r[1].fixes[0..44], r[2].fixes[0..44], r[3].fixes[0..44]])
+}
+@inline(always) @overflow(trap)
+priv fn q6_slices4(r: [Q6Reader; 4], vo: u64, so: u64, fo: u64) -> ([[u8]; 4], [[u8]; 4], [[u8]; 4]) {
+    ([r[0].values[vo..vo + 256 + ROW_PAD], r[1].values[vo..vo + 256 + ROW_PAD], r[2].values[vo..vo + 256 + ROW_PAD], r[3].values[vo..vo + 256 + ROW_PAD]],
+     [r[0].scales[so..so + 44], r[1].scales[so..so + 44], r[2].scales[so..so + 44], r[3].scales[so..so + 44]],
+     [r[0].fixes[fo..fo + 76], r[1].fixes[fo..fo + 76], r[2].fixes[fo..fo + 76], r[3].fixes[fo..fo + 76]])
+}
+
+// --- Dispatch ---
+
+priv fn kstored_run(t: DType, u: Unit, w: [u8], x: [u8], stride: u64, n: u64, blocks: u64, mut out: [f32], step: u64) {
+    let (sbs, q6, q5) = (blocks / 8, t is .Q6_Kx16, t is .Q5_Kx16)
+    let k: u64 = 0
+    while k + 4 <= n {
+        let xs = x[k * stride..(k + 4) * stride]
+        match u {
+            .Dot => if q6 { kstored4_q6_dot(w, xs, stride, sbs, mut out[k * step..], step) } else { kstored4_q45_dot(q5, w, xs, stride, sbs, mut out[k * step..], step) }
+            .Pairs | .Madd => if q6 { kstored4_q6_pairs(w, xs, stride, sbs, mut out[k * step..], step) } else { kstored4_q45_pairs(q5, w, xs, stride, sbs, mut out[k * step..], step) }
+            .Sdot => if q6 { kstored4_q6_sdot(w, xs, stride, sbs, mut out[k * step..], step) } else { kstored4_q45_sdot(q5, w, xs, stride, sbs, mut out[k * step..], step) }
+        }
+        k += 4
+    }
+    while k < n {
+        let xs = x[k * stride..(k + 1) * stride]
+        match u {
+            .Dot => if q6 { kstored1_q6_dot(w, xs, sbs, mut out[k * step..]) } else { kstored1_q45_dot(q5, w, xs, sbs, mut out[k * step..]) }
+            .Pairs | .Madd => if q6 { kstored1_q6_pairs(w, xs, sbs, mut out[k * step..]) } else { kstored1_q45_pairs(q5, w, xs, sbs, mut out[k * step..]) }
+            .Sdot => if q6 { kstored1_q6_sdot(w, xs, sbs, mut out[k * step..]) } else { kstored1_q45_sdot(q5, w, xs, sbs, mut out[k * step..]) }
+        }
+        k += 1
+    }
+}
+
+// =========================================================================
+// Q4_Kx16 and Q5_Kx16 — shared loops + .Dot / .Pairs / .Sdot bodies
+// =========================================================================
+
+@inline(always) @overflow(wrap)
+priv fn q45_sb1_dot(q5: bool, wb: [u8], xv: [u8], sc: [u8], fx: [u8],
+    d0: simd<f32, 8>, d1: simd<f32, 8>, dm0: simd<f32, 8>, dm1: simd<f32, 8>, l: Lanes16) -> Lanes16
+{
+    let (mask, sh4, z) = (std.simd.u8x64.splat(15), std.simd.u8x64.splat(4), std.simd.i32x16.splat(0))
+    let acc = l
+    if !q5 {
+        for c in 0..4 {
+            let (qs_off, g0, g1) = (256 + c * 512, 2 * c, 2 * c + 1)
+            let (s0a, s0b, s1a, s1b) = (z, z, z, z)
+            for k in 0..4 {
+                let (va, vb) = (std.simd.u8x64.load(wb, qs_off + k * 64), std.simd.u8x64.load(wb, qs_off + (k + 4) * 64))
+                s0a = std.simd.u8x64.usdot(s0a, va & mask, spread_word(xv, g0 * 32 + k * 4))
+                s1a = std.simd.u8x64.usdot(s1a, (va >> sh4) & mask, spread_word(xv, g1 * 32 + k * 4))
+                s0b = std.simd.u8x64.usdot(s0b, vb & mask, spread_word(xv, g0 * 32 + (k + 4) * 4))
+                s1b = std.simd.u8x64.usdot(s1b, (vb >> sh4) & mask, spread_word(xv, g1 * 32 + (k + 4) * 4))
+            }
+            let (s0, s1) = (s0a + s0b, s1a + s1b)
+            acc = apply_q45k_16(acc, low_half(s0), high_half(s0), wb, g0, d0, d1, dm0, dm1, sc, fx)
+            acc = apply_q45k_16(acc, low_half(s1), high_half(s1), wb, g1, d0, d1, dm0, dm1, sc, fx)
+        }
+        return acc
+    }
+    let s = [z; 8]
+    for k in 0..8 {
+        let h = std.simd.u8x64.load(wb, 256 + k * 64)
+        for c in 0..4 {
+            let (v, g0, g1) = (std.simd.u8x64.load(wb, 768 + c * 512 + k * 64), 2 * c, 2 * c + 1)
+            s[g0] = std.simd.u8x64.usdot(s[g0], (v & mask) | bit4_u64(h, g0), spread_word(xv, g0 * 32 + k * 4))
+            s[g1] = std.simd.u8x64.usdot(s[g1], ((v >> sh4) & mask) | bit4_u64(h, g1), spread_word(xv, g1 * 32 + k * 4))
+        }
+    }
+    for g in 0..8 { acc = apply_q45k_16(acc, low_half(s[g]), high_half(s[g]), wb, g, d0, d1, dm0, dm1, sc, fx) }
+    acc
+}
+
+/// One 2-group chunk `c` (`0..4`) of `Q5_Kx16` AVX2 `.Pairs` for all 16 rows, flushing `i16` every 4 `k` steps
+/// (`4 * 2 * 31 * 127 = 31496 <= 32767`). `qh` is 512 bytes per superblock and stays in L1 across the four chunks.
+@inline(always) @overflow(wrap)
+priv fn q5_chunk1_pairs(c: u64, wb: [u8], xv: [u8], zu: simd<u8, 32>, zi0: simd<i8, 32>, zi1: simd<i8, 32>)
+    -> (simd<i32, 8>, simd<i32, 8>, simd<i32, 8>, simd<i32, 8>)
+{
+    let (qs_off, g0, g1) = (768 + c * 512, 2 * c, 2 * c + 1)
+    let (mask, sh4, ones, z16, z32) = (std.simd.u8x32.splat(15), std.simd.u8x32.splat(4), std.simd.i16x16.splat(1), std.simd.i16x16.splat(0), std.simd.i32x8.splat(0))
+    let (rlo0, rlo1, rhi0, rhi1) = (z32, z32, z32, z32)
+    for half in 0..2 {
+        let (lo0, lo1, hi0, hi1) = (z16, z16, z16, z16)
+        for j in 0..4 {
+            let k = half * 4 + j
+            let (p0, p1) = (spread_four(xv, g0 * 32 + k * 4), spread_four(xv, g1 * 32 + k * 4))
+            let (h0, v0) = (std.simd.u8x32.load(wb, 256 + k * 64), std.simd.u8x32.load(wb, qs_off + k * 64))
+            lo0 = lo0 + byte_pairs(opaque_i8(p0, zi0), opaque_u8((v0 & mask) | bit4_u32(h0, g0), zu))
+            lo1 = lo1 + byte_pairs(opaque_i8(p1, zi0), opaque_u8(((v0 >> sh4) & mask) | bit4_u32(h0, g1), zu))
+            let (h1, v1) = (std.simd.u8x32.load(wb, 288 + k * 64), std.simd.u8x32.load(wb, qs_off + 32 + k * 64))
+            hi0 = hi0 + byte_pairs(opaque_i8(p0, zi1), opaque_u8((v1 & mask) | bit4_u32(h1, g0), zu))
+            hi1 = hi1 + byte_pairs(opaque_i8(p1, zi1), opaque_u8(((v1 >> sh4) & mask) | bit4_u32(h1, g1), zu))
+        }
+        rlo0 = rlo0 + std.simd.i16x16.madd(lo0, ones); rlo1 = rlo1 + std.simd.i16x16.madd(lo1, ones)
+        rhi0 = rhi0 + std.simd.i16x16.madd(hi0, ones); rhi1 = rhi1 + std.simd.i16x16.madd(hi1, ones)
+    }
+    (rlo0, rhi0, rlo1, rhi1)
+}
+
+@inline(always) @overflow(wrap)
+priv fn q45_sb1_pairs(q5: bool, wb: [u8], xv: [u8], sc: [u8], fx: [u8],
+    d0: simd<f32, 8>, d1: simd<f32, 8>, dm0: simd<f32, 8>, dm1: simd<f32, 8>,
+    zu: simd<u8, 32>, zi0: simd<i8, 32>, zi1: simd<i8, 32>, l: Lanes16) -> Lanes16
+{
+    let acc = l
+    if !q5 {
+        let (mask, sh4, ones, z) = (std.simd.u8x32.splat(15), std.simd.u8x32.splat(4), std.simd.i16x16.splat(1), std.simd.i16x16.splat(0))
+        for c in 0..4 {
+            let (qs_off, g0, g1) = (256 + c * 512, 2 * c, 2 * c + 1)
+            let (lo0, lo1, hi0, hi1) = (z, z, z, z)
+            for k in 0..8 {
+                let p0 = spread_four(xv, g0 * 32 + k * 4)
+                let p1 = spread_four(xv, g1 * 32 + k * 4)
+                let (v0, v1) = (std.simd.u8x32.load(wb, qs_off + k * 64), std.simd.u8x32.load(wb, qs_off + 32 + k * 64))
+                lo0 = lo0 + byte_pairs(opaque_i8(p0, zi0), opaque_u8(v0 & mask, zu))
+                lo1 = lo1 + byte_pairs(opaque_i8(p1, zi0), opaque_u8((v0 >> sh4) & mask, zu))
+                hi0 = hi0 + byte_pairs(opaque_i8(p0, zi1), opaque_u8(v1 & mask, zu))
+                hi1 = hi1 + byte_pairs(opaque_i8(p1, zi1), opaque_u8((v1 >> sh4) & mask, zu))
+            }
+            acc = apply_q45k_16(acc, std.simd.i16x16.madd(lo0, ones), std.simd.i16x16.madd(hi0, ones), wb, g0, d0, d1, dm0, dm1, sc, fx)
+            acc = apply_q45k_16(acc, std.simd.i16x16.madd(lo1, ones), std.simd.i16x16.madd(hi1, ones), wb, g1, d0, d1, dm0, dm1, sc, fx)
+        }
+        return acc
+    }
+    let (a0, b0, c0, e0) = q5_chunk1_pairs(0, wb, xv, zu, zi0, zi1)
+    acc = apply_q45k_16(apply_q45k_16(acc, a0, b0, wb, 0, d0, d1, dm0, dm1, sc, fx), c0, e0, wb, 1, d0, d1, dm0, dm1, sc, fx)
+    let (a1, b1, c1, e1) = q5_chunk1_pairs(1, wb, xv, zu, zi0, zi1)
+    acc = apply_q45k_16(apply_q45k_16(acc, a1, b1, wb, 2, d0, d1, dm0, dm1, sc, fx), c1, e1, wb, 3, d0, d1, dm0, dm1, sc, fx)
+    let (a2, b2, c2, e2) = q5_chunk1_pairs(2, wb, xv, zu, zi0, zi1)
+    acc = apply_q45k_16(apply_q45k_16(acc, a2, b2, wb, 4, d0, d1, dm0, dm1, sc, fx), c2, e2, wb, 5, d0, d1, dm0, dm1, sc, fx)
+    let (a3, b3, c3, e3) = q5_chunk1_pairs(3, wb, xv, zu, zi0, zi1)
+    apply_q45k_16(apply_q45k_16(acc, a3, b3, wb, 6, d0, d1, dm0, dm1, sc, fx), c3, e3, wb, 7, d0, d1, dm0, dm1, sc, fx)
+}
+
+@inline(always) @overflow(wrap)
+priv fn q45k_half_sdot(q5: bool, c: u64, wb: [u8], side: u64, xv: [u8]) -> (simd<i32, 8>, simd<i32, 8>) {
+    let (qs_off, qh_off) = ((if q5 { 768u64 } else { 256u64 }) + c * 512 + side * 32, 256u64 + side * 32)
+    let (g0, g1, mask, sh4) = (2 * c, 2 * c + 1, std.simd.i8x32.splat(15), std.simd.i8x32.splat(4))
+    let (s0, s1) = (std.simd.i32x8.splat(0), std.simd.i32x8.splat(0))
+    for half in 0..2 {
+        let (x0, x1) = (std.simd.i8x16.load(xv, g0 * 32 + half * 16), std.simd.i8x16.load(xv, g1 * 32 + half * 16))
+        for k in 0..4 {
+            let kk = half * 4 + k
+            let v = std.simd.i8x32.load(wb, qs_off + kk * 64)
+            let (lo, hi) = (v & mask, (v >> sh4) & mask)
+            let (q0, q1) = if q5 { let h = std.simd.i8x32.load(wb, qh_off + kk * 64); (lo | bit4_i32(h, g0), hi | bit4_i32(h, g1)) } else { (lo, hi) }
+            s0 = signed_group(s0, q0, x0, k); s1 = signed_group(s1, q1, x1, k)
+        }
+    }
+    (s0, s1)
+}
+
+@inline(always) @overflow(wrap)
+priv fn kstored1_q45_loop(q5: bool, u: Unit, w: [u8], x: [u8], sbs: u64, mut out: [f32]) {
+    let size: u64 = if q5 { 2816 } else { 2304 }
+    let (l, r, left) = (Lanes16.zero(), reader(x, sbs * 8), w[0..sbs * size])
+    let (zu, zi0, zi1) = (std.simd.u8x32.splat(0u8.black_box()), std.simd.i8x32.splat(0i8.black_box()), std.simd.i8x32.splat(0i8.black_box()))
+    while left.len() >= size {
+        let wb = left[0..size]
+        let (xv, sc, fx) = (r.values[0..256 + ROW_PAD], r.scales[0..44], r.fixes[0..44])
+        let ((d0, d1), (dm0, dm1)) = (stored_scales_at(wb, 0), stored_scales_at(wb, 32))
+        if u is .Dot { l = q45_sb1_dot(q5, wb, xv, sc, fx, d0, d1, dm0, dm1, l) }
+        else if u is .Sdot {
+            for c in 0..4 {
+                let ((lo0, lo1), (hi0, hi1)) = (q45k_half_sdot(q5, c, wb, 0, xv), q45k_half_sdot(q5, c, wb, 1, xv))
+                l = apply_q45k_16(l, lo0, hi0, wb, 2 * c, d0, d1, dm0, dm1, sc, fx)
+                l = apply_q45k_16(l, lo1, hi1, wb, 2 * c + 1, d0, d1, dm0, dm1, sc, fx)
+            }
+        } else { l = q45_sb1_pairs(q5, wb, xv, sc, fx, d0, d1, dm0, dm1, zu, zi0, zi1, l) }
+        left = left[size..]; r = r.skip(8, 32)
+    }
+    l.put(mut out, 0)
+}
+
+@inline(never) priv fn kstored1_q45_dot(q5: bool, w: [u8], x: [u8], sbs: u64, mut out: [f32]) { if q5 { kstored1_q45_loop(true, .Dot, w, x, sbs, mut out) } else { kstored1_q45_loop(false, .Dot, w, x, sbs, mut out) } }
+@inline(never) priv fn kstored1_q45_pairs(q5: bool, w: [u8], x: [u8], sbs: u64, mut out: [f32]) { if q5 { kstored1_q45_loop(true, .Pairs, w, x, sbs, mut out) } else { kstored1_q45_loop(false, .Pairs, w, x, sbs, mut out) } }
+@inline(never) priv fn kstored1_q45_sdot(q5: bool, w: [u8], x: [u8], sbs: u64, mut out: [f32]) { if q5 { kstored1_q45_loop(true, .Sdot, w, x, sbs, mut out) } else { kstored1_q45_loop(false, .Sdot, w, x, sbs, mut out) } }
+
+@inline(always) @overflow(wrap)
+priv fn kstored4_q45_dot_loop(q5: bool, w: [u8], x: [u8], stride: u64, sbs: u64, mut out: [f32], step: u64) {
+    let size: u64 = if q5 { 2816 } else { 2304 }
+    let (r, l, left) = (readers4(x, stride, sbs * 8), [Lanes16.zero(), Lanes16.zero(), Lanes16.zero(), Lanes16.zero()], w[0..sbs * size])
+    let (mask, sh4) = (std.simd.u8x64.splat(15), std.simd.u8x64.splat(4))
+    while left.len() >= size {
+        let wb = left[0..size]
+        let (xv, sc, fx) = q45_slices4(r)
+        let ((d0, d1), (dm0, dm1)) = (stored_scales_at(wb, 0), stored_scales_at(wb, 32))
+        for c in 0..4 {
+            let (qs_off, g0, g1) = ((if q5 { 768u64 } else { 256u64 }) + c * 512, 2 * c, 2 * c + 1)
+            let (a, b) = ([std.simd.i32x16.splat(0); 4], [std.simd.i32x16.splat(0); 4])
+            for k in 0..8 {
+                let v = std.simd.u8x64.load(wb, qs_off + k * 64)
+                let (lo, hi) = (v & mask, (v >> sh4) & mask)
+                let (q0, q1) = if q5 { let h = std.simd.u8x64.load(wb, 256 + k * 64); (lo | bit4_u64(h, g0), hi | bit4_u64(h, g1)) } else { (lo, hi) }
+                for i in 0..4 {
+                    a[i] = std.simd.u8x64.usdot(a[i], q0, spread_word(xv[i], g0 * 32 + k * 4))
+                    b[i] = std.simd.u8x64.usdot(b[i], q1, spread_word(xv[i], g1 * 32 + k * 4))
+                }
+            }
+            for i in 0..4 {
+                l[i] = apply_q45k_16(l[i], low_half(a[i]), high_half(a[i]), wb, g0, d0, d1, dm0, dm1, sc[i], fx[i])
+                l[i] = apply_q45k_16(l[i], low_half(b[i]), high_half(b[i]), wb, g1, d0, d1, dm0, dm1, sc[i], fx[i])
+            }
+        }
+        left = left[size..]; for i in 0..4 { r[i] = r[i].skip(8, 32) }
+    }
+    for i in 0..4 { l[i].put(mut out, i * step) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn kstored4_q45_8_loop(q5: bool, sdot: bool, w: [u8], x: [u8], stride: u64, sbs: u64, mut out: [f32], step: u64) {
+    let size: u64 = if q5 { 2816 } else { 2304 }
+    let (mask, sh4, ones) = (std.simd.u8x32.splat(15), std.simd.u8x32.splat(4), std.simd.i16x16.splat(1))
+    let (zu, zi) = (std.simd.u8x32.splat(0u8.black_box()), std.simd.i8x32.splat(0i8.black_box()))
+    for side in 0..2 {
+        let (r, l, left) = (readers4(x, stride, sbs * 8), [Lanes8.zero(); 4], w[0..sbs * size])
+        while left.len() >= size {
+            let wb = left[0..size]
+            let (xv, sc, fx) = q45_slices4(r)
+            let (d, dm) = (std.simd.f16x8.load(wb, side * 16).to_f32(), std.simd.f16x8.load(wb, 32 + side * 16).to_f32())
+            for c in 0..4 {
+                let (g0, g1) = (2 * c, 2 * c + 1)
+                if sdot {
+                    for i in 0..4 {
+                        let (a, b) = q45k_half_sdot(q5, c, wb, side, xv[i])
+                        l[i] = apply_q45k_8(l[i], a, wb, g0, side, d, dm, sc[i], fx[i])
+                        l[i] = apply_q45k_8(l[i], b, wb, g1, side, d, dm, sc[i], fx[i])
+                    }
+                } else {
+                    let (qs_off, qh_off) = ((if q5 { 768u64 } else { 256u64 }) + c * 512 + side * 32, 256u64 + side * 32)
+                    let (r0, r1) = ([std.simd.i32x8.splat(0); 4], [std.simd.i32x8.splat(0); 4])
+                    for half in 0..2 {
+                        let (a, b) = ([std.simd.i16x16.splat(0); 4], [std.simd.i16x16.splat(0); 4])
+                        for j in 0..4 {
+                            let k = half * 4 + j
+                            let v = std.simd.u8x32.load(wb, qs_off + k * 64)
+                            let (lo, hi) = (v & mask, (v >> sh4) & mask)
+                            let (q0, q1) = if q5 { let h = std.simd.u8x32.load(wb, qh_off + k * 64); (opaque_u8(lo | bit4_u32(h, g0), zu), opaque_u8(hi | bit4_u32(h, g1), zu)) } else { (opaque_u8(lo, zu), opaque_u8(hi, zu)) }
+                            for i in 0..4 {
+                                a[i] = a[i] + byte_pairs(opaque_i8(spread_four(xv[i], g0 * 32 + k * 4), zi), q0)
+                                b[i] = b[i] + byte_pairs(opaque_i8(spread_four(xv[i], g1 * 32 + k * 4), zi), q1)
+                            }
+                        }
+                        for i in 0..4 { r0[i] = r0[i] + std.simd.i16x16.madd(a[i], ones); r1[i] = r1[i] + std.simd.i16x16.madd(b[i], ones) }
+                    }
+                    for i in 0..4 {
+                        l[i] = apply_q45k_8(l[i], r0[i], wb, g0, side, d, dm, sc[i], fx[i])
+                        l[i] = apply_q45k_8(l[i], r1[i], wb, g1, side, d, dm, sc[i], fx[i])
+                    }
+                }
+            }
+            left = left[size..]; for i in 0..4 { r[i] = r[i].skip(8, 32) }
+        }
+        for i in 0..4 { l[i].put(mut out, i * step + side * 8) }
+    }
+}
+
+@inline(never) priv fn kstored4_q45_dot(q5: bool, w: [u8], x: [u8], stride: u64, sbs: u64, mut out: [f32], step: u64) { if q5 { kstored4_q45_dot_loop(true, w, x, stride, sbs, mut out, step) } else { kstored4_q45_dot_loop(false, w, x, stride, sbs, mut out, step) } }
+@inline(never) priv fn kstored4_q45_pairs(q5: bool, w: [u8], x: [u8], stride: u64, sbs: u64, mut out: [f32], step: u64) { if q5 { kstored4_q45_8_loop(true, false, w, x, stride, sbs, mut out, step) } else { kstored4_q45_8_loop(false, false, w, x, stride, sbs, mut out, step) } }
+@inline(never) priv fn kstored4_q45_sdot(q5: bool, w: [u8], x: [u8], stride: u64, sbs: u64, mut out: [f32], step: u64) { if q5 { kstored4_q45_8_loop(true, true, w, x, stride, sbs, mut out, step) } else { kstored4_q45_8_loop(false, true, w, x, stride, sbs, mut out, step) } }
+
+// =========================================================================
+// Q6_Kx16 — shared paired-superblock loops + .Dot / .Pairs / .Sdot bodies
+// =========================================================================
+
+@inline(always) @overflow(wrap)
+priv fn q6_4k_dot(body: [u8], h: u64, xv: [u8], fx: [u8], k0: u64) -> [simd<i32, 16>; 4] {
+    let (ql0, qh_off, g0, foff) = (1280 + (2 * h) * 512, 256 + h * 512, 4 * h, if k0 == 0 { 0u64 } else { 4u64 })
+    let (mask, sh4) = (std.simd.u8x64.splat(15), std.simd.u8x64.splat(4))
+    let s = [std.simd.i32x16.splat(fix_word(fx, g0 * 8 + foff)), std.simd.i32x16.splat(fix_word(fx, (g0 + 1) * 8 + foff)),
+             std.simd.i32x16.splat(fix_word(fx, (g0 + 2) * 8 + foff)), std.simd.i32x16.splat(fix_word(fx, (g0 + 3) * 8 + foff))]
+    for k in k0..k0 + 4 {
+        let (qh, va, vb) = (std.simd.u8x64.load(body, qh_off + k * 64), std.simd.u8x64.load(body, ql0 + k * 64), std.simd.u8x64.load(body, ql0 + 512 + k * 64))
+        s[0] = std.simd.u8x64.usdot(s[0], (va & mask) | bits54_u64(qh, 0), spread_word(xv, g0 * 32 + k * 4))
+        s[1] = std.simd.u8x64.usdot(s[1], ((va >> sh4) & mask) | bits54_u64(qh, 1), spread_word(xv, (g0 + 1) * 32 + k * 4))
+        s[2] = std.simd.u8x64.usdot(s[2], (vb & mask) | bits54_u64(qh, 2), spread_word(xv, (g0 + 2) * 32 + k * 4))
+        s[3] = std.simd.u8x64.usdot(s[3], ((vb >> sh4) & mask) | bits54_u64(qh, 3), spread_word(xv, (g0 + 3) * 32 + k * 4))
+    }
+    s
+}
+
+/// One 2-group chunk (`p0, p1` high-bit shifts) of `Q6_Kx16` AVX2 `.Pairs` for 8 rows (`side`), half `half` (`0` or `1`).
+/// Two steps sum at most `2 * 2 * 63 * 127 = 32004 <= 32767` in `i16`, so each pair flushes via `i16x16.madd(ones)`.
+/// Keeping only 8 rows live holds all accumulators in YMM registers with zero spills.
+@inline(always) @overflow(wrap)
+priv fn q6_chunk1_side(p0: u64, p1: u64, ql_off: u64, qh_off: u64, g0: u64, body: [u8], xv: [u8], fx: [u8], half: u64,
+    zu: simd<u8, 32>, zi: simd<i8, 32>) -> (simd<i32, 8>, simd<i32, 8>)
+{
+    let (g1, k0, foff) = (g0 + 1, half * 4, half * 4)
+    let (mask, sh4, ones, z) = (std.simd.u8x32.splat(15), std.simd.u8x32.splat(4), std.simd.i16x16.splat(1), std.simd.i16x16.splat(0))
+    let (r0, r1) = (std.simd.i32x8.splat(fix_word(fx, g0 * 8 + foff)), std.simd.i32x8.splat(fix_word(fx, g1 * 8 + foff)))
+    for pair in 0..2 {
+        let (s0, s1) = (z, z)
+        for j in 0..2 {
+            let k = k0 + pair * 2 + j
+            let (h, v) = (std.simd.u8x32.load(body, qh_off + k * 64), std.simd.u8x32.load(body, ql_off + k * 64))
+            s0 = s0 + byte_pairs(opaque_i8(spread_four(xv, g0 * 32 + k * 4), zi), opaque_u8((v & mask) | bits54_u32(h, p0), zu))
+            s1 = s1 + byte_pairs(opaque_i8(spread_four(xv, g1 * 32 + k * 4), zi), opaque_u8(((v >> sh4) & mask) | bits54_u32(h, p1), zu))
+        }
+        r0 = r0 + std.simd.i16x16.madd(s0, ones)
+        r1 = r1 + std.simd.i16x16.madd(s1, ones)
+    }
+    (r0, r1)
+}
+
+@inline(always)
+priv fn apply_q6k_8_half(l: Lanes8, sum: simd<i32, 8>, body: [u8], g: u64, half: u64, side: u64, d: simd<f32, 8>, sc: [u8]) -> Lanes8 {
+    let scale = (d * i8x8_half_f32(std.simd.i8x16.load(body, g * 32 + half * 16), side)) * spread_f32(sc, g * 4)
+    if half == 0 { l.add_even(sum, scale) } else { l.add_odd(sum, scale) }
+}
+
+@inline(never) @overflow(wrap)
+priv fn q6_sb1_pairs_side(body: [u8], side: u64, xv: [u8], sc: [u8], fx: [u8], d: simd<f32, 8>,
+    zu: simd<u8, 32>, zi: simd<i8, 32>, l: Lanes8) -> Lanes8
+{
+    let acc = l
+    for h in 0..2 {
+        let (ql0, qh_off, g0) = (1280 + (2 * h) * 512 + side * 32, 256 + h * 512 + side * 32, 4 * h)
+        for half in 0..2 {
+            let (a0, b0) = q6_chunk1_side(0, 1, ql0, qh_off, g0, body, xv, fx, half, zu, zi)
+            acc = apply_q6k_8_half(apply_q6k_8_half(acc, a0, body, g0, half, side, d, sc), b0, body, g0 + 1, half, side, d, sc)
+            let (a1, b1) = q6_chunk1_side(2, 3, ql0 + 512, qh_off, g0 + 2, body, xv, fx, half, zu, zi)
+            acc = apply_q6k_8_half(apply_q6k_8_half(acc, a1, body, g0 + 2, half, side, d, sc), b1, body, g0 + 3, half, side, d, sc)
+        }
+    }
+    acc
+}
+
+@inline(always) @overflow(wrap)
+priv fn q6k_half_sdot(c: u64, body: [u8], side: u64, xv: [u8]) -> (simd<i32, 8>, simd<i32, 8>, simd<i32, 8>, simd<i32, 8>) {
+    let (ql_off, qh_off) = (1280 + c * 512 + side * 32, 256 + (c / 2) * 512 + side * 32)
+    let (p0, p1, g0, g1) = ((c % 2) * 2, (c % 2) * 2 + 1, 2 * c, 2 * c + 1)
+    let (mask, sh4, bias, z) = (std.simd.i8x32.splat(15), std.simd.i8x32.splat(4), std.simd.i8x32.splat(32), std.simd.i32x8.splat(0))
+    let (a_lo, b_lo, a_hi, b_hi) = (z, z, z, z)
+    let (x0a, x0b) = (std.simd.i8x16.load(xv, g0 * 32), std.simd.i8x16.load(xv, g0 * 32 + 16))
+    let (x1a, x1b) = (std.simd.i8x16.load(xv, g1 * 32), std.simd.i8x16.load(xv, g1 * 32 + 16))
+    for k in 0..4 {
+        let (v, h) = (std.simd.i8x32.load(body, ql_off + k * 64), std.simd.i8x32.load(body, qh_off + k * 64))
+        a_lo = signed_group(a_lo, ((v & mask) | bits54_i32(h, p0)) - bias, x0a, k)
+        b_lo = signed_group(b_lo, (((v >> sh4) & mask) | bits54_i32(h, p1)) - bias, x1a, k)
+        let (v2, h2) = (std.simd.i8x32.load(body, ql_off + (k + 4) * 64), std.simd.i8x32.load(body, qh_off + (k + 4) * 64))
+        a_hi = signed_group(a_hi, ((v2 & mask) | bits54_i32(h2, p0)) - bias, x0b, k)
+        b_hi = signed_group(b_hi, (((v2 >> sh4) & mask) | bits54_i32(h2, p1)) - bias, x1b, k)
+    }
+    (a_lo, a_hi, b_lo, b_hi)
+}
+
+@inline(always) @overflow(wrap)
+priv fn q6_sb1_unit(u: Unit, body: [u8], xv: [u8], sc: [u8], fx: [u8], d0: simd<f32, 8>, d1: simd<f32, 8>,
+    zu: simd<u8, 32>, zi0: simd<i8, 32>, zi1: simd<i8, 32>, l: Lanes16) -> Lanes16
+{
+    if u is .Dot {
+        let acc = l
+        for h in 0..2 {
+            let (lo, hi) = (q6_4k_dot(body, h, xv, fx, 0), q6_4k_dot(body, h, xv, fx, 4))
+            for j in 0..4 { acc = apply_q6k_16(acc, lo[j], hi[j], body, 4 * h + j, d0, d1, sc) }
+        }
+        return acc
+    }
+    if u is .Pairs {
+        let _ = zi1
+        let lo = q6_sb1_pairs_side(body, 0, xv, sc, fx, d0, zu, zi0, Lanes8 { even: l.a0, odd: l.a1 })
+        let hi = q6_sb1_pairs_side(body, 1, xv, sc, fx, d1, zu, zi0, Lanes8 { even: l.b0, odd: l.b1 })
+        return Lanes16 { a0: lo.even, a1: lo.odd, b0: hi.even, b1: hi.odd }
+    }
+    let (sides, ds) = ([Lanes8 { even: l.a0, odd: l.a1 }, Lanes8 { even: l.b0, odd: l.b1 }], [d0, d1])
+    for side in 0..2 {
+        for c in 0..4 {
+            let (al, ah, bl, bh) = q6k_half_sdot(c, body, side, xv)
+            sides[side] = apply_q6k_8(sides[side], al, ah, body, 2 * c, side, ds[side], sc)
+            sides[side] = apply_q6k_8(sides[side], bl, bh, body, 2 * c + 1, side, ds[side], sc)
+        }
+    }
+    Lanes16 { a0: sides[0].even, a1: sides[0].odd, b0: sides[1].even, b1: sides[1].odd }
+}
+
+@inline(always) @overflow(wrap)
+priv fn kstored1_q6_loop(u: Unit, w: [u8], x: [u8], sbs: u64, mut out: [f32]) {
+    let (l, r, left) = (Lanes16.zero(), q6_reader(x, sbs * 8), w[0..sbs * 3360])
+    let (zu, zi0, zi1) = (std.simd.u8x32.splat(0u8.black_box()), std.simd.i8x32.splat(0i8.black_box()), std.simd.i8x32.splat(0i8.black_box()))
+    while left.len() >= 6720 {
+        let wp = left[0..6720]
+        let ((d00, d01), (d10, d11)) = (stored_scales_at(wp, 0), stored_scales_at(wp, 32))
+        l = q6_sb1_unit(u, wp[64..3392], r.values[0..256 + ROW_PAD], r.scales[0..44], r.fixes[0..76], d00, d01, zu, zi0, zi1, l)
+        l = q6_sb1_unit(u, wp[3392..6720], r.values[256..512 + ROW_PAD], r.scales[32..76], r.fixes[64..140], d10, d11, zu, zi0, zi1, l)
+        left = left[6720..]; r = r.skip(16)
+    }
+    if left.len() >= 3360 {
+        let wb = left[0..3360]
+        let (d0, d1) = stored_scales_at(wb, 0)
+        l = q6_sb1_unit(u, wb[32..3360], r.values[0..256 + ROW_PAD], r.scales[0..44], r.fixes[0..76], d0, d1, zu, zi0, zi1, l)
+    }
+    l.put(mut out, 0)
+}
+
+@inline(never) priv fn kstored1_q6_dot(w: [u8], x: [u8], sbs: u64, mut out: [f32]) { kstored1_q6_loop(.Dot, w, x, sbs, mut out) }
+@inline(never) priv fn kstored1_q6_pairs(w: [u8], x: [u8], sbs: u64, mut out: [f32]) { kstored1_q6_loop(.Pairs, w, x, sbs, mut out) }
+@inline(never) priv fn kstored1_q6_sdot(w: [u8], x: [u8], sbs: u64, mut out: [f32]) { kstored1_q6_loop(.Sdot, w, x, sbs, mut out) }
+
+@inline(always) @overflow(wrap)
+priv fn q6_half4_dot(body: [u8], c: u64, xv: [[u8]; 4], fx: [[u8]; 4], k0: u64) -> ([simd<i32, 16>; 4], [simd<i32, 16>; 4]) {
+    let (ql_off, qh_off, p0, p1) = (1280 + c * 512, 256 + (c / 2) * 512, (c % 2) * 2, (c % 2) * 2 + 1)
+    let (g0, g1, foff) = (2 * c, 2 * c + 1, if k0 == 0 { 0u64 } else { 4u64 })
+    let (mask, sh4) = (std.simd.u8x64.splat(15), std.simd.u8x64.splat(4))
+    let (a, b) = ([std.simd.i32x16.splat(0); 4], [std.simd.i32x16.splat(0); 4])
+    for i in 0..4 { a[i] = std.simd.i32x16.splat(fix_word(fx[i], g0 * 8 + foff)); b[i] = std.simd.i32x16.splat(fix_word(fx[i], g1 * 8 + foff)) }
+    for k in k0..k0 + 4 {
+        let (v, h) = (std.simd.u8x64.load(body, ql_off + k * 64), std.simd.u8x64.load(body, qh_off + k * 64))
+        let (q0, q1) = ((v & mask) | bits54_u64(h, p0), ((v >> sh4) & mask) | bits54_u64(h, p1))
+        for i in 0..4 {
+            a[i] = std.simd.u8x64.usdot(a[i], q0, spread_word(xv[i], g0 * 32 + k * 4))
+            b[i] = std.simd.u8x64.usdot(b[i], q1, spread_word(xv[i], g1 * 32 + k * 4))
+        }
+    }
+    (a, b)
+}
+
+@inline(always) @overflow(wrap)
+priv fn q6_sb4_dot(body: [u8], r: [Q6Reader; 4], vo: u64, so: u64, fo: u64, d0: simd<f32, 8>, d1: simd<f32, 8>, mut l: [Lanes16; 4]) {
+    let (xv, sc, fx) = q6_slices4(r, vo, so, fo)
+    for c in 0..4 {
+        let ((a_lo, b_lo), (a_hi, b_hi)) = (q6_half4_dot(body, c, xv, fx, 0), q6_half4_dot(body, c, xv, fx, 4))
+        for i in 0..4 {
+            l[i] = apply_q6k_16(l[i], a_lo[i], a_hi[i], body, 2 * c, d0, d1, sc[i])
+            l[i] = apply_q6k_16(l[i], b_lo[i], b_hi[i], body, 2 * c + 1, d0, d1, sc[i])
+        }
+    }
+}
+
+@inline(never)
+priv fn kstored4_q6_dot(w: [u8], x: [u8], stride: u64, sbs: u64, mut out: [f32], step: u64) {
+    let (r, l, left) = (q6_readers4(x, stride, sbs * 8), [Lanes16.zero(), Lanes16.zero(), Lanes16.zero(), Lanes16.zero()], w[0..sbs * 3360])
+    while left.len() >= 6720 {
+        let wp = left[0..6720]
+        let ((d00, d01), (d10, d11)) = (stored_scales_at(wp, 0), stored_scales_at(wp, 32))
+        q6_sb4_dot(wp[64..3392], r, 0, 0, 0, d00, d01, mut l)
+        q6_sb4_dot(wp[3392..6720], r, 256, 32, 64, d10, d11, mut l)
+        left = left[6720..]; for i in 0..4 { r[i] = r[i].skip(16) }
+    }
+    if left.len() >= 3360 {
+        let wb = left[0..3360]
+        let (d0, d1) = stored_scales_at(wb, 0)
+        q6_sb4_dot(wb[32..3360], r, 0, 0, 0, d0, d1, mut l)
+    }
+    for i in 0..4 { l[i].put(mut out, i * step) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn q6_chunk4_pairs(p0: u64, p1: u64, ql_off: u64, qh_off: u64, g0: u64, body: [u8], side: u64,
+    xv: [[u8]; 4], sc: [[u8]; 4], fx: [[u8]; 4], half: u64, d: simd<f32, 8>,
+    zu0: simd<u8, 32>, zu1: simd<u8, 32>, zu2: simd<u8, 32>, zu3: simd<u8, 32>, zi: simd<i8, 32>, mut l: [Lanes8; 4])
+{
+    let (g1, k0, foff) = (g0 + 1, half * 4, half * 4)
+    let (mask, sh4, ones, z) = (std.simd.u8x32.splat(15), std.simd.u8x32.splat(4), std.simd.i16x16.splat(1), std.simd.i16x16.splat(0))
+    let (ra0, ra1, ra2, ra3) = (std.simd.i32x8.splat(fix_word(fx[0], g0 * 8 + foff)), std.simd.i32x8.splat(fix_word(fx[1], g0 * 8 + foff)),
+        std.simd.i32x8.splat(fix_word(fx[2], g0 * 8 + foff)), std.simd.i32x8.splat(fix_word(fx[3], g0 * 8 + foff)))
+    let (rb0, rb1, rb2, rb3) = (std.simd.i32x8.splat(fix_word(fx[0], g1 * 8 + foff)), std.simd.i32x8.splat(fix_word(fx[1], g1 * 8 + foff)),
+        std.simd.i32x8.splat(fix_word(fx[2], g1 * 8 + foff)), std.simd.i32x8.splat(fix_word(fx[3], g1 * 8 + foff)))
+    for pair in 0..2 {
+        let (a0, a1, a2, a3) = (z, z, z, z)
+        let (b0, b1, b2, b3) = (z, z, z, z)
+        for j in 0..2 {
+            let k = k0 + pair * 2 + j
+            let (v, h) = (std.simd.u8x32.load(body, ql_off + k * 64), std.simd.u8x32.load(body, qh_off + k * 64))
+            let (w0, w1) = ((v & mask) | bits54_u32(h, p0), ((v >> sh4) & mask) | bits54_u32(h, p1))
+            let (o0, o1) = (g0 * 32 + k * 4, g1 * 32 + k * 4)
+            a0 = a0 + byte_pairs(opaque_i8(spread_four(xv[0], o0), zi), opaque_u8(w0, zu0))
+            b0 = b0 + byte_pairs(opaque_i8(spread_four(xv[0], o1), zi), opaque_u8(w1, zu0))
+            a1 = a1 + byte_pairs(opaque_i8(spread_four(xv[1], o0), zi), opaque_u8(w0, zu1))
+            b1 = b1 + byte_pairs(opaque_i8(spread_four(xv[1], o1), zi), opaque_u8(w1, zu1))
+            a2 = a2 + byte_pairs(opaque_i8(spread_four(xv[2], o0), zi), opaque_u8(w0, zu2))
+            b2 = b2 + byte_pairs(opaque_i8(spread_four(xv[2], o1), zi), opaque_u8(w1, zu2))
+            a3 = a3 + byte_pairs(opaque_i8(spread_four(xv[3], o0), zi), opaque_u8(w0, zu3))
+            b3 = b3 + byte_pairs(opaque_i8(spread_four(xv[3], o1), zi), opaque_u8(w1, zu3))
+        }
+        ra0 = ra0 + std.simd.i16x16.madd(a0, ones); ra1 = ra1 + std.simd.i16x16.madd(a1, ones)
+        ra2 = ra2 + std.simd.i16x16.madd(a2, ones); ra3 = ra3 + std.simd.i16x16.madd(a3, ones)
+        rb0 = rb0 + std.simd.i16x16.madd(b0, ones); rb1 = rb1 + std.simd.i16x16.madd(b1, ones)
+        rb2 = rb2 + std.simd.i16x16.madd(b2, ones); rb3 = rb3 + std.simd.i16x16.madd(b3, ones)
+    }
+    let (sa, sb) = ([ra0, ra1, ra2, ra3], [rb0, rb1, rb2, rb3])
+    for i in 0..4 {
+        l[i] = apply_q6k_8_half(apply_q6k_8_half(l[i], sa[i], body, g0, half, side, d, sc[i]), sb[i], body, g1, half, side, d, sc[i])
+    }
+}
+
+@inline(never) @overflow(wrap)
+priv fn q6_sb4_pairs(body: [u8], side: u64, xv: [[u8]; 4], sc: [[u8]; 4], fx: [[u8]; 4], d: simd<f32, 8>, mut l: [Lanes8; 4]) {
+    let (zu0, zu1) = (std.simd.u8x32.splat(0u8.black_box()), std.simd.u8x32.splat(0u8.black_box()))
+    let (zu2, zu3) = (std.simd.u8x32.splat(0u8.black_box()), std.simd.u8x32.splat(0u8.black_box()))
+    let zi = std.simd.i8x32.splat(0i8.black_box())
+    for h in 0..2 {
+        let (ql0, qh_off, g0) = (1280 + (2 * h) * 512 + side * 32, 256 + h * 512 + side * 32, 4 * h)
+        for half in 0..2 {
+            q6_chunk4_pairs(0, 1, ql0, qh_off, g0, body, side, xv, sc, fx, half, d, zu0, zu1, zu2, zu3, zi, mut l)
+            q6_chunk4_pairs(2, 3, ql0 + 512, qh_off, g0 + 2, body, side, xv, sc, fx, half, d, zu0, zu1, zu2, zu3, zi, mut l)
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn q6_sb4_8(sdot: bool, body: [u8], side: u64, r: [Q6Reader; 4], vo: u64, so: u64, fo: u64, d: simd<f32, 8>, mut l: [Lanes8; 4])
+{
+    let (xv, sc, fx) = q6_slices4(r, vo, so, fo)
+    if !sdot { q6_sb4_pairs(body, side, xv, sc, fx, d, mut l); return }
+    for c in 0..4 {
+        let (g0, g1) = (2 * c, 2 * c + 1)
+        for i in 0..4 {
+            let (al, ah, bl, bh) = q6k_half_sdot(c, body, side, xv[i])
+            l[i] = apply_q6k_8(l[i], al, ah, body, g0, side, d, sc[i])
+            l[i] = apply_q6k_8(l[i], bl, bh, body, g1, side, d, sc[i])
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn kstored4_q6_8_loop(sdot: bool, w: [u8], x: [u8], stride: u64, sbs: u64, mut out: [f32], step: u64) {
+    for side in 0..2 {
+        let (r, l, left) = (q6_readers4(x, stride, sbs * 8), [Lanes8.zero(); 4], w[0..sbs * 3360])
+        while left.len() >= 6720 {
+            let wp = left[0..6720]
+            q6_sb4_8(sdot, wp[64..3392], side, r, 0, 0, 0, std.simd.f16x8.load(wp, side * 16).to_f32(), mut l)
+            q6_sb4_8(sdot, wp[3392..6720], side, r, 256, 32, 64, std.simd.f16x8.load(wp, 32 + side * 16).to_f32(), mut l)
+            left = left[6720..]; for i in 0..4 { r[i] = r[i].skip(16) }
+        }
+        if left.len() >= 3360 {
+            let wb = left[0..3360]
+            q6_sb4_8(sdot, wb[32..3360], side, r, 0, 0, 0, std.simd.f16x8.load(wb, side * 16).to_f32(), mut l)
+        }
+        for i in 0..4 { l[i].put(mut out, i * step + side * 8) }
+    }
+}
+
+@inline(never) priv fn kstored4_q6_pairs(w: [u8], x: [u8], stride: u64, sbs: u64, mut out: [f32], step: u64) { kstored4_q6_8_loop(false, w, x, stride, sbs, mut out, step) }
+@inline(never) priv fn kstored4_q6_sdot(w: [u8], x: [u8], stride: u64, sbs: u64, mut out: [f32], step: u64) { kstored4_q6_8_loop(true, w, x, stride, sbs, mut out, step) }
