@@ -195,7 +195,7 @@ curl http://127.0.0.1:8080/v1/audio/speech -o answer.wav \
 | Field | Values | Default |
 |---|---|---|
 | `input` | Required. Up to 4096 characters | |
-| `voice` | One of the model's voices. A wrong name lists them all | the first; Kitten: one that suits the language |
+| `voice` | One of the model's voices. A wrong name lists them all | `aiden`; Kitten: one that suits the language |
 | `model` | The speaking model's name | that model |
 | `response_format` | `wav` or `pcm` (16-bit little-endian, mono, 24 kHz). There is no MP3 encoder | `wav` |
 | `instructions` | How to say it. Only the 1.7B model of Qwen takes this | none |

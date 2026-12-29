@@ -28,7 +28,7 @@ fn check_pair(path: str, codec: str, complaint: str) needs { std.sys.Fs } fails 
 
 /// Fails if `o` has an option that only a folder's voices know.
 fn check_only_kitten(o: Options) fails { Usage } {
-    for (name, given) in [("--even-loudness", o.even_loudness), ("--fast-voice", o.fast_voice)] {
+    for (name, given) in [("--own-loudness", o.own_loudness), ("--fast-voice", o.fast_voice)] {
         if given { fail Usage { message: "only the Kitten voices take $name" } }
     }
 }
@@ -212,7 +212,7 @@ fn speak_kitten(o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, 
     }
     let (tongue, voice) = folder.read(Part { text: text.clone(), voice: o.voice.clone(), language: o.language.clone(), directions: o.directions.clone() }) catch { Misread { message, .. } => fail Failure { message } }
     let speaker = folder.load(tongue)?
-    if o.even_loudness { speaker.even_out() }
+    if !o.own_loudness { speaker.even_out() }
     if o.fast_voice { speaker.quantize() }
     if !speaker.can_say(text) { fail Failure { message: silent().message } }
     let start = std.perf.now_ns()

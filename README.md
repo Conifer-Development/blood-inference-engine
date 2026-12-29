@@ -22,10 +22,10 @@ llama.cpp. The small models run far faster still: two minutes of English are wri
 ```console
 $ bie speak qwen-talker-0.6b-customvoice-Q8_0.gguf --codec qwen-tokenizer-12hz-Q8_0.gguf -o hello.wav \
     "Hello! I am a computer, and I can talk now."
-4.6 s of speech in 3.8 s (1.2 times real time)
+3.5 s of speech in 3.6 s (1.0 times real time)
 $ bie transcribe Qwen3-ASR-0.6B-Q8_0.gguf hello.wav --mmproj mmproj-Qwen3-ASR-0.6B-Q8_0.gguf
 Hello, I am a computer and I can talk now.
-English. 4.6 s of sound in 0.5 s (9.2 times real time), first text after 213.2 ms
+English. 3.5 s of sound in 0.5 s (7.2 times real time), first text after 137.6 ms
 ```
 
 This is real output from a virtual machine with 8 vCPUs (AMD EPYC). Your times will differ, and a server that is already
@@ -39,11 +39,11 @@ One archive holds builds for x86-64 with AVX2, x86-64 with AVX-512 VNNI, and arm
 starts the one that suits your CPU. They are static, so they run on any 64-bit Linux.
 
 ```bash
-curl -fLO https://github.com/Conifer-Development/blood-inference-engine/releases/download/v0.3.0/bie-0.3.0-linux.tar.gz
-curl -fLO https://github.com/Conifer-Development/blood-inference-engine/releases/download/v0.3.0/bie-0.3.0-linux.tar.gz.sha256
-sha256sum -c bie-0.3.0-linux.tar.gz.sha256
-tar xzf bie-0.3.0-linux.tar.gz
-bie-0.3.0-linux/install.sh          # into ~/.local, or name another directory
+curl -fLO https://github.com/Conifer-Development/blood-inference-engine/releases/download/v0.4.0/bie-0.4.0-linux.tar.gz
+curl -fLO https://github.com/Conifer-Development/blood-inference-engine/releases/download/v0.4.0/bie-0.4.0-linux.tar.gz.sha256
+sha256sum -c bie-0.4.0-linux.tar.gz.sha256
+tar xzf bie-0.4.0-linux.tar.gz
+bie-0.4.0-linux/install.sh          # into ~/.local, or name another directory
 ```
 
 Then [get the voice models](#voice).
@@ -115,6 +115,8 @@ The voices are `serena`, `vivian`, `uncle_fu`, `ryan`, `aiden`, `ono_anna`, `soh
 languages, and find out by themselves which one a text is in, though `--language` is safer for a short text.
 For Qwen voices, `bie` writes out numbers in English, Spanish, Italian and Portuguese before speaking.
 Without `--language`, it leaves digits alone when the words around them give too few clues.
+Without `--voice`, `aiden` speaks. In English, recognizers got about half as many words wrong with that voice as with `serena`, the default up to version 0.3.0.
+In a small test in the nine other languages, four sentences each, it did as well or better in eight, and about the same in Japanese.
 
 `qwen-talker-1.7b-customvoice-Q8_0.gguf` from the same place also takes directions, such as `--instructions "Slowly and
 sadly."`, at about half the speed. `bie` can't copy a voice from a recording.
@@ -170,6 +172,8 @@ These are medians over HTTP on a virtual machine with 8 vCPUs (AMD EPYC), with s
 
 - Take **Nano** if you can: it sounds better, and it has more voices. Take **Pico** for many listeners or a small computer.
 - Without `--voice`, Nano speaks as `iris` and Pico as `edith`.
+- The models' voices differ by up to 13 dB in loudness, and some distort. `bie` turns each one up or down by a fixed amount, so that they
+  are about equally loud ([measurements](src/kitten/MEASUREMENTS.md#loudness-of-the-voices)). `--own-loudness` leaves them as they are.
 - Take **Qwen3-TTS** for other languages, or for directions on how to speak.
 - Each voice speaks one language. Name the language, the voice, or both: `--voice sofia` is enough for Spanish. Without either, `bie` speaks
   English, whatever the text is in.
@@ -481,11 +485,12 @@ speak MODEL.gguf --codec FILE [text]
 speak KITTEN-FOLDER [text]
   --codec FILE      the decoder that makes sound of what the model says; a Kitten folder has its own
   -o FILE           write a WAV file; without it, the sound goes to standard output as it is made
-  --voice NAME      a wrong name lists them all (the first)
+  --voice NAME      a wrong name lists them all (aiden for Qwen, iris or edith for Kitten)
   --language NAME   (the model tells by the text); Kitten voices speak English unless this
                     or the voice says otherwise, and need the files of each language
   --speed X         from 0.25 to 4, for Kitten voices (1)
-  --even-loudness   make all Kitten voices about equally loud; also for serve --tts
+  --own-loudness    leave each Kitten voice as loud as its model makes it, and don't make
+                    them about equally loud; also for serve --tts
   --fast-voice      Kitten voices in 8 bits: faster, and a slightly different sound; also for serve --tts
   --instructions T  how to say it, for the 1.7B model
   --seed N          the same seed gives the same speech (0); Kitten voices have none

@@ -195,3 +195,9 @@ test "only a partial group waits one extra turn at startup" {
         }
     }
 }
+
+test "who names no voice gets Aiden, or else the first" {
+    assert usual_voice(["serena", "vivian", "aiden"]) == 2
+    assert usual_voice(["ann", "bo"]) == 0
+    assert usual_voice([]) == 0
+}

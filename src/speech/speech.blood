@@ -213,10 +213,10 @@ pub fn Engine.new(move speaker: bie.model.Speaker, data: [u8], slots: u64, ctx: 
 
 pub fn Engine.speaker(e: Engine) -> view bie.model.Speaker { e.net.speaker }
 
-/// Runs the default preface once in slot 0 so cold requests can copy its shared stem.
-pub fn Engine.warm(mut e: Engine, data: [u8], move opening: Vec<u32>) needs { std.tasks.Tasks } {
-    if e.isolate || e.net.speaker.voices.is_empty() || !e.free.contains(0) { return }
-    let pref = e.net.preface_rows(data, Preface { opening, voice: 0, language: .None })
+/// Runs the preface of `voice` once in slot 0 so cold requests can copy its shared stem.
+pub fn Engine.warm(mut e: Engine, data: [u8], move opening: Vec<u32>, voice: u64) needs { std.tasks.Tasks } {
+    if e.isolate || voice >= e.net.speaker.voices.len() || !e.free.contains(0) { return }
+    let pref = e.net.preface_rows(data, Preface { opening, voice, language: .None })
     let d = e.net.speaker.talker.config.dim
     let n = pref.len() / d
     if n == 0 || n > e.ctx { return }

@@ -35,22 +35,22 @@ test "speak with a folder writes a WAV file, the same as to a pipe but for its h
     }
 }
 
-test "--even-loudness leaves voices it doesn't know as they are, and is only for Kitten voices" {
+test "a voice whose loudness wasn't measured stays as it is, and --own-loudness is only for Kitten voices" {
     provide { Threaded } {
         put_folder()?
         for (path, more) in [("/m/a.wav", false), ("/m/b.wav", true)] {
             let args: Vec<str> = ["speak", "/k", "Hello world.", "-o", path.clone()]
-            if more { args.push("--even-loudness") }
+            if more { args.push("--own-loudness") }
             assert run_with(args, "", false)?.code == 0
         }
         assert std.sys.Fs.read("/m/a.wav")? == std.sys.Fs.read("/m/b.wav")?
         let others: Vec<Vec<str>> = [
-            ["speak", "/m/gone", "hi", "--codec", "/m/gone", "-o", "/m/x.wav", "--even-loudness"]
-            ["serve", "--tts", "/m/gone", "--codec", "/m/gone", "--even-loudness"]
+            ["speak", "/m/gone", "hi", "--codec", "/m/gone", "-o", "/m/x.wav", "--own-loudness"]
+            ["serve", "--tts", "/m/gone", "--codec", "/m/gone", "--own-loudness"]
         ]
         for args in mut others {
             let r = run_with(args, "", false)?
-            assert r.code == 2 && r.err.starts_with("bie: only the Kitten voices take --even-loudness\n")
+            assert r.code == 2 && r.err.starts_with("bie: only the Kitten voices take --own-loudness\n")
             args[args.len() - 1] = "--fast-voice"
             let r = run_with(args, "", false)?
             assert r.code == 2 && r.err.starts_with("bie: only the Kitten voices take --fast-voice\n")

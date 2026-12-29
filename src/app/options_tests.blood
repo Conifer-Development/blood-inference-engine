@@ -120,7 +120,7 @@ test "every option in the table is one the parser reads" {
         if option == "--repeat" || option == "-n" { continue }
         let command = takers.split(" ")[0].clone()
         let args: Vec<str> = [command.clone(), "m", option.clone()]
-        let switch = "--raw --no-think --stats --json --all --isolate --lookup --even-loudness --fast-voice".split(" ").contains(option)
+        let switch = "--raw --no-think --stats --json --all --isolate --lookup --own-loudness --fast-voice".split(" ").contains(option)
         if !switch { args.push(if option == "--top-p" || option == "--speed" { "1" } else if option == "--to" { "Q5_K" } else if option == "--format" { "json" } else { "7" }) }
         // What a voice command or a voice option can't go without.
         if command == "speak" && option != "--codec" { args.append_move(["--codec", "c"]) }

@@ -89,7 +89,11 @@ struct Mouth {
 priv struct Voices { codec: bie.codec.Codec, seats: Vec<bie.codec.Voice>, work: bie.codec.Workspace }
 
 /// What it takes to read a text for the speaker, apart from the network.
-struct Script { tok: bie.tok.Tokenizer, voices: Vec<str>, languages: Vec<str>, directed: bool }
+struct Script { tok: bie.tok.Tokenizer, voices: Vec<str>, usual: u64, languages: Vec<str>, directed: bool }
+
+/// The voice for those who name none. In English, recognizers got half as many of Aiden's words wrong as of Serena's, who comes first in
+/// Qwen's models. Other models speak with their first voice.
+fn usual_voice(names: [str]) -> u64 { names.find_index({ v => v == "aiden" }) ?? 0 }
 
 /// Positions one piece of a text has, for its tokens and its frames: more than a minute.
 priv const SPEECH_CTX: u64 = 1024
@@ -117,9 +121,11 @@ fn Mouth.new(f: bie.gguf.File, data: [u8], tables: bie.gguf.File, sound: [u8], s
     }
     let tok = words?
     let codec = filters? catch { e => fail Failure { message: "can't use the --codec file: ${codec_error(e)}" } }
+    let voices = [v.name.clone() for v in speaker.voices]
     let script = Script {
         tok
-        voices: [v.name.clone() for v in speaker.voices]
+        usual: usual_voice(voices)
+        voices
         languages: [l.name.clone() for l in speaker.languages]
         directed: speaker.directed
     }
@@ -268,13 +274,13 @@ struct Lines { opening: Vec<u32>, pieces: Vec<Vec<u32>>, voice: u64, language: s
 /// What is wrong with a request to speak: the field, and why.
 struct Misread { param: str, message: str }
 
-/// What to say, and how. An empty `voice` is the first one, and an empty `language` lets the model tell.
+/// What to say, and how. An empty `voice` is the usual one, and an empty `language` lets the model tell.
 struct Part { text: str, voice: str = "", language: str = "", directions: str = "" }
 
 fn Script.read(s: Script, part: Part) -> Lines fails { Misread } {
     let Part { text, voice, language, directions } = part
     let who = voice.trim().lower().replace(" ", "_")
-    let at: u64 = if who == "" { 0 } else {
+    let at: u64 = if who == "" { s.usual } else {
         s.voices.find_index({ v => v == who }) ?? fail Misread { param: "voice", message: "there is no voice \"$voice\", only ${std.text.join(s.voices, ", ")}" }
     }
     let want = language.trim().lower()

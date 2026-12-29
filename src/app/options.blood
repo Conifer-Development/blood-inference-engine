@@ -58,7 +58,7 @@ pub struct Options {
     pub codec: str = ""
     /// `serve`: the network that tells speech from noise in live transcription. Empty is none.
     pub voices: str = ""
-    /// `speak`: who speaks. Empty is the model's first voice.
+    /// `speak`: who speaks. Empty is the one that suits best.
     pub voice: str = ""
     /// Empty lets the model tell.
     pub language: str = ""
@@ -66,8 +66,8 @@ pub struct Options {
     pub directions: str = ""
     /// `speak`: how fast, for the Kitten voices.
     pub speed: f32 = 1.0
-    /// Make all Kitten voices about equally loud.
-    pub even_loudness: bool = false
+    /// Leave each Kitten voice as loud as the model makes it.
+    pub own_loudness: bool = false
     /// Use the Kitten voices with 8-bit weights.
     pub fast_voice: bool = false
     /// `speak`: the sound file to write. Empty is none, `-` is standard output.
@@ -92,7 +92,7 @@ pub struct Options {
 pub struct Usage { pub message: str }
 
 /// The version in package.blood.
-pub const VERSION: str = "0.3.0"
+pub const VERSION: str = "0.4.0"
 
 pub const HELP: str = "usage: bie <command> MODEL [text] [options]
 
@@ -116,11 +116,12 @@ speak MODEL.gguf --codec FILE [text]
 speak KITTEN-FOLDER [text]
   --codec FILE      the decoder that makes sound of what the model says; a Kitten folder has its own
   -o FILE           write a WAV file; without it, the sound goes to standard output as it is made
-  --voice NAME      a wrong name lists them all (the first)
+  --voice NAME      a wrong name lists them all (aiden for Qwen, iris or edith for Kitten)
   --language NAME   (the model tells by the text); Kitten voices speak English unless this
                     or the voice says otherwise, and need the files of each language
   --speed X         from 0.25 to 4, for Kitten voices (1)
-  --even-loudness   make all Kitten voices about equally loud; also for serve --tts
+  --own-loudness    leave each Kitten voice as loud as its model makes it, and don't make
+                    them about equally loud; also for serve --tts
   --fast-voice      Kitten voices in 8 bits: faster, and a slightly different sound; also for serve --tts
   --instructions T  how to say it, for the 1.7B model
   --seed N          the same seed gives the same speech (0); Kitten voices have none
@@ -206,7 +207,7 @@ priv const TAKERS: [(str, str); 47] = [
     ("--language", "speak transcribe")
     ("--instructions", "speak")
     ("--speed", "speak")
-    ("--even-loudness", "speak serve")
+    ("--own-loudness", "speak serve")
     ("--fast-voice", "speak serve")
     ("--mmproj", "transcribe serve")
     ("--context", "transcribe")
@@ -323,7 +324,7 @@ pub fn parse_args(args: [str]) -> Options fails { Usage } {
         let equals: Option<u64> = if arg.starts_with("--") { (try arg.find("=")).ok() } else { .None }
         let name = arg[..equals ?? arg.len()]
         check_taken(command, name)?
-        if name == "--raw" || name == "--no-think" || name == "--lookup" || name == "--isolate" || name == "--stats" || name == "--json" || name == "--all" || name == "--even-loudness" || name == "--fast-voice" {
+        if name == "--raw" || name == "--no-think" || name == "--lookup" || name == "--isolate" || name == "--stats" || name == "--json" || name == "--all" || name == "--own-loudness" || name == "--fast-voice" {
             if equals.is_some() { fail Usage { message: "$name takes no value" } }
             match name {
                 "--raw" => { o.raw = true }
@@ -332,7 +333,7 @@ pub fn parse_args(args: [str]) -> Options fails { Usage } {
                 "--isolate" => { o.isolate = true }
                 "--stats" => { o.stats = true }
                 "--json" => { o.json = true }
-                "--even-loudness" => { o.even_loudness = true }
+                "--own-loudness" => { o.own_loudness = true }
                 "--fast-voice" => { o.fast_voice = true }
                 _ => { o.all = true }
             }

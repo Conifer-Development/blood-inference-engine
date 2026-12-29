@@ -246,7 +246,7 @@ priv fn serve_files(s: Shelf, o: Options, loaded: () -> ()) needs {
     let kits: Vec<Kit> = []
     if is_kitten(o.speaker) {
         let k = Kit.open(o.speaker)?
-        if o.even_loudness { k.even_out() }
+        if !o.own_loudness { k.even_out() }
         if o.fast_voice { k.quantize() }
         options.speaker_id = k.id.clone()
         options.wav_head = bie.audio.wav_header(bie.say.RATE, .None)
@@ -255,7 +255,7 @@ priv fn serve_files(s: Shelf, o: Options, loaded: () -> ()) needs {
     } else if o.speaker != "" {
         let m = Mouth.new(read_tables(o.speaker, s.mouth)?, s.mouth, read_tables(o.codec, s.codec)?, s.codec, o.slots, o.batch, loaded)?
         m.engine.isolate = o.isolate
-        m.engine.warm(s.mouth, bie.speech.opening(m.script.tok, ""))
+        m.engine.warm(s.mouth, bie.speech.opening(m.script.tok, ""), m.script.usual)
         options.speaker_id = file_stem(o.speaker)
         options.wav_head = bie.audio.wav_header(bie.codec.RATE, .None)
         desk.mouth = .Some(m.script.clone())

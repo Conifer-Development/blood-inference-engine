@@ -379,7 +379,7 @@ test "isolate also skips the projected opening cache" {
         let data = bie.model.tiny_speaker(32, "", ("", 0))
         let e = Engine.new(bie.model.Speaker.load(bie.gguf.parse(data)?)?, data, 1, 64, 1)
         e.isolate = true
-        e.warm(data, [1, 2, 3])
+        e.warm(data, [1, 2, 3], 0)
         let events: Vec<Event> = []
         for id in [1u64, 3] {
             e.submit(ask(id, [[4, 5]], 0, 1))?
@@ -400,7 +400,7 @@ test "warming between rounds cannot overwrite an active slot" {
         while e.has_work() {
             let events: Vec<Event> = []
             e.step(data, mut events) { _, _, codes, mut _ => for c in codes { got.push(c) } }
-            e.warm(data, [7, 8, 9])
+            e.warm(data, [7, 8, 9], 0)
         }
         assert got == want[0].codes
     }

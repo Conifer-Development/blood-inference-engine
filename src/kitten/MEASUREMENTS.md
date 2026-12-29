@@ -577,7 +577,7 @@ Qwen3-ASR got one announcement right in all six languages on both models. No bli
 
 ## Loudness of the voices
 
-`--even-loudness` of `bie speak` and `bie serve --tts` multiplies each voice by a fixed number from `level.blood`. Without it nothing changes.
+`bie speak` and `bie serve --tts` multiply each voice by a fixed number from `level.blood`. With `--own-loudness` they don't, and the samples are the network's own.
 
 Measured on 28 December 2026 with all 53 voices that `bie` can use (24 in Pico, 29 in Nano), on the network's own samples, before anything is
 cut off at full scale. Loudness is that of ITU-R BS.1770, and `ffmpeg`'s `ebur128` gave the same to 0.1 dB on two files. True peaks are at
@@ -596,7 +596,7 @@ A gain aims at -21 LUFS, but leaves the highest sample that we measured at -0.5 
 of Pico and a few others, which stay up to 3 dB quieter than the rest. The gains come from 48 sentences for each English voice and 20 for each other one. On other texts (63 for
 English, 12 of them long, and 16 for the rest):
 
-| | Without | With `--even-loudness` |
+| | With `--own-loudness` | As `bie` speaks |
 |---|---|---|
 | Median loudness of a voice, all 53 | -26.4 to -13.7 LUFS | -24.1 to -20.5 LUFS |
 | The same, the 14 English voices | -24.1 to -13.9 LUFS | -21.1 to -20.5 LUFS |
