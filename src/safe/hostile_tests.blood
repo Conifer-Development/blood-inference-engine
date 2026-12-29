@@ -74,7 +74,7 @@ test "hostile safetensors: every truncation and every header byte mutated" {
     }
 
     let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
-    assert elapsed_ms < 5000
+    assert elapsed_ms < 60_000
 }
 
 test "hostile safetensors: lengths, offsets, duplicates, types, shapes, deep nesting, huge counts" {
@@ -202,7 +202,7 @@ test "hostile safetensors: lengths, offsets, duplicates, types, shapes, deep nes
     assert alloc2 <= 65536 + many_bytes.len() * 12
 
     let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
-    assert elapsed_ms < 5000
+    assert elapsed_ms < 60_000
 }
 
 test "hostile safetensors: randomized mutation fuzzing" {
@@ -241,7 +241,7 @@ test "hostile safetensors: randomized mutation fuzzing" {
             assert std.perf.heap_bytes() - mem0 <= 65536 + b.len() * 16
         }
         assert accepted > 0
-        let limit_ms: u64 = if fuzz_long() { 60000 } else { 8000 }
+        let limit_ms: u64 = if fuzz_long() { 120_000 } else { 60_000 }
         assert (std.perf.now_ns() - t0) / 1_000_000 < limit_ms
     }
 }

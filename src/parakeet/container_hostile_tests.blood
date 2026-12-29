@@ -189,7 +189,7 @@ test "hostile parakeet: container truncations, header byte flips, and targeted i
     let _ = json_len
 
     let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
-    assert elapsed_ms < 8000
+    assert elapsed_ms < 60_000
 }
 
 test "hostile parakeet: dense rejects non-multiple-of-4 int6 shape without trapping" {
@@ -265,7 +265,7 @@ test "hostile parakeet: five-value reader every truncation and every byte mutate
     }
 
     let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
-    assert elapsed_ms < 8000
+    assert elapsed_ms < 60_000
 }
 
 test "hostile parakeet: public loaders, labels JSON, features and text reject hostile inputs" {

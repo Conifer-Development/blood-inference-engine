@@ -41,7 +41,7 @@ jobs:
       - name: Serve a real model to the openai client
         run: |
           python3 -m venv /tmp/venv
-          /tmp/venv/bin/pip install -q openai prometheus_client
+          /tmp/venv/bin/pip install -q "openai[realtime]" prometheus_client
           /tmp/venv/bin/python tests/serve_real.py /tmp/bie ~/models/SmolLM2-135M-Instruct-Q8_0.gguf
       - name: Attack the server with bad requests, overload and lost clients
         run: |

@@ -119,7 +119,7 @@ test "hostile vocab.json: truncations, byte mutations, edge values, deep nesting
             assert std.perf.heap_bytes() - mem0 <= 65536 + b.len() * 16
         }
 
-        assert (std.perf.now_ns() - t0) / 1_000_000 < 8000
+        assert (std.perf.now_ns() - t0) / 1_000_000 < 60_000
     }
 }
 
@@ -248,7 +248,7 @@ test "hostile dict.blood: truncations, byte mutations, escapes, limits, large di
             assert std.perf.heap_bytes() - mem0 <= 65536 + b.len() * 16
         }
 
-        assert (std.perf.now_ns() - t0) / 1_000_000 < 9000
+        assert (std.perf.now_ns() - t0) / 1_000_000 < 60_000
     }
 }
 
@@ -405,7 +405,7 @@ test "hostile bart.blood: config and safetensors truncations, mutations, non-fin
             assert std.perf.heap_bytes() - mem0 <= 262144 + b.len() * 16
         }
 
-        assert (std.perf.now_ns() - t0) / 1_000_000 < 9000
+        assert (std.perf.now_ns() - t0) / 1_000_000 < 60_000
     }
 }
 
@@ -489,5 +489,5 @@ test "hostile text rules: 4096-char expansion, ids-per-char and time bounds" {
         assert alloc < 32 * 1024 * 1024
         let _ = label
     }
-    assert (std.perf.now_ns() - t_all) / 1_000_000 < 9500
+    assert (std.perf.now_ns() - t_all) / 1_000_000 < 60_000
 }

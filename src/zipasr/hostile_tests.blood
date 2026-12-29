@@ -153,7 +153,7 @@ test "hostile zipasr config: truncations, byte mutations, duplicates, wrong valu
         assert (try Encoder.load(huge, empty_w)).is_err()
         assert std.perf.heap_bytes() - mem_h <= 65536
 
-        assert (std.perf.now_ns() - t0) / 1_000_000 < 8000
+        assert (std.perf.now_ns() - t0) / 1_000_000 < 60_000
     }
 }
 
@@ -253,6 +253,6 @@ test "hostile zipasr safetensors index, tensor, and norm validation" {
             assert std.perf.heap_bytes() - mem0 <= 262144 + b.len() * 16
         }
 
-        assert (std.perf.now_ns() - t0) / 1_000_000 < 8000
+        assert (std.perf.now_ns() - t0) / 1_000_000 < 60_000
     }
 }

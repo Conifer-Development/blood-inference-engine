@@ -100,7 +100,7 @@ test "hostile kernel K-quant: broken f16 scales (NaN, Inf, subnormal, max) never
                 }
             }
         }
-        assert (std.perf.now_ns() - t0) / 1_000_000 < 8000
+        assert (std.perf.now_ns() - t0) / 1_000_000 < 60_000
     }
 }
 

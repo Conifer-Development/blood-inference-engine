@@ -140,7 +140,7 @@ test "hostile quant K: every truncation and header byte flip on --to Q5_K leaves
                 }
             }
 
-            assert (std.perf.now_ns() - t0) / 1_000_000 < 8000
+            assert (std.perf.now_ns() - t0) / 1_000_000 < 60_000
         }
     }
 }

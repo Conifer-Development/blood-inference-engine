@@ -56,32 +56,46 @@ priv fn noisy_encoder(mut rng: std.rand.Rng, unit: bie.kernel.Unit) -> Encoder {
     }
 }
 
-test "a block has the same bits step by step and split up, for any number of rows and workers" {
-    provide { std.tasks.PoolTasks } {
-        // Workers split the recording by channel with the first kernel, and by time with the other.
-        for unit in [bie.kernel.Unit.Dot, .Madd] {
-            let rng = std.rand.seeded(41)
-            let e = noisy_encoder(mut rng, unit)
-            // One workspace for all, so that each run finds the leftovers of another length.
-            let w = Workspace.new()
-            for n in [320u64, 1, 7, 8, 9, 31, 64, 65, 319] {
-                let (lo, count) = want_range(n)
-                let pos = noise(mut rng, 8 * head_stride_of(count), 0.2)
-                let x = noise(mut rng, n * 1024, 2.0)
-                let want: Vec<f32> = []
-                grow(mut w.x, (n + 8) * 1024)
-                grow(mut w.a, (n + 8) * 1024)
-                for width in [1u64, 2, 3, 8, 16] {
-                    let _ = std.slice.copy_from(mut w.x.slice_mut(0, n * 1024), x)
-                    provide { Wide(width) } {
-                        if width == 1 { step_block(e, 0, pos, lo, n, mut w) } else { fused_block(e, 0, pos, lo, n, mut w) }
-                    }
-                    if width == 1 { want = w.x.slice(0, n * 1024) }
-                    for j in 0..n * 1024 { assert w.x[j].to_bits() == want[j].to_bits() && want[j].is_finite() }
-                }
+/// Checks that a block has the same bits step by step and split up, for recordings of `lengths` rows and any number of workers.
+priv fn check_splits(unit: bie.kernel.Unit, lengths: [u64]) needs { std.tasks.Tasks } {
+    let rng = std.rand.seeded(41)
+    let e = noisy_encoder(mut rng, unit)
+    // One workspace for all, so that each run finds the leftovers of another length.
+    let w = Workspace.new()
+    for n in lengths {
+        let (lo, count) = want_range(n)
+        let pos = noise(mut rng, 8 * head_stride_of(count), 0.2)
+        let x = noise(mut rng, n * 1024, 2.0)
+        let want: Vec<f32> = []
+        grow(mut w.x, (n + 8) * 1024)
+        grow(mut w.a, (n + 8) * 1024)
+        for width in [1u64, 2, 3, 8, 16] {
+            let _ = std.slice.copy_from(mut w.x.slice_mut(0, n * 1024), x)
+            provide { Wide(width) } {
+                if width == 1 { step_block(e, 0, pos, lo, n, mut w) } else { fused_block(e, 0, pos, lo, n, mut w) }
             }
+            if width == 1 { want = w.x.slice(0, n * 1024) }
+            for j in 0..n * 1024 { assert w.x[j].to_bits() == want[j].to_bits() && want[j].is_finite() }
         }
     }
+}
+
+// Workers split the recording by channel with the first kernel, and by time with the other. These are four tests, since each takes a slow machine
+// most of a minute.
+test "a block split by channel has the same bits, for few rows after many" {
+    provide { std.tasks.PoolTasks } { check_splits(.Dot, [320, 1, 7, 8, 9, 31]) }
+}
+
+test "a block split by channel has the same bits, for many rows after few" {
+    provide { std.tasks.PoolTasks } { check_splits(.Dot, [64, 65, 319]) }
+}
+
+test "a block split by time has the same bits, for few rows after many" {
+    provide { std.tasks.PoolTasks } { check_splits(.Madd, [320, 1, 7, 8, 9, 31]) }
+}
+
+test "a block split by time has the same bits, for many rows after few" {
+    provide { std.tasks.PoolTasks } { check_splits(.Madd, [64, 65, 319]) }
 }
 
 test "rows of zeros, tiny and huge values are exact enough, and nothing hides NaN or infinity" {

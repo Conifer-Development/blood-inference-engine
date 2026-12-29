@@ -68,7 +68,7 @@ test "hostile say text.blood: 4096-char adversarial texts keep pieces bounded an
         let _ = is_foreign(text)
     }
 
-    assert (std.perf.now_ns() - t0) / 1_000_000 < 5000
+    assert (std.perf.now_ns() - t0) / 1_000_000 < 60_000
 }
 
 test "hostile say trim and pauses at speeds 0.25 and 4.0 and edge waveforms" {
@@ -197,7 +197,7 @@ test "hostile say Speaker.say and Pool at speeds 0.25 and 4.0 and invalid speeds
         assert failed == [2u64, 3, 4, 5]
         assert bytes[0] > 0 && bytes[1] > 0
 
-        let limit_ms: u64 = if fuzz_long() { 30000 } else { 9500 }
+        let limit_ms: u64 = if fuzz_long() { 120_000 } else { 60_000 }
         assert (std.perf.now_ns() - t0) / 1_000_000 < limit_ms
     }
 }

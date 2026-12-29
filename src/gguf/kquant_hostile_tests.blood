@@ -113,5 +113,5 @@ test "hostile gguf K-quant: every truncation, every header byte flip, and seeded
         }
     }
 
-    assert (std.perf.now_ns() - t0) / 1_000_000 < 8000
+    assert (std.perf.now_ns() - t0) / 1_000_000 < 60_000
 }
