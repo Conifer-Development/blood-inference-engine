@@ -60,6 +60,7 @@ priv fn script(job: bie.server.Job) -> (Vec<str>, u64) {
         .Write(tokens) => tokens.clone()
         .Speak { pieces, .. } => pieces[0].clone()
         .Say { text, .. } => [std.text.char_count(text).to_u32()]
+        .Hear { samples, .. } => [samples.len().to_u32()]
         .Listen { samples, language, context } => return (["heard", "${samples[0].to_u64()}", "bytes", "in", language.clone(), "with", "${context[0]}"], 1)
     }
     for t in prompt {

@@ -38,16 +38,27 @@ pub struct Config {
     pub language: str = ""
 }
 
+/// What a client says about a recording, already checked against what the model can do.
+@derive(Eq, Show)
+pub struct Hints {
+    /// The language spoken, or empty to let the model find it.
+    pub language: str = ""
+    /// Words that may come up.
+    pub context: str = ""
+}
+
 /// A decoded part. Only timed requests keep word boundaries and token IDs.
 pub struct Transcript {
     pub text: str = ""
     pub tokens: u64 = 0
     pub words: Vec<Word> = []
+    /// The language of this part, from a model that tells and has none in its [[Config]].
+    pub language: str = ""
 }
 
 /// One part checked out by a worker hand.
 pub linear struct Part {
-    pub id: u64, pub place: u64, pub from: u64, pub to: u64, pub timed: bool
+    pub id: u64, pub place: u64, pub from: u64, pub to: u64, pub timed: bool, pub hints: Hints
     priv samples: std.sync.Shared<Vec<f32>>
 }
 
@@ -62,7 +73,7 @@ priv linear struct Recording {
     id: u64, arrival: u64, total: u64, turn: u64
     samples: Option<std.sync.Shared<Vec<f32>>>
     cursor: u64 = 0, taken: u64 = 0, sent: u64 = 0
-    timed: bool, words: Vec<Word> = []
+    timed: bool, words: Vec<Word> = [], hints: Hints, languages: Vec<str> = []
     early: Map<u64, Transcript> = Map.new()
     said: str = "", tokens: u64 = 0
 }
@@ -123,7 +134,7 @@ pub fn Pool.release(move p: Pool) {
 
 /// Submits a recording in O(1) without copying or pre-cutting `r.samples`.
 pub fn Pool.submit(p: Pool, move r: bie.zipfront.Request) {
-    let bie.zipfront.Request { id, samples, timed } = move r
+    let bie.zipfront.Request { id, samples, timed, hints } = move r
     if samples.is_empty() {
         let notify = p.board.with { mut b =>
             if b.closed { return false }
@@ -140,7 +151,7 @@ pub fn Pool.submit(p: Pool, move r: bie.zipfront.Request) {
         let arrival = b.next_arrival
         b.next_arrival += 1
         let turn = b.clock
-        b.recs.push_linear(Recording { id, arrival, timed, samples: .Some(shared.share()), total, turn })
+        b.recs.push_linear(Recording { id, arrival, timed, hints: move hints, samples: .Some(shared.share()), total, turn })
         if b.next(p.lanes).is_none() { return 0u64 }
         if total <= b.cfg.max_short { return 1u64 }
         if b.cfg.first_urgent { return std.num.min(2u64, std.num.min(p.lanes, b.limit)) }
@@ -304,6 +315,7 @@ pub fn Pool.take(p: Pool, hand: u64, cut: ([f32], u64) -> u64 from {}) -> (Optio
         let .Some((k, tier)) = b.next(p.lanes) else { return (.None, .None, false) }
         let rec = (try b.recs.swap_remove(k)).ok() ?? return (.None, .None, false)
         let timed = rec.timed
+        let hints = rec.hints.clone()
         let from = rec.cursor
         let to = match rec.samples { .Some(s) => s.with { pcm => cut(pcm, from) }, .None => rec.total }
         let handle = match rec.samples {
@@ -326,7 +338,7 @@ pub fn Pool.take(p: Pool, hand: u64, cut: ([f32], u64) -> u64 from {}) -> (Optio
         b.recs.push_linear(move rec)
         b.at[hand] = .Some(Work { arrival, place, tier, span: to - from })
         share(b, p.widths.view_linear())
-        (.Some(Part { id, place, from, to, timed, samples: move handle }), move dropped, b.next(p.lanes).is_some())
+        (.Some(Part { id, place, from, to, timed, hints: move hints, samples: move handle }), move dropped, b.next(p.lanes).is_some())
     }
     if move to_drop is .Some(s) { s.release() }
     (move task, more)
@@ -362,18 +374,19 @@ pub fn Pool.put_back(p: Pool, hand: u64, move result: Result<Transcript, str>) {
         }
         let emitted = false
         while move rec.early.remove(rec.sent) is .Some(part) {
-            let Transcript { text, tokens, words } = move part
+            let Transcript { text, tokens, words, language } = move part
             if rec.timed { rec.words.append_move(move words) }
             rec.sent += 1
             rec.tokens += tokens
             if text.is_empty() { continue }
+            if language != "" && !rec.languages.contains(language) { rec.languages.push(language) }
             let piece = if rec.said.is_empty() { text.clone() } else { " $text" }
             rec.said.push(piece)
             b.ready.push(.Text { id, text: move piece })
             emitted = true
         }
         if rec.cursor >= rec.total && rec.sent == rec.taken {
-            let languages: Vec<str> = if b.cfg.language != "" && !rec.said.is_empty() { [b.cfg.language.clone()] } else { [] }
+            let languages: Vec<str> = if b.cfg.language != "" && !rec.said.is_empty() { [b.cfg.language.clone()] } else { std.mem.take(mut rec.languages) }
             let done_text = std.mem.take(mut rec.said)
             b.ready.push(.Done { id, text: move done_text, languages: move languages, words: std.mem.take(mut rec.words), prompt_tokens: 0, completion_tokens: rec.tokens })
             return (true, wakes, .Some(move rec))

@@ -94,14 +94,14 @@ test "the CPUs are shared by those that have work" {
 
 priv fn recording(id: u64, seconds: u64) -> bie.server.Job {
     let samples = Vec.filled<f32>(seconds * 16000, 0.25)
-    bie.server.Job { id, work: .Listen { samples, language: "", context: [] }, max_tokens: 0, temperature: 0.0, top_p: 1.0, top_k: 0, seed: 0, stops: [] }
+    bie.server.Job { id, work: .Hear { samples, hints: bie.hear.Hints {} }, max_tokens: 0, temperature: 0.0, top_p: 1.0, top_k: 0, seed: 0, stops: [] }
 }
 
 test "rounds of the server with SpeedASR: text in order, one end each, and a cancelled recording" {
     provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Clock.Live } {
-        let desk = Desk { english: true }
+        let desk = Desk { folder: .Some(.SpeedAsr) }
         let wav = bie.audio.write_wav(Vec.filled<f32>(16000, 0.25), 16000)
-        assert desk.read(.Recording { file: wav.clone(), language: "en-GB", context: " " }) is .Ok(.Listen { language: "", .. })
+        assert desk.read(.Recording { file: wav.clone(), language: "en-GB", context: " " }) is .Ok(.Hear { .. })
         assert desk.read(.Recording { file: wav.clone(), language: "fr", context: "" }) is .Err(.Bad { param: "language", .. })
         assert desk.read(.Recording { file: wav, language: "", context: "Olaf" }) is .Err(.Bad { param: "prompt", .. })
         let .Err(.Bad { param: "file", message: bad_msg }) = desk.read(.Recording { file: [1, 2, 3], language: "", context: "" }) else { assert false; return }
@@ -129,8 +129,8 @@ test "rounds of the server with SpeedASR: text in order, one end each, and a can
             mp3_tiny[base + 2] = 0x48
             mp3_tiny[base + 3] = 0xc0
         }
-        assert desk.read(.Recording { file: flac_tiny.clone(), language: "", context: "" }) is .Ok(.Listen { samples: flac_s, .. }) && flac_s.len() == 16 && flac_s[0] == 0.25
-        assert desk.read(.Recording { file: mp3_tiny.clone(), language: "", context: "" }) is .Ok(.Listen { samples: mp3_s, .. }) && mp3_s.len() == 1152
+        assert desk.read(.Recording { file: flac_tiny.clone(), language: "", context: "" }) is .Ok(.Hear { samples: flac_s, .. }) && flac_s.len() == 16 && flac_s[0] == 0.25
+        assert desk.read(.Recording { file: mp3_tiny.clone(), language: "", context: "" }) is .Ok(.Hear { samples: mp3_s, .. }) && mp3_s.len() == 1152
         provide { std.sys.Stdio.Capture } {
             std.sys.Fs.write("/misnamed.wav", flac_tiny)?
             std.sys.Fs.write("/misnamed.bin", mp3_tiny)?

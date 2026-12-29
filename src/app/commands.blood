@@ -56,7 +56,7 @@ priv fn run(o: Options) -> u8 needs {
     }
 }
 
-/// Runs a command that also takes the folder of a Kitten model, SpeedASR or Phonon. Answers whether the model was one.
+/// Runs a command that also takes the folder of a model. Answers whether the model was one.
 priv fn on_folder(o: Options) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Usage, Failure } {
     let folder = is_kitten(o.model)
     if o.command == "speak" {
@@ -69,13 +69,13 @@ priv fn on_folder(o: Options) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.s
     if o.command == "transcribe" {
         if is_dir(o.text[0]) && !is_dir(o.model) { fail Usage { message: "the model comes first, then the recording: bie transcribe ${o.text[0]} ${o.model}" } }
         check_ears(o.model, o.encoder, "transcribe needs --mmproj, the file of the audio encoder")?
-        if is_speedasr(o.model) { transcribe_fast(o)? } else if is_phonon(o.model) { transcribe_spoken(o)? }
+        if family_at(o.model) is .Some(f) { transcribe_folder(f, o)? }
         else if o.format.is_some() { fail Usage { message: "Qwen3-ASR has no timestamps. Use --format text or a SpeedASR, Phonon or Parakeet folder" } }
         else { return false }
         return true
     }
     if o.command != "inspect" { return false }
-    if folder { inspect_kitten(o)? } else if is_speedasr(o.model) { inspect_speedasr(o)? } else if is_phonon(o.model) { inspect_phonon(o)? } else { return false }
+    if folder { inspect_kitten(o)? } else if family_at(o.model) is .Some(f) { f.inspect(o)? } else { return false }
     true
 }
 
@@ -167,9 +167,10 @@ priv fn serve(o: Options) -> u8 needs {
     if o.voices != "" && !is_speedasr(o.listener) { fail Usage { message: "--vad needs a SpeedASR folder as --asr: nothing else transcribes while someone talks" } }
     let folder = is_kitten(o.speaker)
     if !folder { check_only_kitten(o)? }
+    let family = family_at(o.listener)
     let writer = open_if(o.model)?
     defer close_if(move writer)
-    let ears: Option<std.ReadMap> = if is_speedasr(o.listener) || is_phonon(o.listener) { .None } else { open_if(o.listener)? }
+    let ears: Option<std.ReadMap> = if family.is_some() { .None } else { open_if(o.listener)? }
     defer close_if(move ears)
     let encoder = open_if(o.encoder)?
     defer close_if(move encoder)
@@ -222,21 +223,13 @@ priv fn serve_files(s: Shelf, o: Options, loaded: () -> ()) needs {
         desk.writer = .Some((r.tok.clone(), r.ctx))
         house.writer.push(move r)
     }
-    let quick: Vec<Ear> = []
-    let broad: Vec<Phonon> = []
-    if is_speedasr(o.listener) {
-        let e = Ear.load(o.listener)?
-        options.listener_id = e.id.clone()
+    let ears: Vec<Listener> = []
+    if family_at(o.listener) is .Some(f) {
+        let l = f.load(o.listener)?
+        options.listener_id = l.id()
         options.timestamps = true
-        desk.english = true
-        quick.push(move e)
-    } else if is_phonon(o.listener) {
-        let x = Phonon.load(o.listener)?
-        options.listener_id = x.id.clone()
-        options.timestamps = true
-        desk.broad = true
-        desk.original = is_original(o.listener)
-        broad.push(move x)
+        desk.folder = .Some(f)
+        ears.push(move l)
     } else if o.listener != "" {
         let e = new_ears(read_tables(o.listener, s.ears)?, s.ears, read_tables(o.encoder, s.encoder)?, o.slots, o.batch, loaded)?
         options.listener_id = file_stem(o.listener)
@@ -262,7 +255,7 @@ priv fn serve_files(s: Shelf, o: Options, loaded: () -> ()) needs {
         house.mouth.push(move m)
     }
     loaded()
-    house.run_beside(s, options, desk, kits, quick, broad)?
+    house.run_beside(s, options, desk, kits, ears)?
 }
 
 /// Loads the network that tells speech from noise.

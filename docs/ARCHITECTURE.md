@@ -303,6 +303,10 @@ in file order. The first 20 speakers set the offsets and the last 20 test them. 
 with `difflib.SequenceMatcher` and `autojunk=False`. Measure only exact matches. The offsets are for both boundaries and all languages,
 though the reference recordings are English.
 
+`src/app/listeners.blood` is the one place in the app that tells these models apart: `Family` finds the one in a folder and checks a client's hints, and
+`Listener` is a loaded one. A new model that listens gets a case in each function there. `Hints` travel with a recording to every `Part`, and a model that
+finds the language puts it in its `Transcript`.
+
 ### SpeedASR: `bie.zipfront`, `bie.zipasr` and `bie.safe`
 
 ```blood

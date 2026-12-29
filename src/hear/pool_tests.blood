@@ -153,3 +153,20 @@ test "cancel while paused, allow(0) resume, empty clips, and empty language tag"
     p.close()
     p.release()
 }
+
+test "a part carries the hints, and the languages of parts with words are told once each, in order" {
+    let p = Pool.new(1, 1, Config { max_short: 320_000 })
+    p.submit(bie.zipfront.Request { id: 1, samples: make_sound(60), hints: Hints { language: "de", context: "Blut" } })
+    for language in ["de", "", "en", "de"] {
+        let (maybe, _) = p.take(0, cut_16s)
+        let .Some(part) = move maybe else { assert false; return }
+        assert part.hints == Hints { language: "de", context: "Blut" }
+        part.consume { _ => () }
+        p.put_back(0, .Ok(Transcript { text: if language == "" { "" } else { "a" }, tokens: 1, language: language.clone() }))
+    }
+    let last: Vec<str> = []
+    for e in p.events(0) { if e is .Done { languages, .. } { last = languages.clone() } }
+    assert last == ["de", "en"]
+    p.close()
+    p.release()
+}

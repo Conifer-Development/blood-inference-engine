@@ -82,22 +82,6 @@ fn check_spoken(model: str, language: str, context: str) fails { Misread } {
     if context.trim() != "" { fail Misread { param: "prompt", message: "$model can't be told what may come up" } }
 }
 
-/// `transcribe` with a folder.
-fn transcribe_spoken(o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Usage, Failure } {
-    let model = if is_original(o.model) { "Parakeet" } else { "Phonon" }
-    check_spoken(model, o.language, o.context) catch {
-        Misread { param: "prompt", message } => fail Usage { message: "$message: leave out --context" }
-        Misread { message, .. } => fail Failure { message }
-    }
-    let samples = sound_at(o.text[0])?
-    let x = Phonon.load(o.model)?
-    if o.language != "" { note("$model finds the language itself: --language changes nothing") }
-    let width = std.tasks.Tasks.width()
-    write_down(bie.parakeet.new_pool(width), move samples, o.format) { pool =>
-        bie.parakeet.run_pool(pool, x.front, x.encoder)
-    }?
-}
-
 /// `inspect` with a folder.
 fn inspect_phonon(o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Failure } {
     let original = is_original(o.model)

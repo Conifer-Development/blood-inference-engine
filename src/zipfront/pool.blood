@@ -1,8 +1,8 @@
 /// SpeedASR transcription pool, backed by the shared [[bie.hear.Pool]].
 namespace bie.zipfront
 
-/// One transcription request (mono 16 kHz samples), matching `bie.listen.Request`.
-pub struct Request { pub id: u64, pub samples: Vec<f32>, pub timed: bool = false }
+/// One transcription request (mono 16 kHz samples).
+pub struct Request { pub id: u64, pub samples: Vec<f32>, pub timed: bool = false, pub hints: bie.hear.Hints = bie.hear.Hints {} }
 
 /// Events emitted by [[Pool.events]] and [[bie.hear.Pool.events]].
 @derive(Eq, Show)

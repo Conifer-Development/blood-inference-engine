@@ -46,10 +46,10 @@ test "what the folder of Phonon can't do is said in one line" {
 
 test "a language that Phonon has changes nothing, and any other is refused with the whole list" {
     provide { std.sys.Clock.Live } {
-        let desk = Desk { broad: true }
+        let desk = Desk { folder: .Some(.Phonon) }
         let wav = bie.audio.write_wav(Vec.filled<f32>(16000, 0.25), 16000)
         for language in ["", "auto", "de", "German", " GERMAN ", "pt-BR", "uk"] {
-            assert desk.read(.Recording { file: wav.clone(), language: language.clone(), context: " " }) is .Ok(.Listen { language: "", .. })
+            assert desk.read(.Recording { file: wav.clone(), language: language.clone(), context: " " }) is .Ok(.Hear { .. })
         }
         for language in ["ja", "Klingon", "d", "-", "e", "German-ish"] {
             let .Err(.Bad { param: "language", message }) = desk.read(.Recording { file: wav.clone(), language: language.clone(), context: "" }) else { assert false; return }
@@ -95,7 +95,7 @@ test "rounds of the server with Phonon: text in order, one end each, no language
             let t = bie.server.Turn {}
             for (id, seconds) in [(0u64, 1u64), (1, 600), (2, 45), (3, 0)] {
                 let samples = Vec.filled<f32>(seconds * 16000, 0.25)
-                t.jobs.push(bie.server.Job { id, work: .Listen { samples, language: "", context: [] }, max_tokens: 0, temperature: 0.0, top_p: 1.0, top_k: 0, seed: 0, stops: [] })
+                t.jobs.push(bie.server.Job { id, work: .Hear { samples, hints: bie.hear.Hints {} }, max_tokens: 0, temperature: 0.0, top_p: 1.0, top_k: 0, seed: 0, stops: [] })
             }
             loop {
                 beside_turn(says.view_linear(), pools, live, rounds, mut hearing, 3, mut t)

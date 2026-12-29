@@ -1,0 +1,79 @@
+/// The models that write down recordings through a [[bie.hear.Pool]]. Each comes as a folder. A new one needs a case in every function
+/// here, and nothing in the commands or the server.
+namespace bie.app
+
+@derive(Copy, Eq, Show)
+pub enum Family { SpeedAsr, Phonon, Parakeet }
+
+/// Which of them the folder `path` holds, or some of.
+fn family_at(path: str) -> Option<Family> needs { std.sys.Fs } {
+    if is_speedasr(path) { return .Some(.SpeedAsr) }
+    if !is_phonon(path) { return .None }
+    .Some(if is_original(path) { .Parakeet } else { .Phonon })
+}
+
+fn Family.name(f: Family) -> str { match f { .SpeedAsr => "SpeedASR", .Phonon => "Phonon", .Parakeet => "Parakeet" } }
+
+/// The hints for a recording, if the model can do what a client wants. `language` is a name or a code, and may be empty.
+fn Family.hints(f: Family, language: str, context: str) -> bie.hear.Hints fails { Misread } {
+    match f {
+        .SpeedAsr => check_heard(language, context)?
+        .Phonon | .Parakeet => check_spoken(f.name(), language, context)?
+    }
+    // None of them has a use for one.
+    bie.hear.Hints {}
+}
+
+/// What is wrong with `samples` for this model, if anything.
+fn Family.complaint(f: Family, samples: [f32]) -> Option<str> {
+    match f {
+        .SpeedAsr => .None
+        .Phonon | .Parakeet => if samples.any({ v => v.abs() > 16.0 }) { .Some("The recording's samples go far beyond full scale.") } else { .None }
+    }
+}
+
+/// Whether it finds the language itself, whatever the hint.
+priv fn Family.ignores_language(f: Family) -> bool { match f { .SpeedAsr => false, .Phonon | .Parakeet => true } }
+
+fn Family.inspect(f: Family, o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Failure } {
+    match f { .SpeedAsr => inspect_speedasr(o)?, .Phonon | .Parakeet => inspect_phonon(o)? }
+}
+
+/// A loaded one.
+pub enum Listener { Quick(Ear), Broad(Phonon) }
+
+fn Family.load(f: Family, dir: str) -> Listener needs { std.tasks.Tasks, std.sys.Fs } fails { Failure } {
+    match f { .SpeedAsr => .Quick(Ear.load(dir)?), .Phonon | .Parakeet => .Broad(Phonon.load(dir)?) }
+}
+
+/// The name that clients see.
+fn Listener.id(l: Listener) -> str { match l { .Quick(e) => e.id.clone(), .Broad(p) => p.id.clone() } }
+
+fn Listener.new_pool(l: Listener, width: u64) -> bie.hear.Pool {
+    match l { .Quick(_) => bie.zipfront.new_pool(width), .Broad(_) => bie.parakeet.new_pool(width) }
+}
+
+/// Does the work of `p` until [[bie.hear.Pool.close]].
+fn Listener.run(l: Listener, p: bie.hear.Pool) needs { std.tasks.Tasks } {
+    match l {
+        .Quick(e) => bie.zipfront.run_pool(p, e.front, e.encoder, [])
+        .Broad(x) => bie.parakeet.run_pool(p, x.front, x.encoder)
+    }
+}
+
+/// Whether it can listen to somebody who still talks, which [[Listener.run_live]] does.
+fn Listener.hears_live(l: Listener) -> bool { match l { .Quick(_) => true, .Broad(_) => false } }
+
+fn Listener.run_live(l: Listener, p: LivePool) needs { std.tasks.Tasks } { match l { .Quick(e) => p.run(e), .Broad(_) => {} } }
+
+/// `transcribe` with a folder.
+fn transcribe_folder(f: Family, o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Usage, Failure } {
+    let hints = f.hints(o.language, o.context) catch {
+        Misread { param: "prompt", message } => fail Usage { message: "$message: leave out --context" }
+        Misread { message, .. } => fail Failure { message }
+    }
+    let samples = sound_at(o.text[0])?
+    let l = f.load(o.model)?
+    if o.language != "" && f.ignores_language() { note("${f.name()} finds the language itself: --language changes nothing") }
+    write_down(l.new_pool(std.tasks.Tasks.width()), move samples, move hints, o.format) { pool => l.run(pool) }?
+}

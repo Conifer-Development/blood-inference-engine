@@ -21,7 +21,7 @@ fn is_dir(path: str) -> bool needs { std.sys.Fs } {
 /// Fails if the listener `path` lacks the second file it needs, or has one it doesn't need.
 fn check_ears(path: str, encoder: str, complaint: str) needs { std.sys.Fs } fails { Usage, Failure } {
     if path == "" { return }
-    if is_speedasr(path) || is_phonon(path) {
+    if family_at(path).is_some() {
         if encoder != "" { fail Usage { message: "$path has its own encoder: leave out --mmproj" } }
         return
     }
@@ -77,25 +77,11 @@ fn check_heard(language: str, context: str) fails { Misread } {
     if context.trim() != "" { fail Misread { param: "prompt", message: "SpeedASR can't be told what may come up" } }
 }
 
-/// `transcribe` with a folder.
-fn transcribe_fast(o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Usage, Failure } {
-    check_heard(o.language, o.context) catch {
-        Misread { param: "prompt", message } => fail Usage { message: "$message: leave out --context" }
-        Misread { message, .. } => fail Failure { message }
-    }
-    let samples = sound_at(o.text[0])?
-    let ear = Ear.load(o.model)?
-    let width = std.tasks.Tasks.width()
-    write_down(bie.zipfront.new_pool(width), move samples, o.format) { pool =>
-        bie.zipfront.run_pool(pool, ear.front, ear.encoder, [])
-    }?
-}
-
 /// Writes down one recording with a pool of its own, whose work is `run`.
-fn write_down(move pool: bie.hear.Pool, move samples: Vec<f32>, format: Option<bie.hear.Format>, run: (bie.hear.Pool) -> ()) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Failure } {
+fn write_down(move pool: bie.hear.Pool, move samples: Vec<f32>, move hints: bie.hear.Hints, format: Option<bie.hear.Format>, run: (bie.hear.Pool) -> ()) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Failure } {
     let long = heard_seconds(samples.len())
     let start = std.perf.now_ns()
-    pool.submit(bie.zipfront.Request { id: 0, timed: format.is_some(), samples: move samples })
+    pool.submit(bie.zipfront.Request { id: 0, timed: format.is_some(), samples: move samples, hints: move hints })
     let out = Written {}
     let err: Option<std.sys.IoError> = .None
     scope {
@@ -170,7 +156,7 @@ fn inspect_speedasr(o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Std
 
 /// What the server's thread keeps from turn to turn.
 struct Hearing {
-    /// The recordings that SpeedASR or Phonon has: their seconds, and those it has not written anything of yet.
+    /// The recordings that the pool has: their seconds, and those it has not written anything of yet.
     priv lengths: Map<u64, f64> = Map.new()
     priv unheard: Vec<u64> = []
     /// Texts for the Kitten voices whose language is being loaded.
@@ -193,15 +179,15 @@ fn Hearing.take_jobs(mut h: Hearing, hears: [bie.hear.Pool], mut t: bie.server.T
     }
     let rest: Vec<bie.server.Job> = []
     for job in move std.mem.take(mut t.jobs) {
-        if !(job.work is .Listen { .. }) {
+        if !(job.work is .Hear { .. }) {
             rest.push(job)
             continue
         }
         let bie.server.Job { id, work, timed, .. } = move job
-        if move work is .Listen { samples, .. } {
+        if move work is .Hear { samples, hints } {
             h.lengths.insert(id, heard_seconds(samples.len()))
             h.unheard.push(id)
-            hears[0].submit(bie.zipfront.Request { id, timed, samples: move samples })
+            hears[0].submit(bie.zipfront.Request { id, timed, samples: move samples, hints: move hints })
         }
     }
     t.jobs = rest

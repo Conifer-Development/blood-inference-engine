@@ -89,23 +89,15 @@ pub struct Desk {
     pub writer: Option<(bie.tok.Tokenizer, u64)> = .None
     pub ears: Option<bie.tok.Tokenizer> = .None
     pub mouth: Option<Script> = .None
-    /// SpeedASR listens instead of `ears`.
-    pub english: bool = false
-    /// Or Phonon or the original Parakeet does.
-    pub broad: bool = false
-    pub original: bool = false
+    /// A model with a pool listens instead of `ears`.
+    pub folder: Option<Family> = .None
 }
 
 /// What the engines have to do for `input`, or why they can't.
 pub fn Desk.read(d: Desk, input: bie.server.Input) -> Result<bie.server.Work, bie.server.Refusal> needs { std.sys.Clock } {
     match input {
-        .Recording { file, language, context } if d.english || d.broad => {
-            (if d.broad { check_spoken(if d.original { "Parakeet" } else { "Phonon" }, language, context)? } else { check_heard(language, context)? }) catch { Misread { param, message } => return .Err(.Bad { param, message: sentence(message) }) }
-            let samples = read_sound(file) catch { Failure { message } => return .Err(.Bad { param: "file", message: sentence(message) }) }
-            if d.broad && samples.any({ v => v.abs() > 16.0 }) { return .Err(.Bad { param: "file", message: "The recording's samples go far beyond full scale." }) }
-            .Ok(.Listen { samples, language: "", context: [] })
-        }
         .Recording { file, language, context } => {
+            if d.folder is .Some(f) { return read_recording(f, file, language, context) }
             let .Some(tok) = d.ears else { return .Err(.Failed("no model listens")) }
             let samples = read_sound(file) catch { Failure { message } => return .Err(.Bad { param: "file", message: sentence(message) }) }
             let name = heard_language(language) catch { Failure { message } => return .Err(.Bad { param: "language", message: sentence(message) }) }
@@ -123,6 +115,14 @@ pub fn Desk.read(d: Desk, input: bie.server.Input) -> Result<bie.server.Work, bi
             match move read_input(tok, ctx, input) { .Ok(prompt) => .Ok(.Write(prompt)), .Err(why) => .Err(why) }
         }
     }
+}
+
+/// [[Desk.read]] for a recording and a model with a pool.
+priv fn read_recording(f: Family, file: [u8], language: str, context: str) -> Result<bie.server.Work, bie.server.Refusal> {
+    let hints = f.hints(language, context) catch { Misread { param, message } => return .Err(.Bad { param, message: sentence(message) }) }
+    let samples = read_sound(file) catch { Failure { message } => return .Err(.Bad { param: "file", message: sentence(message) }) }
+    if f.complaint(samples) is .Some(message) { return .Err(.Bad { param: "file", message }) }
+    .Ok(.Hear { samples, hints })
 }
 
 /// `message` as a sentence of its own.
@@ -163,6 +163,7 @@ fn House.admit(mut h: House, move job: bie.server.Job) -> Option<bie.server.Refu
         }
         // `beside_turn` takes these before they get here.
         .Say { .. } => return .Some(.Failed("no model speaks"))
+        .Hear { .. } => return .Some(.Failed("no model listens"))
     }
     .None
 }
@@ -198,7 +199,7 @@ priv fn turn_others(mut h: House, s: Shelf, left: u64, mut t: bie.server.Turn) n
 }
 
 /// Runs `bie.server.serve` with persistent background sound-decoder workers overlapped with the speech networks.
-/// Falls back to `House.turn` when there is no speech model or fewer than 4 CPUs. `hears` is the pool of SpeedASR or Phonon, if one of them listens.
+/// Falls back to `House.turn` when there is no speech model or fewer than 4 CPUs. `hears` is the pool of the model that listens, if it has one.
 fn House.run_server(mut h: House, s: Shelf, options: bie.server.Options, desk: Desk, hears: [bie.hear.Pool], live: LivePool) needs {
     std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio, bie.server.LiveEars
 } fails { std.sys.IoError } {

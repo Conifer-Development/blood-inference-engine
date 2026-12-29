@@ -1,16 +1,15 @@
-/// Serves the models that have a pool of their own, the Kitten voices, SpeedASR and Phonon, beside those that run in rounds.
+/// Serves the models that have a pool of their own, the Kitten voices and the [[Listener]]s, beside those that run in rounds.
 namespace bie.app
 
-/// Runs a server for the models of `h`, the voices of `kits` and the ears of `ears` or `broad`. Each is empty or has one.
-fn House.run_beside(move h: House, s: Shelf, move options: bie.server.Options, desk: Desk, kits: [Kit], ears: [Ear], broad: [Phonon]) needs {
+/// Runs a server for the models of `h`, the voices of `kits` and the model of `ears`. Each is empty or has one.
+fn House.run_beside(move h: House, s: Shelf, move options: bie.server.Options, desk: Desk, kits: [Kit], ears: [Listener]) needs {
     std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio
 } fails { std.sys.IoError } {
     let width = std.tasks.Tasks.width()
     let says = Vec.new_linear<bie.say.Pool>()
     for _ in kits { says.push_linear(bie.say.Pool.new(width, true)) }
     let hears = Vec.new_linear<bie.hear.Pool>()
-    for _ in ears { hears.push_linear(bie.zipfront.new_pool(width)) }
-    for _ in broad { hears.push_linear(bie.parakeet.new_pool(width)) }
+    for l in ears { hears.push_linear(l.new_pool(width)) }
     let live = LivePool.new(width)
     let err: Option<std.sys.IoError> = .None
     {
@@ -19,15 +18,9 @@ fn House.run_beside(move h: House, s: Shelf, move options: bie.server.Options, d
         scope {
             let hands = fork { for i in 0..kits.len() { says[i].run(kits[i].say) } }
             let fetcher = fork { for i in 0..kits.len() { if kits[i].has_more() { says[i].fetch { k => kits[i].fetch(says[i], k) } } } }
-            let lanes = fork {
-                for i in 0..hears.len() {
-                    if ears.len() > 0 { bie.zipfront.run_pool(hears[i], ears[0].front, ears[0].encoder, []) }
-                    else { bie.parakeet.run_pool(hears[i], broad[0].front, broad[0].encoder) }
-                }
-            }
-            let talkers = fork { if ears.len() > 0 { live.run(ears[0]) } }
-            // Only SpeedASR can listen to somebody who still talks.
-            let res = provide { LiveLane(live, ears.len() > 0) } {
+            let lanes = fork { for i in 0..ears.len() { ears[i].run(hears[i]) } }
+            let talkers = fork { for l in ears { l.run_live(live) } }
+            let res = provide { LiveLane(live, ears.any({ l => l.hears_live() })) } {
                 if h.mouth.is_empty() && says.len() + hears.len() > 0 {
                     try h.run_pools(s, options, desk, kits, says, hears, live)
                 } else { try h.run_server(s, options, desk, hears, live) }

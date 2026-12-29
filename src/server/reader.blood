@@ -112,7 +112,7 @@ priv fn run_reader(link: Link, sound: bool, wake: () -> (), read: (Input) -> Res
         let Unread { input, jobs } = move u
         match move read(input) {
             .Ok(work) => {
-                if work is .Listen { samples, .. } { pile.hold(jobs[0].id, samples.len() * 4) }
+                if work is .Listen { samples, .. } | .Hear { samples, .. } { pile.hold(jobs[0].id, samples.len() * 4) }
                 // The last one needs no copy, and a recording has just one.
                 for i in 1..jobs.len() {
                     let job = jobs[i - 1].clone()

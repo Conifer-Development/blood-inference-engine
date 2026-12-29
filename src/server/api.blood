@@ -71,6 +71,8 @@ pub enum Work {
     Write(Vec<u32>)
     /// Transcribe this sound.
     Listen { samples: Vec<f32>, language: str, context: Vec<u32> }
+    /// The same for a model with a pool of its own.
+    Hear { samples: Vec<f32>, hints: bie.hear.Hints }
     /// Speak these pieces of text, one after the other. `voice` is an index.
     Speak { opening: Vec<u32>, pieces: Vec<Vec<u32>>, voice: u64, language: str }
     /// The same for a model that takes the text as it is.
