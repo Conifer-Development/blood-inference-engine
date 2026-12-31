@@ -44,7 +44,7 @@ priv fn check_corpus(file: str) needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs
             continue
         }
         chats += 1
-        let o = ChatOptions { thinking: c.thinking, date: if c.dated { .Some(DAY) } else { .None } }
+        let o = ChatOptions { thinking: .Some(c.thinking), date: if c.dated { .Some(DAY) } else { .None } }
         let messages: Vec<ChatMessage> = [ChatMessage { role: m.role.clone(), content: m.content.clone() } for m in c.messages]
         let got = (try t.encode_chat(messages, o)).ok() ?? []
         if c.ids.len() == 0 { refused += 1 }
@@ -186,7 +186,7 @@ priv fn render_all(t: Tokenizer) -> Vec<str> fails { std.json.Bad } {
         let turns: Vec<Turn> = std.json.decode(line)?
         let messages: Vec<ChatMessage> = [ChatMessage { role: m.role.clone(), content: m.content.clone() } for m in turns]
         for k in 0..4u64 {
-            let o = ChatOptions { thinking: k < 2, date: if k % 2 == 0 { .Some(DAY) } else { .None } }
+            let o = ChatOptions { thinking: .Some(k < 2), date: if k % 2 == 0 { .Some(DAY) } else { .None } }
             out.push(if (try t.encode_chat(messages, o)).ok() is .Some(ids) { text_of(t, ids) } else { "-" })
         }
     }
@@ -525,4 +525,17 @@ test "Mistral v0.2 matches Hugging Face on a large corpus" {
 
 test "Mistral v0.3 matches Hugging Face on a large corpus" {
     provide { std.sys.Host, std.tasks.PoolTasks } { check_corpus("Mistral-7B-Instruct-v0.3-Q8_0.gguf")? }
+}
+
+test "only a template that opens the thoughts itself leaves them open" {
+    provide { std.tasks.PoolTasks } {
+        let chats = excerpts()
+        for (name, template, _) in chats {
+            let t = Tokenizer.from_gguf(file_of(byte_vocab(template))?)?
+            let ids = t.encode_chat([ChatMessage { role: "user", content: "<think>\n" }], ChatOptions { date: .Some(Date { year: 2026, month: 1, day: 2 }) })?
+            assert t.left_open(ids) == (if name == "Qwen3 Thinking" { "<think>\n" } else { "" })
+        }
+        let t = Tokenizer.from_gguf(file_of(byte_vocab(chats[0].1))?)?
+        assert t.left_open([]) == "" && t.left_open(t.encode("k>\n", false)) == ""
+    }
 }

@@ -62,7 +62,7 @@ priv fn tile_bytes(all: [Weight], unit: bie.kernel.Unit, data: [u8]) -> u64 {
 
 /// Whether tiles can take the place of a layer's query, key and value. Threads split the three as one list of rows, so either
 /// all of them are in tiles or none is.
-priv fn turns_fit(l: Layer, unit: bie.kernel.Unit) -> bool { fits_tiles(l.q, unit) && fits_tiles(l.k, unit) && fits_tiles(l.v, unit) }
+priv fn turns_fit(l: Full, unit: bie.kernel.Unit) -> bool { fits_tiles(l.q, unit) && fits_tiles(l.k, unit) && fits_tiles(l.v, unit) }
 
 /// Rearranges the weights of the layers and of the output. `data` is the file, which the model still needs for the rest:
 /// embeddings, norms, biases, and matrices in formats that have no tiles. Results keep their bits.
@@ -76,7 +76,10 @@ fn Model.arrange_for(mut m: Model, data: [u8], unit: bie.kernel.Unit, copied: ()
     if !m.tiles.is_empty() { return }
     let all: Vec<Weight> = [m.output]
     for l in m.layers {
-        if turns_fit(l, unit) { for w in [l.q, l.k, l.v] { all.push(w) } }
+        match l.mixer {
+            .Full(a) => { if turns_fit(a, unit) { for w in [a.q, a.k, a.v] { all.push(w) } } }
+            .Delta(a) => { for w in [a.qkv, a.gate, a.alpha, a.beta] { all.push(w) } }
+        }
         for w in [l.o, l.gate, l.up, l.down] { all.push(w) }
     }
     let bytes = tile_bytes(all, unit, data)
@@ -84,10 +87,24 @@ fn Model.arrange_for(mut m: Model, data: [u8], unit: bie.kernel.Unit, copied: ()
     m.tiles = Vec.zeroed_u8(LEAD + bytes)
     let at = LEAD
     for l in mut m.layers {
-        if turns_fit(l, unit) {
-            settle(mut l.q, data, unit, mut m.tiles, mut at, copied)
-            settle(mut l.k, data, unit, mut m.tiles, mut at, copied)
-            settle(mut l.v, data, unit, mut m.tiles, mut at, copied)
+        match l.mixer {
+            .Full(full) => {
+                let a = full
+                if turns_fit(a, unit) {
+                    settle(mut a.q, data, unit, mut m.tiles, mut at, copied)
+                    settle(mut a.k, data, unit, mut m.tiles, mut at, copied)
+                    settle(mut a.v, data, unit, mut m.tiles, mut at, copied)
+                    l.mixer = .Full(a)
+                }
+            }
+            .Delta(delta) => {
+                let a = delta
+                settle(mut a.qkv, data, unit, mut m.tiles, mut at, copied)
+                settle(mut a.gate, data, unit, mut m.tiles, mut at, copied)
+                settle(mut a.alpha, data, unit, mut m.tiles, mut at, copied)
+                settle(mut a.beta, data, unit, mut m.tiles, mut at, copied)
+                l.mixer = .Delta(a)
+            }
         }
         settle(mut l.o, data, unit, mut m.tiles, mut at, copied)
         settle(mut l.gate, data, unit, mut m.tiles, mut at, copied)

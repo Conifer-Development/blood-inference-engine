@@ -17,6 +17,8 @@ import threading
 import time
 import wave
 
+import machine
+
 EDGE = "5b1e6e0c"
 
 
@@ -78,7 +80,7 @@ class Server:
     def peak(self):
         if not self.process:
             return "?"
-        with open(f"/proc/{self.process.pid}/status") as f:
+        with open(f"/proc/{machine.worker(self.process.pid)}/status") as f:
             return next(int(line.split()[1]) // 1024 for line in f if line.startswith("VmHWM"))
 
 

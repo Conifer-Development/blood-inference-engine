@@ -1,0 +1,190 @@
+/// The encoder and decoder use pre-norm attention and MLPs with residuals.
+namespace bie.whisper
+
+priv fn resize(mut x: Vec<f32>, n: u64) {
+    x.truncate(n)
+    if x.len() < n {
+        x.reserve(n-x.len())
+        while x.len() < n { x.push(0.0) }
+    }
+}
+
+priv fn project(m: Matrix, x: [f32], mut y: Vec<f32>, mut s: bie.kernel.Scratch) needs { std.tasks.Tasks } {
+    let n = x.len()/m.cols
+    resize(mut y, n*m.rows)
+    bie.kernel.matmul(m.kind, m.bytes, m.rows, m.cols, x, n, mut y.view_of_mut(), mut s)
+    if !m.bias.is_empty() { bie.audio.add_bias_rows(mut y.view_of_mut(), m.bias, n, m.rows) }
+}
+
+priv fn normalize(m: Norm, x: [f32], mut y: Vec<f32>) needs { std.tasks.Tasks } {
+    let d = m.weight.len()
+    resize(mut y, x.len())
+    bie.audio.layer_norm_rows(x, m.weight, m.bias, 1.0e-5, x.len()/d, d, mut y.view_of_mut())
+}
+
+priv struct Work {
+    s: bie.kernel.Scratch, x: Vec<f32> = [], z: Vec<f32> = [], q: Vec<f32> = []
+    k: Vec<f32> = [], v: Vec<f32> = [], out: Vec<f32> = [], ff: Vec<f32> = []
+}
+
+priv fn finish(a: Attention, mut w: Work) needs { std.tasks.Tasks } {
+    project(a.out, w.out, mut w.z, mut w.s)
+    bie.kernel.axpy(1.0, w.z, mut w.x.view_of_mut())
+}
+
+priv fn feed(l: Layer, mut w: Work) needs { std.tasks.Tasks } {
+    normalize(l.norm, w.x, mut w.z)
+    project(l.up, w.z, mut w.ff, mut w.s)
+    bie.audio.gelu_inplace(mut w.ff.view_of_mut())
+    project(l.down, w.ff, mut w.z, mut w.s)
+    bie.kernel.axpy(1.0, w.z, mut w.x.view_of_mut())
+}
+
+priv fn features(bank: bie.audio.MelBank, pcm: [f32], positions: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let padded = Vec.filled<f32>(positions*320, 0.0)
+    let _ = std.slice.copy_from(mut padded.slice_mut(0, pcm.len()), pcm)
+    let mel: Vec<f32> = []
+    let scratch = bie.audio.MelScratch.new()
+    bank.compute(padded, mut scratch, mut mel)
+    mel
+}
+
+priv fn convolve(m: Matrix, x: [f32], stride: u64, mut y: Vec<f32>, mut s: bie.kernel.Scratch) needs { std.tasks.Tasks } {
+    let d = m.cols/3
+    let n = x.len()/d/stride
+    let patches = Vec.filled<f32>(n*m.cols, 0.0)
+    for i in 0..n {
+        let center = i*stride*d
+        let start = if i == 0 { 0 } else { center-d }
+        let end = std.num.min(center+2*d, x.len())
+        let dst = i*m.cols + (if i == 0 { d } else { 0 })
+        let _ = std.slice.copy_from(mut patches.slice_mut(dst, dst+(end-start)), x[start..end])
+    }
+    project(m, patches, mut y, mut s)
+    bie.audio.gelu_inplace(mut y.view_of_mut())
+}
+
+priv fn encode(m: Model, mel: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let d = m.cfg.width
+    let n = mel.len()/m.cfg.mels/2
+    let w = Work { s: bie.kernel.Scratch.new() }
+    convolve(m.conv1, mel, 1, mut w.z, mut w.s)
+    convolve(m.conv2, w.z, 2, mut w.x, mut w.s)
+    bie.kernel.axpy(1.0, m.encoder.position[0..n*d], mut w.x.view_of_mut())
+    resize(mut w.out, n*d)
+    let scratch: Vec<f32> = []
+    for l in m.encoder.layers {
+        let a = l.attention
+        normalize(a.norm, w.x, mut w.z)
+        project(a.query, w.z, mut w.q, mut w.s)
+        project(a.key, w.z, mut w.k, mut w.s)
+        project(a.value, w.z, mut w.v, mut w.s)
+        full_attention(w.q, w.k, w.v, n, d, mut scratch, mut w.out.view_of_mut())
+        finish(a, mut w)
+        feed(l, mut w)
+    }
+    normalize(m.encoder.norm, w.x, mut w.z)
+    std.mem.take(mut w.z)
+}
+
+/// Keys and values for one decoder layer. Cross-attention never changes during
+/// sampling, including retries. A new pass overwrites self-attention in place.
+priv struct Cache { key: Vec<f32> = [], value: Vec<f32> = [], past_k: Vec<f32>, past_v: Vec<f32> }
+priv struct Memory { layers: Vec<Cache>, frames: u64, pos: u64 = 0 }
+
+/// A head scans one contiguous stream at each decoding step. Transposing
+/// once avoids jumping an entire hidden row between successive frames.
+priv fn by_head(x: [f32], d: u64, mut dst: Vec<f32>) needs { std.tasks.Tasks } {
+    let n = x.len()/d
+    resize(mut dst,x.len())
+    std.tasks.par_for_chunks_mut(mut dst.view_of_mut(), n*64) { h, mut panel =>
+        for t in 0..n {
+            let at = t*d+h*64
+            let _ = std.slice.copy_from(mut panel[t*64..t*64+64], x[at..at+64])
+        }
+    }
+}
+
+priv fn memory(m: Model, hidden: [f32], mut s: bie.kernel.Scratch) -> Memory needs { std.tasks.Tasks } {
+    let cap = m.cfg.width*TARGET
+    let layers: Vec<Cache> = []
+    let tmp: Vec<f32> = []
+    for a in m.cross {
+        let c = Cache { past_k: Vec.filled(cap, 0.0), past_v: Vec.filled(cap, 0.0) }
+        project(a.key, hidden, mut tmp, mut s)
+        by_head(tmp, m.cfg.width, mut c.key)
+        project(a.value, hidden, mut tmp, mut s)
+        by_head(tmp, m.cfg.width, mut c.value)
+        layers.push(move c)
+    }
+    Memory { layers: move layers, frames: hidden.len()/m.cfg.width }
+}
+
+priv fn attend(q: [f32], key: [f32], value: [f32], n: u64, cross: bool, mut y: [f32]) needs { std.tasks.Tasks } {
+    let d = q.len()
+    let heads = d/64
+    let threads = if n*d < 64000 { 1 } else { std.tasks.Tasks.width() }
+    let step = (heads+threads-1)/threads
+    std.tasks.par_for_chunks_mut(mut y, step*64) { chunk, mut part =>
+        let scores: [f32; 1500] = [0.0; 1500]
+        for h in 0..part.len()/64 {
+            let start = (chunk*step+h)*64
+            let query = q[start..start+64]
+            let base = if cross { start*n } else { start }
+            let stride = if cross { 64 } else { d }
+            for t in 0..n {
+                let j = base+t*stride
+                scores[t] = bie.kernel.dot(query, key[j..j+64])*0.125
+            }
+            bie.kernel.softmax(mut scores[0..n])
+
+            for j in 0..64u64 { part[h*64+j] = 0.0 }
+            for t in 0..n {
+                let j = base+t*stride
+                bie.kernel.axpy(scores[t], value[j..j+64], mut part[h*64..h*64+64])
+            }
+        }
+    }
+}
+
+/// One token per active recording, with all projections batched across recordings.
+priv fn step(m: Model, mut state: [Memory], ids: [u64], predict: bool, mut w: Work, mut logits: Vec<f32>) needs { std.tasks.Tasks } {
+    let d = m.cfg.width
+    let count = state.len()
+    resize(mut w.x, count*d)
+    resize(mut w.out, count*d)
+    for b in 0..count {
+        let base = ids[b]*d
+        let p = state[b].pos*d
+        for i in 0..d { w.x[b*d+i] = m.embedding[base+i] + m.decoder.position[p+i] }
+    }
+    for j in 0..m.cfg.dec {
+        let l = m.decoder.layers[j]
+        let a = l.attention
+        normalize(a.norm, w.x, mut w.z)
+        project(a.query, w.z, mut w.q, mut w.s)
+        project(a.key, w.z, mut w.k, mut w.s)
+        project(a.value, w.z, mut w.v, mut w.s)
+        for b in 0..count {
+            let at = b*d
+            let p = state[b].pos
+            let _ = std.slice.copy_from(mut state[b].layers[j].past_k.slice_mut(p*d,p*d+d), w.k[at..at+d])
+            let _ = std.slice.copy_from(mut state[b].layers[j].past_v.slice_mut(p*d,p*d+d), w.v[at..at+d])
+            attend(w.q[at..at+d], state[b].layers[j].past_k, state[b].layers[j].past_v, p+1, false, mut w.out.slice_mut(at,at+d))
+        }
+        finish(a, mut w)
+        let cross = m.cross[j]
+        normalize(cross.norm, w.x, mut w.z)
+        project(cross.query, w.z, mut w.q, mut w.s)
+        for b in 0..count {
+            let at = b*d
+            attend(w.q[at..at+d], state[b].layers[j].key, state[b].layers[j].value, state[b].frames, true, mut w.out.slice_mut(at,at+d))
+        }
+        finish(cross, mut w)
+        feed(l, mut w)
+    }
+    for item in mut state { item.pos += 1 }
+    if !predict { return }
+    normalize(m.decoder.norm, w.x, mut w.z)
+    project(m.output, w.z, mut logits, mut w.s)
+}

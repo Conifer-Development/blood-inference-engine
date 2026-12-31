@@ -1,0 +1,68 @@
+/// Shapes of a dense Qwen3.5 text decoder. Text advances all three rotary axes together.
+namespace bie.model
+
+@derive(Copy, Eq, Show)
+struct Hybrid {
+    interval: u64 = 1
+    rotary: u64 = 0
+    groups: u64 = 0
+    heads: u64 = 0
+    width: u64 = 0
+}
+
+priv fn hybrid_config(f: bie.gguf.File, name: str, layers: u64, rotary: u64) -> Hybrid fails { Error } {
+    let interval = dim(f, "$name.full_attention_interval", .None)?
+    let groups = dim(f, "$name.ssm.group_count", .None)?
+    let heads = dim(f, "$name.ssm.time_step_rank", .None)?
+    let width = dim(f, "$name.ssm.state_size", .None)?
+    let inner = dim(f, "$name.ssm.inner_size", .None)?
+    if dim(f, "$name.ssm.conv_kernel", .None)? != 4 { fail .Unsupported { what: "linear attention needs a four-tap convolution" } }
+    if interval < 2 || layers % interval != 0 || layers > 256 { fail .BadValue { key: "$name.full_attention_interval" } }
+    if heads % groups != 0 || heads > 128 { fail .BadValue { key: "$name.ssm.time_step_rank" } }
+    if width > 256 || inner != heads * width { fail .BadValue { key: "$name.ssm.inner_size" } }
+    let h = Hybrid { interval, rotary, groups, heads, width }
+    // Even a tiny residual width can advertise enormous square states. Bound
+    // those independently of available RAM and the requested context length.
+    if (layers - layers / interval) * heads * h.stride() > 1 << 25 {
+        fail .Unsupported { what: "more than 128 MiB of recurrent state per slot" }
+    }
+    h
+}
+
+fn Config.rotary(c: Config) -> u64 { if c.hybrid.rotary == 0 { c.head_dim } else { c.hybrid.rotary } }
+fn Config.full_layers(c: Config) -> u64 { c.layers / c.hybrid.interval - c.gemma.shared }
+fn Hybrid.inner(h: Hybrid) -> u64 { h.heads * h.width }
+fn Hybrid.channels(h: Hybrid) -> u64 { (2 * h.groups + h.heads) * h.width }
+
+// Per value head, a square state matrix and three previous Q, K and V projections.
+fn Hybrid.stride(h: Hybrid) -> u64 { (h.width + 9) * h.width }
+fn Config.head_state(c: Config) -> u64 { (c.layers - c.full_layers()) * c.hybrid.stride() }
+
+pub fn Config.recurrent(c: Config) -> bool { c.hybrid.heads > 0 }
+pub fn Config.state_bytes(c: Config) -> u64 { c.head_state() * c.hybrid.heads * 4 }
+pub fn Config.position_bytes(c: Config) -> u64 { c.full_layers() * c.kv_heads * c.head_dim * 8 }
+
+priv struct Delta {
+    qkv: Weight
+    gate: Weight
+    alpha: Weight
+    beta: Weight
+    conv: Weight
+    a: Weight
+    dt: Weight
+    norm: Weight
+}
+
+priv fn delta_weights(f: bie.gguf.File, b: str, c: Config) -> Delta fails { Error } {
+    let h = c.hybrid
+    Delta {
+        qkv: weight(f, "$b.attn_qkv.weight", c.dim, h.channels())?
+        gate: weight(f, "$b.attn_gate.weight", c.dim, h.inner())?
+        alpha: weight(f, "$b.ssm_alpha.weight", c.dim, h.heads)?
+        beta: weight(f, "$b.ssm_beta.weight", c.dim, h.heads)?
+        conv: weight(f, "$b.ssm_conv1d.weight", 4, h.channels())?
+        a: weight(f, "$b.ssm_a", h.heads, 1)?
+        dt: weight(f, "$b.ssm_dt.bias", h.heads, 1)?
+        norm: weight(f, "$b.ssm_norm.weight", h.width, 1)?
+    }
+}

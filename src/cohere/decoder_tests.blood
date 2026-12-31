@@ -1,0 +1,64 @@
+namespace bie.cohere
+
+test "repetition detector catches 1-token, short-cycle, long-cycle, and low-entropy loops without false positives" {
+    // Natural verbatim stutter ("go go" or "uh uh uh") is allowed
+    assert detect_repetition([10u32, 10, 20, 30, 30, 30]).is_none()
+    // 6x identical token triggers and trims to 1 copy
+    assert detect_repetition([5u32, 9, 9, 9, 9, 9, 9]) == .Some(2)
+    // 4x 2-token cycle triggers and trims to 1 copy
+    assert detect_repetition([1u32, 2, 3, 2, 3, 2, 3, 2, 3]) == .Some(3)
+    // 3x 10-token cycle triggers and trims to 1 copy
+    let cyc: Vec<u32> = [99]
+    for _ in 0..3u64 {
+        for k in 10..20u32 { cyc.push(k) }
+    }
+    assert detect_repetition(cyc) == .Some(11)
+    // Low-entropy alternating noise over 48 tokens triggers
+    let alt: Vec<u32> = []
+    for i in 0..48u64 { alt.push(((i * 7 + (i / 3)) % 4).to_u32()) }
+    assert detect_repetition(alt).is_some()
+}
+
+test "max_tokens_for scales cleanly from 0.1s clips up to max_length" {
+    assert max_tokens_for(1600, 512) <= 16
+    assert max_tokens_for(16_000, 512) == 30
+    assert max_tokens_for(560_000, 512) == 512
+}
+
+test "batched decoder matches single-clip decode bit-for-bit across thread counts" {
+    provide { std.sys.MemFs } {
+        provide { std.tasks.PoolTasks } {
+            let (cfg, tok, atok, bytes) = tiny_checkpoint(false)
+            std.sys.Fs.write("/dec.safetensors", bytes)?
+            let fd = std.sys.Fs.open("/dec.safetensors", .ReadNonBlock)?
+            defer std.sys.Fs.close(move fd) ?? ()
+            let m = load_model(std.bytes.of_str(cfg), [], [], std.bytes.of_str(tok), std.bytes.of_str(atok), fd)?
+            let prompt = m.tok.prompt(.Some("en"), .Verbatim)?
+
+            let b1 = Vec.filled<f32>(3 * 32, 0.0)
+            let b2 = Vec.filled<f32>(4 * 32, 0.0)
+            for i in 0..b1.len() { b1[i] = (((i * 17 + 3) % 29).to_f32() - 14.0) * 0.05 }
+            for i in 0..b2.len() { b2[i] = (((i * 23 + 11) % 31).to_f32() - 15.0) * 0.05 }
+
+            let w1 = DecWorkspace.new()
+            let r1_alone = decode_batch(m, [b1.clone()], [3u64], [3200u64], [prompt.clone()], mut w1)?
+            let r2_alone = decode_batch(m, [b2.clone()], [4u64], [4800u64], [prompt.clone()], mut w1)?
+            let r_both = decode_batch(m, [b1, b2], [3u64, 4u64], [3200u64, 4800u64], [prompt.clone(), prompt], mut w1)?
+            assert r_both.len() == 2
+            assert r_both[0].tokens == r1_alone[0].tokens
+            assert r_both[1].tokens == r2_alone[0].tokens
+            assert r_both[0].text == r1_alone[0].text
+            assert r_both[1].text == r2_alone[0].text
+        }
+    }
+}
+
+test "only a part that ran out of tokens loses a repetition at its end" {
+    let r = DecodeResult { tokens: [5, 9, 9, 9, 9, 9, 9] }
+    r.end_loop()
+    assert r.tokens == [5, 9]
+    // "No, no, no, no, no, no, I said" is not a loop.
+    let said = DecodeResult { tokens: [5, 9, 9, 9, 9, 9, 9, 7, 8] }
+    said.end_loop()
+    assert said.tokens.len() == 9
+}

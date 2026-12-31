@@ -1,0 +1,561 @@
+/// Streaming safetensors loader for Cohere Transcribe 2 (Nano and 2B).
+/// Reads `model.safetensors` in <= 512 KiB chunks via `pread`, validates every tensor shape
+/// and dtype (`BF16`, `F16`, `F32`), fuses Conv1d BatchNorm into depthwise conv weights, and
+/// quantizes large weight matrices to 8-bit panels in parallel without mapping the full file.
+namespace bie.cohere
+
+/// 2D depthwise/input conv filter `[C, 3, 3]` transposed to `[9, C]` for SIMD strips.
+pub struct Conv2dFilter {
+    pub taps: Vec<f32>
+    pub bias: Vec<f32>
+}
+
+/// 8x Conv2D subsampler (`conv.0`, `conv.2`, `conv.3`, `conv.5`, `conv.6`, `out`).
+pub struct Stem {
+    pub conv0: Conv2dFilter
+    pub dw1: Conv2dFilter
+    pub pw1: Matrix
+    pub dw2: Conv2dFilter
+    pub pw2: Matrix
+    pub out: Matrix
+}
+
+/// SwiGLU feed-forward sub-block (`gate`, `up`, `down` with `ff_scale` folded into `down`).
+pub struct Ffn {
+    pub norm: Vec<f32>
+    pub gate: Matrix
+    pub up: Matrix
+    pub down: Matrix
+}
+
+/// Encoder self-attention sub-block with QK RMSNorm and half-split RoPE.
+pub struct EncAttn {
+    pub norm: Vec<f32>
+    pub q: Matrix
+    pub k: Matrix
+    pub v: Matrix
+    pub q_norm: Vec<f32>
+    pub k_norm: Vec<f32>
+    pub out: Matrix
+}
+
+/// Encoder convolution sub-block (`pw1 -> GLU -> dw_fused -> SiLU -> pw2`).
+pub struct EncConv {
+    pub norm: Vec<f32>
+    pub pw1: Matrix
+    /// Depthwise taps transposed to `[K, D_enc]` with BatchNorm folded in.
+    pub dw_taps: Vec<f32>
+    pub dw_bias: Vec<f32>
+    pub pw2: Matrix
+}
+
+/// One FastConformer encoder layer.
+pub struct EncLayer {
+    pub ff1: Ffn
+    pub attn: EncAttn
+    pub conv: EncConv
+    pub ff2: Ffn
+}
+
+/// Complete FastConformer encoder + bridge to decoder hidden dimension.
+pub struct Encoder {
+    pub config: EncoderConfig
+    pub stem: Stem
+    pub layers: Vec<EncLayer>
+    pub final_norm: Vec<f32>
+    pub bridge: Matrix
+}
+
+/// One Transformer decoder layer (causal GQA self-attention, cross-attention, SwiGLU MLP).
+pub struct DecLayer {
+    pub self_norm: Vec<f32>
+    pub self_q: Matrix
+    pub self_k: Matrix
+    pub self_v: Matrix
+    pub self_q_norm: Vec<f32>
+    pub self_k_norm: Vec<f32>
+    pub self_o: Matrix
+
+    pub cross_norm: Vec<f32>
+    pub cross_q: Matrix
+    pub cross_k: Matrix
+    pub cross_v: Matrix
+    pub cross_q_norm: Vec<f32>
+    pub cross_k_norm: Vec<f32>
+    pub cross_o: Matrix
+
+    pub ffn_norm: Vec<f32>
+    pub gate: Matrix
+    pub up: Matrix
+    pub down: Matrix
+}
+
+/// Complete GQA Transformer decoder with tied embedding/LM head.
+pub struct Decoder {
+    pub config: DecoderConfig
+    /// Token embeddings stored as raw BF16 bits (`vocab * dim` `u16`s, 32 MB for Nano) for exact lookup.
+    pub embed_bf16: Vec<u16>
+    pub layers: Vec<DecLayer>
+    pub final_norm: Vec<f32>
+    /// 8-bit quantized output projection tied to `embed_tokens`.
+    pub lm_head: Matrix
+}
+
+/// One dilated residual block of the 10 ms word boundary head.
+pub struct BoundaryBlock {
+    pub dilation: u64
+    pub norm_w: Vec<f32>
+    pub norm_b: Vec<f32>
+    /// Dilated Conv1d `[H, H, K]` reordered to `[H, K * H]` and quantized to 8-bit panels.
+    pub conv: Matrix
+    pub pw: Matrix
+}
+
+/// Dual alignment heads (80 ms CTC head + 10 ms dilated word boundary head).
+pub struct AlignmentHeads {
+    pub config: AlignConfig
+    pub ctc: Matrix
+    pub enc_proj: Matrix
+    pub subframe: Vec<f32>
+    /// `[H, 128, K]` reordered to `[H, K * 128]` and quantized to 8-bit panels.
+    pub mel_proj: Matrix
+    pub blocks: Vec<BoundaryBlock>
+    /// `[2, H]` float32 classifier weights + `[2]` bias.
+    pub out_w: Vec<f32>
+    pub out_b: Vec<f32>
+}
+
+/// Complete loaded Cohere Transcribe 2 model ready for concurrent inference.
+pub struct Model {
+    pub config: Config
+    pub bank: Bank
+    pub tok: Tokenizer
+    pub align_tok: Option<AlignTokenizer>
+    pub encoder: Encoder
+    pub decoder: Decoder
+    pub align: Option<AlignmentHeads>
+}
+
+/// Reads exactly `size` bytes from `fd` at `at` into `dst` (clearing `dst` first).
+priv fn read_exact(fd: std.os.Fd, at: u64, size: u64, mut dst: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    dst.clear()
+    let got: u64 = 0
+    while got < size {
+        let n = std.sys.Fs.read_at(fd, at + got, size - got, mut dst) catch {
+            std.sys.IoError { kind, .. } => fail Error { message: "reading model.safetensors: ${kind.message()}" }
+        }
+        if n == 0 { fail Error { message: "truncated model.safetensors" } }
+        got += n
+    }
+}
+
+/// Opens and validates the safetensors header from `fd` without mapping the payload.
+fn open_safetensors(fd: std.os.Fd) -> (bie.safe.File, u64) needs { std.sys.Fs } fails { Error } {
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { kind, .. } => fail Error { message: "checking model.safetensors: ${kind.message()}" }
+    }
+    if !(st.kind is .File) || st.len < 16 { fail Error { message: "invalid or empty model.safetensors" } }
+    let lead = std.bytes.Bytes.with_capacity(8)
+    read_exact(fd, 0, 8, mut lead)?
+    let hdr_len = std.bytes.load_u64_le(lead.view_of(), 0)
+    if hdr_len == 0 || hdr_len > 100_000_000 || hdr_len > st.len - 8 {
+        fail Error { message: "invalid safetensors header length ($hdr_len)" }
+    }
+    let hdr = std.bytes.Bytes.with_capacity(8 + hdr_len)
+    read_exact(fd, 0, 8 + hdr_len, mut hdr)?
+    let file = bie.safe.parse_header(hdr.view_of(), st.len) catch {
+        bie.safe.Error { message } => fail Error { message: move message }
+    }
+    (move file, st.len)
+}
+
+priv fn find_tensor(f: bie.safe.File, name: str, expect: [u64]) -> bie.safe.Tensor fails { Error } {
+    let .Some(t) = f.find(name) else { fail Error { message: "missing tensor $name" } }
+    if t.dtype != "BF16" && t.dtype != "F16" && t.dtype != "F32" {
+        fail Error { message: "unsupported dtype ${t.dtype} for $name (expected BF16, F16, or F32)" }
+    }
+    if t.shape != expect {
+        fail Error { message: "wrong shape for $name: got ${t.shape}" }
+    }
+    t
+}
+
+priv fn elem_bytes(dtype: str) -> u64 { if dtype == "F32" { 4 } else { 2 } }
+
+/// Decodes raw BF16, F16, or F32 bytes into `out[0..n]`, failing if any value is non-finite.
+priv fn decode_floats(dtype: str, raw: [u8], mut out: [f32]) fails { Error } {
+    let n = out.len()
+    if dtype == "BF16" {
+        for i in 0..n {
+            let v = std.f32.from_bits(std.bytes.load_u16_le(raw, i * 2).to_u32() << 16)
+            if !v.is_finite() { fail Error { message: "non-finite BF16 weight" } }
+            out[i] = v
+        }
+    } else if dtype == "F16" {
+        for i in 0..n {
+            let v = std.f16.from_bits(std.bytes.load_u16_le(raw, i * 2)).to_f32()
+            if !v.is_finite() { fail Error { message: "non-finite F16 weight" } }
+            out[i] = v
+        }
+    } else {
+        for i in 0..n {
+            let v = std.f32.from_bits(std.bytes.load_u32_le(raw, i * 4))
+            if !v.is_finite() { fail Error { message: "non-finite F32 weight" } }
+            out[i] = v
+        }
+    }
+}
+
+/// Converts a finite `f32` to BF16 bits (round-to-nearest-even).
+@inline(always)
+priv fn f32_to_bf16(v: f32) -> u16 {
+    let bits = v.to_bits()
+    let lsb = (bits >> 16) & 1u32
+    ((bits + 0x7FFFu32 + lsb) >> 16).to_u16()
+}
+
+/// Decodes a BF16 `u16` back to `f32`.
+@inline(always)
+fn bf16_to_f32(bits: u16) -> f32 { std.f32.from_bits(bits.to_u32() << 16) }
+
+priv fn read_vec(f: bie.safe.File, fd: std.os.Fd, name: str, expect: [u64], mut buf: std.bytes.Bytes) -> Vec<f32>
+    needs { std.sys.Fs } fails { Error }
+{
+    let t = find_tensor(f, name, expect)?
+    let n = t.len / elem_bytes(t.dtype)
+    read_exact(fd, t.offset, t.len, mut buf)?
+    let out = Vec.filled<f32>(n, 0.0)
+    decode_floats(t.dtype, buf.view_of(), mut out.view_of_mut())?
+    out
+}
+
+priv fn read_opt_bias(f: bie.safe.File, fd: std.os.Fd, name: str, d: u64, has_bias: bool, scale: f32, mut buf: std.bytes.Bytes) -> Vec<f32>
+    needs { std.sys.Fs } fails { Error }
+{
+    if !has_bias { return Vec.filled<f32>(d, 0.0) }
+    let b = read_vec(f, fd, name, [d], mut buf)?
+    if scale != 1.0 {
+        for v in mut b { v *= scale }
+    }
+    b
+}
+
+/// Streams a 2D (or `[d, c, 1]` / `[d, c, 1, 1]`) tensor in <= 512 KiB chunks and quantizes into a `Matrix`.
+priv fn read_matrix(
+    f: bie.safe.File, fd: std.os.Fd, unit: bie.kernel.Unit, name: str,
+    expect: [u64], d: u64, c: u64, factor: f32, move bias: Vec<f32>, mut buf: std.bytes.Bytes,
+) -> Matrix needs { std.sys.Fs } fails { Error } {
+    let t = find_tensor(f, name, expect)?
+    let m = Matrix.alloc(unit, c, d, move bias)
+    let eb = elem_bytes(t.dtype)
+    let row_b = c * eb
+    let chunk_rows = std.num.max(1u64, std.num.min(d, (512 * 1024) / std.num.max(1u64, row_b)))
+    let tmp = Vec.filled<f32>(chunk_rows * c, 0.0)
+    let r0: u64 = 0
+    while r0 < d {
+        let nr = std.num.min(chunk_rows, d - r0)
+        read_exact(fd, t.offset + r0 * row_b, nr * row_b, mut buf)?
+        decode_floats(t.dtype, buf.view_of(), mut tmp.slice_mut(0, nr * c))?
+        m.quantize_rows(r0, tmp[0..nr * c], factor)?
+        r0 += nr
+    }
+    m
+}
+
+/// Reads `[C, 1, 3, 3]` and transposes to `[9, C]` for SIMD 2D conv strips.
+priv fn read_conv2d_filter(f: bie.safe.File, fd: std.os.Fd, w_name: str, b_name: str, ch: u64, mut buf: std.bytes.Bytes) -> Conv2dFilter
+    needs { std.sys.Fs } fails { Error }
+{
+    let w = read_vec(f, fd, w_name, [ch, 1, 3, 3], mut buf)?
+    let bias = read_vec(f, fd, b_name, [ch], mut buf)?
+    let taps = Vec.filled<f32>(9 * ch, 0.0)
+    for c in 0..ch {
+        for k in 0..9u64 { taps[k * ch + c] = w[c * 9 + k] }
+    }
+    Conv2dFilter { taps: move taps, bias: move bias }
+}
+
+/// Reads `[out_ch, in_ch, K]`, reorders `[out, in, tap]` -> `[out, tap * in]`, and quantizes to `Matrix`.
+priv fn read_conv1d_matrix(
+    f: bie.safe.File, fd: std.os.Fd, unit: bie.kernel.Unit, w_name: str, b_name: str,
+    out_ch: u64, in_ch: u64, k: u64, mut buf: std.bytes.Bytes,
+) -> Matrix needs { std.sys.Fs } fails { Error } {
+    let w = read_vec(f, fd, w_name, [out_ch, in_ch, k], mut buf)?
+    let bias = read_vec(f, fd, b_name, [out_ch], mut buf)?
+    let cols = k * in_ch
+    let reordered = Vec.filled<f32>(out_ch * cols, 0.0)
+    for o in 0..out_ch {
+        for ic in 0..in_ch {
+            for tap in 0..k {
+                reordered[o * cols + tap * in_ch + ic] = w[(o * in_ch + ic) * k + tap]
+            }
+        }
+    }
+    let m = Matrix.alloc(unit, cols, out_ch, move bias)
+    m.quantize_rows(0, reordered, 1.0)?
+    m
+}
+
+priv fn load_stem(f: bie.safe.File, fd: std.os.Fd, cfg: EncoderConfig, dec_dim: u64, unit: bie.kernel.Unit) -> (Stem, Vec<f32>, Matrix)
+    needs { std.sys.Fs } fails { Error }
+{
+    let buf = std.bytes.Bytes.with_capacity(540_000)
+    let sc = cfg.subsampling_channels
+    let d = cfg.hidden_size
+    let conv0 = read_conv2d_filter(f, fd, "encoder.pre_encode.conv.0.weight", "encoder.pre_encode.conv.0.bias", sc, mut buf)?
+    let dw1 = read_conv2d_filter(f, fd, "encoder.pre_encode.conv.2.weight", "encoder.pre_encode.conv.2.bias", sc, mut buf)?
+    let b3 = read_vec(f, fd, "encoder.pre_encode.conv.3.bias", [sc], mut buf)?
+    let pw1 = read_matrix(f, fd, unit, "encoder.pre_encode.conv.3.weight", [sc, sc, 1, 1], sc, sc, 1.0, move b3, mut buf)?
+    let dw2 = read_conv2d_filter(f, fd, "encoder.pre_encode.conv.5.weight", "encoder.pre_encode.conv.5.bias", sc, mut buf)?
+    let b6 = read_vec(f, fd, "encoder.pre_encode.conv.6.bias", [sc], mut buf)?
+    let pw2 = read_matrix(f, fd, unit, "encoder.pre_encode.conv.6.weight", [sc, sc, 1, 1], sc, sc, 1.0, move b6, mut buf)?
+    let bo = read_vec(f, fd, "encoder.pre_encode.out.bias", [d], mut buf)?
+    let out = read_matrix(f, fd, unit, "encoder.pre_encode.out.weight", [d, sc * 16], d, sc * 16, 1.0, move bo, mut buf)?
+    let final_norm = read_vec(f, fd, "encoder.final_norm.weight", [d], mut buf)?
+    // Bridge projects encoder hidden_size -> decoder hidden_size.
+    let bridge = read_matrix(f, fd, unit, "transf_decoder._decoder.encoder_bridge.weight", [dec_dim, d], dec_dim, d, 1.0, [], mut buf)?
+    (Stem { conv0: move conv0, dw1: move dw1, pw1: move pw1, dw2: move dw2, pw2: move pw2, out: move out }, move final_norm, move bridge)
+}
+
+priv fn load_enc_layer(f: bie.safe.File, fd: std.os.Fd, cfg: EncoderConfig, unit: bie.kernel.Unit, idx: u64) -> EncLayer
+    needs { std.sys.Fs } fails { Error }
+{
+    let buf = std.bytes.Bytes.with_capacity(540_000)
+    let p = "encoder.layers.$idx"
+    let d = cfg.hidden_size
+    let inter = cfg.intermediate_size
+    let hd = cfg.head_dim
+    let ks = cfg.conv_kernel_size
+
+    // FF1
+    let n_ff1 = read_vec(f, fd, "$p.norm_feed_forward1.weight", [d], mut buf)?
+    let g1_b = read_opt_bias(f, fd, "$p.feed_forward1.gate_proj.bias", inter, cfg.mlp_bias, 1.0, mut buf)?
+    let g1 = read_matrix(f, fd, unit, "$p.feed_forward1.gate_proj.weight", [inter, d], inter, d, 1.0, move g1_b, mut buf)?
+    let u1_b = read_opt_bias(f, fd, "$p.feed_forward1.up_proj.bias", inter, cfg.mlp_bias, 1.0, mut buf)?
+    let u1 = read_matrix(f, fd, unit, "$p.feed_forward1.up_proj.weight", [inter, d], inter, d, 1.0, move u1_b, mut buf)?
+    let d1_b = read_opt_bias(f, fd, "$p.feed_forward1.down_proj.bias", d, cfg.mlp_bias, cfg.ff_scale, mut buf)?
+    let d1 = read_matrix(f, fd, unit, "$p.feed_forward1.down_proj.weight", [d, inter], d, inter, cfg.ff_scale, move d1_b, mut buf)?
+
+    // Self-attention
+    let n_att = read_vec(f, fd, "$p.norm_self_att.weight", [d], mut buf)?
+    let q = read_matrix(f, fd, unit, "$p.self_attn.linear_q.weight", [d, d], d, d, 1.0, [], mut buf)?
+    let k = read_matrix(f, fd, unit, "$p.self_attn.linear_k.weight", [d, d], d, d, 1.0, [], mut buf)?
+    let v = read_matrix(f, fd, unit, "$p.self_attn.linear_v.weight", [d, d], d, d, 1.0, [], mut buf)?
+    let qn = if cfg.qk_norm { read_vec(f, fd, "$p.self_attn.q_norm.weight", [hd], mut buf)? } else { [] }
+    let kn = if cfg.qk_norm { read_vec(f, fd, "$p.self_attn.k_norm.weight", [hd], mut buf)? } else { [] }
+    let ob = read_opt_bias(f, fd, "$p.self_attn.linear_out.bias", d, cfg.attention_output_bias, 1.0, mut buf)?
+    let o = read_matrix(f, fd, unit, "$p.self_attn.linear_out.weight", [d, d], d, d, 1.0, move ob, mut buf)?
+
+    // Conv module (with BatchNorm1d fused into depthwise_conv)
+    let n_conv = read_vec(f, fd, "$p.norm_conv.weight", [d], mut buf)?
+    let pw1_b = read_opt_bias(f, fd, "$p.conv.pointwise_conv1.bias", 2 * d, cfg.conv_bias, 1.0, mut buf)?
+    let pw1 = read_matrix(f, fd, unit, "$p.conv.pointwise_conv1.weight", [2 * d, d, 1], 2 * d, d, 1.0, move pw1_b, mut buf)?
+    let dw_w = read_vec(f, fd, "$p.conv.depthwise_conv.weight", [d, 1, ks], mut buf)?
+    let dw_b = read_opt_bias(f, fd, "$p.conv.depthwise_conv.bias", d, cfg.conv_bias, 1.0, mut buf)?
+    let bn_w = read_vec(f, fd, "$p.conv.batch_norm.weight", [d], mut buf)?
+    let bn_b = read_vec(f, fd, "$p.conv.batch_norm.bias", [d], mut buf)?
+    let bn_m = read_vec(f, fd, "$p.conv.batch_norm.running_mean", [d], mut buf)?
+    let bn_v = read_vec(f, fd, "$p.conv.batch_norm.running_var", [d], mut buf)?
+    let dw_taps = Vec.filled<f32>(ks * d, 0.0)
+    let dw_bias = Vec.filled<f32>(d, 0.0)
+    for ch in 0..d {
+        if bn_v[ch] < 0.0 { fail Error { message: "negative batch_norm running_var in encoder layer $idx" } }
+        let s = bn_w[ch] / (bn_v[ch] + 0.00001f32).sqrt()
+        if !s.is_finite() { fail Error { message: "non-finite batch_norm scale in encoder layer $idx" } }
+        dw_bias[ch] = (dw_b[ch] - bn_m[ch]).fma(s, bn_b[ch])
+        for tap in 0..ks { dw_taps[tap * d + ch] = dw_w[ch * ks + tap] * s }
+    }
+    let pw2_b = read_opt_bias(f, fd, "$p.conv.pointwise_conv2.bias", d, cfg.conv_bias, 1.0, mut buf)?
+    let pw2 = read_matrix(f, fd, unit, "$p.conv.pointwise_conv2.weight", [d, d, 1], d, d, 1.0, move pw2_b, mut buf)?
+
+    // FF2
+    let n_ff2 = read_vec(f, fd, "$p.norm_feed_forward2.weight", [d], mut buf)?
+    let g2_b = read_opt_bias(f, fd, "$p.feed_forward2.gate_proj.bias", inter, cfg.mlp_bias, 1.0, mut buf)?
+    let g2 = read_matrix(f, fd, unit, "$p.feed_forward2.gate_proj.weight", [inter, d], inter, d, 1.0, move g2_b, mut buf)?
+    let u2_b = read_opt_bias(f, fd, "$p.feed_forward2.up_proj.bias", inter, cfg.mlp_bias, 1.0, mut buf)?
+    let u2 = read_matrix(f, fd, unit, "$p.feed_forward2.up_proj.weight", [inter, d], inter, d, 1.0, move u2_b, mut buf)?
+    let d2_b = read_opt_bias(f, fd, "$p.feed_forward2.down_proj.bias", d, cfg.mlp_bias, cfg.ff_scale, mut buf)?
+    let d2 = read_matrix(f, fd, unit, "$p.feed_forward2.down_proj.weight", [d, inter], d, inter, cfg.ff_scale, move d2_b, mut buf)?
+
+    EncLayer {
+        ff1: Ffn { norm: move n_ff1, gate: move g1, up: move u1, down: move d1 }
+        attn: EncAttn { norm: move n_att, q: move q, k: move k, v: move v, q_norm: move qn, k_norm: move kn, out: move o }
+        conv: EncConv { norm: move n_conv, pw1: move pw1, dw_taps: move dw_taps, dw_bias: move dw_bias, pw2: move pw2 }
+        ff2: Ffn { norm: move n_ff2, gate: move g2, up: move u2, down: move d2 }
+    }
+}
+
+priv fn load_dec_layer(f: bie.safe.File, fd: std.os.Fd, cfg: DecoderConfig, unit: bie.kernel.Unit, idx: u64) -> DecLayer
+    needs { std.sys.Fs } fails { Error }
+{
+    let buf = std.bytes.Bytes.with_capacity(540_000)
+    let p = "transf_decoder._decoder.layers.$idx"
+    let d = cfg.hidden_size
+    let kv = cfg.num_kv_heads * cfg.head_dim
+    let hd = cfg.head_dim
+    let inter = cfg.intermediate_size
+
+    let self_norm = read_vec(f, fd, "$p.self_norm.weight", [d], mut buf)?
+    let self_q = read_matrix(f, fd, unit, "$p.self_attention.q_proj.weight", [d, d], d, d, 1.0, [], mut buf)?
+    let self_k = read_matrix(f, fd, unit, "$p.self_attention.k_proj.weight", [kv, d], kv, d, 1.0, [], mut buf)?
+    let self_v = read_matrix(f, fd, unit, "$p.self_attention.v_proj.weight", [kv, d], kv, d, 1.0, [], mut buf)?
+    let self_q_norm = read_vec(f, fd, "$p.self_attention.q_norm.weight", [hd], mut buf)?
+    let self_k_norm = read_vec(f, fd, "$p.self_attention.k_norm.weight", [hd], mut buf)?
+    let self_o = read_matrix(f, fd, unit, "$p.self_attention.o_proj.weight", [d, d], d, d, 1.0, [], mut buf)?
+
+    let cross_norm = read_vec(f, fd, "$p.cross_norm.weight", [d], mut buf)?
+    let cross_q = read_matrix(f, fd, unit, "$p.cross_attention.q_proj.weight", [d, d], d, d, 1.0, [], mut buf)?
+    let cross_k = read_matrix(f, fd, unit, "$p.cross_attention.k_proj.weight", [d, d], d, d, 1.0, [], mut buf)?
+    let cross_v = read_matrix(f, fd, unit, "$p.cross_attention.v_proj.weight", [d, d], d, d, 1.0, [], mut buf)?
+    let cross_q_norm = read_vec(f, fd, "$p.cross_attention.q_norm.weight", [hd], mut buf)?
+    let cross_k_norm = read_vec(f, fd, "$p.cross_attention.k_norm.weight", [hd], mut buf)?
+    let cross_o = read_matrix(f, fd, unit, "$p.cross_attention.o_proj.weight", [d, d], d, d, 1.0, [], mut buf)?
+
+    let ffn_norm = read_vec(f, fd, "$p.ffn_norm.weight", [d], mut buf)?
+    let gate = read_matrix(f, fd, unit, "$p.ffn.gate_proj.weight", [inter, d], inter, d, 1.0, [], mut buf)?
+    let up = read_matrix(f, fd, unit, "$p.ffn.up_proj.weight", [inter, d], inter, d, 1.0, [], mut buf)?
+    let down = read_matrix(f, fd, unit, "$p.ffn.down_proj.weight", [d, inter], d, inter, 1.0, [], mut buf)?
+
+    DecLayer {
+        self_norm: move self_norm, self_q: move self_q, self_k: move self_k, self_v: move self_v
+        self_q_norm: move self_q_norm, self_k_norm: move self_k_norm, self_o: move self_o
+        cross_norm: move cross_norm, cross_q: move cross_q, cross_k: move cross_k, cross_v: move cross_v
+        cross_q_norm: move cross_q_norm, cross_k_norm: move cross_k_norm, cross_o: move cross_o
+        ffn_norm: move ffn_norm, gate: move gate, up: move up, down: move down
+    }
+}
+
+/// Streams `token_embedding.weight` once, storing BF16 lookup rows AND quantizing the tied `lm_head`.
+priv fn load_embed_and_norm(f: bie.safe.File, fd: std.os.Fd, cfg: DecoderConfig, unit: bie.kernel.Unit) -> (Vec<u16>, Matrix, Vec<f32>)
+    needs { std.sys.Fs } fails { Error }
+{
+    let buf = std.bytes.Bytes.with_capacity(540_000)
+    let name = "transf_decoder._decoder.embedding.token_embedding.weight"
+    let t = find_tensor(f, name, [cfg.vocab_size, cfg.hidden_size])?
+    let v = cfg.vocab_size
+    let d = cfg.hidden_size
+    let embed = Vec.filled<u16>(v * d, 0)
+    let lm = Matrix.alloc(unit, d, v, [])
+    let eb = elem_bytes(t.dtype)
+    let row_b = d * eb
+    let chunk_rows = std.num.max(1u64, std.num.min(v, (512 * 1024) / std.num.max(1u64, row_b)))
+    let tmp = Vec.filled<f32>(chunk_rows * d, 0.0)
+    let r0: u64 = 0
+    while r0 < v {
+        let nr = std.num.min(chunk_rows, v - r0)
+        read_exact(fd, t.offset + r0 * row_b, nr * row_b, mut buf)?
+        let raw = buf.view_of()
+        decode_floats(t.dtype, raw, mut tmp.slice_mut(0, nr * d))?
+        if t.dtype == "BF16" {
+            for i in 0..nr * d { embed[r0 * d + i] = std.bytes.load_u16_le(raw, i * 2) }
+        } else {
+            for i in 0..nr * d { embed[r0 * d + i] = f32_to_bf16(tmp[i]) }
+        }
+        lm.quantize_rows(r0, tmp[0..nr * d], 1.0)?
+        r0 += nr
+    }
+    let final_norm = read_vec(f, fd, "transf_decoder._decoder.final_norm.weight", [d], mut buf)?
+    (move embed, move lm, move final_norm)
+}
+
+priv fn load_align(f: bie.safe.File, fd: std.os.Fd, enc_dim: u64, cfg: AlignConfig, unit: bie.kernel.Unit) -> AlignmentHeads
+    needs { std.sys.Fs } fails { Error }
+{
+    let buf = std.bytes.Bytes.with_capacity(540_000)
+    let lyr = cfg.word_timestamp_layer
+    let h = cfg.hidden_size
+    let k = cfg.kernel_size
+    let ctc_b = read_vec(f, fd, "aux_ctc.heads.$lyr.net.1.bias", [cfg.vocab_size], mut buf)?
+    let ctc = read_matrix(f, fd, unit, "aux_ctc.heads.$lyr.net.1.weight", [cfg.vocab_size, enc_dim, 1], cfg.vocab_size, enc_dim, 1.0, move ctc_b, mut buf)?
+    let ep_b = read_vec(f, fd, "aux_ctc.boundary_head.enc_proj.bias", [h], mut buf)?
+    let enc_proj = read_matrix(f, fd, unit, "aux_ctc.boundary_head.enc_proj.weight", [h, enc_dim], h, enc_dim, 1.0, move ep_b, mut buf)?
+    let subframe = read_vec(f, fd, "aux_ctc.boundary_head.sub", [8, h], mut buf)?
+    let mel_proj = read_conv1d_matrix(f, fd, unit, "aux_ctc.boundary_head.mel_proj.weight", "aux_ctc.boundary_head.mel_proj.bias", h, 128, k, mut buf)?
+    let blocks: Vec<BoundaryBlock> = []
+    for b in 0..cfg.dilations.len() {
+        let bp = "aux_ctc.boundary_head.blocks.$b"
+        let nw = read_vec(f, fd, "$bp.norm.weight", [h], mut buf)?
+        let nb = read_vec(f, fd, "$bp.norm.bias", [h], mut buf)?
+        let conv = read_conv1d_matrix(f, fd, unit, "$bp.conv.weight", "$bp.conv.bias", h, h, k, mut buf)?
+        let pwb = read_vec(f, fd, "$bp.pw.bias", [h], mut buf)?
+        let pw = read_matrix(f, fd, unit, "$bp.pw.weight", [h, h, 1], h, h, 1.0, move pwb, mut buf)?
+        blocks.push(BoundaryBlock { dilation: cfg.dilations[b], norm_w: move nw, norm_b: move nb, conv: move conv, pw: move pw })
+    }
+    let out_w = read_vec(f, fd, "aux_ctc.boundary_head.out.weight", [2, h, 1], mut buf)?
+    let out_b = read_vec(f, fd, "aux_ctc.boundary_head.out.bias", [2], mut buf)?
+    AlignmentHeads {
+        config: cfg.clone(), ctc: move ctc, enc_proj: move enc_proj, subframe: move subframe
+        mel_proj: move mel_proj, blocks: move blocks, out_w: move out_w, out_b: move out_b
+    }
+}
+
+priv fn load_opt_align(f: bie.safe.File, fd: std.os.Fd, enc_dim: u64, cfg: Option<AlignConfig>, unit: bie.kernel.Unit) -> Option<AlignmentHeads>
+    needs { std.sys.Fs } fails { Error }
+{
+    match cfg {
+        .Some(ac) => .Some(load_align(f, fd, enc_dim, ac, unit)?)
+        .None => .None
+    }
+}
+
+/// Loads a Cohere Transcribe 2 model from already-read JSON configs and an open `model.safetensors` fd.
+pub fn load_model(
+    config_json: [u8],
+    proc_json: [u8],
+    gen_json: [u8],
+    tok_json: [u8],
+    align_tok_json: [u8],
+    fd: std.os.Fd,
+) -> Model needs { std.tasks.Tasks, std.sys.Fs } fails { Error } {
+    let config = parse_config(config_json, proc_json, gen_json)?
+    let tok = Tokenizer.parse(tok_json, config.decoder.vocab_size)?
+    let align_tok: Option<AlignTokenizer> = if !align_tok_json.is_empty() && config.align is .Some(ac) {
+        .Some(AlignTokenizer.parse(align_tok_json, ac.vocab_size)?)
+    } else { .None }
+    let (sf, _) = open_safetensors(fd)?
+    let unit = bie.kernel.Scratch.new().unit()
+    let enc_cfg = config.encoder
+    let dec_cfg = config.decoder
+    let al_cfg = config.align
+
+    let (stem_res, enc_res, dec_res, emb_res, al_res) = scope {
+        let stem_t = fork { load_stem(sf, fd, enc_cfg, dec_cfg.hidden_size, unit)? }
+        let emb_t = fork { load_embed_and_norm(sf, fd, dec_cfg, unit)? }
+        let al_t = fork { load_opt_align(sf, fd, enc_cfg.hidden_size, al_cfg, unit)? }
+        let enc_ids: Vec<u64> = [i for i in 0..enc_cfg.num_layers]
+        let enc_loaded = std.tasks.par_map_dynamic(enc_ids, 1) { i => try load_enc_layer(sf, fd, enc_cfg, unit, i) }
+        let dec_ids: Vec<u64> = [i for i in 0..dec_cfg.num_layers]
+        let dec_loaded = std.tasks.par_map_dynamic(dec_ids, 1) { i => try load_dec_layer(sf, fd, dec_cfg, unit, i) }
+        (
+            std.tasks.Task.join(move stem_t),
+            move enc_loaded,
+            move dec_loaded,
+            std.tasks.Task.join(move emb_t),
+            std.tasks.Task.join(move al_t),
+        )
+    }
+
+    let (stem, enc_norm, bridge) = stem_res?
+    let enc_layers: Vec<EncLayer> = []
+    for r in move enc_res { enc_layers.push(r?) }
+    let dec_layers: Vec<DecLayer> = []
+    for r in move dec_res { dec_layers.push(r?) }
+    let (embed_bf16, lm_head, dec_norm) = emb_res?
+    let align = al_res?
+
+    Model {
+        bank: Bank.new(config.processor.preemphasis)
+        encoder: Encoder { config: enc_cfg, stem: move stem, layers: move enc_layers, final_norm: move enc_norm, bridge: move bridge }
+        decoder: Decoder { config: dec_cfg, embed_bf16: move embed_bf16, layers: move dec_layers, final_norm: move dec_norm, lm_head: move lm_head }
+        align: move align
+        config: move config
+        tok: move tok
+        align_tok: move align_tok
+    }
+}
+
+/// Lists `(tensor_name, byte_size)` from an open `model.safetensors` fd without loading weights.
+pub fn contents(fd: std.os.Fd) -> Vec<(str, u64)> needs { std.sys.Fs } fails { Error } {
+    let (sf, _) = open_safetensors(fd)?
+    [(t.name.clone(), t.len) for t in sf.tensors()]
+}

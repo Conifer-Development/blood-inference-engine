@@ -2,14 +2,14 @@
 namespace bie.hear
 
 @derive(Copy, Eq, Show)
-pub enum Format { Srt, Vtt, Verbose { words: bool, segments: bool } }
+pub enum Format { Srt, Vtt, Verbose { words: bool, segments: bool, translated: bool } }
 
 priv const LINE: u64 = 42
 priv const DURATION: u64 = 7000
 
 priv fn letters(text: str) -> u64 {
     let n: u64 = 0
-    for _ in text.chars() { n += 1 }
+    for c in text.chars() { n += if is_wide(c.to_u64()) { 2 } else { 1 } }
     n
 }
 
@@ -20,15 +20,16 @@ priv fn cue_end(ws: [Word]) -> u64 {
     let soft: u64 = 0
     for i in 0..ws.len() {
         let width = letters(ws[i].text)
+        let space: u64 = if ws[i].tight { 0 } else { 1 }
         if i > 0 {
             let prev = ws[i - 1].text
             let gap = ws[i].start - ws[i - 1].end
             if gap >= 500 || ends_sentence(prev) { return i }
             if gap >= 200 || marked(prev) { soft = i }
-            if ws[i].end - ws[0].start > DURATION || (line + 1 + width > LINE && (second || width > LINE || line > LINE)) {
+            if ws[i].end - ws[0].start > DURATION || (line + space + width > LINE && (second || width > LINE || line > LINE)) {
                 return if soft * 2 >= i { soft } else { i }
             }
-            if line + 1 + width > LINE { second = true; line = 0 } else { line += 1 }
+            if line + space + width > LINE { second = true; line = 0 } else { line += space }
         }
         line += width
     }
@@ -38,28 +39,25 @@ priv fn cue_end(ws: [Word]) -> u64 {
 /// Among valid breaks, keep the two lines as close in length as possible.
 priv fn caption(ws: [Word]) -> str {
     let widths = [letters(w.text) for w in ws]
-    let total = ws.len() - 1
-    for n in widths { total += n }
+    let total: u64 = 0
+    for i in 0..ws.len() { total += widths[i] + (if i > 0 && !ws[i].tight { 1 } else { 0 }) }
     let split = ws.len()
     if total > LINE {
         let left: u64 = 0
         let best = total
         for i in 1..ws.len() {
             left += widths[i - 1]
-            let right = total - left - 1
+            let space: u64 = if ws[i].tight { 0 } else { 1 }
+            let right = total - left - space
             if left <= LINE && right <= LINE && std.num.max(left, right) < best {
                 best = std.num.max(left, right)
                 split = i
             }
-            left += 1
+            left += space
         }
     }
-    let s = ""
-    for i in 0..ws.len() {
-        if i > 0 { s.push(if i == split { "\n" } else { " " }) }
-        s.push(ws[i].text)
-    }
-    s
+    if split == ws.len() { return text_of(ws) }
+    "${text_of(ws[..split])}\n${text_of(ws[split..])}"
 }
 
 priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
@@ -72,7 +70,7 @@ priv fn stamp(ms: u64, vtt: bool) -> str {
 priv fn seconds(ms: u64) -> str { "${ms / 1000}.${ms / 100 % 10}${two(ms % 100)}" }
 
 priv fn segment(mut out: std.bytes.Bytes, id: u64, ws: [Word], start: u64, end: u64) {
-    let text = std.text.join([w.text.clone() for w in ws], " ")
+    let text = text_of(ws)
     let compressed = std.compress.deflate.deflate_zlib(text)
     let ratio = text.len().to_f64() / compressed.len().to_f64()
     if id > 0 { out.push_str(",") }
@@ -92,8 +90,30 @@ priv fn segment(mut out: std.bytes.Bytes, id: u64, ws: [Word], start: u64, end: 
         }
     }
     let avg = sum / std.num.max(1u64, n).to_f64()
+    if ws[0].segment is .Some(s) {
+        out.push_str("],\"temperature\":${s.temperature},\"avg_logprob\":$avg,\"compression_ratio\":$ratio,\"no_speech_prob\":${s.silence}}")
+        return
+    }
     // The silence detector makes a binary decision. Only speech makes a cue.
     out.push_str("],\"temperature\":0,\"avg_logprob\":$avg,\"compression_ratio\":$ratio,\"no_speech_prob\":0}")
+}
+
+/// Whisper's segments as words, for captions of a readable size. Each letter gets the same time, as there are no better ones.
+/// A segment without spaces, as in Chinese, stays whole.
+priv fn spread(ws: [Word]) -> Vec<Word> {
+    let out: Vec<Word> = []
+    for w in ws {
+        let parts = [p.clone() for p in w.text.split(" ") if p != ""]
+        if w.segment.is_none() || parts.len() < 2 { out.push(w.clone()); continue }
+        let total = letters(w.text) + 1
+        let at: u64 = 0
+        for p in parts {
+            let start = w.start + (w.end - w.start) * at / total
+            at += letters(p) + 1
+            out.push(Word { text: p.clone(), start, end: w.start + (w.end - w.start) * std.num.min(at, total) / total })
+        }
+    }
+    out
 }
 
 priv fn cues(mut out: std.bytes.Bytes, ws: [Word], format: Format) {
@@ -102,9 +122,10 @@ priv fn cues(mut out: std.bytes.Bytes, ws: [Word], format: Format) {
     let vtt = format is .Vtt
     if vtt { out.push_str("WEBVTT\n\n") }
     while i < ws.len() {
-        let stop = i + cue_end(ws[i..])
+        let whole = ws[i].segment.is_some()
+        let stop = if whole { i+1 } else { i + cue_end(ws[i..]) }
         let start = ws[i].start
-        let end = std.num.min(start + DURATION, ws[stop - 1].end)
+        let end = if whole { ws[i].end } else { std.num.min(start + DURATION, ws[stop - 1].end) }
         if format is .Verbose { .. } {
             segment(mut out, id, ws[i..stop], start, end)
         } else if end > start {
@@ -123,20 +144,25 @@ priv fn cues(mut out: std.bytes.Bytes, ws: [Word], format: Format) {
 /// Render a timed result for either the command line or HTTP.
 pub fn Format.render(format: Format, text: str, language: str, duration: f64, ws: [Word]) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
-    let .Verbose { words, segments } = format else {
-        cues(mut out, ws, format)
+    let .Verbose { words, segments, translated } = format else {
+        cues(mut out, spread(ws), format)
         return out
     }
-    out.push_str(r#"{"task":"transcribe","language":"#)
+    if translated {
+        out.push_str(r#"{"task":"translate","language":"#)
+    } else {
+        out.push_str(r#"{"task":"transcribe","language":"#)
+    }
     std.json.push_str(mut out, language.lower())
     out.push_str(",\"duration\":$duration,\"text\":")
     std.json.push_str(mut out, text)
-    if segments {
+    let whole = !ws.is_empty() && ws[0].segment.is_some()
+    if segments || (words && whole) {
         out.push_str(",\"segments\":[")
         cues(mut out, ws, format)
         out.push_str("]")
     }
-    if words {
+    if words && !whole {
         out.push_str(",\"words\":[")
         for i in 0..ws.len() {
             if i > 0 { out.push_str(",") }

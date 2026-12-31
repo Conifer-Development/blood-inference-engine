@@ -1,0 +1,125 @@
+/// 8x Conv2D subsampler with SiLU activations (`128 -> 64 -> 32 -> 16` frequency bins).
+namespace bie.cohere
+
+/// First stride-2 3x3 conv (`1 -> sc` channels) + SiLU on a padded 130-wide mel strip -> `64 * sc` floats.
+@overflow(wrap)
+priv fn stem_strip0(f: Conv2dFilter, x: [f32], sc: u64, mut dst: [f32]) {
+    let blocks = sc / 8
+    for j in 0..64u64 {
+        for p in 0..blocks {
+            let a = load8(f.bias, p * 8)
+            for k in 0..9u64 {
+                let value = broadcast(x[2 * j + (k / 3) * 130 + (k % 3)])
+                a = madd(load8(f.taps, k * sc + p * 8), value, a)
+            }
+            store8(mut dst, j * sc + p * 8, bie.kernel.silu8(a))
+        }
+    }
+}
+
+/// Depthwise stride-2 3x3 conv (`sc` channels) reading 3 consecutive frequency-major strips of width `w`.
+@overflow(wrap)
+priv fn stem_spatial(f: Conv2dFilter, x: [f32], w: u64, sc: u64, mut dst: [f32]) {
+    let blocks = sc / 8
+    for j in 0..w / 2 {
+        for k in 0..blocks { store8(mut dst, j * sc + k * 8, load8(f.bias, k * 8)) }
+        for tap in 0..9u64 {
+            let col = 2 * j + (tap % 3)
+            if col == 0 || col > w { continue }
+            let off = ((tap / 3) * w + (col - 1)) * sc
+            for k in 0..blocks {
+                let a = load8(x, off + k * 8)
+                let b = load8(f.taps, tap * sc + k * 8)
+                store8(mut dst, j * sc + k * 8, madd(a, b, load8(dst, j * sc + k * 8)))
+            }
+        }
+    }
+}
+
+priv fn apply_silu(mut x: [f32]) {
+    for k in 0..x.len() / 8 {
+        store8(mut x, k * 8, bie.kernel.silu8(load8(x, k * 8)))
+    }
+}
+
+/// Processes a contiguous slice of output time steps starting at `start`, sliding only 3 strips per stage.
+@inline(never)
+priv fn stem_tile(m: Stem, padded: [f32], t1: u64, sc: u64, start: u64, mut dst: [f32]) {
+    let flat_dim = sc * 16
+    let strip1 = 64 * sc
+    let strip2 = 32 * sc
+    let strips = Vec.filled<f32>(3 * strip1, 0.0)
+    let middle = Vec.filled<f32>(3 * strip2, 0.0)
+    let work = Vec.filled<f32>(strip2, 0.0)
+    let tmp = Vec.filled<f32>(flat_dim, 0.0)
+    let out = Vec.filled<f32>(flat_dim, 0.0)
+    let t2 = (t1 + 1) / 2
+    let warm = false
+    for i in 0..dst.len() / flat_dim {
+        if i > 0 {
+            for j in 0..strip2 { middle[j] = middle[2 * strip2 + j] }
+        }
+        let line0: u64 = if i == 0 { 0 } else { 1 }
+        for line in line0..3u64 {
+            let r = (start + i) * 2 + line
+            if r == 0 || r > t2 {
+                for j in 0..strip2 { middle[line * strip2 + j] = 0.0 }
+                continue
+            }
+            if warm {
+                for j in 0..strip1 { strips[j] = strips[2 * strip1 + j] }
+            }
+            let h0: u64 = if warm { 1 } else { 0 }
+            for h in h0..3u64 {
+                let y = 2 * (r - 1) + h
+                if y == 0 || y > t1 {
+                    for j in 0..strip1 { strips[h * strip1 + j] = 0.0 }
+                } else {
+                    let at = (y - 1) * 260
+                    stem_strip0(m.conv0, padded[at..at + 390], sc, mut strips.slice_mut(h * strip1, (h + 1) * strip1))
+                }
+            }
+            warm = true
+            stem_spatial(m.dw1, strips, 64, sc, mut work.slice_mut(0, strip2))
+            matmul_local(m.pw1, work, mut middle.slice_mut(line * strip2, (line + 1) * strip2), false)
+            apply_silu(mut middle.slice_mut(line * strip2, (line + 1) * strip2))
+        }
+        stem_spatial(m.dw2, middle, 32, sc, mut tmp.slice_mut(0, flat_dim))
+        matmul_local(m.pw2, tmp, mut out.slice_mut(0, flat_dim), false)
+        apply_silu(mut out.slice_mut(0, flat_dim))
+        // Flatten channel-first `[sc, 16]` for the output linear projection.
+        for ch in 0..sc {
+            for f in 0..16u64 { dst[i * flat_dim + ch * 16 + f] = out[f * sc + ch] }
+        }
+    }
+}
+
+/// Runs the 8x subsampler on `frames` log-mel rows `[frames, 128]`, writing `t_enc = (frames + 7) / 8`
+/// rows of `m.out.d` floats into `out_x` and returning `t_enc`.
+fn subsample(m: Stem, features: [f32], frames: u64, sc: u64, mut padded: Vec<f32>, mut flat: Vec<f32>, mut out_x: Vec<f32>) -> u64
+    needs { std.tasks.Tasks }
+{
+    let t1 = (frames + 1) / 2
+    let t2 = (t1 + 1) / 2
+    let t3 = (t2 + 1) / 2
+    let need_pad = (frames + 2) * 130
+    if padded.len() < need_pad { padded = Vec.filled<f32>(need_pad, 0.0) }
+    for j in 0..need_pad { padded[j] = 0.0 }
+    for i in 0..frames {
+        let _ = std.slice.copy_from(mut padded.slice_mut(131 + 130 * i, 131 + 130 * i + 128), features[128 * i..128 * (i + 1)])
+    }
+    let flat_dim = sc * 16
+    let need_flat = t3 * flat_dim
+    if flat.len() < need_flat { flat = Vec.filled<f32>(need_flat, 0.0) }
+    let width = std.tasks.Tasks.width()
+    let tile = std.num.max(1u64, (t3 + width - 1) / width)
+    let pview = padded.view_of()
+    std.tasks.par_for_chunks_mut(mut flat.slice_mut(0, need_flat), tile * flat_dim) { k, mut part =>
+        stem_tile(m, pview, t1, sc, k * tile, mut part)
+    }
+    let d_enc = m.out.d
+    let need_x = t3 * d_enc
+    if out_x.len() < need_x { out_x = Vec.filled<f32>(need_x, 0.0) }
+    matmul(m.out, flat[..need_flat], t3, mut out_x.slice_mut(0, need_x), false)
+    t3
+}

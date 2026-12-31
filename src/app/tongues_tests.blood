@@ -224,7 +224,7 @@ test "a first request in a language gets a proper status over HTTP" {
     provide {
         std.sys.MemFs, std.sys.Stdio.Null, std.sys.Env.Test, std.tasks.PoolTasks,
         std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
-        std.sys.Signals.Test, std.sys.Random.Live
+        std.sys.Signals.Test, std.sys.Random.Live, bie.server.Pulse.None
     } {
         put_tongues()?
         let kit = Kit.open("/k")?
@@ -253,7 +253,7 @@ test "a first request in a language gets a proper status over HTTP" {
                 let r = say_http(port, r#"{"input":"La casa.","language":"it"}"#)?
                 assert head_str(r).starts_with("HTTP/1.1 400") && has_bytes(r, b"download it.st and it.npz")
             }
-            let served = provide { PortCatcher(port_ch) } { try House {}.run_beside(shelf, options, Desk {}, [move kit], []) }
+            let served = provide { PortCatcher(port_ch) } { try House {}.run_beside(shelf, options, Desk {}, [move kit], [], []) }
             std.tasks.Task.join(move client)?
             assert served is .Ok(_)
         }

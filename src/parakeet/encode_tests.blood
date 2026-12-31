@@ -61,6 +61,16 @@ test "balanced quiet cut is legal for both the threshold and long tail" {
     assert cut(x) == 227200
 }
 
+test "a cut goes further for a real pause only" {
+    // 30 s, split at 15 s.
+    let x = Vec.filled<f32>(480000, 0.1)
+    for i in 180000..190000 { x[i] = 0.06 }
+    assert cut(x) == 227200
+    for i in 180000..190000 { x[i] = 0.01 }
+    let at = cut(x)
+    assert at >= 183200 && at <= 186800
+}
+
 test "shifted relative keys select the next value, including panel tails" {
     let a = Attention {
         norm: Norm { gain: [], bias: [] }, qkv: matrix(0, 0, []), out: matrix(0, 0, []),

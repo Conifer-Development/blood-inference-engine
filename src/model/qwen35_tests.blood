@@ -1,0 +1,36 @@
+/// llama.cpp 333ab2e2, CPU, 8 threads, default context parameters except
+/// n_ctx=6144 and n_batch=n_ubatch=512. As in oracle/gen_expected.py, take
+/// llama_get_logits_ith(-1) after "The capital of France is", feed the winner
+/// and repeat. The Unsloth GGUF is optional.
+namespace bie.model
+
+@timeout(ms: 120000)
+test "Qwen3.5 Q8_0 agrees with llama.cpp on a prompt and its continuation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(map) = open_model("Qwen3.5-0.8B-Q8_0.gguf")? else { return }
+        defer close_map(move map)
+        let data = map.view_of()
+        let m = Model.load(bie.gguf.parse(data)?)?
+        let c = Cache.new(m.config, 1, 32)
+        let w = Workspace.new()
+        let out: Vec<f32> = []
+        let prompt: [u32] = [760, 6511, 314, 9338, 369]
+        let ids: [u32] = [11751, 279, 7172, 25, 198, 31586, 303, 264, 524, 248046]
+        let top: [f32] = [14.89433, 14.55589, 14.20738, 14.11206, 14.03316, 13.68165, 13.55737, 13.44228, 13.39292, 13.36232]
+        m.forward(data, mut c, mut w, prompt_steps(prompt, 0, false), mut out)
+        assert shared_top(out, ids) >= 8
+        for j in 0..10 { assert std.f32.abs(out[ids[j]] - top[j]) < ROUNDING }
+        let greedy: [u32] = [11751, 13, 198, 760, 6511, 314, 9338, 369]
+        let margins: [f32] = [0.338, 0.376, 0.881, 1.456, 2.657, 3.536, 0.722, 3.468]
+        let same: u64 = 0
+        for i in 0..greedy.len() {
+            let got = argmax(out)
+            if got == greedy[i] { same += 1 } else {
+                assert margins[i] < ROUNDING
+                assert out[got] - out[greedy[i]] < ROUNDING
+            }
+            m.forward(data, mut c, mut w, [step(greedy[i], prompt.len() + i, 0, true)], mut out)
+        }
+        assert same >= 6
+    }
+}

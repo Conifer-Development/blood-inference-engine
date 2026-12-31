@@ -150,7 +150,7 @@ priv fn post(path: str, media: str, body: str) -> str {
 @timeout(ms: 20000)
 test "recordings and speeches go over the wire" {
     provide {
-        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.SystemFs, std.sys.Poll.Live, std.sys.Clock.Live,
         std.sys.Random.Live, std.sys.Signals.Test
     } {
         let listen = "/v1/audio/transcriptions"
@@ -187,7 +187,7 @@ priv fn hex(n: u64) -> str {
 @timeout(ms: 20000)
 test "a recording may be larger than other bodies, but not without end" {
     provide {
-        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.SystemFs, std.sys.Poll.Live, std.sys.Clock.Live,
         std.sys.Random.Live, std.sys.Signals.Test
     } {
         let big = ""
@@ -212,11 +212,11 @@ test "timestamps use repeated fields in either order and default to segments" {
     o.timestamps = true
     let key = "timestamp_granularities[]"
     let both = read_recording(MEDIA, form([(key.clone(), "word"), ("file", "wav"), ("response_format", "verbose_json"), (key.clone(), "segment"), ("stream", "true")]), o)?
-    assert both.job.timed && !both.stream && both.shape == .Timed(.Verbose { words: true, segments: true })
+    assert both.job.timed && !both.stream && both.shape == .Timed(.Verbose { words: true, segments: true, translated: false })
     let one = read_recording(MEDIA, form([("file", "wav"), ("response_format", "verbose_json"), (key.clone(), "word")]), o)?
-    assert one.shape == .Timed(.Verbose { words: true, segments: false })
+    assert one.shape == .Timed(.Verbose { words: true, segments: false, translated: false })
     let def = read_recording(MEDIA, form([("file", "wav"), ("response_format", "verbose_json")]), o)?
-    assert def.shape == .Timed(.Verbose { words: false, segments: true })
+    assert def.shape == .Timed(.Verbose { words: false, segments: true, translated: false })
     let plain = read_recording(MEDIA, form([("file", "wav"), ("stream", "true")]), o)?
     assert !plain.job.timed && plain.stream && plain.shape is .Json
     for (fmt, value) in [("srt", "word"), ("json", "segment"), ("verbose_json", "words"), ("verbose_json", "")] {

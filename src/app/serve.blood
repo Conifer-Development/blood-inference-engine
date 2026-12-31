@@ -91,13 +91,14 @@ pub struct Desk {
     pub mouth: Option<Script> = .None
     /// A model with a pool listens instead of `ears`.
     pub folder: Option<Family> = .None
+    pub pack_languages: Vec<str> = []
 }
 
 /// What the engines have to do for `input`, or why they can't.
 pub fn Desk.read(d: Desk, input: bie.server.Input) -> Result<bie.server.Work, bie.server.Refusal> needs { std.sys.Clock } {
     match input {
         .Recording { file, language, context } => {
-            if d.folder is .Some(f) { return read_recording(f, file, language, context) }
+            if d.folder is .Some(f) { return read_recording(f, file, language, context, d.pack_languages) }
             let .Some(tok) = d.ears else { return .Err(.Failed("no model listens")) }
             let samples = read_sound(file) catch { Failure { message } => return .Err(.Bad { param: "file", message: sentence(message) }) }
             let name = heard_language(language) catch { Failure { message } => return .Err(.Bad { param: "language", message: sentence(message) }) }
@@ -118,8 +119,11 @@ pub fn Desk.read(d: Desk, input: bie.server.Input) -> Result<bie.server.Work, bi
 }
 
 /// [[Desk.read]] for a recording and a model with a pool.
-priv fn read_recording(f: Family, file: [u8], language: str, context: str) -> Result<bie.server.Work, bie.server.Refusal> {
+priv fn read_recording(f: Family, file: [u8], language: str, context: str, tags: [str]) -> Result<bie.server.Work, bie.server.Refusal> {
     let hints = f.hints(language, context) catch { Misread { param, message } => return .Err(.Bad { param, message: sentence(message) }) }
+    if f is .TinyAsr {
+        hints.language = tiny_tag(tags,language) catch { Misread { param, message } => return .Err(.Bad { param, message: sentence(message) }) }
+    }
     let samples = read_sound(file) catch { Failure { message } => return .Err(.Bad { param: "file", message: sentence(message) }) }
     if f.complaint(samples) is .Some(message) { return .Err(.Bad { param: "file", message }) }
     .Ok(.Hear { samples, hints })
@@ -170,10 +174,11 @@ fn House.admit(mut h: House, move job: bie.server.Job) -> Option<bie.server.Refu
 
 priv fn Runner.admit(mut r: Runner, move job: bie.server.Job) -> Option<bie.server.Refusal> {
     let bie.server.Job {
-        id, work, max_tokens, temperature, top_p, top_k, min_p, repetition_penalty, presence_penalty, frequency_penalty, logit_bias, seed, stops
+        id, work, max_tokens, temperature, top_p, top_k, min_p, repetition_penalty, presence_penalty, frequency_penalty, logit_bias, seed, stops, chat
     } = move job
     let .Write(prompt) = move work else { return .Some(.Failed("this isn't text to continue")) }
     let tokens = prompt.len()
+    let opening = if chat { r.tok.left_open(prompt) } else { "" }
     let request = bie.sched.Request {
         id
         prompt
@@ -181,6 +186,7 @@ priv fn Runner.admit(mut r: Runner, move job: bie.server.Job) -> Option<bie.serv
         params: bie.sample.Params { temperature, top_k, top_p, min_p, repetition_penalty, presence_penalty, frequency_penalty, seed }
         stops
         logit_bias
+        opening
     }
     match try r.engine.submit(move request) {
         .Ok(_) => .None
@@ -201,7 +207,7 @@ priv fn turn_others(mut h: House, s: Shelf, left: u64, mut t: bie.server.Turn) n
 /// Runs `bie.server.serve` with persistent background sound-decoder workers overlapped with the speech networks.
 /// Falls back to `House.turn` when there is no speech model or fewer than 4 CPUs. `hears` is the pool of the model that listens, if it has one.
 fn House.run_server(mut h: House, s: Shelf, options: bie.server.Options, desk: Desk, hears: [bie.hear.Pool], live: LivePool) needs {
-    std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio, bie.server.LiveEars
+    std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio, bie.server.LiveEars, bie.server.Pulse
 } fails { std.sys.IoError } {
     let width = std.tasks.Tasks.width()
     let hearing = Hearing {}

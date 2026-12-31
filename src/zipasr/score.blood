@@ -2,18 +2,16 @@ namespace bie.zipasr
 
 /// Pack keys in panels of eight. Pad only the final vector load. The
 /// softmax sees exactly n keys, including for a partial query tile.
+@inline(always)
 @overflow(wrap)
-priv fn keys(qkp: [f32], n: u64, heads: u64, mut panels: Vec<f32>) needs { std.tasks.Tasks } {
+priv fn key_tile(qkp: [f32], n: u64, heads: u64, width: u64, part: u64, mut dst: [f32]) {
     let count = (n+7)/8
-    grow(mut panels, heads*count*256)
-    std.tasks.par_for_chunks_mut(mut panels.slice_mut(0, heads*count*256), 256*8) { part, mut dst =>
-        for p in 0..dst.len()/256 {
-            let h = (part*8+p)/count
-            let start = (part*8+p)%count*8
-            for j in 0..8u64 {
-                let at = std.num.min(start+j, n-1)*68*heads+(heads+h)*32
-                for k in 0..32u64 { dst[256*p+8*k+j] = qkp[at+k] }
-            }
+    for p in 0..dst.len()/(8*width) {
+        let h = (part*8+p)/count
+        let start = (part*8+p)%count*8
+        for j in 0..8u64 {
+            let at = std.num.min(start+j, n-1)*(2*width+4)*heads+(heads+h)*width
+            for k in 0..width { dst[8*width*p+8*k+j] = qkp[at+k] }
         }
     }
 }
@@ -37,40 +35,41 @@ priv fn write_score(mut dst: [f32], at: u64, left: u64, v: simd<f32, 8>) {
     }
 }
 
+@inline(always)
 @overflow(wrap)
-priv fn score_tile(x: [f32], panels: [f32], pos: [f32], n: u64, heads: u64, h: u64, first: u64, mut dst: [f32]) {
-    let d = heads*68
+priv fn score_tile(x: [f32], panels: [f32], pos: [f32], n: u64, heads: u64, h: u64, first: u64, width: u64, mut dst: [f32]) {
+    let d = heads*(2*width+4)
     let rows = dst.len()/(heads*n)
     let stride = pos.len()/(4*heads)
     let center = (stride-9)/2
-    let q: [f32; 256] = [0.0; 256]
+    let q: [f32; 384] = [0.0; 384]
     for t in 0..rows {
-        let at = (first+t)*d+32*h
-        for k in 0..32u64 { q[t*32+k] = x[at+k] }
+        let at = (first+t)*d+width*h
+        for k in 0..width { q[t*width+k] = if width == 48 { x[at+k]*0.1443375673 } else { x[at+k] } }
     }
     let count = (n+7)/8
     for p in 0..count {
-        let at = (h*count+p)*256
-        let key = panels[at..at+256]
+        let at = (h*count+p)*8*width
+        let key = panels[at..at+8*width]
         let (s0, s1) = (broadcast(0.0), broadcast(0.0))
         let (s2, s3) = (broadcast(0.0), broadcast(0.0))
         let (s4, s5) = (broadcast(0.0), broadcast(0.0))
         let (s6, s7) = (broadcast(0.0), broadcast(0.0))
-        for k in 0..32u64 {
+        for k in 0..width {
             let v = load8(key, 8*k)
             s0 = madd(broadcast(q[0+k]), v, s0)
-            s1 = madd(broadcast(q[32+k]), v, s1)
-            s2 = madd(broadcast(q[64+k]), v, s2)
-            s3 = madd(broadcast(q[96+k]), v, s3)
-            s4 = madd(broadcast(q[128+k]), v, s4)
-            s5 = madd(broadcast(q[160+k]), v, s5)
-            s6 = madd(broadcast(q[192+k]), v, s6)
-            s7 = madd(broadcast(q[224+k]), v, s7)
+            s1 = madd(broadcast(q[1*width+k]), v, s1)
+            s2 = madd(broadcast(q[2*width+k]), v, s2)
+            s3 = madd(broadcast(q[3*width+k]), v, s3)
+            s4 = madd(broadcast(q[4*width+k]), v, s4)
+            s5 = madd(broadcast(q[5*width+k]), v, s5)
+            s6 = madd(broadcast(q[6*width+k]), v, s6)
+            s7 = madd(broadcast(q[7*width+k]), v, s7)
         }
         let scores = [s0, s1, s2, s3, s4, s5, s6, s7]
         for t in 0..rows {
             let i = first+t
-            let off = i*d+heads*64+h*4
+            let off = i*d+heads*2*width+h*4
             let bias = relative(x[off..off+4], pos, h*4*stride+center+p*8-i, stride)
             write_score(mut dst, (t*heads+h)*n+p*8, n-p*8, scores[t]+bias)
         }
@@ -82,10 +81,25 @@ priv fn score_tile(x: [f32], panels: [f32], pos: [f32], n: u64, heads: u64, h: u
 }
 
 priv fn probabilities(qkp: [f32], pos: [f32], n: u64, heads: u64, mut scratch: Vec<f32>, mut scores: Vec<f32>) needs { std.tasks.Tasks } {
-    keys(qkp, n, heads, mut scratch)
+    attention_scores(qkp,pos,n,heads,32,mut scratch,mut scores)
+}
+
+priv fn attention_scores(qkp: [f32], pos: [f32], n: u64, heads: u64, width: u64, mut scratch: Vec<f32>, mut scores: Vec<f32>) needs { std.tasks.Tasks } {
+    let size = heads*((n+7)/8)*8*width
+    grow(mut scratch,size)
+    std.tasks.par_for_chunks_mut(mut scratch.slice_mut(0,size),width*64) { part, mut dst =>
+        if width == 32 { key_tile(qkp,n,heads,32,part,mut dst) }
+        else { key_tile(qkp,n,heads,48,part,mut dst) }
+    }
     let panels = scratch.view_of()
     grow(mut scores, n*n*heads)
     std.tasks.par_for_chunks_mut(mut scores.slice_mut(0, n*n*heads), 8*heads*n) { part, mut dst =>
-        for h in 0..heads { score_tile(qkp, panels, pos, n, heads, h, 8*part, mut dst) }
+        // Keep the key stride and the eight query offsets constant inside
+        // the dot products. The worker captures width at run time.
+        if width == 32 {
+            for h in 0..heads { score_tile(qkp, panels, pos, n, heads, h, 8*part, 32, mut dst) }
+        } else {
+            for h in 0..heads { score_tile(qkp, panels, pos, n, heads, h, 8*part, 48, mut dst) }
+        }
     }
 }

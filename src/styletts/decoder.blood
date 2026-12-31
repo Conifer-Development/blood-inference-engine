@@ -1,0 +1,334 @@
+/// Adaptive instance normalization, Snake activation, prosody blocks
+/// and ISTFTNet generator building blocks.
+namespace bie.styletts
+
+pub struct Adaptive {
+    pub fc: Affine
+    pub norm: Affine
+    pub alpha: Vec<f32>
+    pub inverse: Vec<f32>
+}
+
+pub struct Step { pub style: Adaptive, pub conv: Filter }
+pub struct Block { pub first: Step, pub second: Step, pub pool: Affine, pub skip: Option<Filter> }
+pub struct Branch { pub blocks: Vec<Block>, pub project: Filter, pub down: Filter }
+
+pub struct Decoder {
+    pub norm: Vec<f32> = []
+    pub tmp: Vec<f32> = []
+    pub skip: Vec<f32> = []
+    pub pool: Vec<f32> = []
+    pub x: Vec<f32> = []
+    pub y: Vec<f32> = []
+    pub features: Vec<f32> = []
+    pub f0: Vec<f32> = []
+    pub energy: Vec<f32> = []
+    pub pitch_down: Vec<f32> = []
+    pub energy_down: Vec<f32> = []
+}
+
+/// Snake only needs sin², periodic in pi. Split pi before reducing
+/// to [-pi/2, pi/2] so the small residue is accurate near each zero.
+@inline(always)
+pub fn snake(x: simd<f32, 8>, alpha: simd<f32, 8>, inverse: simd<f32, 8>) -> simd<f32, 8> {
+    let z = x * alpha
+    let k = fma(z, splat(0.31830988618), splat(12582912.0)) - splat(12582912.0)
+    let r = fma(k, splat(8.742278e-8), fma(k, splat(-3.141592741), z))
+    let q = r * r
+    let p = fma(q, splat(-2.5052108e-8), splat(2.7557319e-6))
+    p = fma(q, p, splat(-1.984127e-4))
+    p = fma(q, p, splat(8.3333338e-3))
+    p = fma(q, p, splat(-0.16666667))
+    let s = fma(q * r, p, r)
+    fma(s * s, inverse, x)
+}
+
+@overflow(wrap)
+pub fn coefficients(m: Adaptive, x: [f32], style: [f32], n: u64, mut y: Vec<f32>, mut mean: [f32], mut gain: [f32], mut bias: [f32]) needs { std.tasks.Tasks } {
+    let d = m.norm.bias.len()
+    let params: [f32; 2208] = [0.0; 2208]
+    project_style(m.fc, style, mut params)
+    // Give each 256-row block its own sums, then combine in a fixed order.
+    // Reuse the first part of the destination for this short-lived table.
+    let blocks = (n + 255) / 256
+    let wide = !m.alpha.is_empty() && n >= 512
+    if wide {
+        grow(mut y, blocks*d*2)
+        std.tasks.par_for_chunks_mut(mut y.slice_mut(0, blocks*d*2), d*2) { block, mut sums =>
+            let lo = block * 256
+            let hi = std.num.min(lo + 256, n)
+            // Four independent channel groups hide the latency of the
+            // time recurrence without reassociating a single sum.
+            let j: u64 = 0
+            let count = splat((hi-lo).to_f32())
+            while j+32 <= d {
+                let (a, b, c, e) = (splat(0.0), splat(0.0), splat(0.0), splat(0.0))
+                for t in lo..hi {
+                    let at = t*d+j
+                    a = a + get8(x, at)
+                    b = b + get8(x, at+8)
+                    c = c + get8(x, at+16)
+                    e = e + get8(x, at+24)
+                }
+                put8(mut sums, j, a)
+                put8(mut sums, j+8, b)
+                put8(mut sums, j+16, c)
+                put8(mut sums, j+24, e)
+                let (ma, mb, mc, me) = (a/count, b/count, c/count, e/count)
+                a = splat(0.0)
+                b = splat(0.0)
+                c = splat(0.0)
+                e = splat(0.0)
+                for t in lo..hi {
+                    let at = t*d+j
+                    let ra = get8(x, at) - ma
+                    let rb = get8(x, at+8) - mb
+                    let rc = get8(x, at+16) - mc
+                    let re = get8(x, at+24) - me
+                    a = fma(ra, ra, a)
+                    b = fma(rb, rb, b)
+                    c = fma(rc, rc, c)
+                    e = fma(re, re, e)
+                }
+                put8(mut sums, d+j, a)
+                put8(mut sums, d+j+8, b)
+                put8(mut sums, d+j+16, c)
+                put8(mut sums, d+j+24, e)
+                j += 32
+            }
+            while j+8 <= d {
+                let sum = splat(0.0)
+                for t in lo..hi { sum = sum + get8(x, t*d+j) }
+                let mu = sum / count
+                let sq = splat(0.0)
+                for t in lo..hi {
+                    let r = get8(x, t*d+j) - mu
+                    sq = fma(r, r, sq)
+                }
+                put8(mut sums, j, sum)
+                put8(mut sums, d+j, sq)
+                j += 8
+            }
+        }
+    }
+    let j: u64 = 0
+    while j + 8 <= d {
+        let sum = splat(0.0)
+        if wide {
+            for b in 0..blocks { sum = sum + get8(y, 2*b*d+j) }
+        } else {
+            for t in 0..n { sum = sum + get8(x, t*d+j) }
+        }
+        let mu = sum / splat(n.to_f32())
+        let sq = splat(0.0)
+        if wide {
+            for b in 0..blocks {
+                let count = splat(std.num.min(256, n-b*256).to_f32())
+                let r = get8(y, 2*b*d+j) / count - mu
+                sq = sq + get8(y, (2*b+1)*d+j) + count * r * r
+            }
+        } else {
+            for t in 0..n {
+                let r = get8(x, t*d+j) - mu
+                sq = sq + r * r
+            }
+        }
+        let g = splat(1.0) + get8(params, j)
+        put8(mut mean, j, mu)
+        put8(mut gain, j, g * get8(m.norm.weight, j) / std.simd.f32x8.sqrt(sq / splat(n.to_f32()) + splat(1e-5)))
+        put8(mut bias, j, g * get8(m.norm.bias, j) + get8(params, j+d))
+        j += 8
+    }
+    while j < d {
+        let sum: f32 = 0.0
+        for t in 0..n { sum += x[t*d+j] }
+        mean[j] = sum / n.to_f32()
+        let sq: f32 = 0.0
+        for t in 0..n {
+            let diff = x[t*d+j] - mean[j]
+            sq += diff * diff
+        }
+        let g = 1.0 + params[j]
+        gain[j] = g * m.norm.weight[j] / (sq / n.to_f32() + 1e-5).sqrt()
+        bias[j] = g * m.norm.bias[j] + params[j+d]
+        j += 1
+    }
+}
+
+@overflow(wrap)
+pub fn activate(m: Adaptive, x: [f32], style: [f32], n: u64, mut y: Vec<f32>) needs { std.tasks.Tasks } {
+    let d = m.norm.bias.len()
+    grow(mut y, n * d)
+    let mean: [f32; 1104] = [0.0; 1104]
+    let gain: [f32; 1104] = [0.0; 1104]
+    let bias: [f32; 1104] = [0.0; 1104]
+    coefficients(m, x, style, n, mut y, mut mean, mut gain, mut bias)
+    let width = if n * d < 65536 { 1u64 } else { std.tasks.Tasks.width() }
+    let chunk = if width == 1 { n * d } else { d * ((n + width * 3 - 1) / (width * 3)) }
+    std.tasks.par_for_chunks_mut(mut y.slice_mut(0, n*d), chunk) { part, mut dst =>
+        for t in 0..dst.len()/d {
+            let at = t * d
+            let base = part * chunk + at
+            let j: u64 = 0
+            while j + 8 <= d {
+                let u = fma(get8(x, base+j) - get8(mean, j), get8(gain, j), get8(bias, j))
+                let v = if m.alpha.is_empty() { std.simd.f32x8.max(u, u * splat(0.2)) }
+                    else { snake(u, get8(m.alpha, j), get8(m.inverse, j)) }
+                put8(mut dst, at+j, v)
+                j += 8
+            }
+            while j < d {
+                let u = (x[base+j] - mean[j]) * gain[j] + bias[j]
+                dst[at+j] = if u < 0.0 { u * 0.2 } else { u }
+                j += 1
+            }
+        }
+    }
+}
+
+/// Depthwise transposed width 3, stride 2, left padding 1.
+pub fn double_time(pool: Affine, x: [f32], n: u64, mut y: Vec<f32>) {
+    let d = pool.bias.len()
+    grow(mut y, 2 * n * d)
+    for i in 0..n {
+        let j: u64 = 0
+        while j + 8 <= d {
+            let v = get8(x, i*d+j)
+            let next = if i + 1 < n { get8(x, (i+1)*d+j) } else { splat(0.0) }
+            let bias = get8(pool.bias, j)
+            put8(mut y.view_of_mut(), 2*i*d+j, v * get8(pool.weight, d+j) + bias)
+            put8(mut y.view_of_mut(), (2*i+1)*d+j, v * get8(pool.weight, 2*d+j) + next * get8(pool.weight, j) + bias)
+            j += 8
+        }
+        while j < d {
+            let v = x[i*d+j]
+            let next = if i + 1 < n { x[(i+1)*d+j] } else { 0.0 }
+            y[2*i*d+j] = v * pool.weight[d+j] + pool.bias[j]
+            y[(2*i+1)*d+j] = v * pool.weight[2*d+j] + next * pool.weight[j] + pool.bias[j]
+            j += 1
+        }
+    }
+}
+
+pub fn block_forward(m: Block, style: [f32], n: u64, mut w: Decoder) needs { std.tasks.Tasks } {
+    let up = !m.pool.bias.is_empty()
+    let rows = if up { n * 2 } else { n }
+    let d = m.second.conv.d
+    activate(m.first.style, w.x, style, n, mut w.norm)
+    if up {
+        double_time(m.pool, w.norm, n, mut w.pool)
+        apply(m.first.conv, w.pool, rows, mut w.tmp)
+    } else {
+        apply(m.first.conv, w.norm, n, mut w.tmp)
+    }
+    activate(m.second.style, w.tmp, style, rows, mut w.norm)
+    apply(m.second.conv, w.norm, rows, mut w.y)
+    if m.skip is .Some(s) {
+        apply(s, w.x, n, mut w.skip)
+        for t in 0..rows {
+            let at = (if up { t / 2 } else { t }) * d
+            for j in 0..d/8 {
+                let i = t*d+j*8
+                let z = (get8(w.y, i) + get8(w.skip, at+j*8)) * splat(0.70710678)
+                put8(mut w.y.view_of_mut(), i, z)
+            }
+        }
+    } else {
+        for i in 0..rows*d/8 {
+            let z = (get8(w.y, i*8) + get8(w.x, i*8)) * splat(0.70710678)
+            put8(mut w.y.view_of_mut(), i*8, z)
+        }
+    }
+}
+
+pub fn prosody(m: Branch, shared: [f32], style: [f32], n: u64, pitch: bool, mut w: Decoder) needs { std.tasks.Tasks } {
+    let size = n * m.blocks[0].first.conv.c
+    grow(mut w.x, size)
+    for i in 0..size/8 { put8(mut w.x.view_of_mut(), i*8, get8(shared, i*8)) }
+    for i in 0..3u64 {
+        block_forward(m.blocks[i], style, if i < 2 { n } else { n * 2 }, mut w)
+        std.mem.swap(mut w.x, mut w.y)
+    }
+    if pitch {
+        apply(m.project, w.x, n * 2, mut w.f0)
+        convolve(m.down, w.f0, n * 2, n, 2, 1, mut w.pitch_down)
+    } else {
+        apply(m.project, w.x, n * 2, mut w.energy)
+        convolve(m.down, w.energy, n * 2, n, 2, 1, mut w.energy_down)
+    }
+}
+
+/// Normalize just the input rows for one output block, including its
+/// filter halo. Keep them hot through convolution and the residual sum.
+/// Preserves Kitten's exact block boundaries for `d <= 96`. For Kokoro's
+/// wider F32 stages (`d >= 128`), runs AdaIN+Snake once with zero halo
+/// recomputation followed by an L2-blocked convolution.
+@overflow(wrap)
+pub fn generator_step(step: Step, style: [f32], n: u64, x: [f32], residual: bool, mut sums: Vec<f32>, mut y: Vec<f32>) needs { std.tasks.Tasks } {
+    let m = step.style
+    let d = step.conv.d
+    if d >= 128 && step.conv.packed.is_none() {
+        activate(m, x, style, n, mut sums)
+        convolve_blocked(step.conv, sums, n, residual, mut y)
+        return
+    }
+    let radius = step.conv.taps / 2 * step.conv.dilation
+    let mean: [f32; 264] = [0.0; 264]
+    let gain: [f32; 264] = [0.0; 264]
+    let bias: [f32; 264] = [0.0; 264]
+    coefficients(m, x, style, n, mut sums, mut mean, mut gain, mut bias)
+    grow(mut y, n*d)
+    let chunk = if n >= 4096 && d <= 48 { 192u64 } else if d <= 128 { 96u64 } else { 48u64 }
+    std.tasks.par_for_chunks_mut(mut y.slice_mut(0, n*d), chunk*d) { part, mut dst =>
+        let start = part*chunk
+        let lo = start - std.num.min(radius, start)
+        let hi = std.num.min(start + chunk + radius, n)
+        let block: [f32; 25088] = [0.0; 25088]
+        for t in lo..hi {
+            for lane in 0..d/8 {
+                let j = lane * 8
+                let u = fma(get8(x, t*d+j) - get8(mean, j), get8(gain, j), get8(bias, j))
+                put8(mut block, (t-lo)*d+j, snake(u, get8(m.alpha, j), get8(m.inverse, j)))
+            }
+        }
+        if step.conv.packed is .Some(p) {
+            generator_bytes(step.conv, p, block[0..(hi-lo)*d], radius-(start-lo), residual, mut dst)
+        } else {
+            range(step.conv, block, hi-lo, 1, radius, start-lo, residual, mut dst)
+        }
+    }
+}
+
+pub fn residual_path(path: [Step], style: [f32], n: u64, mut x: Vec<f32>, mut norm: Vec<f32>, mut tmp: Vec<f32>) needs { std.tasks.Tasks } {
+    for i in 0..3u64 {
+        generator_step(path[i*2], style, n, x, false, mut norm, mut tmp)
+        generator_step(path[i*2+1], style, n, tmp, true, mut norm, mut x)
+    }
+}
+
+pub fn leaky(mut x: [f32], slope: f32) {
+    for j in 0..x.len()/8 {
+        let z = get8(x, j*8)
+        put8(mut x, j*8, std.simd.f32x8.max(z, z * splat(slope)))
+    }
+}
+
+/// Each input row contributes two strides of output. Centre-crop half
+/// a stride, then reflect one sample at the left when `extra > 0`.
+pub fn mix_ups(stride: u64, bias: [f32], n: u64, extra: u64, early: [f32], late: [f32], mut noise: [f32]) needs { std.tasks.Tasks } {
+    let s = stride
+    let c = bias.len()
+    let chunk = std.num.max(1, 8192 / c)
+    std.tasks.par_for_chunks_mut(mut noise, chunk*c) { part, mut dst =>
+        for i in 0..dst.len()/c {
+            let t = part * chunk + i
+            let p = (if t < extra { 1 } else { t - extra }) + s / 2
+            for lane in 0..c/8 {
+                let j = lane * 8
+                let a = if p >= s { get8(late, (p-s)*c+j) } else { splat(0.0) }
+                let b = if p < n*s { get8(early, p*c+j) } else { splat(0.0) }
+                put8(mut dst, i*c+j, a + b + get8(bias, j) + get8(dst, i*c+j))
+            }
+        }
+    }
+}

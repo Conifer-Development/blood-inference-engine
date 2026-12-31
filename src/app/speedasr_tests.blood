@@ -38,7 +38,7 @@ test "what the folder of SpeedASR can't do is said in one line" {
             (["serve", "--asr", "/m/gone"], 1, "there is no file or folder /m/gone")
             (["serve", "--asr", "/m/other.gguf"], 2, "--asr and --mmproj go together: the model and its audio encoder")
             (["serve", "--asr", "/s", "--mmproj", "e"], 2, "/s has its own encoder: leave out --mmproj")
-            (["serve", "--asr", "/m/gone", "--mmproj", "e", "--vad", "/x.wav"], 2, "--vad needs a SpeedASR folder as --asr")
+            (["serve", "--asr", "/m/gone", "--mmproj", "e", "--vad", "/x.wav"], 2, "--vad needs a SpeedASR or TinyASR folder as --asr")
             (["serve", "--asr", "/s", "--vad", "/empty"], 1, "/empty is a folder: --vad needs the file silero_vad_16k.safetensors")
             (["serve", "--asr", "/s", "--vad", "/gone"], 1, "there is no file /gone")
             (["serve", "--asr", "/s", "--vad", "/x.wav"], 1, "can't use /x.wav: this isn't silero_vad_16k.safetensors of Silero VAD 6.3, or it is damaged\n")

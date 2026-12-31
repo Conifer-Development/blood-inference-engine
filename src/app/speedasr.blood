@@ -26,6 +26,7 @@ fn check_ears(path: str, encoder: str, complaint: str) needs { std.sys.Fs } fail
         return
     }
     if is_kitten(path) { fail Failure { message: "$path is a Kitten model, which speaks and can't listen" } }
+    if is_kokoro(path) { fail Failure { message: "$path is a Kokoro model, which speaks and can't listen" } }
     // A folder of something else is refused later, by name.
     if encoder == "" && !is_dir(path) {
         check_gguf(path)?

@@ -16,6 +16,8 @@ die() { echo "build-release: $*" >&2; exit 1; }
 for variant in "$@"; do
   case $variant in
     x64-avx2) cpu=x86-64-v3 target=x86_64-unknown-linux-musl ;;
+    # 256-bit VNNI (Alder Lake+): optional variant, not packed by default (see docs/benchmarks.md).
+    x64-avxvnni) cpu=alderlake target=x86_64-unknown-linux-musl ;;
     # Not cascadelake, the oldest CPU with VNNI: Blood 0.0.23 emits no VNNI for that name. Not native: with
     # a musl target Blood ignores it and builds for AVX2.
     x64-avx512vnni) cpu=icelake-server target=x86_64-unknown-linux-musl ;;
@@ -33,18 +35,36 @@ for variant in "$@"; do
   if [ "$variant" != arm64 ]; then
     asm=$(objdump -d --no-show-raw-insn "$bin")
     vnni=$(grep -c vpdpbusd <<<"$asm" || true)
+    vnni256=$(grep -c vpdpwssd <<<"$asm" || true)
     avx512=$(grep -cE '%zmm|%k[0-7]|%[xy]mm(1[6-9]|[23][0-9])' <<<"$asm" || true)
-    echo "$variant: $vnni vpdpbusd, $avx512 AVX-512 instructions"
+    unchecked=$(grep -cE '\b(pconfig|invpcid|rdpkru|wrpkru|rdseed|rdrand|clflushopt|clwb|wbnoinvd|rdfsbase|rdgsbase|wrfsbase|wrgsbase|waitpkg|tpause|umwait|movdiri|movdir64b|serialize|hreset|ptwrite|cldemote|aesencwide|aesdecwide|encodekey|loadiwkey|rdsspd|rdsspq|incsspd|incsspq|saveprevssp|rstorssp|wrssd|wrssq|wrussd|wrussq|setssbsy|clrssbsy|xsaveopt|xsavec|xsaves|encls|enclu|enclv|prefetchw)\b' <<<"$asm" || true)
+    echo "$variant: $vnni vpdpbusd, $vnni256 vpdpwssd, $avx512 AVX-512, $unchecked unchecked instructions"
+    [ "$unchecked" = 0 ] || die "$variant emitted unchecked CPU instructions"
     case $variant in
-      x64-avx2) [ "$avx512" = 0 ] || die "$variant has AVX-512 code" ;;
+      x64-avx2)
+        [ "$avx512" = 0 ] || die "$variant has AVX-512 code"
+        [ "$vnni" = 0 ] && [ "$vnni256" = 0 ] || die "$variant has VNNI code"
+        ;;
+      x64-avxvnni)
+        [ "$avx512" = 0 ] || die "$variant has AVX-512 code"
+        [ "$vnni256" -gt 0 ] || die "$variant has no AVX-VNNI code"
+        ;;
       *) [ "$vnni" -gt 0 ] || die "$variant has no VNNI code" ;;
     esac
+  else
+    arm_objdump=$(command -v aarch64-linux-gnu-objdump || command -v objdump || true)
+    if [ -n "$arm_objdump" ]; then
+      sdot=$("$arm_objdump" -d --no-show-raw-insn "$bin" 2>/dev/null | grep -cE '\bsdot\b' || true)
+      echo "$variant: $sdot sdot instructions"
+      [ "$sdot" -gt 0 ] || die "$variant has no sdot code"
+    fi
   fi
 done
 
-# The binaries contain musl and Blood's runtime, whose licenses ask for their notices to come along.
+# The binaries contain musl, Blood's runtime and a dictionary made from CMUdict, whose licenses ask for their notices to come along.
 toolchain=$(dirname "$(readlink -f "$(command -v blood)")")
 mkdir -p "$out/licenses/blood"
+cp licenses/CMUdict.txt "$out/licenses/"
 cp "$toolchain"/{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} "$out/licenses/blood/"
 cp "${BLOOD_MUSL_SYSROOT:-}/usr/share/doc/musl-dev/copyright" "$out/licenses/musl"
 ls -l "$out"

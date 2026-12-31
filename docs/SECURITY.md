@@ -10,25 +10,26 @@ tree at `4c27b30`, and the fixes came after it. The audio endpoints are newer: t
 - **A PyTorch checkpoint can't run anything here.** Loading one in Python can, because its pickle is a program. `bie` never runs it: it
   reads the few operations that describe plain tensors, and refuses a file that asks for anything else, with the name of what it asked for.
 - **HTTP clients are not**, and neither are they trusted with each other's text.
-- **There is no TLS and no limit per client,** and no key unless you set `--api-key-file`. The default address is
-  `127.0.0.1`. Before you use `--host 0.0.0.0`, set a key and put a reverse proxy in front that limits rates and buffers
-  slow requests.
+- **There is no TLS,** and no key unless you set `--api-key-file`. One address gets at most half of the connections, but there is no limit on
+  how often it asks. The default address is `127.0.0.1`. Before you use `--host 0.0.0.0`, set a key and put a reverse proxy in front that limits rates.
+  See [Running it in production](production.md).
 - **`/v1/completions` reads control tokens** such as `<|im_end|>` in the prompt, as raw completion APIs do. Whoever
   builds a prompt there from someone else's text must use `/v1/chat/completions` instead.
-- Any trap ends the whole process, and every client's request with it.
+- A trap, which is a bug, ends every client's request. The server then [starts again by itself](production.md#what-happens-when-it-fails). Somebody who
+  knows a request that traps can still keep it down: the pauses between starts grow to 30 seconds.
 
 ## Open findings
 
-### A few hundred slow connections can fill the server
+### Many addresses together can fill the server
 
-The server holds at most 256 connections by default (more with many slots) and resets the rest. A client has 10 seconds
-to send a request, or 60 on a server with `--asr`, and may start again at once, so somebody who keeps 256 connections open can keep others out. Memory
-stays bounded. A limit per address needs a proxy or a change to the `http` package.
+The server holds at most 256 connections by default (more with many slots). One address gets half of them, and a whole /64 network of IPv6 counts as one, but
+two addresses can hold all. A client has 10 seconds to send a request, or 60 on a server with `--asr`, and may start again at once. Memory
+stays bounded. Behind a reverse proxy all clients share the proxy's address, so the limit must be the proxy's.
 
-### Shortening the model file kills the server
+### Shortening the model file ends every request
 
 The file stays mapped, so reading a page past its new end raises `SIGBUS`. `cp new.gguf model.gguf` over a file in use is
-enough. Replace a model by renaming a new file over it, or stop the server first. SpeedASR, Phonon and the English Kitten voices are safe
+enough. The server says so and starts again, but only once the file is whole. Replace a model by renaming a new file over it. Every listener in a folder, Kokoro and the English Kitten voices are safe
 from this once the server listens, because they read nothing of their files any more. Another Kitten language reads its two files once, when somebody
 first asks for it.
 
@@ -52,7 +53,8 @@ recordings do: the slowest file we could build, a FLAC of 1.4 MB, holds them up 
 
 A server with `--asr` and SpeedASR holds up to 12 live connections for each thread, 96 with 8 threads. A hostile one can make it keep a message of 1 MiB in pieces and
 another one behind it, 21 seconds of sound that wait, or 11 from before a turn, and the 20 seconds that the model looks at: about 5 MB, so 480 MB in all. The same clients can keep half of the threads busy, or all of
-them if nothing else is asked for. 96 idle ones that answer pings and send an event every ten minutes keep others from connecting, though not from the other endpoints.
+them if nothing else is asked for. 96 idle ones that answer pings and send an event every 30 seconds keep others from connecting, though not from the other endpoints, and one address may hold them all
+unless `--per-address` is lower than that. While less than three quarters of the places are taken, an event every ten minutes is enough.
 
 ### A voice can be made to say anything
 
@@ -69,7 +71,10 @@ The formats of Qwen, Llama 3 and SmolLM have them, and there it can't.
 | Finding | Fix |
 |---|---|
 | 64 prompts of 1 MB stopped every stream for 11 s | A thread of its own tokenizes, shortest prompt first, and a prompt with too many bytes for the context is refused unread |
-| 256 idle connections locked everyone out for a minute | 10 seconds instead of 60. See above for what is left |
+| 256 idle connections locked everyone out for a minute | 10 seconds instead of 60, and one address gets half of them. See above for what is left |
+| A trap, `SIGBUS` or the out-of-memory killer ended the server for good | A second process starts it again. A server that hangs is ended and started again too |
+| Bodies that never end took memory on every connection | Those on their way may announce 8 of the largest in all, or 256 MiB if that is more, and one address half of that |
+| A client could read its reply a byte at a time and keep it in memory for hours | It has 30 seconds and what the reply's size allows at 16 kB/s |
 | Files that mark `<\|im_start\|>` as user-defined let a message forge a system turn | Tokens that structure a chat are always control tokens |
 | A 1 MB file could claim any amount of memory | The cache is compared with the memory that is free, and refused with a message |
 | A 40,000-byte token made encoding quadratic | Such a file is refused |
@@ -115,4 +120,5 @@ hang-up.
 
 For sound: `src/audio/wav_tests.blood` (damaged, endless and NaN files), `src/server/audio_tests.blood` and `src/codec` and
 `src/quant` with damaged model files, `src/app/kitten_tests.blood` and `src/app/tongues_tests.blood` with damaged folders, `src/safe/torch_tests.blood` with damaged checkpoints, `src/app/speedasr_tests.blood`, `src/app/phonon_tests.blood`, `src/app/beside_tests.blood` and `src/parakeet/pool_tests.blood`. For the rest, `src/app/hostile_fuzz_tests.blood`, `src/server/wire_abuse_tests.blood`, `src/server/socket_tests.blood`, `src/server/turns_tests.blood`, `src/server/live_abuse_tests.blood` and `src/sched/stops_abuse_tests.blood`, next to the
-older mutation tests for the parser and the vocabulary. `src/server/e2e.py` has the slow, hostile and foreign clients.
+older mutation tests for the parser and the vocabulary. `src/server/e2e.py` has the slow, hostile and foreign clients. `src/server/porter_tests.blood` has the limits
+for one address. `tests/crash.py` makes a server with a fake engine crash, hang and stop in every way we know, and `tests/survive_real.py` does it to the real one.

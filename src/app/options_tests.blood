@@ -63,6 +63,7 @@ test "bad command lines say what is wrong" {
     assert refused(["generate", "m", "--raw=yes"]) == "--raw takes no value"
     assert refused(["generate", "m", "--stop", ""]) == "--stop needs some text"
     assert refused(["generate", "m", "--raw", "--no-think"]).contains("--raw turns off")
+    assert refused(["chat", "m", "--raw"]).len() > 0 && refused(["generate", "m", "--raw", "--think"]).contains("--think needs the chat template")
     assert refused(["bench", "m", "--lookup"]).contains("has no option")
     assert refused(["generate", "m", "--raw", "--system", "x"]).contains("--raw turns off")
 }
@@ -120,7 +121,7 @@ test "every option in the table is one the parser reads" {
         if option == "--repeat" || option == "-n" { continue }
         let command = takers.split(" ")[0].clone()
         let args: Vec<str> = [command.clone(), "m", option.clone()]
-        let switch = "--raw --no-think --stats --json --all --isolate --lookup --own-loudness --fast-voice".split(" ").contains(option)
+        let switch = "--raw --think --no-think --stats --json --all --isolate --lookup --own-loudness --fast-voice --translate --clean --no-restart".split(" ").contains(option)
         if !switch { args.push(if option == "--top-p" || option == "--speed" { "1" } else if option == "--to" { "Q5_K" } else if option == "--format" { "json" } else { "7" }) }
         // What a voice command or a voice option can't go without.
         if command == "speak" && option != "--codec" { args.append_move(["--codec", "c"]) }
@@ -144,7 +145,7 @@ test "transcribe defaults to text and offers subtitles and full JSON" {
     assert parse_args(["transcribe", "m", "a.wav", "--format=text"])?.format.is_none()
     assert parse_args(["transcribe", "m", "a.wav", "--format", "vtt"])?.format == .Some(.Vtt)
     assert parse_args(["transcribe", "m", "a.wav", "--format", "srt"])?.format == .Some(.Srt)
-    assert parse_args(["transcribe", "m", "a.wav", "--format", "json"])?.format == .Some(.Verbose { words: true, segments: true })
+    assert parse_args(["transcribe", "m", "a.wav", "--format", "json"])?.format == .Some(.Verbose { words: true, segments: true, translated: false })
     assert refused(["transcribe", "m", "a.wav", "--format", "bad"]).contains("--format")
     assert refused(["speak", "m", "--format", "srt"]).contains("--format")
 }

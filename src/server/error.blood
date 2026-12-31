@@ -22,6 +22,19 @@ fn ApiError.busy() -> ApiError {
     }
 }
 
+fn ApiError.too_many_connections() -> ApiError {
+    ApiError {
+        status: 429
+        message: "Your address has too many connections to this server. Close some, or use them again."
+        code: "too_many_connections"
+        kind: "rate_limit_error"
+    }
+}
+
+fn ApiError.stopping() -> ApiError {
+    ApiError { status: 503, message: "The server is shutting down.", code: "shutting_down", kind: "server_error" }
+}
+
 fn ApiError.no_key() -> ApiError {
     ApiError {
         status: 401
@@ -40,6 +53,11 @@ fn ApiError.foreign() -> ApiError {
 
 fn ApiError.body_too_large(max: u64) -> ApiError {
     ApiError { status: 413, message: "The body is over $max bytes.", code: "request_too_large" }
+}
+
+/// Where nobody can tell which limit it was.
+fn ApiError.body_too_large_somehow() -> ApiError {
+    ApiError { status: 413, message: "The body is too large.", code: "request_too_large" }
 }
 
 fn ApiError.refused(why: Refusal, kind: Kind) -> ApiError {
@@ -87,7 +105,7 @@ fn ApiError.response(e: ApiError) -> http.Response {
     e.push(mut out)
     let r = json_response(e.status, move out)
     match e.status {
-        429 => r.with_header("Retry-After", "1")
+        429 | 503 => r.with_header("Retry-After", "1")
         401 => r.with_header("WWW-Authenticate", "Bearer")
         _ => r
     }

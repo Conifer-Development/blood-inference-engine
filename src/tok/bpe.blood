@@ -90,10 +90,10 @@ priv fn new_work() -> Work { Work { ids: [], values: [], prev: [], next: [], hea
 /// or a vocabulary that contradicts itself. A chat template it doesn't know only fails `encode_chat`.
 pub fn Tokenizer.from_gguf(f: bie.gguf.File) -> Tokenizer needs { std.tasks.Tasks } fails { Error } {
     let model = f.get_str("tokenizer.ggml.model") ?? ""
-    if model != "gpt2" && model != "llama" {
-        fail Error { message: "tokenizer model \"$model\" is not supported, only \"gpt2\" and \"llama\"" }
+    if model != "gpt2" && model != "llama" && model != "gemma4" {
+        fail Error { message: "tokenizer model \"$model\" is not supported, only \"gpt2\", \"llama\" and \"gemma4\"" }
     }
-    let spm = model == "llama"
+    let spm = model == "llama" || model == "gemma4"
     // Qwen3-TTS files leave it out.
     let name = f.get_str("tokenizer.ggml.pre") ?? (if (f.get_str("general.architecture") ?? "") == "qwen3-tts" { "qwen2" } else { "" })
     let .Some(pre) = (if spm { Option.Some(Pre.Words) } else { pre_from_name(name) }) else {
@@ -108,27 +108,63 @@ pub fn Tokenizer.from_gguf(f: bie.gguf.File) -> Tokenizer needs { std.tasks.Task
     let eos_id = id_key(f, "tokenizer.ggml.eos_token_id", n)?
     let kinds = token_kinds(f, tokens)?
 
+    let decode = byte_decoder()
+    let space_prefix = spm && f.get_bool("tokenizer.ggml.add_space_prefix") != .Some(false)
+    let add_bos = f.get_bool("tokenizer.ggml.add_bos_token") ?? (spm || name == "llama-bpe")
+    let t = vocabulary(tokens, kinds, pre, decode, bos_id, eos_id, add_bos, space_prefix)?
+    // Some SentencePiece files have a merge list as well. It is exact, and their scores can all be zero.
+    if spm && f.get_strs("tokenizer.ggml.merges").is_none() { add_scored_merges(mut t, f, kinds)? } else { add_merges(mut t, f, decode)? }
+    if spm && !splits_at_spaces(t, kinds) { t.pre = .Whole }
+    find_whole(mut t, kinds)
+
+    for key in ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"] {
+        if id_key(f, key, n)? is .Some(id) && !t.eog.contains(id) { t.eog.push(id) }
+    }
+    for text in EOG_NAMES {
+        if mark_id(t.all_marks, text) is .Some(id) && !t.eog.contains(id) { t.eog.push(id) }
+    }
+    if model == "gemma4" {
+        if mark_id(t.all_marks, "<eos>") is .Some(id) && !t.eog.contains(id) { t.eog.push(id) }
+    }
+    t.chat = chat_from(f.get_str("tokenizer.chat_template") ?? "", t)
+    t
+}
+
+/// GPT-2 byte-level BPE with no control tokens, for encoding ordinary text.
+fn Tokenizer.byte_bpe(tokens: Vec<Vec<u8>>, merges: Vec<Vec<u8>>) -> Tokenizer needs { std.tasks.Tasks } fails { Error } {
+    if tokens.len() < 256 || tokens.len() >= 1 << 31 { fail Error { message: "invalid byte vocabulary size" } }
+    let kinds = Vec.filled(tokens.len(), NORMAL)
+    let decode = byte_decoder()
+    let t = vocabulary(tokens, kinds, .Gpt2, decode, .None, .None, false, false)?
+    if t.byte_ids.contains(NO_TOKEN) { fail Error { message: "missing byte token" } }
+    merge_table(mut t, merges, decode)?
+    find_whole(mut t, kinds)
+    t
+}
+
+priv fn vocabulary(tokens: Vec<Vec<u8>>, kinds: [i32], pre: Pre, decode: [u16],
+    bos_id: Option<u32>, eos_id: Option<u32>, add_bos: bool, space_prefix: bool) -> Tokenizer fails { Error } {
+    let n = tokens.len()
+    let spm = is_spm(pre)
     let t = Tokenizer {
         pre
-        classes: class_table(pre == .SmolLm)
+        classes: class_table(pre == .SmolLm, pre == .Qwen35)
         bytes: []
         ends: Vec.with_capacity(n + 1)
         whole: Vec.filled(n, false)
         byte_ids: Vec.filled(256, NO_TOKEN)
         unknown: NO_TOKEN
-        space_prefix: spm && f.get_bool("tokenizer.ggml.add_space_prefix") != .Some(false)
+        space_prefix: space_prefix
         vocab: Vec.filled(table_size(n), 0)
         pairs: []
         all_marks: new_marks()
         user_marks: new_marks()
         eog: []
         bos_id
-        // The defaults of the reference converters, which leave the key out when a model follows them.
-        add_bos: f.get_bool("tokenizer.ggml.add_bos_token") ?? (spm || name == "llama-bpe")
+        add_bos: add_bos
         eos_id
         chat: .Unknown("")
     }
-    let decode = byte_decoder()
     let scratch: Vec<u8> = []
     let all: Vec<u32> = []
     let user: Vec<u32> = []
@@ -143,6 +179,8 @@ pub fn Tokenizer.from_gguf(f: bie.gguf.File) -> Tokenizer needs { std.tasks.Task
         match kinds[i] {
             UNKNOWN | CONTROL => {
                 all.push(id)
+                // Without its tags, a thought would read like the answer.
+                if std.bytes.eq(tokens[i], "<|channel>") || std.bytes.eq(tokens[i], "<channel|>") { t.bytes.append_copy(tokens[i]) }
                 if kinds[i] == UNKNOWN && t.unknown == NO_TOKEN { t.unknown = id }
             }
             UNUSED => {}
@@ -169,18 +207,6 @@ pub fn Tokenizer.from_gguf(f: bie.gguf.File) -> Tokenizer needs { std.tasks.Task
     }
     t.all_marks = marks_of(tokens, move all)
     t.user_marks = marks_of(tokens, move user)
-    // Some SentencePiece files have a merge list as well. It is exact, and their scores can all be zero.
-    if spm && f.get_strs("tokenizer.ggml.merges").is_none() { add_scored_merges(mut t, f, kinds)? } else { add_merges(mut t, f, decode)? }
-    if spm && !splits_at_spaces(t, kinds) { t.pre = .Whole }
-    find_whole(mut t, kinds)
-
-    for key in ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"] {
-        if id_key(f, key, n)? is .Some(id) && !t.eog.contains(id) { t.eog.push(id) }
-    }
-    for text in EOG_NAMES {
-        if mark_id(t.all_marks, text) is .Some(id) && !t.eog.contains(id) { t.eog.push(id) }
-    }
-    t.chat = chat_from(f.get_str("tokenizer.chat_template") ?? "", t)
     t
 }
 
@@ -195,8 +221,11 @@ priv fn token_kinds(f: bie.gguf.File, tokens: Vec<Vec<u8>>) -> Vec<i32> fails { 
     for key in ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"] {
         if id_key(f, key, n)? is .Some(id) { kinds[id.to_u64()] = CONTROL }
     }
+    let gemma = f.get_str("tokenizer.ggml.model") == .Some("gemma4")
     for i in 0..n {
         let text: [u8] = tokens[i]
+        if gemma && (std.bytes.eq(text, "<eos>") || std.bytes.eq(text, "<|turn>") || std.bytes.eq(text, "<turn|>")
+            || std.bytes.eq(text, "<|think|>") || std.bytes.eq(text, "<|channel>") || std.bytes.eq(text, "<channel|>")) { kinds[i] = CONTROL }
         if text.len() == 0 || (text[0] != '<' && text[0] != '[') { continue }
         for name in EOG_NAMES { if std.bytes.eq(text, name) { kinds[i] = CONTROL } }
         for name in TURN_NAMES { if std.bytes.eq(text, name) { kinds[i] = CONTROL } }
@@ -367,6 +396,10 @@ priv fn add_merges(mut t: Tokenizer, f: bie.gguf.File, decode: [u16]) needs { st
     let .Some(merges) = f.get_strs("tokenizer.ggml.merges") else {
         fail Error { message: "tokenizer.ggml.merges is missing" }
     }
+    merge_table(mut t, merges, decode)?
+}
+
+priv fn merge_table(mut t: Tokenizer, merges: Vec<Vec<u8>>, decode: [u16]) needs { std.tasks.Tasks } fails { Error } {
     if merges.len() >= 1 << 31 { fail Error { message: "too many merges" } }
     let found: Vec<u64> = Vec.filled(merges.len() * 2, 0)
     find_merges(t, merges.view_of(), decode, mut found)
@@ -534,7 +567,7 @@ priv fn encode_plain(t: Tokenizer, s: [u8], from: u64, end: u64, first: bool, mu
     if is_spm(t.pre) {
         let x = with_spaces(s[from..end], t.space_prefix && first && from == 0)
         encode_pieces(t, x, 0, x.len(), mut w, mut out)
-    } else if t.pre == .Qwen2 && may_change(t.classes, s, from, end) {
+    } else if (t.pre == .Qwen2 || t.pre == .Qwen35) && may_change(t.classes, s, from, end) {
         let n = nfc(s, from, end)
         encode_pieces(t, n, 0, n.len(), mut w, mut out)
     } else {

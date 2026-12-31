@@ -4,11 +4,20 @@ set -eu
 
 die() { echo "bie: $*" >&2; exit 1; }
 
-# Every flag named is one the CPU has. The kernel hides those it can't run.
+# Every flag named is present on EVERY online CPU. Linux hides vector flags when the OS or hypervisor
+# disables XSAVE / XCR0 state for those registers.
 has() {
   for flag; do
     case " $flags " in *" $flag "*) ;; *) return 1 ;; esac
   done
+}
+
+missing_of() {
+  miss=""
+  for flag; do
+    case " $flags " in *" $flag "*) ;; *) miss="${miss:+$miss }$flag" ;; esac
+  done
+  printf '%s' "$miss"
 }
 
 self=$(readlink -f "$0")
@@ -17,23 +26,65 @@ build=${BIE_BUILD:-}
 if [ -z "$build" ]; then
   [ "$(uname -s)" = Linux ] || die "these builds are for Linux"
   [ -r /proc/cpuinfo ] || die "can't read /proc/cpuinfo: set BIE_BUILD to one of the bie-* files in $dir, without bie-"
-  flags=$(sed -n -e '/^flags[[:space:]]*:/{s/^[^:]*://p;q;}' -e '/^Features[[:space:]]*:/{s/^[^:]*://p;q;}' /proc/cpuinfo)
+  # Intersect flags across all processor blocks so hybrid or heterogeneous CPUs never pick an unsupported build.
+  flags=$(awk -F: '
+    /^(flags|Features)[[:space:]]*:/ {
+      n = split($2, a, /[[:space:]]+/)
+      delete cur
+      for (i = 1; i <= n; i++) if (a[i] != "") cur[a[i]] = 1
+      if (!seen) {
+        for (k in cur) common[k] = 1
+        seen = 1
+      } else {
+        for (k in common) if (!(k in cur)) delete common[k]
+      }
+    }
+    END {
+      if (!seen) exit 1
+      out = ""
+      for (k in common) out = out " " k
+      print out
+    }
+  ' /proc/cpuinfo) || die "can't read CPU flags from /proc/cpuinfo: set BIE_BUILD to one of the bie-* files in $dir, without bie-"
+
   case $(uname -m) in
     x86_64)
-      # The lists are what Clang may use for icelake-server and x86-64-v3.
-      if has avx512f avx512bw avx512cd avx512dq avx512vl avx512_vnni avx512ifma avx512vbmi avx512_vbmi2 \
-        avx512_bitalg avx512_vpopcntdq gfni vaes vpclmulqdq sha_ni aes pclmulqdq adx rdpid \
-        avx2 bmi1 bmi2 f16c fma abm movbe; then
+      # Every feature Clang enables for x86-64-v3, alderlake (optional), and icelake-server,
+      # including baseline v1/v2 flags and xsave/avx/avx512f for OS register-save support.
+      v3="fpu cmov cx8 fxsr mmx sse sse2 pni ssse3 sse4_1 sse4_2 popcnt cx16 lahf_lm xsave avx avx2 bmi1 bmi2 f16c fma abm movbe"
+      crypto="gfni vaes vpclmulqdq sha_ni aes pclmulqdq adx rdpid"
+      a512="avx512f avx512bw avx512cd avx512dq avx512vl avx512_vnni avx512ifma avx512vbmi avx512_vbmi2 avx512_bitalg avx512_vpopcntdq"
+      # shellcheck disable=SC2086
+      if [ -x "$dir/bie-x64-avx512vnni" ] && has $v3 $crypto $a512; then
         build=x64-avx512vnni
-      elif has avx2 bmi1 bmi2 f16c fma abm movbe; then
+      elif [ -x "$dir/bie-x64-avxvnni" ] && has $v3 $crypto avx_vnni; then
+        build=x64-avxvnni
+      elif has $v3; then
         build=x64-avx2
+      elif [ -x "$dir/bie-x64-generic" ]; then
+        build=x64-generic
       else
-        die "this CPU has no AVX2. Build from source with BLOOD_CPU=generic"
+        # shellcheck disable=SC2086
+        miss=$(missing_of $v3)
+        if ! has avx2; then
+          die "this CPU has no AVX2 (missing: $miss). Build from source with BLOOD_CPU=generic"
+        fi
+        die "this CPU or OS lacks required x86-64-v3 / register support (missing: $miss). Build from source with BLOOD_CPU=generic"
       fi
       ;;
     aarch64)
-      has asimddp atomics || die "this CPU is older than Armv8.2 with dot product. Build from source with BLOOD_CPU=generic"
-      build=arm64
+      # Every feature Clang enables for -march=armv8.2-a+dotprod+lse, including FP/ASIMD OS register state.
+      a64="fp asimd crc32 atomics asimdrdm asimddp"
+      # shellcheck disable=SC2086
+      if has $a64; then
+        build=arm64
+      elif [ -x "$dir/bie-arm64-generic" ]; then
+        build=arm64-generic
+      else
+        # shellcheck disable=SC2086
+        miss=$(missing_of $a64)
+        die "this CPU is older than Armv8.2 with dot product (missing: $miss). Build from source with BLOOD_CPU=generic"
+      fi
       ;;
     *) die "no build for $(uname -m)" ;;
   esac

@@ -166,7 +166,7 @@ pub fn main() -> u8 {
         defer ears.release()
         let f = Fake { slots: o.slots, ctx: o.ctx, delay_ms: arg(args, 1, 5) }
         try {
-            provide { LiveFake(ears) } { bie.server.serve_live(o, tokenize, { mut t => f.round(mut t) })? }
+            provide { LiveFake(ears), bie.server.Pulse.None } { bie.server.serve_live(o, tokenize, { mut t => f.round(mut t) })? }
             // Everybody is gone, so everything of theirs should be too.
             if ears.open_streams() == 0 { 0 } else {
                 std.sys.Stdio.eprintln("fake: ${ears.open_streams()} streams are left")

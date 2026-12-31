@@ -69,6 +69,9 @@ fn tiny_speaker(width: u64, omit: str, move swap: (str, u64)) -> Vec<u8> {
     f.network("$k.talker", "talker", width)
     f.network("$k.code_pred", "code_pred", 32)
     f.int("$k.talker.text_vocab_size", 40)
+    if f.swap.0 == "tokenizer.ggml.tokens" {
+        f.words(f.swap.0, ["word$i" for i in 0..f.swap.1])
+    }
     f.int("$k.talker.text_hidden_size", 48)
     f.words("$k.codec.language_names", ["chinese", "english", "sichuan"])
     f.ints("$k.codec.language_ids", [2060, 2061, 2062])
@@ -96,4 +99,13 @@ fn tiny_speaker(width: u64, omit: str, move swap: (str, u64)) -> Vec<u8> {
         f.tensor("code_pred.mtp_proj.bias", [32], -0.5, 0.5, false)
     }
     f.finish()
+}
+
+test "a talker may have extra text embeddings but needs one for every token" {
+    let key = "tokenizer.ggml.tokens"
+    for n in [37u64, 40, 41] {
+        let g = bie.gguf.parse(tiny_speaker(32, "", (key.clone(), n)))?
+        let result = try Speaker.load(g)
+        if n <= 40 { assert result.is_ok() } else { assert result is .Err(.BadValue { key: "tokenizer.ggml.tokens" }) }
+    }
 }

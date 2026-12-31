@@ -48,10 +48,14 @@ priv fn combine(m: Stack, u: u64, x: [f32], mut full: Vec<f32>) {
 /// Use [] after load_indexed, otherwise the same weights as at load. Each concurrent caller owns
 /// its workspace and output. A Tasks width of one runs a lane sequentially.
 pub fn Encoder.encode(e: Encoder, weights: [u8], features: [f32], mut w: Workspace, mut rows: Vec<f32>) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    encode_zip(e, weights, features, [], mut w, mut rows)?
+}
+
+priv fn encode_zip(e: Encoder, weights: [u8], features: [f32], language: [f32], mut w: Workspace, mut rows: Vec<f32>) -> u64 needs { std.tasks.Tasks } fails { Error } {
     rows.clear()
     let frames = features.len()/80
-    if frames < 100 || frames > 2000 || frames*80 != features.len() || weights.len() != e.bytes {
-        fail Error { message: "expected one 1–20 second part and original SpeedASR weights" }
+    if frames < 10 || frames > 2000 || frames*80 != features.len() || weights.len() != e.bytes {
+        fail Error { message: "expected one part of 0.1–20 seconds and original SpeedASR weights" }
     }
     for v in features {
         if !v.is_finite() { fail Error { message: "non-finite feature" } }
@@ -61,12 +65,15 @@ pub fn Encoder.encode(e: Encoder, weights: [u8], features: [f32], mut w: Workspa
     grow(mut w.a, 640*u)
     grow(mut w.original, 192*u)
     embed(e.embed, features, frames, u, mut w)
+    if !language.is_empty() {
+        for i in 0..u { bie.kernel.axpy(1.0, language, mut w.x.slice_mut(i*192, i*192+192)) }
+    }
     grow(mut w.full, 512*u)
     for i in 0..512*u { w.full[i] = 0.0 }
     for m in e.stacks {
         let n = if m.mix.is_empty() { u } else { pool(w.full, u, m.d, m.pool, mut w.x) }
         for layer in m.layers {
-            if std.tasks.Tasks.width() >= 3 && n <= STRIPE_MAX_N && m.d >= 256 && !layer.qkp.bytes.is_empty() {
+            if language.is_empty() && std.tasks.Tasks.width() >= 3 && n <= STRIPE_MAX_N && m.d >= 256 && !layer.qkp.bytes.is_empty() {
                 forward_striped(layer, n, mut w)
             } else {
                 forward(layer, n, mut w)
@@ -78,7 +85,7 @@ pub fn Encoder.encode(e: Encoder, weights: [u8], features: [f32], mut w: Workspa
     for _i in 0..512*t { rows.push(0.0) }
     project(e.output, w.x, t, mut rows, false, .None)
     for v in rows {
-        if !v.is_finite() { fail Error { message: "non-finite SpeedASR output" } }
+        if !v.is_finite() { fail Error { message: "non-finite Zipformer output" } }
     }
     t
 }
@@ -114,6 +121,6 @@ pub fn Encoder.encode_many(e: Encoder, weights: [u8], mut lanes: [Lane]) needs {
         encode_lane(e, weights, mut part[0], width)
     }
     for lane in lanes {
-        if lane.failed { fail Error { message: "invalid part or non-finite SpeedASR output" } }
+        if lane.failed { fail Error { message: "invalid part or non-finite Zipformer output" } }
     }
 }

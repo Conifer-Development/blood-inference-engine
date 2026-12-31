@@ -1,0 +1,48 @@
+namespace bie.hear
+
+/// `quiet` blocks of 10 ms with faint noise, then a second of sound.
+priv fn recording(quiet: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..quiet * 160 { out.push(if i % 2 == 0 { 0.001 } else { -0.001 }) }
+    for i in 0..16_000 { out.push(if i % 2 == 0 { 0.5 } else { -0.5 }) }
+    out
+}
+
+/// Whether a part from `from` ms with the samples `pcm` gets silence before it.
+priv fn is_led(from: u64, pcm: [f32], most: u64) -> bool {
+    let c = Clock.new(false, from, from + pcm.len() / 16)
+    let led: Vec<f32> = [9.0]
+    let done = c.lead_in(pcm, most, mut led)
+    if !done { return false }
+    led.len() == LEAD + pcm.len() && led[..LEAD].all({ x => x == 0.0 }) && led[LEAD..] == pcm
+}
+
+test "silence goes before a recording that starts in the middle of speech, and only there" {
+    let most: u64 = 320_000
+    assert is_led(0, recording(0), most) && is_led(0, recording(19), most)
+    assert !is_led(0, recording(20), most)
+    // A later part starts in a pause. A part must not get too long for the network.
+    assert !is_led(12_000, recording(0), most)
+    assert is_led(0, recording(0), 16_000 + LEAD) && !is_led(0, recording(0), 15_999 + LEAD)
+    // Nothing stands out of silence.
+    assert !is_led(0, [], most) && !is_led(0, Vec.filled<f32>(16_000, 0.0), most)
+}
+
+priv fn two_words(from: u64) -> Vec<Word> {
+    [Word { text: "One.", start: from + 40, end: from + 80 }, Word { text: "Two.", start: from + 500, end: from + 560 }]
+}
+
+test "times are those of the recording, without the silence before it" {
+    let pcm = recording(0)
+    let plain = Clock.new(true, 0, 1000)
+    plain.listen(pcm)
+    let a = two_words(0)
+    plain.place(mut a, 0)
+    let c = Clock.new(true, 0, 1000)
+    c.listen(pcm)
+    let led: Vec<f32> = []
+    assert c.lead_in(pcm, 320_000, mut led)
+    let b = two_words(LEAD / 16)
+    c.place(mut b, 0)
+    assert a == b && b[0].start == 40
+}

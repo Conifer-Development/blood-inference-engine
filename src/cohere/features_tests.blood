@@ -1,0 +1,35 @@
+namespace bie.cohere
+
+test "mel bank matches direct DFT and handles short clips safely" {
+    let b = Bank.new(0.97)
+    let x: [f32; 400] = [0.0; 400]
+    for i in 0..400u64 { x[i] = ((i * 97 + 43) % 257).to_f32() / 257.0 }
+    let p: [f32; 256] = [0.0; 256]
+    b.inner.power_spectrum(x, true, mut p)
+    for k in [1u64, 2, 7, 78, 128, 231, 255] {
+        let (r, s) = (0.0f64, 0.0f64)
+        for i in 0..400u64 {
+            let a = std.f64.TAU * (k * i).to_f64() / 512.0
+            let y = (x[i] * b.inner.window[i]).to_f64()
+            r += a.cos() * y
+            s += a.sin() * y
+        }
+        let y = r * r + s * s
+        assert (p[k].to_f64() - y).abs() < 0.00003 * (1.0 + y)
+    }
+
+    let pad: Vec<f32> = []
+    let out: Vec<f32> = []
+    // 0.1 s = 1600 samples -> exactly 10 frames (not padded to 100)
+    let s1600 = Vec.filled<f32>(1600, 0.0)
+    s1600[100] = 0.5
+    let n10 = extract_features(b, s1600, 560_000, mut pad, mut out)?
+    assert n10 == 10 && out.len() == 10 * 128
+    for v in out { assert v.is_finite() }
+    // Under 20 ms returns 0 frames cleanly
+    assert extract_features(b, [0.0, 0.1, 0.2], 560_000, mut pad, mut out)? == 0
+    assert out.is_empty()
+    // Rejects NaN and huge samples
+    assert (try extract_features(b, [std.f32.NAN], 560_000, mut pad, mut out)).is_err()
+    assert (try extract_features(b, [20.0], 560_000, mut pad, mut out)).is_err()
+}

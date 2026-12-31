@@ -316,7 +316,7 @@ test "vocabularies that contradict themselves are refused" {
     provide { std.tasks.PoolTasks } {
         assert refusal(small())? == ""
         assert refusal(Vocab { pre: "tekken", ..small() })? == "pre-tokenizer \"tekken\" is not supported, only $PRE_NAMES"
-        assert refusal(Vocab { model: "bert", ..small() })? == "tokenizer model \"bert\" is not supported, only \"gpt2\" and \"llama\""
+        assert refusal(Vocab { model: "bert", ..small() })? == "tokenizer model \"bert\" is not supported, only \"gpt2\", \"llama\" and \"gemma4\""
         assert refusal(Vocab { types: [1], ..small() })? == "tokenizer.ggml.token_type has 1 entries for 17 tokens"
         assert refusal(Vocab { merges: ["a z"], ..small() })?.contains("not in the vocabulary")
         assert refusal(Vocab { merges: ["ab"], ..small() })?.contains("not two tokens")
@@ -363,4 +363,12 @@ test "mutated vocabularies never trap" (seed: u64) {
         }
         assert loaded > 20
     }
+}
+
+test "GPT-2 keeps numbers together with at most one leading space" {
+    let table = class_table(false)
+    let text = "  2026!"
+    assert piece_end(.Gpt2, table, text, 0, text.len()) == 1
+    assert piece_end(.Gpt2, table, text, 1, text.len()) == 6
+    assert piece_end(.Gpt2, table, text, 2, text.len()) == 6
 }

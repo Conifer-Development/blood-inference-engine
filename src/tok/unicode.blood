@@ -24,10 +24,12 @@ priv struct Seen { class: u8, len: u64 }
 priv struct Scalar { code: u32, len: u64 }
 
 /// The class byte of every scalar up to the last one any table names. Later ones are `OTHER`.
-priv fn class_table(new_digits: bool) -> Vec<u8> {
+priv fn class_table(new_digits: bool, with_marks: bool = false) -> Vec<u8> {
     let size: u64 = 0
     for t in [last_scalar(LETTERS), last_scalar(NUMBERS), last_scalar(NFC_MAYBE)] { size = std.num.max(size, t + 1) }
+    if with_marks { size = std.num.max(size, last_scalar(MARKS) + 1) }
     let table: Vec<u8> = Vec.filled(size, 0)
+    if with_marks { mark(mut table, MARKS, LETTER) }
     mark(mut table, LETTERS, LETTER)
     mark(mut table, NUMBERS, NUMBER)
     if new_digits { mark(mut table, NEW_DIGITS, NUMBER) }

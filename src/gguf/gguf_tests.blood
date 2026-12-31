@@ -248,7 +248,9 @@ test "tensor shapes, types and ranges are checked" {
     assert one_tensor([1], 0, 16).contains("not a multiple of 32")
     assert one_tensor([1], 0, 256).contains("past the end")
     assert one_tensor([1], 0, std.u64.MAX - 31).contains("past the end")
-    assert one_tensor([1], 30, 0) == "tensor t: type BF16 is not supported"
+    assert one_tensor([1], 28, 0) == "tensor t: type F64 is not supported"
+    assert one_tensor([128], 30, 0) == ""
+    assert one_tensor([129], 30, 0).contains("past the end")
     assert one_tensor([33], 8, 0).contains("not whole blocks")
     assert one_tensor([0], 0, 0).contains("zero or too large")
     assert one_tensor([4, 0], 0, 0).contains("zero or too large")

@@ -67,6 +67,33 @@ test "decoder reductions include the full offset byte range" {
     assert decoder_sum(.Dot, q, w, -128*sum) == expected
     assert decoder_sum(.Madd, q, w, -128*sum) == expected
     assert decoder_sum(.Sdot, centered, w, -128*sum) == expected
+
+    // Exercise 4-row batched matvec and 1-row tail against the scalar sum at full extremes.
+    let rows: u64 = 5
+    let qw: Vec<u8> = []
+    let offs: Vec<i32> = []
+    let want: Vec<i32> = []
+    let fx: [f32; 640] = [0.0; 640]
+    for i in 0..640u64 { fx[i] = if i % 5 < 2 { 127.0 } else if i % 5 < 4 { -127.0 } else { 0.0 } }
+    for r in 0..rows {
+        let rs: i32 = 0
+        let rd: i32 = 0
+        for i in 0..640u64 {
+            let wt = if (i + r) % 7 < 3 { -127i32 } else { 127i32 }
+            qw.push(wt.to_u8())
+            rs += wt
+            rd += wt * fx[i].to_i32()
+        }
+        offs.push(-128 * rs)
+        want.push(rd)
+    }
+    let tbl = Table { unit: .Dot, q: move qw, scale: Vec.filled<f32>(rows, 1.0), offset: move offs, bias: Vec.filled<f32>(rows, 0.25) }
+    for unit in [bie.kernel.Unit.Dot, .Madd, .Pairs, .Sdot] {
+        tbl.unit = unit
+        let y: [f32; 5] = [0.0; 5]
+        matvec(tbl, fx, mut y, false, 0)
+        for r in 0..rows { assert y[r] == want[r].to_f32() + 0.25 }
+    }
 }
 
 test "Phonon labels stay with their word across Latin, Greek and Cyrillic scripts" {

@@ -6,81 +6,69 @@ namespace bie.kitten
 pub fn Kitten.is_pico(k: Kitten) -> bool { k.dim == 192 }
 
 pub struct Workspace {
-    priv encoder: Encoder
-    priv decoder: Decoder
+    priv encoder: bie.styletts.Encoder
+    priv decoder: bie.styletts.Decoder
     priv phase: Vec<f32>
     priv norm: Vec<f32>
 }
 
 pub fn Workspace.new() -> Workspace {
-    Workspace { encoder: Encoder {}, decoder: Decoder {}, phase: [], norm: [] }
+    Workspace { encoder: bie.styletts.Encoder {}, decoder: bie.styletts.Decoder {}, phase: [], norm: [] }
 }
 
-/// Normalize just the input rows for one output block, including its
-/// filter halo. Keep them hot through convolution and the residual sum.
-/// Stage 0 needs at most (96+2*15)*96 floats, stage 1 (192+2*25)*48.
-@overflow(wrap)
-priv fn generator_step(step: Step, style: [f32], n: u64, x: [f32], residual: bool, mut sums: Vec<f32>, mut y: Vec<f32>) needs { std.tasks.Tasks } {
-    let m = step.style
-    let d = step.conv.d
-    let radius = step.conv.taps / 2 * step.conv.dilation
-    let mean: [f32; 264] = [0.0; 264]
-    let gain: [f32; 264] = [0.0; 264]
-    let bias: [f32; 264] = [0.0; 264]
-    coefficients(m, x, style, n, mut sums, mut mean, mut gain, mut bias)
-    grow(mut y, n*d)
-    let chunk = if n >= 4096 && d <= 48 { 192u64 } else { 96u64 }
-    std.tasks.par_for_chunks_mut(mut y.slice_mut(0, n*d), chunk*d) { part, mut dst =>
-        let start = part*chunk
-        let lo = start - std.num.min(radius, start)
-        let hi = std.num.min(start + chunk + radius, n)
-        let block: [f32; 12288] = [0.0; 12288]
-        for t in lo..hi {
-            for lane in 0..d/8 {
-                let j = lane * 8
-                let u = fma(get8(x, t*d+j) - get8(mean, j), get8(gain, j), get8(bias, j))
-                put8(mut block, (t-lo)*d+j, snake(u, get8(m.alpha, j), get8(m.inverse, j)))
+/// Convert the large projections and convolutions in place before sharing
+/// the model. This changes the samples and can change phoneme durations.
+/// Everything else stays in float: the embedding, durations, pitch, the
+/// recurrent gates, the noise projections and the final spectrum.
+pub fn Kitten.quantize(mut k: Kitten) needs { std.tasks.Tasks } {
+    let unit = bie.kernel.Scratch.new().unit()
+    bie.styletts.compress(mut k.bert.qkv, unit)
+    bie.styletts.compress(mut k.bert.project, unit)
+    bie.styletts.compress(mut k.bert.expand, unit)
+    bie.styletts.compress(mut k.bert.contract, unit)
+    for layer in mut k.cnn { bie.styletts.compress(mut layer.conv, unit) }
+    for block in mut k.energy.blocks {
+        bie.styletts.compress(mut block.first.conv, unit)
+        bie.styletts.compress(mut block.second.conv, unit)
+    }
+    for block in mut k.decoder {
+        bie.styletts.compress(mut block.first.conv, unit)
+        bie.styletts.compress(mut block.second.conv, unit)
+    }
+    for stage in mut k.generator {
+        bie.styletts.compress(mut stage.early, unit)
+        bie.styletts.compress(mut stage.late, unit)
+        for step in mut stage.shape { bie.styletts.compress(mut step.conv, unit) }
+        for step in mut stage.left { bie.styletts.compress(mut step.conv, unit) }
+        for step in mut stage.right { bie.styletts.compress(mut step.conv, unit) }
+    }
+}
+
+priv fn encode(k: Kitten, ids: [u32], style: [f32], speed: f32, mut e: bie.styletts.Encoder) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    bie.styletts.encode(k.dim, k.text, k.cnn, k.phonemes, k.bert, k.context, k.conditioning, k.timing, k.duration, k.shared, ids, style, speed, mut e) catch {
+        bie.styletts.Error { message } => fail Error { message }
+    }
+}
+
+priv fn decode(k: Kitten, e: bie.styletts.Encoder, style: [f32], n: u64, mut w: bie.styletts.Decoder) needs { std.tasks.Tasks } {
+    let d = k.dim
+    bie.styletts.prosody(k.pitch, e.shared, style[128..256], n, true, mut w)
+    bie.styletts.prosody(k.energy, e.shared, style[128..256], n, false, mut w)
+    bie.styletts.apply(k.asr, e.aligned, n, mut w.features)
+    bie.styletts.grow(mut w.x, n * (d + 2))
+    for stage in 0..k.decoder.len() {
+        for i in 0..n {
+            let at = i * (d + 2)
+            if stage == 0 {
+                for j in 0..d { w.x[at+j] = e.aligned[i*d+j] }
+            } else {
+                for j in 0..d-64 { w.x[at+j] = w.y[i*(d-64)+j] }
+                for j in 0..64u64 { w.x[at+d-64+j] = w.features[i*64+j] }
             }
+            w.x[at+d] = w.pitch_down[i]
+            w.x[at+d+1] = w.energy_down[i]
         }
-        if step.conv.packed is .Some(p) {
-            generator_bytes(step.conv, p, block[0..(hi-lo)*d], radius-(start-lo), residual, mut dst)
-        } else {
-            range(step.conv, block, hi-lo, 1, radius, start-lo, residual, mut dst)
-        }
-    }
-}
-
-priv fn residual_path(path: [Step], style: [f32], n: u64, mut x: Vec<f32>, mut norm: Vec<f32>, mut tmp: Vec<f32>) needs { std.tasks.Tasks } {
-    for i in 0..3u64 {
-        generator_step(path[i*2], style, n, x, false, mut norm, mut tmp)
-        generator_step(path[i*2+1], style, n, tmp, true, mut norm, mut x)
-    }
-}
-
-priv fn leaky(mut x: [f32], slope: f32) {
-    for j in 0..x.len()/8 {
-        let z = get8(x, j*8)
-        put8(mut x, j*8, std.simd.f32x8.max(z, z * splat(slope)))
-    }
-}
-
-/// Each input row contributes two strides of output. Centre-crop half
-/// a stride, then reflect one sample at the left in the second stage.
-priv fn mix(m: Stage, n: u64, extra: u64, early: [f32], late: [f32], mut noise: [f32]) needs { std.tasks.Tasks } {
-    let s = m.stride
-    let c = m.bias.len()
-    let chunk = std.num.max(1, 8192 / c)
-    std.tasks.par_for_chunks_mut(mut noise, chunk*c) { part, mut dst =>
-        for i in 0..dst.len()/c {
-            let t = part * chunk + i
-            let p = (if t < extra { 1 } else { t - extra }) + s / 2
-            for lane in 0..c/8 {
-                let j = lane * 8
-                let a = if p >= s { get8(late, (p-s)*c+j) } else { splat(0.0) }
-                let b = if p < n*s { get8(early, p*c+j) } else { splat(0.0) }
-                put8(mut dst, i*c+j, a + b + get8(m.bias, j) + get8(dst, i*c+j))
-            }
-        }
+        bie.styletts.block_forward(k.decoder[stage], style[0..128], n, mut w)
     }
 }
 
@@ -90,23 +78,19 @@ priv fn mix(m: Stage, n: u64, extra: u64, early: [f32], late: [f32], mut noise: 
 priv fn stage(m: Stage, style: [f32], n: u64, extra: u64, input: [f32], mut right: Vec<f32>, mut left: Vec<f32>, mut tmp: Vec<f32>, mut norm: Vec<f32>) needs { std.tasks.Tasks } {
     let rows = n * m.stride + extra
     let size = rows * m.bias.len()
-    residual_path(m.shape, style, rows, mut right, mut norm, mut tmp)
-    apply(m.early, input, n, mut left)
-    apply(m.late, input, n, mut tmp)
-    mix(m, n, extra, left, tmp, mut right.slice_mut(0, size))
-    grow(mut left, size)
-    let mixed = right.view_of()
-    std.tasks.par_for_chunks_mut(mut left.slice_mut(0, size), 16384) { part, mut dst =>
-        for j in 0..dst.len()/8 { put8(mut dst, j*8, get8(mixed, part*16384 + j*8)) }
-    }
-    residual_path(m.left, style, rows, mut left, mut norm, mut tmp)
-    residual_path(m.right, style, rows, mut right, mut norm, mut tmp)
-    let slope = splat(if extra == 0 { 0.1 } else { 0.01 })
+    bie.styletts.residual_path(m.shape, style, rows, mut right, mut norm, mut tmp)
+    bie.styletts.apply(m.early, input, n, mut left)
+    bie.styletts.apply(m.late, input, n, mut tmp)
+    bie.styletts.mix_ups(m.stride, m.bias, n, extra, left, tmp, mut right.slice_mut(0, size))
+    bie.styletts.copy_parallel(right.view_of(), mut left, size)
+    bie.styletts.residual_path(m.left, style, rows, mut left, mut norm, mut tmp)
+    bie.styletts.residual_path(m.right, style, rows, mut right, mut norm, mut tmp)
+    let slope = bie.styletts.splat(if extra == 0 { 0.1 } else { 0.01 })
     std.tasks.par_for_chunks_mut(mut tmp.slice_mut(0, size), 16384) { part, mut dst =>
         for j in 0..dst.len()/8 {
             let at = part*16384 + j*8
-            let value = (get8(left, at) + get8(right, at)) * splat(0.5)
-            put8(mut dst, j*8, std.simd.f32x8.max(value, value * slope))
+            let value = (bie.styletts.get8(left, at) + bie.styletts.get8(right, at)) * bie.styletts.splat(0.5)
+            bie.styletts.put8(mut dst, j*8, std.simd.f32x8.max(value, value * slope))
         }
     }
 }
@@ -117,23 +101,11 @@ priv fn reserve_stage_buffers(k: Kitten, n: u64, mut w: Workspace) {
     let rows = n * 60 + 1
     let mid = n * 10
     let span = rows * k.post.c
-    grow(mut w.encoder.qkv, span)
-    grow(mut w.encoder.b, span)
-    grow(mut w.encoder.panels, span)
-    grow(mut w.encoder.gates, mid * k.generator[0].bias.len())
-    grow(mut w.norm, ((rows + 255) / 256) * 2*k.post.c)
-}
-
-/// Only shared, aligned and durations outlive the encoder. Exchange
-/// the dead vectors before and after decode so each phase can keep
-/// its own names and the next utterance reuses the same allocations.
-priv fn exchange_scratch(mut e: Encoder, mut d: Decoder) {
-    std.mem.swap(mut e.qkv, mut d.norm)
-    std.mem.swap(mut e.b, mut d.tmp)
-    std.mem.swap(mut e.gates, mut d.pool)
-    std.mem.swap(mut e.a, mut d.x)
-    std.mem.swap(mut e.panels, mut d.skip)
-    std.mem.swap(mut e.text, mut d.features)
+    bie.styletts.grow(mut w.encoder.qkv, span)
+    bie.styletts.grow(mut w.encoder.b, span)
+    bie.styletts.grow(mut w.encoder.panels, span)
+    bie.styletts.grow(mut w.encoder.gates, mid * k.generator[0].bias.len())
+    bie.styletts.grow(mut w.norm, ((rows + 255) / 256) * 2*k.post.c)
 }
 
 /// After the decoder, the three large transformer buffers and the LSTM
@@ -142,18 +114,18 @@ priv fn exchange_scratch(mut e: Encoder, mut d: Decoder) {
 priv fn generate(k: Kitten, style: [f32], n: u64, samples: u64, mut w: Workspace) needs { std.tasks.Tasks } {
     let rows = n * 60 + 1
     let mid = n * 10
-    excitation(k.source, w.decoder.f0, n, mut w.phase, mut w.encoder.qkv)
-    spectrum(k.fourier, w.encoder.qkv, rows, mut w.encoder.panels)
-    leaky(mut w.decoder.y.slice_mut(0, n * k.generator[0].early.c), 0.1)
-    convolve(k.generator[0].noise, w.encoder.panels, rows, mid, 6, 3, mut w.encoder.qkv)
+    bie.styletts.excitation(k.source, w.decoder.f0, n, mut w.phase, mut w.encoder.qkv)
+    bie.styletts.spectrum(k.fourier, w.encoder.qkv, rows, mut w.encoder.panels)
+    bie.styletts.leaky(mut w.decoder.y.slice_mut(0, n * k.generator[0].early.c), 0.1)
+    bie.styletts.convolve(k.generator[0].noise, w.encoder.panels, rows, mid, 6, 3, mut w.encoder.qkv)
     stage(k.generator[0], style, n, 0, w.decoder.y, mut w.encoder.qkv, mut w.encoder.b, mut w.encoder.gates, mut w.norm)
-    apply(k.generator[1].noise, w.encoder.panels, rows, mut w.encoder.qkv)
+    bie.styletts.apply(k.generator[1].noise, w.encoder.panels, rows, mut w.encoder.qkv)
     stage(k.generator[1], style, mid, 1, w.encoder.gates, mut w.encoder.qkv, mut w.encoder.b, mut w.encoder.panels, mut w.norm)
     // No more time norms. Sample i reads through row (i+10)/5.
     // Keep the post filter's full input, including its right halo.
     let needed = std.num.min(rows, samples / 5 + 2)
-    convolve(k.post, w.encoder.panels, rows, needed, 1, k.post.taps / 2, mut w.encoder.qkv)
-    synthesize(k.fourier, w.encoder.qkv, needed, mut w.encoder.b, mut w.encoder.gates)
+    bie.styletts.convolve(k.post, w.encoder.panels, rows, needed, 1, k.post.taps / 2, mut w.encoder.qkv)
+    bie.styletts.synthesize(k.fourier, w.encoder.qkv, needed, mut w.encoder.b, mut w.encoder.gates)
 }
 
 /// Appends one utterance at 24 kHz, preserving its leading pause and
@@ -167,9 +139,9 @@ pub fn Kitten.speak(k: Kitten, mut w: Workspace, ids: [u32], voices: Voices, voi
     let style = pack[at..at+256]
     let n = encode(k, ids, style[128..256], speed, mut w.encoder)?
     reserve_stage_buffers(k, n * 2, mut w)
-    exchange_scratch(mut w.encoder, mut w.decoder)
+    bie.styletts.exchange_scratch(mut w.encoder, mut w.decoder)
     decode(k, w.encoder, style, n, mut w.decoder)
-    exchange_scratch(mut w.encoder, mut w.decoder)
+    bie.styletts.exchange_scratch(mut w.encoder, mut w.decoder)
     let samples = (n + 1 - w.encoder.durations[ids.len()-1]) * 600
     generate(k, style[0..128], n * 2, samples, mut w)
     append_wave(mut w.encoder.gates.slice_mut(0, samples), voices.gain(voice), mut out)?
@@ -179,9 +151,9 @@ priv fn append_wave(mut wave: [f32], gain: f32, mut out: Vec<f32>) fails { Error
     let samples = wave.len()
     // Each frame has 600 samples, an exact multiple of eight.
     for j in 0..samples/8 {
-        let v = get8(wave, j*8) * splat(gain)
-        if !(std.simd.f32x8.abs(v) <= splat(std.f32.MAX)).all() { fail Error { message: "nonfinite waveform" } }
-        put8(mut wave, j*8, std.simd.f32x8.clamp(v, -1.0, 1.0))
+        let v = bie.styletts.get8(wave, j*8) * bie.styletts.splat(gain)
+        if !(std.simd.f32x8.abs(v) <= bie.styletts.splat(std.f32.MAX)).all() { fail Error { message: "nonfinite waveform" } }
+        bie.styletts.put8(mut wave, j*8, std.simd.f32x8.clamp(v, -1.0, 1.0))
     }
     let fade = std.num.min(120, samples / 8)
     for i in 0..fade {

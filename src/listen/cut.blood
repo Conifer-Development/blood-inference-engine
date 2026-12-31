@@ -10,15 +10,12 @@ priv const PART: u64 = 640_000
 /// How far before the end of a part a pause may be: a part has 15 seconds at least.
 priv const SEARCH: u64 = 400_000
 
-/// The length of a pause: 400 ms. In a shorter window, the quietest spot is often inside a word, where the lips close for a `p` or a `t`.
-priv const QUIET: u64 = 6_400
-
 /// Where to cut `x`: the start and end of each part. A cut is in the middle of the quietest pause before the limit.
 fn cuts(x: [f32]) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     let from: u64 = 0
     while x.len() - from > PART {
-        let at = quietest(x, from + PART - SEARCH, from + PART)
+        let at = bie.hear.quietest(x, from + PART - SEARCH, from + PART).1
         out.push((from, at))
         from = at
     }
@@ -30,20 +27,4 @@ fn cuts(x: [f32]) -> Vec<(u64, u64)> {
 fn silent(x: [f32]) -> bool {
     for s in x { if std.f32.abs(s) > 0.0005 { return false } }
     true
-}
-
-priv fn quietest(x: [f32], from: u64, to: u64) -> u64 {
-    // f64, so that adding and subtracting the same sample leaves nothing behind that matters.
-    let sum: f64 = 0.0
-    for i in from..from + QUIET { sum += std.f32.abs(x[i]).to_f64() }
-    let least = sum
-    let best = from
-    for i in from + QUIET..to {
-        sum += std.f32.abs(x[i]).to_f64() - std.f32.abs(x[i - QUIET]).to_f64()
-        if sum < least {
-            least = sum
-            best = i + 1 - QUIET
-        }
-    }
-    best + QUIET / 2
 }

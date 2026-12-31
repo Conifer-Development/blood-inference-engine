@@ -45,8 +45,18 @@ def sha256(path):
     return h.hexdigest()
 
 
+def worker(pid):
+    """`bie serve` starts the server as a child, which it starts again after a crash. This is that child, or `pid` itself without one."""
+    program = os.path.realpath(f"/proc/{pid}/exe")
+    for child in _read(f"/proc/{pid}/task/{pid}/children").split():
+        if os.path.realpath(f"/proc/{child}/exe") == program:
+            return int(child)
+    return pid
+
+
 def process_cpu(pid):
     """CPU seconds of a live process, all threads."""
+    pid = worker(pid)
     fields = _read(f"/proc/{pid}/stat").rpartition(")")[2].split()
     return (int(fields[11]) + int(fields[12])) / TICK if fields else 0.0
 
@@ -55,6 +65,7 @@ def memory_mb(pid):
     """Peak resident memory, and how the memory in use now splits. File pages are the mapped model: the
     kernel can drop and reread them, and they are shared with other processes."""
     values = {}
+    pid = worker(pid)
     for line in _read(f"/proc/{pid}/status").splitlines():
         key, _, value = line.partition(":")
         if key in ("VmHWM", "RssAnon", "RssFile", "RssShmem"):

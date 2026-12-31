@@ -7,12 +7,40 @@
 /// for since the last round, and a place to put what the engine produced.
 namespace bie.server
 
+/// Tells a watchdog how the server is doing.
+pub shareable service Pulse {
+    /// The server takes requests from now on, on this port.
+    fn ready(port: u16)
+    /// Some work was done.
+    fn beat()
+    /// So many jobs are unfinished.
+    fn owe(jobs: u64)
+    /// So many live streams wait to be heard.
+    fn owe_live(streams: u64)
+    /// The server was told to end, and finishes what is open.
+    fn leave()
+}
+
+pub layer Pulse.None: Pulse {
+    fn ready(_port: u16) {}
+    fn beat() {}
+    fn owe(_jobs: u64) {}
+    fn owe_live(_streams: u64) {}
+    fn leave() {}
+}
+
 /// How to run [[serve]].
 pub struct Options {
-    /// An IPv4 address, or `localhost`. `0.0.0.0` listens on every interface.
+    /// An IPv4 or IPv6 address, or `localhost`. `0.0.0.0` listens on every interface, and `::` does so for IPv6 too.
     pub host: str = "127.0.0.1"
     /// `0` picks a free port, which [[serve]] prints.
     pub port: u16 = 8080
+    /// A socket that listens already, from [[open_door]] or from whoever started the program. `host` and `port` then only tell where.
+    pub socket: Option<i32> = .None
+    /// The most connections from one IPv4 address or one /64 network of IPv6 addresses. 0 is any number. `.None` is half of all.
+    pub per_address: Option<u64> = .None
+    /// How often the program was started again after it died. Shown in `/metrics`.
+    pub restarts: u64 = 0
     pub slots: u64 = 4
     /// Also the most tokens one request may generate.
     pub ctx: u64 = 2048
@@ -22,12 +50,14 @@ pub struct Options {
     pub listener_id: str = ""
     /// Whether the transcriber can attach word times.
     pub timestamps: bool = false
+    /// Whether they are those of words, or else only of segments.
+    pub word_times: bool = true
     pub speaker_id: str = ""
     /// Requests that may wait for a slot. One more is answered `429`.
     pub max_queue: u64 = 64
     /// How long open requests may keep running after `SIGINT` or `SIGTERM`.
     pub drain_ms: u64 = 30_000
-    /// Clients must send it as `Authorization: Bearer KEY` to anything but `/health`.
+    /// Clients must send it as `Authorization: Bearer KEY` to anything but `/health` and what is below it.
     pub api_key: Option<str> = .None
     /// The web origin whose pages may read replies, or `*` for any. Empty is none.
     pub cors: str = ""
@@ -54,8 +84,8 @@ pub struct Message {
 
 @derive(Eq, Show)
 pub enum Input {
-    /// `thinking` asks a model that has the switch, such as Qwen3, to think first.
-    Chat { messages: Vec<Message>, thinking: bool }
+    /// `thinking` tells a model that has the switch, such as Qwen3, to think first or not to. `.None` leaves it to the model.
+    Chat { messages: Vec<Message>, thinking: Option<bool> }
     /// A raw prompt, for `/v1/completions`.
     Text(str)
     /// A sound file to transcribe, as it came. `language` may be empty. `context` holds words that may come up.
@@ -104,6 +134,8 @@ pub struct Job {
     pub seed: u64
     /// At most 4, none empty or over 1024 bytes.
     pub stops: Vec<str>
+    /// The prompt is a conversation in the model's template, not text that the client wrote.
+    pub chat: bool = false
 }
 
 @derive(Copy, Eq, Show)

@@ -22,7 +22,10 @@ priv struct Block {
 }
 priv struct Pair { up: Matrix, down: Matrix }
 priv struct Norm { bias: Vec<f32>, scale: f32 }
-priv struct Depth { taps: Vec<f32>, bias: Vec<f32> }
+priv struct Depth {
+    taps: Vec<f32>, bias: Vec<f32>
+    causal: Vec<f32> = [], causal_bias: Vec<f32> = [], edges: Vec<f32> = []
+}
 
 priv struct Stem {
     embed: Embed
@@ -110,6 +113,9 @@ priv fn read_fd(fd: std.os.Fd, at: u64, size: u64, mut dst: std.bytes.Bytes) nee
 priv struct Loader {
     buf: std.bytes.Bytes = std.bytes.Bytes.new()
     int8: bool
+    tiny: bool = false
+    zap: bool = false
+    qat: bool = false
     unit: bie.kernel.Unit = .Dot
 }
 
@@ -285,6 +291,7 @@ priv fn read_matrix(f: bie.safe.File, mut data: Loader, name: str, shape: [u64],
                 let count = std.num.min(batch, m.d - start)
                 data.buf.clear()
                 read(t.offset + start * c * 4, count * c * 4, mut data.buf)?
+                if data.qat { zap_groups(mut data.buf.slice_mut(0,count*c*4),name)? }
                 let raw = data.buf.view_of()
                 for p in 0..count / 16 {
                     pack_panel16(mut m, start + p * 16, raw[p * panel_bytes..(p + 1) * panel_bytes], name)?
@@ -360,7 +367,9 @@ priv fn block(f: bie.safe.File, mut data: Loader, prefix: str, d: u64, b: u64, h
     for i in 1..=2u64 {
         attn.push(pair(f, mut data, "$prefix.self_attn$i", d, 12 * h, 1, read)?)
         conv.push(pair(f, mut data, "$prefix.conv_module$i", d, d, 2, read)?)
-        filters.push(depth(f, mut data, "$prefix.conv_module$i.depthwise_conv", [d, 1, k], read)?)
+        let path = "$prefix.conv_module$i.depthwise_conv"
+        filters.push(if data.tiny { dual_filter(f, mut data, path, d, k, read)? }
+                     else { depth(f, mut data, path, [d, 1, k], read)? })
     }
     check_finite(f, mut data, "$prefix.bypass_scale", [d], read)?
     let pos = read_tensor(f, mut data, "$prefix.self_attn_weights.linear_pos.weight", [4 * h, 48], read)?
@@ -377,9 +386,15 @@ priv fn block(f: bie.safe.File, mut data: Loader, prefix: str, d: u64, b: u64, h
 
 priv fn embedding(f: bie.safe.File, mut data: Loader, read: (u64, u64, mut std.bytes.Bytes) -> Result<(), Error>) -> Embed fails { Error } {
     let conv: Vec<Matrix> = []
-    conv.push(read_matrix(f, mut data, "encoder_embed.conv.0", [8, 1, 3, 3], false, read)?)
-    conv.push(read_matrix(f, mut data, "encoder_embed.conv.4", [32, 8, 3, 3], false, read)?)
-    conv.push(matrix(f, mut data, "encoder_embed.conv.7", [128, 32, 3, 3], read)?)
+    if data.zap {
+        conv.push(read_matrix(f, mut data, "encoder_embed.conv.0", [16, 1, 3, 3], false, read)?)
+        conv.push(matrix(f, mut data, "encoder_embed.conv.3", [64, 16, 3, 3], read)?)
+        conv.push(matrix(f, mut data, "encoder_embed.conv.5", [128, 64, 3, 3], read)?)
+    } else {
+        conv.push(read_matrix(f, mut data, "encoder_embed.conv.0", [8, 1, 3, 3], false, read)?)
+        conv.push(read_matrix(f, mut data, "encoder_embed.conv.4", [32, 8, 3, 3], false, read)?)
+        conv.push(matrix(f, mut data, "encoder_embed.conv.7", [128, 32, 3, 3], read)?)
+    }
     let p = "encoder_embed.convnext"
     Embed {
         conv: move conv, depth: depth(f, mut data, "$p.depthwise_conv", [128, 1, 7, 7], read)?,
@@ -387,8 +402,8 @@ priv fn embedding(f: bie.safe.File, mut data: Loader, read: (u64, u64, mut std.b
             up: matrix(f, mut data, "$p.pointwise_conv1", [384, 128, 1, 1], read)?,
             down: matrix(f, mut data, "$p.pointwise_conv2", [128, 384, 1, 1], read)?,
         },
-        out: matrix(f, mut data, "encoder_embed.out", [192, 2432], read)?,
-        norm: read_norm(f, mut data, "encoder_embed.out_norm", 192, read)?,
+        out: matrix(f, mut data, "encoder_embed.out", [if data.zap { 256 } else { 192 }, 2432], read)?,
+        norm: if data.zap { Norm { bias: [], scale: 0.15 } } else { read_norm(f, mut data, "encoder_embed.out_norm", 192, read)? },
     }
 }
 
@@ -416,9 +431,9 @@ pub fn Encoder.load_indexed(config: [u8], f: bie.safe.File, fd: std.os.Fd) -> En
     let (unit, basis, stem) = prepare(f, true, archive) { at, sz, mut dst => try read_fd(fd, at, sz, mut dst) }?
     let ids: Vec<u64> = [i for i in 0..16u64]
     let loaded = std.tasks.par_map_dynamic(ids, 1) { ord =>
-        try load_block(f, basis, true, unit, ord) { at, sz, mut dst => try read_fd(fd, at, sz, mut dst) }
+        try load_block(f, basis, true, unit, ord, false) { at, sz, mut dst => try read_fd(fd, at, sz, mut dst) }
     }
-    assemble(0, move stem, move loaded)?
+    assemble(0, move stem, move loaded, false)?
 }
 
 priv fn load_encoder(config: [u8], weights: [u8], int8: bool) -> Encoder needs { std.tasks.Tasks } fails { Error } {
@@ -427,9 +442,9 @@ priv fn load_encoder(config: [u8], weights: [u8], int8: bool) -> Encoder needs {
     let (unit, basis, stem) = prepare(f, int8, bie.safe.is_torch(weights)) { at, sz, mut dst => try read_slice(weights, at, sz, mut dst) }?
     let ids: Vec<u64> = [i for i in 0..16u64]
     let loaded = std.tasks.par_map_dynamic(ids, 1) { ord =>
-        try load_block(f, basis, int8, unit, ord) { at, sz, mut dst => try read_slice(weights, at, sz, mut dst) }
+        try load_block(f, basis, int8, unit, ord, false) { at, sz, mut dst => try read_slice(weights, at, sz, mut dst) }
     }
-    assemble(weights.len(), move stem, move loaded)?
+    assemble(weights.len(), move stem, move loaded, false)?
 }
 
 /// The index owns its metadata but has no file identity. Check all extents
@@ -475,6 +490,10 @@ priv fn prepare(f: bie.safe.File, int8: bool, archive: bool, read: (u64, u64, mu
     check_finite(f, mut data, "joiner.decoder_proj.bias", [512], read)?
     check_finite(f, mut data, "joiner.output_linear.weight", [500, 512], read)?
     check_finite(f, mut data, "joiner.output_linear.bias", [500], read)?
+    (unit, offsets(), read_stem(f, mut data, read)?)
+}
+
+priv fn read_stem(f: bie.safe.File, mut data: Loader, read: (u64, u64, mut std.bytes.Bytes) -> Result<(), Error>) -> Stem fails { Error } {
     let dims: [u64; 6] = [192, 256, 384, 512, 384, 256]
     let factors: [u64; 6] = [1, 2, 4, 8, 4, 2]
     let embed = embedding(f, mut data, read)?
@@ -490,11 +509,11 @@ priv fn prepare(f: bie.safe.File, int8: bool, archive: bool, read: (u64, u64, mu
         out_pool: learned_pool(f, mut data, "encoder.downsample_output", 2, read)?,
         output: read_matrix(f, mut data, "joiner.encoder_proj", [512, 512], false, read)?,
     }
-    (unit, offsets(), move stem)
+    move stem
 }
 
-priv fn load_block(f: bie.safe.File, basis: [f32], int8: bool, unit: bie.kernel.Unit, ord: u64, read: (u64, u64, mut std.bytes.Bytes) -> Result<(), Error>) -> Block fails { Error } {
-    let counts: [u64; 6] = [2, 2, 3, 4, 3, 2]
+priv fn load_block(f: bie.safe.File, basis: [f32], int8: bool, unit: bie.kernel.Unit, ord: u64, tiny: bool, read: (u64, u64, mut std.bytes.Bytes) -> Result<(), Error>) -> Block fails { Error } {
+    let counts: [u64; 6] = [2, 2, 3, if tiny { 3 } else { 4 }, 3, 2]
     let dims: [u64; 6] = [192, 256, 384, 512, 384, 256]
     let hidden: [u64; 6] = [512, 768, 1024, 1536, 1024, 768]
     let factors: [u64; 6] = [1, 2, 4, 8, 4, 2]
@@ -511,16 +530,16 @@ priv fn load_block(f: bie.safe.File, basis: [f32], int8: bool, unit: bie.kernel.
     let path = if j == 0 { "$p.layers" } else { "$p.encoder.layers" }
     let max_rows = (996 + factors[j] - 1) / factors[j]
     let cap = if int8 { 262144u64 } else { 4194304u64 }
-    let data = Loader { int8, unit, buf: std.bytes.Bytes.with_capacity(cap) }
+    let data = Loader { int8, unit, tiny, buf: std.bytes.Bytes.with_capacity(cap) }
     block(f, mut data, "$path.$i", d, hidden[j], h, k, basis[(996 - max_rows) * 48..(995 + max_rows) * 48], read)?
 }
 
-priv fn assemble(bytes: u64, move stem: Stem, move loaded: Vec<Result<Block, Error>>) -> Encoder fails { Error } {
+priv fn assemble(bytes: u64, move stem: Stem, move loaded: Vec<Result<Block, Error>>, tiny: bool) -> Encoder fails { Error } {
     let all: Vec<Block> = Vec.with_capacity(16)
     for r in move loaded { all.push(r?) }
     all.reverse()
     let dims: [u64; 6] = [192, 256, 384, 512, 384, 256]
-    let counts: [u64; 6] = [2, 2, 3, 4, 3, 2]
+    let counts: [u64; 6] = [2, 2, 3, if tiny { 3 } else { 4 }, 3, 2]
     let stacks: Vec<Stack> = Vec.with_capacity(6)
     let Stem { embed, pools, mixes, out_pool, output } = move stem
     for j in 0..6u64 {

@@ -6,7 +6,7 @@ fn Cache.store_batch(mut c: Cache, layer: u64, batch: [Step], mut k: [f32], v: [
     let hd = c.shape.head_dim
     let heads = c.shape.kv_heads
     let width = hd * heads
-    let half = hd / 2
+    let half = c.shape.rotary() / 2
     if batch.len() * width < 65_536 || std.tasks.Tasks.width() == 1 {
         c.store(layer, batch, mut k, v, cos, sin)
         return

@@ -8,7 +8,6 @@ pub fn spell_numbers(text: str, name: str) -> str {
     if !b.any({ c => is_ascii_digit(c) }) { return text.clone() }
     let l = if name == "" || name == "auto" { guess_numbers(text) ?? return text.clone() }
             else { language(name) ?? return text.clone() }
-    if l != .English && l != .Spanish && l != .Italian && l != .Portuguese { return text.clone() }
     let out = ""
     let start: u64 = 0
     let i: u64 = 0
@@ -17,7 +16,11 @@ pub fn spell_numbers(text: str, name: str) -> str {
             let stop = past_address(text, i)
             if stop > i { i = stop; continue }
         }
-        let (end, words) = if l == .English { english_quantity(text, i) } else { romance_quantity(text, i, l) }
+        let (end, words) = match l {
+            .English => english_quantity(text, i)
+            .French | .German => french_german_quantity(text, i, l)
+            _ => romance_quantity(text, i, l)
+        }
         if end > i {
             out.push(text[start..i])
             out.push(words)
@@ -268,6 +271,23 @@ priv fn romance_quantity(text: str, i: u64, l: Language) -> (u64, str) {
     (end, std.text.join(words, " "))
 }
 
+/// With the readers of these two, which know their own dates, clock times and ordinals.
+priv fn french_german_quantity(text: str, i: u64, l: Language) -> (u64, str) {
+    let french = l == .French
+    let dash = text.byte(i) == '-' || text[i..].starts_with("–") || text[i..].starts_with("−")
+    let at = if dash { i + std.text.decode_char(text, i).len } else { i }
+    if dash && is_ascii_digit(before(text, i)) && is_ascii_digit(letter(text, at)) { return (at, if french { " à " } else { " bis " }) }
+    if !is_word_start(text, i) || dash && !is_ascii_digit(letter(text, at)) { return (i, "") }
+    let words: Vec<str> = []
+    if dash { words.push(if french { "moins" } else { "minus" }) }
+    let prev = std.text.from_utf8_lossy(prev_alpha_word(text, i)).lower()
+    let end = if french { fr_quantity(text, at, mut words) } else { de_phone(text, at, prev, mut words) }
+    if !french && end == at { end = de_quantity(text, at, prev, mut words) }
+    // "3D" and "5G" are names.
+    if end <= at || end > text.len() || text.byte(end - 1) == 'G' || end < text.len() && latin_letter(std.text.decode_char(text, end).c.to_u64()) { return (i, "") }
+    (end, std.text.join(words, " "))
+}
+
 /// Only infer a language from two different, characteristic words. Leave
 /// mixed scripts, conflicting evidence and short fragments to the model.
 priv fn guess_numbers(text: str) -> Option<Language> {
@@ -294,8 +314,10 @@ priv fn guess_numbers(text: str) -> Option<Language> {
         }
         let word = text[a..i].lower()
         let seen: Language = match word {
+            // These are also Dutch, Danish or English.
+            "die" | "den" | "hat" | "im" | "du" |
             "la" | "le" | "il" | "de" | "da" | "una" | "un" | "con" | "que" | "je" | "en" | "das" | "sur" => { english = false; continue }
-            "les" | "des" | "du" | "une" | "est" | "et" | "avec" | "dans" | "pour" | "nous" | "vous" => return .None
+            "les" | "des" | "une" | "est" | "et" | "avec" | "dans" | "pour" | "nous" | "vous" | "sont" | "cette" => .French
             // Other languages have these too, so they only count beside a word that is English for sure.
             "was" | "on" | "at" | "he" | "as" | "will" | "out" | "all" | "last" => { weak = true; continue }
             "the" | "this" | "that" | "these" | "those" | "my" | "your" | "his" | "her" | "their" | "our" |
@@ -309,9 +331,8 @@ priv fn guess_numbers(text: str) -> Option<Language> {
             "than" | "them" | "then" | "through" | "today" | "tomorrow" | "under" | "until" | "up" | "very" | "want" | "week" | "weeks" |
             "went" | "when" | "where" | "which" | "while" | "who" | "without" | "year" | "yesterday" |
             "january" | "february" | "march" | "june" | "july" | "october" | "december" => .English
-            "im" | "auf" | "zu" | "zum" | "zur" | "wenn" | "aber" | "auch" | "sich" | "sont" | "cette" => return .None
-            "der" | "den" | "dem" | "die" | "ist" | "sind" | "und" | "wir" | "sie" | "ich" |
-            "ein" | "eine" | "hat" | "haben" | "nicht" | "mit" | "für" | "von" | "bis" | "uhr" => return .None
+            "auf" | "zu" | "zum" | "zur" | "wenn" | "aber" | "auch" | "sich" | "der" | "dem" | "ist" | "sind" | "und" | "wir" | "sie" |
+            "ich" | "ein" | "eine" | "haben" | "nicht" | "mit" | "für" | "von" | "bis" | "uhr" => .German
             "el" | "los" | "las" | "ellas" | "ellos" | "hay" | "tiene" | "tengo" | "tienes" | "usted" | "años" |
             "cuesta" | "quiero" | "más" | "pero" | "mañana" | "hasta" | "hoy" | "y" => .Spanish
             "gli" | "dei" | "della" | "delle" | "nella" | "alle" | "che" | "sono" | "ho" | "per" | "anni" |

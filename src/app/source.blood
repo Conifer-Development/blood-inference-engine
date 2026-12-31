@@ -13,7 +13,12 @@ fn open_model(path: str) -> std.ReadMap needs { std.sys.Fs } fails { Failure } {
         std.sys.IoError { kind, .. } => fail Failure { message: "can't open $path: ${kind.message()}" }
     }
     match st.kind {
-        .Dir => fail Failure { message: "$path is a directory, not a GGUF file${folder_advice(path)}" }
+        .Dir => {
+            let _ = std.sys.Fs.list(path) catch {
+                std.sys.IoError { kind, .. } => fail Failure { message: "can't look into the folder $path: ${kind.message()}" }
+            }
+            fail Failure { message: "$path is a directory, not a GGUF file${folder_advice(path)}" }
+        }
         .File => {}
         // Opening a pipe would wait for a writer.
         _ => fail Failure { message: "$path is not a regular file" }
@@ -27,6 +32,7 @@ fn open_model(path: str) -> std.ReadMap needs { std.sys.Fs } fails { Failure } {
 /// What to do with a folder that a command can't use, or nothing if there is no telling.
 priv fn folder_advice(path: str) -> str needs { std.sys.Fs } {
     if is_kitten(path) { return ". It is a Kitten model, for `bie speak` and `bie serve --tts`" }
+    if is_kokoro(path) { return ". It is a Kokoro model, for `bie speak` and `bie serve --tts`" }
     if family_at(path).is_some() { return ". It is a model for `bie transcribe` and `bie serve --asr`" }
     if std.sys.Fs.exists("$path/$PHONON_ARCHIVE") ?? false { return ". Unpack the $PHONON_ARCHIVE in it first, see the README" }
     ""

@@ -405,3 +405,19 @@ test "warming between rounds cannot overwrite an active slot" {
         assert got == want[0].codes
     }
 }
+
+test "a piece neither stops after a few frames nor goes on forever" {
+    provide { std.tasks.PoolTasks } {
+        let r = ask(2, [[4, 5, 6, 7, 8, 9, 10, 11, 12]], 0, 200)
+        r.params = bie.sample.Params { temperature: 0.05, seed: 3 }
+        // With an end mark that is as likely as a code the model likes, it ends as soon as it may.
+        let plain = bie.model.tiny_speaker(32, "", ("", 0))
+        let liked = speak(plain, [r.clone()], 1, 64)?[0].codes[0]
+        let hasty = speak(bie.model.tiny_speaker(32, "", ("qwen3-tts.codec.eos_id", liked.to_u64())), [r.clone()], 1, 64)?
+        assert hasty[0].frames >= fewest_frames(9)
+        // Without one, a piece of a token gets 60 frames at most, or what the context has room for.
+        r.pieces = [[4], [5]]
+        let endless = speak(plain, [r.clone()], 1, 64)?
+        assert endless[0].frames <= 2 * piece_frames(1)
+    }
+}

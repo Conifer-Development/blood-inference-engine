@@ -62,3 +62,10 @@ test "German keeps non-German accented Latin letters instead of dropping them" {
     }
     assert german("café") == german("cafe")
 }
+
+test "German addresses" {
+    for (text, words) in [
+        ("Schreib an anna@beispiel.de.", "schreib an anna ät beispiel punkt de e ."),
+        ("www.mein-haus.com/a_7", "we we we punkt mein minus haus punkt com schrägstrich a unterstrich sieben")
+    ] { assert german_tokens(text) == words.split(" ") }
+}

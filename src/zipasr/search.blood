@@ -1,0 +1,97 @@
+namespace bie.zipasr
+
+@derive(Copy)
+priv struct Label { id: u64, frame: u64, score: f64 }
+
+priv struct Path {
+    state: History = History {}
+    score: f64 = 0.0
+    at: u64 = 0
+    emitted: u64 = 0
+    labels: Vec<Label> = []
+}
+
+@derive(Copy)
+priv struct Extension {
+    path: u64
+    label: Label
+    step: u64
+    score: f64
+    wait: bool = false
+}
+
+priv const BEAM: u64 = 4
+
+priv fn offer(mut next: Vec<Extension>, candidate: Extension) {
+    let pos = next.len()
+    while pos > 0 && next[pos-1].score < candidate.score { pos -= 1 }
+    if pos >= BEAM { return }
+    if next.len() < BEAM { next.push(candidate) }
+    let i = next.len()-1
+    while i > pos { next[i] = next[i-1]; i -= 1 }
+    next[pos] = candidate
+}
+
+/// The joiner predicts the time to skip separately. Paths that skip more
+/// frames wait for the others to catch up. At most four labels can stay at
+/// one frame, and a blank always advances, even for a broken duration head.
+priv fn search(t: Tiny, lang: u64, rows: [f32], timed: bool) -> Vec<bie.hear.Word> fails { Error } {
+    let init = Path {}
+    predict(t.decoder,lang,0,mut init.state)
+    let active: Vec<Path> = [move init]
+    let choices: Vec<Extension> = []
+    let prefix = if lang != 0 && t.english { 32+t.block } else { 32u64 }
+    let start = if t.decoder.out.d == 32+t.block { 32u64 } else { 32+lang*t.block }
+    let logits = Vec.filled<f32>(prefix+t.block,0.0)
+    let frame: u64 = 0
+    let n = rows.len()/512
+    while frame < n {
+        choices.clear()
+        for i in 0..active.len() {
+            let path = active[i]
+            if path.at > frame {
+                offer(mut choices,Extension { path:i, label:Label { id:0,frame,score:0.0 },step:0,score:path.score,wait:true })
+                continue
+            }
+            let (win,step) = join(t,lang,rows[frame*512..frame*512+512],path.state,mut logits)?
+            let top = logits[win]
+            let lp = bie.hear.logprob(logits,win)
+            for k in 0..logits.len() {
+                let gap = top-logits[k]
+                if gap > 6.0 { continue }
+                let score = lp-gap.to_f64()
+                let label = Label { id: if k < prefix { k } else { start+k-prefix },frame,score }
+                offer(mut choices,Extension { path:i, label,step,score:path.score+score })
+            }
+        }
+        let new: Vec<Path> = []
+        let earliest = n
+        for c in choices {
+            if c.score < choices[0].score-6.0 { break }
+            let parent = active[c.path]
+            let path = Path { state: parent.state.clone(), at: parent.at, emitted: parent.emitted, labels: parent.labels.clone(), score: c.score }
+            if !c.wait {
+                if c.label.id != 0 {
+                    path.labels.push(c.label)
+                    predict(t.decoder,lang,c.label.id,mut path.state)
+                    path.emitted += 1
+                }
+                if c.step > 0 || c.label.id == 0 || path.emitted >= 4 {
+                    path.at += std.num.max(1u64,c.step)
+                    path.emitted = 0
+                }
+            }
+            earliest = std.num.min(earliest,path.at)
+            new.push(move path)
+        }
+        active = move new
+        frame = earliest
+    }
+    let words: Vec<bie.hear.Word> = []
+    let boundary = true
+    for l in active[0].labels {
+        accept(mut words,t.pieces[l.id],l.id,l.frame,if timed { l.score } else { 0.0 },mut boundary)
+    }
+    close_quotes(mut words)
+    move words
+}

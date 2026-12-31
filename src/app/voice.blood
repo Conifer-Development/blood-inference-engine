@@ -64,6 +64,7 @@ fn new_ears(f: bie.gguf.File, data: [u8], encoder: bie.gguf.File, slots: u64, ba
     Failure, bie.model.Error, bie.tok.Error
 } {
     let model = bie.model.Model.load(f)?
+    if model.config.recurrent() || model.config.arch == .Gemma4 { fail Failure { message: "this text model cannot be used as Qwen3-ASR" } }
     let enc = bie.audio.Encoder.load(encoder) catch { e => fail Failure { message: "can't use the --mmproj file: ${sound_error(e)}" } }
     let cache = bie.listen.cache_bytes(model, slots)
     check_room(cache, "transcribing ${many(slots, "part")} at once")?

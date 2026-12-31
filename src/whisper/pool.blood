@@ -1,0 +1,121 @@
+/// Each hand works on one 30 s window. The pool releases the hand between
+/// windows, so cancellation, new short clips and changes of CPU share take
+/// effect even during very long recordings.
+namespace bie.whisper
+
+pub fn Model.new_pool(m: Model, threads: u64) -> bie.hear.Pool {
+    // Limit concurrent KV caches, particularly for the 32-layer decoder.
+    let cap = if m.cfg.dec > 12 { 2u64 } else { 4u64 }
+    bie.hear.Pool.new(threads, std.num.min(threads,cap),
+        bie.hear.Config { max_short: WINDOW, first_urgent: true, spare: 1, sequential: true })
+}
+
+pub fn Model.run(m: Model, p: bie.hear.Pool, translate: bool) needs { std.tasks.Tasks } {
+    let hands = [i for i in 0..p.hands()]
+    let outer = std.sync.Shared.new_atomic(hands.len())
+    provide { bie.hear.Gate(outer) } {
+        std.tasks.par_for(hands) { hand =>
+            p.work(hand, { pcm, from => std.num.min(pcm.len(),from+WINDOW) }) { width, move part =>
+                let o = Options { language: part.hints.language.clone(), initial_prompt: part.hints.context.clone(), translate }
+                let (from,last,timed) = (part.from,part.last,part.timed)
+                let samples: Vec<f32> = []
+                part.consume { pcm => samples = pcm.to_vec() }
+                provide { bie.hear.Gate(width) } {
+                    match try window(m,move samples,from,last,timed,o) {
+                        .Ok(out) => .Ok(move out)
+                        .Err(Error { message }) => .Err(move message)
+                    }
+                }
+            }
+        }
+    }
+    outer.release_atomic()
+}
+
+/// Hardly anybody speaks as low as this, 50 dB below full scale.
+priv const STILL: f32 = 0.003
+
+/// Less quiet than this, 94 ms, isn't worth cutting off.
+priv const LEAST_QUIET: u64 = 1500
+
+/// How much of `pcm` goes by before the first sound. Nothing if somebody may already speak there, much lower than what follows.
+priv fn quiet_before(pcm: [f32]) -> u64 fails { Error } {
+    let at = bie.hear.first_sound(pcm,STILL)
+    if at < LEAST_QUIET || at == pcm.len() || (audible(pcm[..at])? && !bie.hear.wordless(pcm[..at])) { 0 } else { at }
+}
+
+/// Whoever talks says more than this many bytes of text in a second of sound.
+priv const SLOWEST: u64 = 4
+
+/// The model often ends at a long pause, as if nothing came after it, or says that its last few words took all the rest. Where the speech after the
+/// pause begins that follows the last words of `a`, if there is any.
+priv fn unheard(m: Model, pcm: [f32], a: Attempt) -> Option<u64> {
+    let stamp = m.cfg.stamp
+    let n = a.ids.len()
+    let (stop,to) = if n > 0 && a.ids[n-1] >= stamp { (n-1,(a.ids[n-1]-stamp)*320) } else { (n,pcm.len()) }
+    let begin = stop
+    while begin > 0 && a.ids[begin-1] < stamp { begin -= 1 }
+    if begin == stop { return .None }
+    let from = if begin > 0 { (a.ids[begin-1]-stamp)*320 } else { 0 }
+    let size = text_of(m,a.ids[begin..stop]).len()
+    let sound = bie.hear.sound_between(pcm,from,to)
+    let end = if sound >= 5000 && size*1000 < sound*SLOWEST { from+size*16000/5 } else { to }
+    let at = bie.hear.speech_after_pause(pcm,end)?
+    if bie.hear.wordless(pcm[at..]) { .None } else { .Some(at) }
+}
+
+priv fn window(m: Model, move pcm: Vec<f32>, start: u64, last: bool, timed: bool, o: Options)
+    -> bie.hear.Transcript needs { std.tasks.Tasks } fails { Error }
+{
+    m.validate(o)?
+    if bie.hear.wordless(pcm) { return bie.hear.Transcript {} }
+    let whole = start == 0 && last
+    // The model takes speech for closer to the start than it is, and can't say that the first word comes after more than a second.
+    let quiet = quiet_before(pcm)?
+    if quiet > 0 {
+        if !last { return bie.hear.Transcript { advance: quiet } }
+        pcm = pcm[quiet..].to_vec()
+    }
+    let from = start+quiet
+    if !timed && whole {
+        let answers = m.batch([move pcm],o)?
+        return answers.pop() ?? fail Error { message: "missing Whisper result" }
+    }
+    if !audible(pcm)? { return bie.hear.Transcript {} }
+    let hint = language_id(m.cfg,o.language)?
+    let context = prompt(m,o.initial_prompt)
+    let w = Work { s: bie.kernel.Scratch.new() }
+    let hidden = encode(m,features(m.bank,pcm,SOURCE))
+    let states = [memory(m,hidden,mut w.s)]
+    let results = listen(m,mut states,mut w,hint,o.translate,context,true,[pcm.len()])?
+    let a = results.pop() ?? fail Error { message: "missing Whisper result" }
+    let advance = if last { pcm.len() } else { seek(m.cfg,mut a.ids) }
+    if advance >= pcm.len() && unheard(m,pcm,a) is .Some(at) { advance = at }
+    let out = transcript(m,a)
+    out.advance = quiet+advance
+    if timed { out.words = segments(m,a,from/16,(from+advance)/16) }
+    out
+}
+
+/// Time tokens are spaced by 20 ms. Clip to the original sample interval,
+/// including the last window's partial second before padding.
+priv fn segments(m: Model, a: Attempt, from: u64, to: u64) -> Vec<bie.hear.Word> {
+    let info = bie.hear.Segment { temperature: a.temperature, silence: a.silence }
+    let out: Vec<bie.hear.Word> = []
+    let start = from
+    let begin: u64 = 0
+    for i in 0..=a.ids.len() {
+        if i < a.ids.len() && a.ids[i] < m.cfg.stamp { continue }
+        let end = if i == a.ids.len() { to } else { std.num.min(to,from+(a.ids[i]-m.cfg.stamp)*20) }
+        if begin < i {
+            let text = text_of(m,a.ids[begin..i])
+            if text != "" {
+                out.push(bie.hear.Word { start, end, text: move text, segment: .Some(info),
+                    tokens: [id.to_u32() for id in a.ids[begin..i]], logprob: a.avg*(i-begin).to_f64() })
+            }
+        }
+        start = end
+        begin = i+1
+    }
+    out
+}

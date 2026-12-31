@@ -1,0 +1,74 @@
+namespace bie.cohere
+
+test "CTC Viterbi aligns synthetic spikes to exact frame intervals" {
+    // 20 frames, 3 columns: 0=blank, 1=tokA, 2=tokB
+    let t_enc: u64 = 20
+    let n_cols: u64 = 3
+    let lp = Vec.filled<f32>(t_enc * n_cols, -20.0)
+    for t in 0..t_enc { lp[t * n_cols] = 0.0 }
+    // tokA spikes at frames 4..5, tokB spikes at frames 12..14
+    lp[4 * n_cols + 1] = 5.0
+    lp[5 * n_cols + 1] = 5.0
+    lp[12 * n_cols + 2] = 5.0
+    lp[13 * n_cols + 2] = 5.0
+    lp[14 * n_cols + 2] = 5.0
+    let .Some((s, e)) = ctc_viterbi([1u64, 2u64], lp, t_enc, n_cols) else { assert false; return }
+    assert s == [4u64, 12u64]
+    assert e == [5u64, 14u64]
+}
+
+test "boundary DP snaps anchors to strong 10 ms boundary peaks with distance penalty" {
+    let t_mel: u64 = 200
+    let wb = Vec.filled<f32>(t_mel * 2, -10.0)
+    // Word 0 coarse anchor (48, 88): strong start peak at 46, end peak at 89
+    wb[48 * 2] = 0.0
+    wb[46 * 2] = 1.75
+    wb[88 * 2 + 1] = 0.88
+    wb[89 * 2 + 1] = 1.37
+    // Word 1 coarse anchor (88, 120): start peak at 89, end peak at 123
+    wb[89 * 2] = 0.22
+    wb[123 * 2 + 1] = 1.53
+    let (rs, re) = refine_boundaries([48u64, 88u64], [88u64, 120u64], wb, t_mel, 48, 0.05, 6)
+    assert rs == [46u64, 89u64]
+    assert re == [89u64, 123u64]
+}
+
+test "boundary head and full word alignment run cleanly on tiny checkpoint" {
+    provide { std.sys.MemFs } {
+        provide { std.tasks.PoolTasks } {
+            let (cfg, tok, atok, bytes) = tiny_checkpoint(true)
+            std.sys.Fs.write("/al.safetensors", bytes)?
+            let fd = std.sys.Fs.open("/al.safetensors", .ReadNonBlock)?
+            defer std.sys.Fs.close(move fd) ?? ()
+            let m = load_model(std.bytes.of_str(cfg), [], [], std.bytes.of_str(tok), std.bytes.of_str(atok), fd)?
+            let frames: u64 = 32
+            let feats = Vec.filled<f32>(frames * 128, 0.0)
+            for i in 0..feats.len() { feats[i] = (((i * 11 + 3) % 23).to_f32() - 11.0) * 0.05 }
+            let ew = EncWorkspace.new()
+            let eo = EncOutput {}
+            m.encoder.encode(feats, frames, true, m.config.align, mut ew, mut eo)?
+            let ws = align_words(m, "hi there", .Some("en"), eo, feats, frames, 1000, 1000 + frames * 10)?
+            assert ws.len() == 2
+            assert ws[0].text == "hi" && ws[1].text == "there"
+            assert ws[0].start >= 1000 && ws[0].end >= ws[0].start
+            assert ws[1].start >= ws[0].end && ws[1].end >= ws[1].start
+        }
+    }
+}
+
+test "a Chinese or Japanese sentence is found between others, a name isn't" {
+    assert looks_cjk_dense("こんにちは。") && looks_cjk_dense("今日はとてもいい天気ですね。 Hello, I am a computer.")
+    assert !looks_cjk_dense("The city of 東京 is large.") && !looks_cjk_dense("Hello.") && !looks_cjk_dense("안녕하세요 여러분")
+}
+
+test "aligned pieces get their marks, capitals and spaces back" {
+    let out: Vec<bie.hear.Word> = []
+    let said = Said.new("「こんにちは」、iPhone 3.5は「いい」。")
+    for piece in ["こん", "にちは", "ip", "hone", "3.5", "は", "いい"] { said.next(piece, 0, 1, mut out) }
+    said.finish(mut out)
+    assert [w.text.clone() for w in out] == ["「こん", "にちは」、", "iP", "hone", "3.5", "は", "「いい」。"]
+    assert [w.tight for w in out] == [false, true, true, true, false, true, true]
+    let ws: Vec<bie.hear.Word> = [bie.hear.Word { text: "a", start: 700, end: 800 }, bie.hear.Word { text: "b", start: 800, end: 960 }]
+    keep_within(mut ws, 0, 741)
+    assert ws[0].start == 700 && ws[0].end == 741 && ws[1].start == 740 && ws[1].end == 741
+}

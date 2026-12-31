@@ -108,6 +108,10 @@ pub fn Speaker.load(f: bie.gguf.File) -> Speaker fails { Error } {
     }
     let inner = dim(f, "$k.talker.text_hidden_size", .None)?
     let words = dim(f, "$k.talker.text_vocab_size", .None)?
+    // Text is input only. Qwen3-TTS pads its text embedding past the last token.
+    if f.get_strs("tokenizer.ggml.tokens") is .Some(tokens) && tokens.len() > words {
+        fail .BadValue { key: "tokenizer.ggml.tokens" }
+    }
 
     let language_names = names_of(f, "$k.codec.language_names")?
     let language_ids = ids_of(f, "$k.codec.language_ids", language_names.len(), codes)?

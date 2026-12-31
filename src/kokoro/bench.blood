@@ -1,0 +1,224 @@
+/// Standalone Kokoro-82M benchmark driver.
+/// Build with: blood build bie.kokoro.main --release --lto full -o kokoro
+/// Usage: kokoro DIR VOICE THREADS RUNS OUT.wav [--fast-voice] [--profile] PHONEMES
+namespace bie.kokoro
+
+priv layer Workers(limit: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { std.num.min(limit, std.tasks.Tasks.width()) }
+    ..
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        run_bench(std.os.args()) catch {
+            Error { message } => {
+                std.sys.Stdio.eprintln(message)
+                return 1
+            }
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln(kind.message())
+                return 1
+            }
+        }
+        0
+    }
+}
+
+priv fn run_phon_eval(args: Vec<str>) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    // --phon-eval VOCAB DICT LANG INPUT_TXT OUTPUT_TXT
+    if args.len() < 6 { fail Error { message: "usage: --phon-eval VOCAB DICT LANG IN OUT" } }
+    let vocab = std.sys.Fs.read(args[1])?
+    let dict = if args[2] == "-" { [] } else { std.sys.Fs.read(args[2])? }
+    let lang = bie.phon.language(args[3]) catch { bie.phon.Error { message } => fail Error { message } }
+    let ph = bie.phon.Phonemizer.load_language(lang, vocab, dict, .None) catch { bie.phon.Error { message } => fail Error { message } }
+    let input = std.sys.Fs.read_text(args[4]) catch {
+        std.Malformed { .. } => fail Error { message: "bad utf8 in input" }
+        _ => ?
+    }
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        let chunks = ph.phonemes(line)
+        out.push_str(std.text.join(chunks, " "))
+        out.push_byte('\n')
+    }
+    std.sys.Fs.write(args[5], std.bytes.Bytes.into_vec(move out))?
+}
+
+priv fn run_phon_kokoro(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    // --phon-kokoro CONFIG_JSON LANG INPUT_TXT OUTPUT_TXT
+    if args.len() < 5 { fail Error { message: "usage: --phon-kokoro CONFIG_JSON LANG IN OUT" } }
+    let t0 = std.perf.now_ns()
+    let cfg = parse_config(std.sys.Fs.read(args[1])?)?
+    let lang = parse_language(args[2])?
+    let cps = cfg.vocab.codepoints()
+    let ph = match lang {
+        .EnglishUS | .EnglishGB => {
+            let (keys, vals, syms) = unpack_cmudict()?
+            bie.phon.Phonemizer.load_packed(cps.view_of(), keys.view_of(), vals.view_of(), syms.view_of()) catch {
+                bie.phon.Error { message } => fail Error { message: move message }
+            }
+        }
+        .Spanish => bie.phon.Phonemizer.load_rules(.Spanish, cps.view_of())
+        .French => bie.phon.Phonemizer.load_rules(.French, cps.view_of())
+        .Italian => bie.phon.Phonemizer.load_rules(.Italian, cps.view_of())
+        .Portuguese => bie.phon.Phonemizer.load_rules(.Portuguese, cps.view_of())
+    }
+    let load_ms = (std.perf.now_ns() - t0).to_f64() / 1e6
+    std.sys.Stdio.eprintln("phon_load_ms $load_ms")
+    let input = std.sys.Fs.read_text(args[3]) catch {
+        std.Malformed { .. } => fail Error { message: "bad utf8 in input" }
+        _ => ?
+    }
+    let out = std.bytes.Bytes.new()
+    for line in input.lines() {
+        let chunks = if lang == .EnglishGB { ph.phonemes_gb(line) } else { ph.phonemes(line) }
+        out.push_str(std.text.join(chunks, " "))
+        out.push_byte('\n')
+    }
+    std.sys.Fs.write(args[4], std.bytes.Bytes.into_vec(move out))?
+}
+
+priv fn run_speak_batch(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    // --speak-batch DIR VOICE THREADS SPEED FAST(0/1) INPUT_TXT OUT_DIR
+    if args.len() < 8 { fail Error { message: "usage: --speak-batch DIR VOICE THREADS SPEED FAST IN OUT_DIR" } }
+    let dir = args[1]
+    let voice_name = args[2]
+    let threads = std.num.parse_u64(args[3]) ?? 1
+    let speed = (std.num.parse_f64(args[4]) ?? 1.0).to_f32()
+    let fast = args[5] == "1"
+    let in_path = args[6]
+    let out_dir = args[7]
+    std.sys.Fs.make_dir_all(out_dir)?
+    provide { Workers(threads) } {
+        let voice = Voice.load(voice_name, std.sys.Fs.read("$dir/voices/$voice_name.pt")?)?
+        let voices = Voices.new([move voice])?
+        let k = scope {
+            let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$dir/kokoro-v1_0.pth"))?
+            defer std.ReadMap.close(move map) ?? ()
+            Kokoro.load(std.sys.Fs.read("$dir/config.json")?, map.view_of())?
+        }
+        let sp = Speaker.from_parts(move k, move voices)?
+        if fast { sp.quantize() }
+        let input = std.sys.Fs.read_text(in_path) catch {
+            std.Malformed { .. } => fail Error { message: "bad utf8 in input" }
+            _ => ?
+        }
+        let w = Workspace.new()
+        let audio: Vec<f32> = []
+        let idx: u64 = 0
+        for line in input.lines() {
+            audio.clear()
+            let c = bie.say.Cutter.new()
+            let t0 = std.perf.now_ns()
+            let first_ns: u64 = 0
+            while c.next(line) is .Some(piece) {
+                sp.say(mut w, piece, 0, speed, mut audio)?
+                if first_ns == 0 && audio.len() > 0 { first_ns = std.perf.now_ns() - t0 }
+            }
+            let tot_ns = std.perf.now_ns() - t0
+            let peak: f32 = 0.0
+            let bad = false
+            for x in audio {
+                if !x.is_finite() { bad = true }
+                let ax = x.abs()
+                if ax > peak { peak = ax }
+            }
+            std.sys.Fs.write("$out_dir/u_$idx.wav", bie.audio.write_wav(audio.view_of(), RATE))?
+            std.sys.Stdio.write_out("$idx ${audio.len()} $tot_ns $first_ns $peak $bad\n")?
+            idx += 1
+        }
+    }
+}
+
+/// Profiles the major stages of one Kokoro forward pass.
+priv fn speak_profile(k: Kokoro, mut w: Workspace, ids: [u32], voice: Voice, speed: f32, mut out: Vec<f32>) needs { std.tasks.Tasks, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let style = voice.style_for(ids.len() - 2)
+    let t0 = std.perf.now_ns()
+    let frames = encode(k, ids, style[128..256], speed, mut w.encoder)?
+    let t1 = std.perf.now_ns()
+    reserve_stage_buffers(frames * 2, mut w)
+    bie.styletts.exchange_scratch(mut w.encoder, mut w.decoder)
+    decode(k, w.encoder, style, frames, mut w.decoder)
+    bie.styletts.exchange_scratch(mut w.encoder, mut w.decoder)
+    let t2 = std.perf.now_ns()
+    generate(k, style[0..128], frames * 2, mut w)
+    append_wave(mut w.encoder.gates.slice_mut(0, frames * 600), mut out)?
+    let t3 = std.perf.now_ns()
+    let ms: fn(u64, u64) -> f64 = { a, b => (b - a).to_f64() / 1e6 }
+    std.sys.Stdio.write_out("profile_ms enc=${ms(t0,t1)} dec=${ms(t1,t2)} gen=${ms(t2,t3)} tot=${ms(t0,t3)}\n")?
+}
+
+priv fn run_bench(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    if args.len() >= 1 && args[0] == "--phon-eval" {
+        run_phon_eval(args)?
+        return
+    }
+    if args.len() >= 1 && args[0] == "--phon-kokoro" {
+        run_phon_kokoro(args)?
+        return
+    }
+    if args.len() >= 1 && args[0] == "--speak-batch" {
+        run_speak_batch(args)?
+        return
+    }
+    if args.len() < 6 {
+        fail Error { message: "usage: kokoro DIR VOICE THREADS RUNS OUT.wav [--fast-voice] [--profile] PHONEMES" }
+    }
+    let dir = args[0]
+    let voice_name = args[1]
+    let threads = std.num.parse_u64(args[2]) ?? 0
+    let runs = std.num.parse_u64(args[3]) ?? 0
+    let out_wav = args[4]
+    if threads < 1 || threads > std.tasks.Tasks.width() || runs < 1 {
+        fail Error { message: "bad threads or runs" }
+    }
+    let fast = false
+    let prof = false
+    let i: u64 = 5
+    while i < args.len() && args[i].starts_with("--") {
+        if args[i] == "--fast-voice" {
+            fast = true
+            i += 1
+        } else if args[i] == "--profile" {
+            prof = true
+            i += 1
+        } else {
+            fail Error { message: "unknown option ${args[i]}" }
+        }
+    }
+    if i >= args.len() { fail Error { message: "missing phoneme string" } }
+    let phonemes = args[i]
+
+    provide { Workers(threads) } {
+        let start = std.perf.now_ns()
+        let voice = Voice.load(voice_name, std.sys.Fs.read("$dir/voices/$voice_name.pt")?)?
+        let k = scope {
+            let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$dir/kokoro-v1_0.pth"))?
+            defer std.ReadMap.close(move map) ?? ()
+            Kokoro.load(std.sys.Fs.read("$dir/config.json")?, map.view_of())?
+        }
+        if fast { k.quantize() }
+        std.sys.Stdio.eprintln("load_ns ${std.perf.now_ns() - start} vocab ${k.config.vocab.len()} voice ${voice.name} wide ${k.bert.qkv.wide}")
+        let ids = k.config.vocab.encode(phonemes)
+        let w = Workspace.new()
+        let out: Vec<f32> = []
+        if prof {
+            for _ in 0..runs {
+                out.clear()
+                speak_profile(k, mut w, ids, voice, 1.0, mut out)?
+            }
+            return
+        }
+        for r in 0..runs {
+            out.clear()
+            let allocs = std.perf.heap_allocs()
+            let before = std.perf.now_ns()
+            k.speak(mut w, ids, voice, 1.0, mut out)?
+            let ns = std.perf.now_ns() - before
+            let used = std.perf.heap_allocs() - allocs
+            let rate = out.len().to_f64() * 1e9 / (24000.0 * ns.to_f64())
+            std.sys.Stdio.write_out("$r $ns ${out.len()} $rate $used\n")?
+        }
+        std.sys.Fs.write(out_wav, bie.audio.write_wav(out, RATE))?
+    }
+}

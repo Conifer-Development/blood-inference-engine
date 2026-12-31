@@ -212,15 +212,16 @@ priv fn gen_strange(mut rng: std.rand.Rng, kind: u64) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
-/// The number speller for Qwen voices: any text, in time, and none of it changed when it has no digit.
+/// The number speller for Qwen voices: any text, in time, and none of it changed when it has no digit
+/// or is in a language without a reader.
 priv fn check_spelled(text: str) {
-    for l in ["", "english", "spanish", "italian", "portuguese", "german"] {
+    for l in ["", "english", "spanish", "italian", "portuguese", "german", "french", "chinese"] {
         let t = std.perf.now_ns()
         let said = spell_numbers(text, l)
         assert (std.perf.now_ns() - t) / 1_000_000 < 2_000
         let digits = false
         for i in 0..text.len() { if is_ascii_digit(text.byte(i)) { digits = true } }
-        if !digits || l == "german" { assert said == text }
+        if !digits || l == "chinese" { assert said == text }
     }
 }
 

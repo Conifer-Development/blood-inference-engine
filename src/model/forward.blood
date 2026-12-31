@@ -32,13 +32,15 @@ pub struct Workspace {
     priv cos: Vec<f32>
     priv sin: Vec<f32>
     priv crew: Crew
+    priv gemma: GemmaWork = GemmaWork {}
+    priv delta: DeltaWork
 }
 
 pub fn Workspace.new() -> Workspace {
     Workspace {
         kernel: bie.kernel.Scratch.new()
         live: [], x: [], normed: [], q: [], k: [], v: [], work: [], mixed: [], gate: [], up: [], vector: [], cos: [], sin: []
-        crew: Crew.new()
+        crew: Crew.new(), delta: DeltaWork {}
     }
 }
 
@@ -91,8 +93,8 @@ priv fn keep_wanted(batch: [Step], mut rows: Vec<f32>, width: u64) {
 }
 
 /// Runs every step, writing each key and value to `(slot, pos)`. A step sees positions `0..=pos` of its own
-/// slot, so steps of one slot are in rising `pos` order. Replaces `out` with `vocab` floats for each step
-/// with `logits` set, in batch order.
+/// slot, so steps of one slot are in rising `pos` order. Recurrent slots start at zero or continue from their
+/// current end without gaps. Replaces `out` with `vocab` floats per step with `logits` set, in batch order.
 ///
 /// `data` is the file `m` was loaded from. Traps on a token, slot or position out of range.
 pub fn Model.forward(m: Model, data: [u8], mut c: Cache, mut w: Workspace, batch: [Step], mut out: Vec<f32>)
@@ -122,9 +124,10 @@ pub fn Model.forward_mixed(m: Model, data: [u8], mut c: Cache, mut w: Workspace,
     out.truncate(n * m.config.vocab)
     grow(mut out, n * m.config.vocab)
     if n > 0 { project(m.output, .None, data, m.tiles, w.normed[0..n * d], n, mut out.view_of_mut(), mut w.vector, mut w.kernel) }
+    if m.config.arch == .Gemma4 { softcap(mut out.view_of_mut(), m.config.gemma.cap) }
 }
 
-/// Runs the layers over `rows`, `dim` floats a step, in place of embeddings, and ignores each step's token. Replaces `out` with the `dim`
+/// Runs the layers over `rows`, `dim` floats a step, in place of embeddings, and uses each step's token only for Gemma 4 per-layer embeddings. Replaces `out` with the `dim`
 /// floats after the last norm for each step with `logits` set.
 pub fn Model.hidden(m: Model, data: [u8], mut c: Cache, mut w: Workspace, batch: [Step], rows: [f32], mut out: Vec<f32>)
     needs { std.tasks.Tasks }
@@ -145,6 +148,7 @@ pub fn Model.logits(m: Model, data: [u8], mut w: Workspace, hidden: [f32], mut o
     out.truncate(n * m.config.vocab)
     grow(mut out, n * m.config.vocab)
     if n > 0 { project(m.output, .None, data, m.tiles, hidden, n, mut out.view_of_mut(), mut w.vector, mut w.kernel) }
+    if m.config.arch == .Gemma4 { softcap(mut out.view_of_mut(), m.config.gemma.cap) }
 }
 
 /// The embedding of `token`, `dim` floats.
@@ -167,6 +171,10 @@ priv fn Model.layers_over(m: Model, data: [u8], mut c: Cache, mut w: Workspace, 
     for s in batch {
         assert s.slot.to_u64() < c.slots
         assert s.pos.to_u64() < c.ctx
+        if cfg.recurrent() {
+            assert s.pos == 0 || s.pos.to_u64() == c.positions[s.slot]
+            c.positions[s.slot] = s.pos.to_u64() + 1
+        }
         if s.logits { wanted += 1 }
     }
     if n == 0 { return 0 }
@@ -181,13 +189,14 @@ priv fn Model.layers_over(m: Model, data: [u8], mut c: Cache, mut w: Workspace, 
     grow(mut w.q, n * qdim)
     grow(mut w.k, n * kvdim)
     grow(mut w.v, n * kvdim)
-    grow(mut w.mixed, n * qdim)
+    grow(mut w.mixed, n * std.num.max(qdim, cfg.hybrid.inner()))
     grow(mut w.gate, n * ffn)
     grow(mut w.up, n * ffn)
-    grow(mut w.vector, std.num.max(d, std.num.max(qdim, kvdim)))
+    grow(mut w.vector, std.num.max(d, std.num.max(if cfg.recurrent() { 2 * qdim } else { qdim }, kvdim)))
     m.angles(data, batch, mut w)
 
-    if wanted > 0 && crew_fits(batch) && std.tasks.Tasks.width() > 1 {
+    if cfg.arch == .Gemma4 { return m.gemma_layers(data, mut c, mut w, wanted) }
+    if !cfg.recurrent() && wanted > 0 && crew_fits(batch) && std.tasks.Tasks.width() > 1 {
         m.crew(data, mut c, batch, w.cos, w.sin, w.kernel.unit(), mut w.x, mut w.crew)
         keep_wanted(batch, mut w.x, d)
         normalize(m.norm, data, cfg.rms_eps, w.x, wanted, mut w.normed.slice_mut(0, wanted * d), mut w.vector)
@@ -196,24 +205,40 @@ priv fn Model.layers_over(m: Model, data: [u8], mut c: Cache, mut w: Workspace, 
     for l in 0..cfg.layers {
         let layer = m.layers[l]
         normalize(layer.attn_norm, data, cfg.rms_eps, w.x, n, mut w.normed.slice_mut(0, n * d), mut w.vector)
-        project(layer.k, layer.k_bias, data, m.tiles, w.normed[0..n * d], n, mut w.k.slice_mut(0, n * kvdim), mut w.vector, mut w.kernel)
-        if layer.k_norm is .Some(norm) { normalize_heads(norm, data, cfg.rms_eps, mut w.k.slice_mut(0, n * kvdim), mut w.vector) }
-        project(layer.v, layer.v_bias, data, m.tiles, w.normed[0..n * d], n, mut w.v.slice_mut(0, n * kvdim), mut w.vector, mut w.kernel)
-        c.store_batch(l, batch, mut w.k.slice_mut(0, n * kvdim), w.v, w.cos, w.sin)
-        if l + 1 == cfg.layers && wanted < n {
-            // Nothing after the cache reads the other steps' rows.
-            keep_wanted(batch, mut w.x, d)
-            keep_wanted(batch, mut w.normed, d)
-            keep_wanted(batch, mut w.cos, cfg.head_dim / 2)
-            keep_wanted(batch, mut w.sin, cfg.head_dim / 2)
-            w.live.retain { s => s.logits }
-            n = wanted
-            if n == 0 { return 0 }
+        let index = l / cfg.hybrid.interval
+        match layer.mixer {
+            .Delta(a) => m.delta_layer(a, data, l - index, batch, mut c, mut w)
+            .Full(a) => {
+                project(a.k, a.k_bias, data, m.tiles, w.normed[0..n * d], n, mut w.k.slice_mut(0, n * kvdim), mut w.vector, mut w.kernel)
+                if a.k_norm is .Some(norm) { normalize_heads(norm, data, cfg.rms_eps, mut w.k.slice_mut(0, n * kvdim), mut w.vector) }
+                project(a.v, a.v_bias, data, m.tiles, w.normed[0..n * d], n, mut w.v.slice_mut(0, n * kvdim), mut w.vector, mut w.kernel)
+                c.store_batch(index, batch, mut w.k.slice_mut(0, n * kvdim), w.v, w.cos, w.sin)
+                if l + 1 == cfg.layers && wanted < n {
+                    // Nothing after the cache reads the other steps' rows.
+                    keep_wanted(batch, mut w.x, d)
+                    keep_wanted(batch, mut w.normed, d)
+                    keep_wanted(batch, mut w.cos, cfg.rotary() / 2)
+                    keep_wanted(batch, mut w.sin, cfg.rotary() / 2)
+                    w.live.retain { s => s.logits }
+                    n = wanted
+                    if n == 0 { return 0 }
+                }
+                if cfg.recurrent() {
+                    grow(mut w.gate, 2 * n * qdim)
+                    project(a.q, a.q_bias, data, m.tiles, w.normed[0..n * d], n, mut w.gate.slice_mut(0, 2 * n * qdim), mut w.vector, mut w.kernel)
+                    for head in 0..n * cfg.heads {
+                        let at = head * cfg.head_dim
+                        let _ = std.slice.copy_from(mut w.q.slice_mut(at, at + cfg.head_dim), w.gate[2 * at..2 * at + cfg.head_dim])
+                    }
+                } else {
+                    project(a.q, a.q_bias, data, m.tiles, w.normed[0..n * d], n, mut w.q.slice_mut(0, n * qdim), mut w.vector, mut w.kernel)
+                }
+                if a.q_norm is .Some(norm) { normalize_heads(norm, data, cfg.rms_eps, mut w.q.slice_mut(0, n * qdim), mut w.vector) }
+                attend(c, index, w.live, w.q, w.cos, w.sin, mut w.work, mut w.mixed)
+                if cfg.recurrent() { gate_attention(w.gate, mut w.mixed.slice_mut(0, n * qdim), cfg.head_dim) }
+            }
         }
-        project(layer.q, layer.q_bias, data, m.tiles, w.normed[0..n * d], n, mut w.q.slice_mut(0, n * qdim), mut w.vector, mut w.kernel)
-        if layer.q_norm is .Some(norm) { normalize_heads(norm, data, cfg.rms_eps, mut w.q.slice_mut(0, n * qdim), mut w.vector) }
-        attend(c, l, w.live, w.q, w.cos, w.sin, mut w.work, mut w.mixed)
-        project(layer.o, layer.o_bias, data, m.tiles, w.mixed[0..n * qdim], n, mut w.normed.slice_mut(0, n * d), mut w.vector, mut w.kernel)
+        project(layer.o, layer.o_bias, data, m.tiles, w.mixed[0..n * layer.o.cols], n, mut w.normed.slice_mut(0, n * d), mut w.vector, mut w.kernel)
         bie.kernel.axpy(1.0, w.normed[0..n * d], mut w.x.slice_mut(0, n * d))
 
         normalize(layer.ffn_norm, data, cfg.rms_eps, w.x, n, mut w.normed.slice_mut(0, n * d), mut w.vector)

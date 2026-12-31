@@ -1,0 +1,43 @@
+namespace bie.cohere
+
+priv layer FixedThreads(limit: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { std.num.min(limit, std.tasks.Tasks.width()) }
+    ..
+}
+
+test "tiny FastConformer encoder produces finite bit-identical outputs across thread counts" {
+    provide { std.sys.MemFs } {
+        provide { std.tasks.PoolTasks } {
+            let (cfg, tok, atok, bytes) = tiny_checkpoint(true)
+            std.sys.Fs.write("/enc.safetensors", bytes)?
+            let fd = std.sys.Fs.open("/enc.safetensors", .ReadNonBlock)?
+            defer std.sys.Fs.close(move fd) ?? ()
+            let m = load_model(std.bytes.of_str(cfg), [], [], std.bytes.of_str(tok), std.bytes.of_str(atok), fd)?
+
+            // 18 mel frames -> t_enc = (18 + 7) / 8 = 3 frames
+            let frames: u64 = 18
+            let feats = Vec.filled<f32>(frames * 128, 0.0)
+            for i in 0..feats.len() { feats[i] = (((i * 19 + 5) % 41).to_f32() - 20.0) * 0.05 }
+
+            let w1 = EncWorkspace.new()
+            let o1 = EncOutput {}
+            provide { FixedThreads(1) } {
+                m.encoder.encode(feats, frames, true, m.config.align, mut w1, mut o1)?
+            }
+            assert o1.t_enc == 3
+            assert o1.bridged.len() == 3 * 32
+            assert o1.ctc_hidden.len() == 3 * 32
+            assert o1.boundary_hidden.len() == 3 * 32
+            for v in o1.bridged { assert v.is_finite() }
+
+            let w4 = EncWorkspace.new()
+            let o4 = EncOutput {}
+            provide { FixedThreads(4) } {
+                m.encoder.encode(feats, frames, true, m.config.align, mut w4, mut o4)?
+            }
+            assert o1.bridged == o4.bridged
+            assert o1.ctc_hidden == o4.ctc_hidden
+            assert o1.boundary_hidden == o4.boundary_hidden
+        }
+    }
+}

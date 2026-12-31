@@ -1,0 +1,44 @@
+namespace bie.app
+
+/// Puts files where the kernel would.
+priv fn put_files(files: [(str, str)]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (path, text) in files {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+    }
+}
+
+test "the tightest of nested groups counts, less what they use and files don't" {
+    provide { std.sys.MemFs } {
+        put_files([
+            ("/proc/self/cgroup", "0::/system.slice/bie.service\n")
+            ("/sys/fs/cgroup/system.slice/memory.max", "10000\n"), ("/sys/fs/cgroup/system.slice/memory.current", "9000\n")
+            ("/sys/fs/cgroup/system.slice/memory.stat", "anon 5000\ninactive_file 3000\nactive_file 1000\n")
+            ("/sys/fs/cgroup/system.slice/bie.service/memory.max", "max\n"), ("/sys/fs/cgroup/system.slice/bie.service/memory.current", "8000\n")
+            ("/sys/fs/cgroup/system.slice/cpu.max", "150000 100000\n"), ("/sys/fs/cgroup/system.slice/bie.service/cpu.max", "max 100000\n")
+        ])?
+        assert group_memory() == .Some(5000)
+        assert group_cpus() == .Some(2)
+        std.sys.Fs.write("/sys/fs/cgroup/system.slice/bie.service/cpu.max", std.bytes.of_str("50000 100000\n"))?
+        assert group_cpus() == .Some(1)
+    }
+}
+
+test "the first version of control groups works too, also where a container hides the host's paths" {
+    provide { std.sys.MemFs } {
+        put_files([
+            ("/proc/self/cgroup", "11:memory:/docker/abc\n4:cpu,cpuacct:/docker/abc\n1:name=systemd:/docker/abc\n0::/docker/abc\n")
+            ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "8192\n"), ("/sys/fs/cgroup/memory/memory.usage_in_bytes", "8000\n")
+            ("/sys/fs/cgroup/memory/memory.stat", "cache 7000\ntotal_cache 7000\nactive_file 0\ninactive_file 7000\n")
+            ("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "300000\n"), ("/sys/fs/cgroup/cpu/cpu.cfs_period_us", "100000\n")
+        ])?
+        assert group_memory() == .Some(7192)
+        assert group_cpus() == .Some(3)
+        std.sys.Fs.write("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", std.bytes.of_str("-1\n"))?
+        assert group_cpus() is .None
+    }
+}
+
+test "no groups mean no limits" {
+    provide { std.sys.MemFs } { assert group_memory() is .None && group_cpus() is .None && group_kills() == 0 }
+}

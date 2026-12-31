@@ -37,20 +37,19 @@ priv fn attend(x: [f32], scores: [f32], heads: u64, n: u64, d: u64, nonlinear: b
     let step = if nonlinear { d*3 } else { d }
     grow(mut y, n*d)
     std.tasks.par_for_chunks_mut(mut y.slice_mut(0, n*d), 8*d) { part, mut dst =>
-        let tiled = if width%16 == 0 || (!nonlinear && width == 12) { dst.len()/d/4 } else { 0u64 }
-        for p in 0..tiled {
-            let i = part*8+p*4
-            values4(x, scores[i*heads*n..(i+4)*heads*n], n, heads, d, nonlinear, mut dst[p*4*d..(p+1)*4*d])
-        }
-        for k in tiled*4*d..dst.len() { dst[k] = 0.0 }
-        for t in tiled*4..dst.len()/d {
-            let i = part*8+t
-            for h in 0..count {
-                let a = (i*heads+h)*n
-                let b = t*d+h*width
-                for j in 0..n {
-                    let c = j*step+h*width
-                    bie.kernel.axpy(scores[a+j], x[c..c+width], mut dst[b..b+width])
+        let i = part*8
+        if (nonlinear && width%16 == 0) || (!nonlinear && width == 12) {
+            values8(x, scores[i*heads*n..n*heads*n], n, heads, d, nonlinear, mut dst)
+        } else {
+            for v in mut dst { v = 0.0 }
+            for t in 0..dst.len()/d {
+                for h in 0..count {
+                    let a = ((i+t)*heads+h)*n
+                    let b = t*d+h*width
+                    for j in 0..n {
+                        let c = j*step+h*width
+                        bie.kernel.axpy(scores[a+j], x[c..c+width], mut dst[b..b+width])
+                    }
                 }
             }
         }
@@ -71,6 +70,7 @@ priv fn attention(m: Pair, n: u64, heads: u64, nonlinear: bool, mut w: Workspace
 
 @overflow(wrap)
 priv fn depthwise_rows(f: Depth, x: [f32], x_stride: u64, n: u64, start: u64, mut dst: [f32]) {
+    if !f.causal.is_empty() { dual_rows(f, x, x_stride, n, start, mut dst); return }
     let d = f.bias.len()
     let taps = f.taps.len()/d
     let half = taps/2

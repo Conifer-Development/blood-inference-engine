@@ -1,0 +1,60 @@
+namespace bie.app
+
+/// Looks once a second for `seconds` at a server that has work and gets none of it done, and uses `ns` and `reads` more each time.
+/// Answers when it was found to hang.
+priv fn hangs_after(seconds: u64, ns: u64, reads: u64) -> Option<u64> {
+    let w = Watch {}
+    for i in 1..=seconds {
+        if w.look(5, true, { => .Some(Effort { ns: i * ns, reads: i * reads }) }) is .Some(_) { return .Some(i) }
+    }
+    .None
+}
+
+test "a server that does nothing while clients wait hangs, and one that is slow doesn't" {
+    // The first look learns the number of beats, and the next one the effort.
+    assert hangs_after(100, 0, 0) == .Some(62)
+    // It keeps looking for news.
+    assert hangs_after(100, 100_000_000, 0) == .Some(62)
+    // One thread that works or waits in line for a CPU, and one that only waits for the disk.
+    assert hangs_after(850, 1_000_000_000, 0) is .None
+    assert hangs_after(850, 0, 1) is .None
+    // Busy with the same thing for ever.
+    assert hangs_after(2000, 8_000_000_000, 0) == .Some(901)
+}
+
+test "beats and the end of all work start the count again" {
+    let w = Watch {}
+    let still = Option.Some(Effort { ns: 9, reads: 9 })
+    for i in 0..1000u64 { assert w.look(i / 50, true, { => still }) is .None }
+    for _ in 0..1000 { assert w.look(7, false, { => still }) is .None }
+    // Without /proc only the long limit is left.
+    let v = Watch {}
+    for _ in 0..900 { assert v.look(1, true, { => .None }) is .None }
+    assert v.look(1, true, { => .None }) is .Some(_)
+}
+
+/// Keeps a CPU busy for 50 ms.
+priv fn work() {
+    let x: u64 = 1
+    let until = std.perf.now_ns() + 50_000_000
+    while std.perf.now_ns() < until { x = std.u64.black_box(x * 3 % 1_000_003) }
+}
+
+test "the system says how much a process does" {
+    provide { std.sys.SystemFs } {
+        // A process that has only just begun may have done nothing yet that counts.
+        work()
+        let before = read_effort()
+        work()
+        let after = read_effort()
+        // Some systems don't, and then none of it.
+        assert before.is_some() == after.is_some()
+        assert before is .None || before is .Some(a) && after is .Some(b) && b.ns >= a.ns + 10_000_000
+    }
+}
+
+test "a second signal is seen while it waits for the process" {
+    assert read_signal("Name:\tbie\nSigPnd:\t0000000000004000\nShdPnd:\t0000000000004000\nSigBlk:\t0000000000004002\n") == .Some(15)
+    assert read_signal("ShdPnd:\t0000000000004002") == .Some(2)
+    for none in ["", "ShdPnd:\t0000000000000000\n", "SigPnd:\t0000000000004002\n", "ShdPnd:\tx\n"] { assert read_signal(none) is .None }
+}

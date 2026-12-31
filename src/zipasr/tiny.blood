@@ -1,0 +1,196 @@
+/// Telegram TinyASR. A pack shares one encoder, prediction network and
+/// joiner. Language selection is a row in an embedding table, never a path.
+namespace bie.zipasr
+
+priv enum Acoustic { Zip(Encoder), Zap(Zap) }
+
+pub struct Tiny {
+    priv languages: Vec<str>
+    priv pieces: Vec<str>
+    priv encoder: Acoustic
+    priv lang: Vec<f32>
+    priv decoder: Predictor
+    priv block: u64
+    priv english: bool
+}
+
+pub fn Tiny.languages(t: Tiny) -> [str] { t.languages }
+
+priv struct Predictor {
+    embed: Vec<f32>, conv: Vec<f32>, proj: Matrix, out: Matrix
+    lang: Vec<f32> = [], duration: Vec<f32> = [], bias: Vec<f32> = []
+    memory: Vec<Memory> = []
+    second: Vec<Second> = []
+}
+
+priv struct Second { up: Matrix, down: Matrix, bias: Vec<f32>, taps: Vec<f32>, gate: f32 }
+
+priv struct Memory { input: Matrix, hidden: Matrix, proj: Matrix, gate: f32 }
+
+priv fn unique(mut obj: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let seen = Set.new<str>()
+    while obj.next_field()? is .Some(pair) {
+        if !seen.insert(pair.key_str()?) { return false }
+    }
+    true
+}
+
+priv fn zip_config(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let layers: [u64; 6] = [2,2,3,3,3,2]
+    let factors: [u64; 6] = [1,2,4,8,4,2]
+    let hidden: [u64; 6] = [512,768,1024,1536,1024,768]
+    let dims: [u64; 6] = [192,256,384,512,384,256]
+    for i in 0..6u64 {
+        if c.field("num_encoder_layers.$i")?.as_u64()? != layers[i] ||
+           c.field("downsampling_factor.$i")?.as_u64()? != factors[i] ||
+           c.field("encoder_dim.$i")?.as_u64()? != dims[i] ||
+           c.field("feedforward_dim.$i")?.as_u64()? != hidden[i] ||
+           c.field("query_head_dim.$i")?.as_u64()? != 32 ||
+           c.field("value_head_dim.$i")?.as_u64()? != 12 ||
+           c.field("pos_head_dim.$i")?.as_u64()? != 4 ||
+           c.field("num_heads.$i")?.as_u64()? != (if i == 3 { 8u64 } else { 4u64 }) ||
+           c.field("cnn_module_kernel.$i")?.as_u64()? != (if dims[i] <= 256 { 31u64 } else { 15u64 }) { return false }
+    }
+    c.field("n_stacks")?.as_u64()? == 6 && c.field("context")?.as_u64()? == 2 &&
+    c.field("decoder_dim")?.as_u64()? == 512 && c.field("joiner_dim")?.as_u64()? == 512 &&
+    c.field("pos_dim")?.as_u64()? == 48 && c.field("blank")?.as_u64()? == 0
+}
+
+priv struct Pack { languages: Vec<str>, block: u64, vocab: u64, english: bool, zap: bool }
+
+priv fn pack_config(bytes: [u8]) -> Option<Pack> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(bytes)
+    let c = root.field("runtime_config")?
+    let t = root.field("text_config")?
+    let n = c.field("n_langs")?.as_u64()?
+    let block = c.field("lang_size")?.as_u64()?
+    let shared = c.field("shared")?.as_u64()?
+    if n == 0 || n > 16 || block > 7168 || block%32 != 0 || shared < 32 || shared > 5152 || shared%32 != 0 ||
+       (block > 0 && shared != 32) || (block == 0 && shared == 32) { return .None }
+    let vocab = shared+n*block
+    let zap = root.field("architecture")?.as_str()? == "zapformer"
+    let chunk = c.field("chunk")?.as_u64()?
+    if vocab > 14368 || (chunk != 16 && chunk != 32) || c.field("left_context")?.as_u64()? != 128 { return .None }
+    if zap {
+        if !zap_config(c)? { return .None }
+    } else if root.field("architecture")?.as_str()? != "zipformer" || !zip_config(c)? ||
+              block == 0 || c.field("vocab")?.as_u64()? != vocab { return .None }
+    let languages: Vec<str> = []
+    for i in 0..n {
+        let tag = t.field("lang.$i")?.as_str()?
+        if tag.is_empty() || tag.len() > 48 || languages.contains(tag) { return .None }
+        for ch in tag.chars() {
+            if !(ch >= 'a' && ch <= 'z') && !(ch >= 'A' && ch <= 'Z') && ch != '-' && ch != '_' && ch != 'å' { return .None }
+        }
+        languages.push(tag)
+    }
+    let rt = root.field("runtime_config")?
+    let text = root.field("text_config")?
+    if !unique(mut rt)? || !unique(mut text)? || !unique(mut root)? || !root.at_end() { return .None }
+    .Some(Pack { english: languages[0] == "en", languages: move languages, block: if block == 0 { shared-32 } else { block }, vocab, zap })
+}
+
+priv fn pieces(bytes: [u8], size: u64) -> Vec<str> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(bytes)
+    let v: Vec<str> = []
+    while cur.next_elem()? is .Some(elem) {
+        let s = elem.as_str()?
+        if v.len() >= size || s.is_empty() || s.len() > 128 { return [] }
+        for ch in s.chars() { if ch < 32 || ch == 127 { return [] } }
+        v.push(s)
+    }
+    if !cur.at_end() || v.is_empty() || v.len() != size || v[0] != "<blk>" { return [] }
+    move v
+}
+
+priv fn predictor(f: bie.safe.File, mut data: Loader, size: u64, read: (u64, u64, mut std.bytes.Bytes) -> Result<(), Error>) -> Predictor fails { Error } {
+    let pred = Predictor {
+        embed: read_tensor(f, mut data, "decoder.embedding.weight", [size,512], read)?,
+        conv: read_tensor(f, mut data, "decoder.conv.weight", [512,4,if data.zap { 3 } else { 2 }], read)?,
+        proj: matrix(f, mut data, "joiner.decoder_proj", [512,512], read)?,
+        out: matrix(f, mut data, "joiner.output_linear", [size,512], read)?,
+    }
+    if f.find("lang_dec.weight").is_some() {
+        pred.lang = read_tensor(f, mut data, "lang_dec.weight", [16,512], read)?
+    }
+    if f.find("joiner.duration_linear.weight").is_some() {
+        pred.duration = read_tensor(f, mut data, "joiner.duration_linear.weight", [5,512], read)?
+        pred.bias = read_tensor(f, mut data, "joiner.duration_linear.bias", [5], read)?
+    }
+    if data.zap {
+        let down = int_matrix(256, Vec.filled<f32>(512,0.0), data.unit)
+        let w = read_tensor(f,mut data,"decoder.conv2_out.weight",[512,256],read)?
+        pack_rows(mut down,0,w,1)
+        pred.second.push(Second {
+            down, up: matrix(f,mut data,"decoder.conv2_in",[512,512],read)?,
+            taps: read_tensor(f,mut data,"decoder.conv2_dw.weight",[512,1,4],read)?,
+            bias: read_tensor(f,mut data,"decoder.conv2_dw.bias",[512],read)?,
+            gate: read_tensor(f,mut data,"decoder.conv2_gate.g",[],read)?[0],
+        })
+    } else if !pred.duration.is_empty() {
+        let m: Vec<Matrix> = []
+        for name in ["ih", "hh"] {
+            let w = read_tensor(f, mut data, "decoder.lstm.weight_${name}_l0", [2048,512], read)?
+            let b = read_tensor(f, mut data, "decoder.lstm.bias_${name}_l0", [2048], read)?
+            let a = int_matrix(512, move b, data.unit)
+            pack_rows(mut a, 0, w, 1)
+            m.push(move a)
+        }
+        let proj = int_matrix(512, Vec.filled<f32>(512, 0.0), data.unit)
+        let w = read_tensor(f, mut data, "decoder.lstm_proj.weight", [512,512], read)?
+        pack_rows(mut proj, 0, w, 1)
+        let gate = read_tensor(f, mut data, "decoder.lstm_gate_m.g", [], read)?[0]
+        let .Ok(hidden) = try m.pop() else { fail Error { message: "missing recurrent weights" } }
+        let .Ok(input) = try m.pop() else { fail Error { message: "missing input weights" } }
+        pred.memory.push(Memory { input, hidden, proj, gate })
+    }
+    move pred
+}
+
+/// Load either the original or the dequantized safetensors release. Only
+/// the bounded, validated layout determines allocations in the network.
+pub fn Tiny.load(config: [u8], tokens: [u8], weights: [u8]) -> Tiny needs { std.tasks.Tasks } fails { Error } {
+    if config.len() > 65536 || tokens.len() > 524288 || (try std.bytes.validate_utf8(config)).is_err() ||
+       (try std.bytes.validate_utf8(tokens)).is_err() { fail Error { message: "invalid TinyASR metadata" } }
+    let .Some(pack) = pack_config(config) ?? .None else { fail Error { message: "expected a TinyASR Zipformer or Zapformer pack" } }
+    let vocab = pieces(tokens, pack.vocab) ?? []
+    if vocab.is_empty() { fail Error { message: "invalid TinyASR tokens.json" } }
+    if weights.len() < 8 || std.bytes.load_u64_le(weights,0) > 1048576 { fail Error { message: "invalid TinyASR header" } }
+    let f = bie.safe.parse(weights) catch { bie.safe.Error { message } => fail Error { message } }
+    let unit = bie.kernel.Scratch.new().unit()
+    let data = Loader { int8: true, tiny: true, zap: pack.zap, unit }
+    let lang = read_tensor(f, mut data, "lang_embed.weight", [16,if pack.zap { 256 } else { 192 }]) { at, sz, mut dst => try read_slice(weights, at, sz, mut dst) }?
+    let .Some(emb) = f.find("decoder.embedding.weight") else { fail Error { message: "missing TinyASR embedding" } }
+    // The Uzbek master retains one extra training block after its four
+    // published ones. No token in that block can enter the search.
+    let uz = pack.languages == ["en","uz-Latn","uz-Latin-Russian","uz-Cyrl"] && pack.vocab == 4128
+    if emb.shape.len() != 2 || (emb.shape[0] != pack.vocab && emb.shape[0] != pack.block+32 && !(uz && emb.shape[0] == 5152)) {
+        fail Error { message: "unexpected TinyASR vocabulary size" }
+    }
+    let decoder = predictor(f, mut data, emb.shape[0]) { at, sz, mut dst => try read_slice(weights, at, sz, mut dst) }?
+    if (pack.zap || !decoder.lang.is_empty() || f.find("decoder.lstm.weight_ih_l0").is_some() ||
+        f.find("joiner.duration_linear.bias").is_some()) && decoder.duration.is_empty() {
+        fail Error { message: "missing TinyASR duration head" }
+    }
+    let encoder = if pack.zap {
+        Acoustic.Zap(load_zap(f,mut data,weights)?)
+    } else {
+        let stem = read_stem(f, mut data) { at, sz, mut dst => try read_slice(weights, at, sz, mut dst) }?
+        let basis = offsets()
+        let ids: Vec<u64> = [i for i in 0..15u64]
+        let loaded = std.tasks.par_map_dynamic(ids, 1) { ord =>
+            try load_block(f, basis, true, unit, ord, true) { at, sz, mut dst => try read_slice(weights, at, sz, mut dst) }
+        }
+        let encoder = assemble(0, move stem, move loaded, true)?
+        Acoustic.Zip(move encoder)
+    }
+    let Pack { languages, block, english, .. } = move pack
+    Tiny { languages, block, english, decoder, pieces: move vocab, encoder, lang }
+}
+
+/// Language discovery for a directory of packs does not open their weights.
+pub fn tiny_languages(config: [u8]) -> Vec<str> fails { Error } {
+    if config.len() > 65536 || (try std.bytes.validate_utf8(config)).is_err() { fail Error { message: "invalid TinyASR config" } }
+    let .Some(pack) = pack_config(config) ?? .None else { fail Error { message: "invalid TinyASR config" } }
+    pack.languages
+}

@@ -154,26 +154,17 @@ priv fn ensure_shared_table(
     chosen
 }
 
-/// Each call computes eight query rows by sixteen output columns.
-/// We use the same product for content scores, position scores and A V.
+@inline(always)
 @overflow(wrap)
-priv fn product8(x: [f32], stride: u64, panel: [f32], n: u64, mut out: [f32], pitch: u64) {
+priv fn product4(x: [f32], stride: u64, panel: [f32], n: u64, mut out: [f32], pitch: u64) {
     let (a0, b0) = (broadcast(0.0), broadcast(0.0))
     let (a1, b1) = (broadcast(0.0), broadcast(0.0))
     let (a2, b2) = (broadcast(0.0), broadcast(0.0))
     let (a3, b3) = (broadcast(0.0), broadcast(0.0))
-    let (a4, b4) = (broadcast(0.0), broadcast(0.0))
-    let (a5, b5) = (broadcast(0.0), broadcast(0.0))
-    let (a6, b6) = (broadcast(0.0), broadcast(0.0))
-    let (a7, b7) = (broadcast(0.0), broadcast(0.0))
     let x0 = x[0*stride..0*stride+n]
     let x1 = x[1*stride..1*stride+n]
     let x2 = x[2*stride..2*stride+n]
     let x3 = x[3*stride..3*stride+n]
-    let x4 = x[4*stride..4*stride+n]
-    let x5 = x[5*stride..5*stride+n]
-    let x6 = x[6*stride..6*stride+n]
-    let x7 = x[7*stride..7*stride+n]
     for j in 0..n {
         let lo = load8(panel, 16*j)
         let hi = load8(panel, 16*j+8)
@@ -189,18 +180,6 @@ priv fn product8(x: [f32], stride: u64, panel: [f32], n: u64, mut out: [f32], pi
         let v3 = broadcast(x3[j])
         a3 = madd(v3, lo, a3)
         b3 = madd(v3, hi, b3)
-        let v4 = broadcast(x4[j])
-        a4 = madd(v4, lo, a4)
-        b4 = madd(v4, hi, b4)
-        let v5 = broadcast(x5[j])
-        a5 = madd(v5, lo, a5)
-        b5 = madd(v5, hi, b5)
-        let v6 = broadcast(x6[j])
-        a6 = madd(v6, lo, a6)
-        b6 = madd(v6, hi, b6)
-        let v7 = broadcast(x7[j])
-        a7 = madd(v7, lo, a7)
-        b7 = madd(v7, hi, b7)
     }
     store8(mut out, 0*pitch, a0)
     store8(mut out, 0*pitch+8, b0)
@@ -210,14 +189,15 @@ priv fn product8(x: [f32], stride: u64, panel: [f32], n: u64, mut out: [f32], pi
     store8(mut out, 2*pitch+8, b2)
     store8(mut out, 3*pitch, a3)
     store8(mut out, 3*pitch+8, b3)
-    store8(mut out, 4*pitch, a4)
-    store8(mut out, 4*pitch+8, b4)
-    store8(mut out, 5*pitch, a5)
-    store8(mut out, 5*pitch+8, b5)
-    store8(mut out, 6*pitch, a6)
-    store8(mut out, 6*pitch+8, b6)
-    store8(mut out, 7*pitch, a7)
-    store8(mut out, 7*pitch+8, b7)
+}
+
+/// Each call computes eight query rows by sixteen output columns in two 4-row halves
+/// so the 8 accumulators plus panel loads fit in 11 YMM registers with zero spills on AVX2.
+/// We use the same product for content scores, position scores and A V.
+@overflow(wrap)
+priv fn product8(x: [f32], stride: u64, panel: [f32], n: u64, mut out: [f32], pitch: u64) {
+    product4(x, stride, panel, n, mut out, pitch)
+    product4(x[4*stride..], stride, panel, n, mut out[4*pitch..], pitch)
 }
 
 /// R for query i and key j is stored at MAX_ROWS - i + j.

@@ -399,7 +399,12 @@ test "a warm scratch allocates nothing" {
 }
 
 test "signed byte dots are selected only on arm64" {
-    assert (Scratch.new().unit() is .Sdot) == (std.os.host_cpu() is .Aarch64)
+    let u = Scratch.new().unit()
+    if std.os.host_cpu() is .Aarch64 {
+        assert u is .Sdot || u is .Madd
+    } else {
+        assert !(u is .Sdot)
+    }
 }
 
 test "tiny finite blocks retain their peak when 127 divided by the peak overflows" {

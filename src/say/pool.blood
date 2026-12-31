@@ -54,13 +54,16 @@ priv struct Text {
     turn: u64
 }
 
-/// A workspace, and the longest piece it is for.
-priv struct Space { size: u64, work: bie.kitten.Workspace }
+/// A workspace slot, and the longest piece it is for.
+@derive(Copy)
+pub struct Space { priv size: u64, priv slot: u64 }
+
+pub fn Space.slot(s: Space) -> u64 { s.slot }
 
 /// A piece in the hands of someone.
-struct Task {
-    id: u64, generation: u64, place: u64, piece: Piece, voice: u64, speed: f32
-    speaker: u64 = 0
+pub struct Task {
+    pub id: u64, pub generation: u64, pub place: u64, pub piece: Piece, pub voice: u64, pub speed: f32
+    pub speaker: u64 = 0
 }
 
 /// A speaker that was loaded later than the first.
@@ -77,8 +80,10 @@ priv linear struct Board {
     broken: Vec<(u64, str)> = []
     texts: Vec<Text> = []
     next_generation: u64 = 0
-    /// Workspaces that nobody uses, and the size of all there are.
+    /// Workspace slots that nobody uses, next slot id, evicted slots, and the size of all there are.
     idle: Vec<Space> = []
+    next_slot: u64 = 0
+    evicted: Vec<u64> = []
     held: u64 = 0
     room: u64 = ROOM
     /// Hands at work.
@@ -183,8 +188,33 @@ pub fn Pool.can_say(p: Pool, speaker: u64, text: str) -> bool {
     can
 }
 
-/// The threads of all hands, for a [[Share]] of whoever loads a speaker.
+/// The threads of all hands, for a [[Share]] of whoever loads a speaker or runs a custom hand.
 pub fn Pool.threads(p: Pool) -> std.sync.Shared<std.sync.Atomic<u64>> { p.width.share() }
+
+/// Number of worker hands in this pool.
+pub fn Pool.hands(p: Pool) -> u64 { p.hands }
+
+/// Sets the concurrent workspace memory budget (in letter-cost units) before starting hands.
+pub fn Pool.set_room(p: Pool, room: u64) { p.board.with { mut b => b.room = room } }
+
+/// Waits for the next piece to speak, returning the task, its workspace slot, and any evicted slot ids.
+/// Returns `.None` once [[Pool.close]] has been called.
+pub fn Pool.next_task(p: Pool) -> Option<(Task, Space, Vec<u64>)> {
+    loop {
+        if p.take() is .Some((task, space)) {
+            // There may be work for another hand too. It wakes the next one.
+            let _ = p.bell.try_send(true)
+            let evicted = p.drain_evicted()
+            return .Some((task, move space, move evicted))
+        }
+        if (try p.bell.recv()) is .Err(_) { return .None }
+    }
+}
+
+/// Records the completed (or failed) sound of `task` and returns its workspace `space` to the pool.
+pub fn Pool.finish(p: Pool, task: Task, move space: Space, samples: [f32], why: Option<str>) {
+    p.put_back(task, move space, to_bytes(samples), why)
+}
 
 /// Adds the next pieces of text `id`. With `whole`, they are the last.
 pub fn Pool.add(p: Pool, id: u64, pieces: [Piece], whole: bool) {
@@ -249,12 +279,13 @@ pub fn Pool.close(p: Pool) {
 
 /// The work of all hands, until [[Pool.close]]. `s` is the first speaker, number 0.
 pub fn Pool.run(p: Pool, s: Speaker) needs { std.tasks.Tasks } {
-    p.board.with { mut b => b.room = if s.net.is_pico() { ROOM } else { NANO_ROOM } }
-    let hands: Vec<u64> = [i for i in 0..p.hands]
+    p.set_room(if s.net.is_pico() { ROOM } else { NANO_ROOM })
+    let slots = std.sync.Mutex.new(Map.new<u64, bie.kitten.Workspace>())
+    let hands: Vec<u64> = [i for i in 0..p.hands()]
     // Each needs a thread of its own, also where the caller has fewer to give.
-    provide { Share(std.sync.Shared.new_atomic(p.hands)) } {
+    provide { Share(std.sync.Shared.new_atomic(p.hands())) } {
         std.tasks.par_for(hands) { _i =>
-            p.work { mut w, t, mut out =>
+            p.work_kitten(slots) { mut w, t, mut out =>
                 if t.speaker == 0 { return say_on(p.width, s, mut w, t, mut out) }
                 let .Some(guest) = p.guest(t.speaker) else { return .Some("this language isn't loaded") }
                 let why = guest.with { g => say_on(p.width, g, mut w, t, mut out) }
@@ -263,6 +294,7 @@ pub fn Pool.run(p: Pool, s: Speaker) needs { std.tasks.Tasks } {
             }
         }
     }
+    let _ = std.sync.Mutex.into_inner(move slots)
 }
 
 /// The loading of speaker `place` is over.
@@ -310,20 +342,25 @@ priv fn say_on(threads: std.sync.Shared<std.sync.Atomic<u64>>, s: Speaker, mut w
     }
 }
 
-/// The work of one hand. `say` appends the sound of a task, or answers why it can't.
-fn Pool.work(p: Pool, say: (mut bie.kitten.Workspace, Task, mut Vec<f32>) -> Option<str>) {
+priv fn Pool.drain_evicted(p: Pool) -> Vec<u64> {
+    p.board.with { mut b => std.mem.take(mut b.evicted) }
+}
+
+priv fn Pool.work_kitten(p: Pool, slots: std.sync.Mutex<Map<u64, bie.kitten.Workspace>>, say: (mut bie.kitten.Workspace, Task, mut Vec<f32>) -> Option<str>) {
     let sound: Vec<f32> = []
-    loop {
-        let .Some((task, space)) = p.take() else {
-            if (try p.bell.recv()) is .Err(_) { return }
-            continue
-        }
-        // There may be work for another hand too. It wakes the next one.
-        let _ = p.bell.try_send(true)
+    while p.next_task() is .Some((task, space, evicted)) {
+        let slot = space.slot()
+        let w = slots.with { mut m =>
+            for k in evicted { let _ = m.remove(k) }
+            m.remove(slot)
+        } ?? bie.kitten.Workspace.new()
         sound.clear()
-        let mine = move space
-        let why = say(mut mine.work, task, mut sound)
-        p.put_back(task, move mine, to_bytes(sound), why)
+        let why = say(mut w, task, mut sound)
+        let returned: Option<bie.kitten.Workspace> = .Some(move w)
+        slots.with { mut m =>
+            if std.mem.replace(mut returned, .None) is .Some(v) { let _ = m.insert(slot, move v) }
+        }
+        p.finish(task, move space, sound.view_of(), why)
     }
 }
 
@@ -378,9 +415,12 @@ priv fn Board.take_space(mut b: Board, cost: u64) -> Option<Space> {
     while b.held + size > b.room {
         let s = b.idle.pop() ?? break
         b.held -= s.size
+        b.evicted.push(s.slot)
     }
     b.held += size
-    .Some(Space { size, work: bie.kitten.Workspace.new() })
+    let slot = b.next_slot
+    b.next_slot += 1
+    .Some(Space { size, slot })
 }
 
 fn Pool.put_back(p: Pool, t: Task, move space: Space, move sound: Vec<u8>, why: Option<str>) {

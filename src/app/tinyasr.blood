@@ -1,0 +1,142 @@
+/// Telegram's float32/checkpoint layout. A CLI invocation needs just the
+/// selected pack. A server shares all the packs between its requests.
+namespace bie.app
+
+pub struct TinyEar { priv packs: bie.zipfront.Packs, priv id: str }
+
+priv fn tiny_dir(dir: str) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.exists("$dir/tokens.json") ?? false) && (std.sys.Fs.exists("$dir/config.json") ?? false)
+}
+
+fn is_tinyasr(dir: str) -> bool needs { std.sys.Fs } {
+    if !is_dir(dir) { return false }
+    if tiny_dir(dir) || (std.sys.Fs.exists("$dir/model.dequantized.safetensors") ?? false) { return true }
+    for e in std.sys.Fs.list(dir) ?? [] { if tiny_dir("$dir/${e.name}") { return true } }
+    false
+}
+
+priv fn tiny_dirs(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    if tiny_dir(dir) || (std.sys.Fs.exists("$dir/model.dequantized.safetensors") ?? false) { return [dir.clone()] }
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if tiny_dir("$dir/${e.name}") {
+            if names.len() == 38 { fail Failure { message: "more than 38 TinyASR packs in $dir" } }
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    let paths: Vec<str> = []
+    if names.contains("en-ru-uk") { paths.push("$dir/en-ru-uk") }
+    for name in names { if name != "en-ru-uk" { paths.push("$dir/$name") } }
+    if paths.is_empty() { fail Failure { message: "no TinyASR packs in $dir" } }
+    move paths
+}
+
+priv fn tiny_file(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.read_regular_bounded(path,limit) catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "can't read $path: ${kind.message()}" }
+    }
+}
+
+priv fn tiny_model(dir: str) -> bie.zipasr.Tiny needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let name = if std.sys.Fs.exists("$dir/model.dequantized.safetensors") ?? false { "model.dequantized.safetensors" } else { "model.safetensors" }
+    let config = tiny_file("$dir/config.json",65536)?
+    let tokens = tiny_file("$dir/tokens.json",524288)?
+    // A file truncated during a read must not take down the other listeners.
+    let weights = tiny_file("$dir/$name",320_000_000)?
+    bie.zipasr.Tiny.load(config.view_of(),tokens.view_of(),weights.view_of()) catch {
+        bie.zipasr.Error { message } => fail Failure { message: "can't use $dir: $message" }
+    }
+}
+
+fn tiny_tag(tags: [str], hint: str) -> str fails { Misread } {
+    let want = hint.trim().lower().replace("_","-")
+    if want == "" || want == "auto" { return "" }
+    for tag in tags { if tag.lower().replace("_","-") == want { return tag.clone() } }
+    let parts = want.split("-")
+    let code = parts[0].clone()
+    let regional = parts.len() == 2 && (parts[1].len() == 2 || parts[1].len() == 3)
+    for tag in tags {
+        if (regional && tag.lower() == code) || (bie.listen.language(tag) ?? "").lower() == want ||
+           (want == "ukrainian" && tag == "uk") { return tag.clone() }
+    }
+    for tag in tags {
+        let variant = tag.lower()
+        if variant == "zh-hant" && (want == "zh-tw" || want == "zh-hk" || want == "zh-mo") { return tag.clone() }
+        if variant == "zh-hans" && (want == "zh-cn" || want == "zh-sg") { return tag.clone() }
+        if variant.starts_with("$want-") || (want == "nb" && variant == "no-bokmål") ||
+            (want == "nn" && variant == "no-nynorsk") { return tag.clone() }
+    }
+    let names: Vec<str> = []
+    for tag in tags { if !names.contains(tag) { names.push(tag.clone()) } }
+    fail Misread { param: "language", message: "no TinyASR pack for \"$hint\". Available languages: ${std.text.join(names,", ")}" }
+}
+
+fn tiny_hints(language: str, context: str) -> bie.hear.Hints fails { Misread } {
+    if context.trim() != "" { fail Misread { param: "prompt", message: "TinyASR does not accept a prompt" } }
+    bie.hear.Hints { language: language.trim().clone() }
+}
+
+priv fn load_lid(dir: str) -> bie.zipasr.Lid needs { std.sys.Fs } fails { Failure } {
+    let config = tiny_file("$dir/tinylid/config.json",65536)?
+    let weights = tiny_file("$dir/tinylid/model.safetensors",40_000_000)?
+    bie.zipasr.Lid.load(config.view_of(),weights.view_of()) catch {
+        bie.zipasr.Error { message } => fail Failure { message: "can't use $dir/tinylid: $message" }
+    }
+}
+
+fn TinyEar.load(dir: str, only: Option<str>) -> TinyEar needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let paths = tiny_dirs(dir)?
+    let models: Vec<bie.zipasr.Tiny> = []
+    let hint = (only ?? "").trim().lower()
+    let identify = (hint == "" || hint == "auto") && is_dir("$dir/tinylid")
+    if only is .Some(want) && !identify {
+        let tags: Vec<str> = []
+        let path_ids: Vec<u64> = []
+        for i in 0..paths.len() {
+            let config = tiny_file("${paths[i]}/config.json",65536)?
+            let langs = bie.zipasr.tiny_languages(config.view_of()) catch {
+                bie.zipasr.Error { message } => fail Failure { message: "can't use ${paths[i]}: $message" }
+            }
+            for tag in langs { tags.push(tag.clone()); path_ids.push(i) }
+        }
+        let tag = tiny_tag(tags,want) catch { Misread { message, .. } => fail Failure { message } }
+        for i in 0..tags.len() {
+            if tag == "" || tags[i] == tag {
+                models.push(tiny_model(paths[path_ids[i]])?)
+                break
+            }
+        }
+    } else {
+        for path in paths { models.push(tiny_model(path)?) }
+    }
+    let packs = bie.zipfront.Packs.new(move models)
+    if identify {
+        packs.lid = .Some(load_lid(dir)?)
+    }
+    TinyEar { packs: move packs, id: folder_id(dir,"TinyASR") }
+}
+
+fn inspect_tiny(o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Failure } {
+    let out = "${o.model}: TinyASR\n\n"
+    for path in tiny_dirs(o.model)? {
+        let m = tiny_model(path)?
+        line(mut out,"${folder_id(path,"pack")} ",std.text.join(m.languages().to_vec(),", "))
+    }
+    if is_dir("${o.model}/tinylid") {
+        let _ = load_lid(o.model)?
+        line(mut out,"tinylid","spoken language identification")
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+layer TinyHears(packs: bie.zipfront.Packs): Hears needs { std.tasks.Tasks } {
+    fn step(mut live: bie.zipfront.Live, sound: [f32], last: bool, mut scratch: bie.zipfront.LiveScratch) -> Result<bie.zipfront.LiveUpdate, str> {
+        provide { Threads(1) } {
+            match move try packs.step(mut live,sound,last,mut scratch) {
+                .Ok(u) => .Ok(move u)
+                .Err(bie.zipfront.Error { message }) => .Err(move message)
+            }
+        }
+    }
+}

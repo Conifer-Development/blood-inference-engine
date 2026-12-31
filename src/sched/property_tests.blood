@@ -76,12 +76,15 @@ priv fn checked_round(mut e: Engine, mut f: Fake, vocab: Toy, mut events: Vec<Ev
 }
 
 /// One random history. Answers what went wrong, if anything did.
-priv fn random_history(mut t: std.Tape, shared: bool) -> Option<str> {
+priv fn random_history(mut t: std.Tape, shared: bool, recurrent: bool = false) -> Option<str> {
     let ctx = if shared { 28u64 } else { t.uint_span(2, 16) }
     let slots = t.uint_span(1, 4)
     let max_batch = t.uint_span(1, 8)
     let e = Engine.new(slots, ctx, max_batch, TOY_VOCAB)
     let f = fake(slots, ctx, max_batch)
+    e.recurrent = recurrent
+    e.lookup = recurrent
+    f.recurrent = recurrent
     let vocab = toy()
     let events: Vec<Event> = []
     let accepted: Vec<Request> = []
@@ -149,6 +152,14 @@ test "any interleaving gives each request what it would get alone" {
 test "sharing survives random arrivals, cancellations and slot reuse" {
     verify.property(seed: 48, trials: 1000) { mut t =>
         let why = random_history(mut t, true)
+        if why is .Some(w) { t.show("why", w) }
+        why is .None
+    }
+}
+
+test "recurrent slots never rewind under any interleaving, even after cancellation" {
+    verify.property(seed: 35, trials: 1500) { mut t =>
+        let why = random_history(mut t, true, true)
         if why is .Some(w) { t.show("why", w) }
         why is .None
     }

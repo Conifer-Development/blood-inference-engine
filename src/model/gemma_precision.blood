@@ -1,0 +1,38 @@
+namespace bie.model
+
+priv struct GemmaPrecision {
+    inputs: Vec<f32> = []
+    outputs: Vec<f32> = []
+}
+
+/// Gemma 4's attention output and feed-forward projections amplify the
+/// rounding of their inputs. For K weights, multiply the rounding error
+/// as a second row alongside the input, so both use the same weight tile.
+/// Bound the temporary space independently of the prompt length.
+priv fn gemma_project(w: Weight, bias: Option<Weight>, data: [u8], tiles: [u8], x: [f32], n: u64, mut y: [f32],
+    mut vector: Vec<f32>, mut s: bie.kernel.Scratch, mut work: GemmaPrecision) needs { std.tasks.Tasks }
+{
+    if !(w.t is .Q4_K | .Q4_Kx16 | .Q5_K | .Q5_Kx16 | .Q6_K | .Q6_Kx16) {
+        project(w, bias, data, tiles, x, n, mut y, mut vector, mut s)
+        return
+    }
+    let rows = std.num.min(n, 64)
+    grow(mut work.inputs, 2 * rows * w.cols)
+    grow(mut work.outputs, 2 * rows * w.rows)
+    let at: u64 = 0
+    while at < n {
+        let count = std.num.min(n - at, rows)
+        let size = count * w.cols
+        let len = count * w.rows
+        let src = x[at * w.cols..at * w.cols + size]
+        let _ = std.slice.copy_from(mut work.inputs.slice_mut(0, size), src)
+        bie.kernel.rounding_error(src, mut work.inputs.slice_mut(size, 2 * size))
+        bie.kernel.matmul(w.t, span(w, data, tiles), w.rows, w.cols, work.inputs[0..2 * size], 2 * count,
+            mut work.outputs.slice_mut(0, 2 * len), mut s)
+        let start = at * w.rows
+        let _ = std.slice.copy_from(mut y[start..start + len], work.outputs[0..len])
+        bie.kernel.axpy(1.0, work.outputs[len..2 * len], mut y[start..start + len])
+        at += count
+    }
+    add_bias(bias, data, n, w.rows, mut y, mut vector)
+}

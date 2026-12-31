@@ -170,3 +170,30 @@ test "a part carries the hints, and the languages of parts with words are told o
     p.close()
     p.release()
 }
+
+test "a sequential recording resumes at its accepted timestamp while others can run" {
+    let p = Pool.new(4,4,Config { max_short: 256000, sequential: true })
+    p.submit(bie.zipfront.Request { id: 1, samples: make_sound(25) })
+    assert grab(p,0) == .Some((1,0))
+    assert grab(p,1).is_none()
+    p.submit(bie.zipfront.Request { id: 2, samples: make_sound(2) })
+    assert grab(p,1) == .Some((2,0))
+    p.put_back(0,.Ok(Transcript { text: "one", advance: 160000 }))
+    p.put_back(1,.Ok(Transcript {}))
+    let (next,_) = p.take(0,cut_16s)
+    let got = false
+    if move next is .Some(part) {
+        got = part.from == 160000 && part.to == 400000 && part.last
+        part.consume { pcm => assert pcm.len() == 240000 }
+    }
+    assert got
+    // The last part too, if the model stopped before its end.
+    p.put_back(0,.Ok(Transcript { text: "two", advance: 80000 }))
+    assert p.has_work()
+    assert grab(p,0) == .Some((1,2))
+    p.put_back(0,.Ok(Transcript { text: "three" }))
+    assert !p.events(0).is_empty()
+    assert !p.has_work()
+    p.close()
+    p.release()
+}

@@ -1,0 +1,47 @@
+/// Gemma 4 instruction models, text turns only.
+namespace bie.tok
+
+priv fn gemma_from(s: str) -> Option<Chat> {
+    if s.contains("bos_token") && s.contains("'<|turn>' + role + '\n'") && s.contains("'<turn|>\n'")
+        && s.contains("'<|turn>model\n'") && s.contains("'<|think|>\n'") && s.contains("strip_thinking") {
+        return .Some(.Gemma4)
+    }
+    .None
+}
+
+priv fn without_channels(text: str) -> str {
+    let answer = ""
+    for part in text.split("<channel|>") {
+        let end = (try part.find("<|channel>")).ok() ?? part.len()
+        answer.push(part[..end])
+    }
+    trim(answer).to_owned()
+}
+
+priv fn put_gemma(t: Tokenizer, messages: [ChatMessage], o: ChatOptions, mut p: Prompt) fails { Error } {
+    p.literal(t, "<bos>")
+    let system = messages[0].role == "system"
+    let thinking = o.thinking ?? false
+    if thinking || system {
+        p.literal(t, "<|turn>system\n")
+        if thinking { p.literal(t, "<|think|>\n") }
+        if system { p.text(trim(messages[0].content)) }
+        p.literal(t, "<turn|>\n")
+    }
+    for i in 0..messages.len() {
+        if system && i == 0 { continue }
+        let m = messages[i]
+        if m.role == "tool" { fail Error { message: "Gemma 4 tool calls are not supported" } }
+        let assistant = m.role == "assistant"
+        if !assistant || i == 0 || messages[i - 1].role != "assistant" {
+            p.literal(t, "<|turn>")
+            p.text(if assistant { "model" } else { m.role })
+            p.text("\n")
+        }
+        if assistant { p.text(without_channels(m.content)) } else { p.text(trim(m.content)) }
+        if !assistant || i + 1 == messages.len() || messages[i + 1].role != "assistant" {
+            p.literal(t, "<turn|>\n")
+        }
+    }
+    p.literal(t, "<|turn>model\n")
+}

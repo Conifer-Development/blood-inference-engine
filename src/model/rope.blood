@@ -5,7 +5,7 @@ namespace bie.model
 fn rotate(arch: Arch, mut v: [f32], cos: [f32], sin: [f32]) {
     let half = cos.len()
     match arch {
-        .Qwen2 | .Qwen3 => {
+        .Qwen2 | .Qwen3 | .Qwen35 | .Gemma4 => {
             for i in 0..half {
                 let a = v[i]
                 let b = v[i + half]
@@ -24,7 +24,7 @@ fn rotate(arch: Arch, mut v: [f32], cos: [f32], sin: [f32]) {
     }
 }
 
-/// Fills `cos` and `sin` with `head_dim / 2` angles for each step.
+/// Fills `cos` and `sin` with `rotary() / 2` angles for each step.
 fn Model.angles(m: Model, data: [u8], batch: [Step], mut w: Workspace) {
     let half = m.freqs.len()
     grow(mut w.cos, batch.len() * half)

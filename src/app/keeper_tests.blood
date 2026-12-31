@@ -1,0 +1,34 @@
+/// `tests/crash.py` runs the keeper with real processes.
+namespace bie.app
+
+test "a worker that dies is replaced, and one that can't start or was told to end isn't" {
+    // Before any was ready, whatever it says is about the command line or the files.
+    for code in [1u8, 2, 101] { assert judge(.Code { code }, false, false) == .Stop(code) }
+    assert judge(.Signal { number: 9 }, false, true) == .Stop(137)
+    assert judge(.Code { code: 0 }, true, false) == .Stop(0)
+    assert judge(.Signal { number: 15 }, true, false) == .Stop(143)
+    for (exit, words) in [
+        (std.sys.Exit.Code { code: 101 }, "a trap")
+        (std.sys.Exit.Code { code: HUNG }, "hung")
+        (std.sys.Exit.Code { code: 1 }, "exit status 1")
+        (std.sys.Exit.Signal { number: 7 }, "shorter")
+        (std.sys.Exit.Signal { number: 9 }, "SIGKILL")
+        (std.sys.Exit.Unknown, "unknown")
+    ] { assert judge(exit, true, false) is .Again(why) && why.contains(words) }
+    assert judge(.Signal { number: 9 }, true, true) is .Again(why) && why.contains("memory ran out")
+}
+
+test "pauses grow up to a limit, and begin again after a healthy life" {
+    let p = Pause {}
+    assert [p.after(1) for _ in 0..8] == [0, 1, 2, 4, 8, 16, 30, 30]
+    assert p.after(HEALTHY_S) == 0 && p.after(1) == 1
+}
+
+test "a worker learns from its first argument what the keeper knows, and nothing else is taken for it" {
+    for p in [Post { kept: true }, Post { kept: true, restarts: 7, socket: .Some(3), port: 65535 }] { assert read_post(p.word()) == .Some(p) }
+    for w in ["serve", "--worker", "--worker=", "--worker=1", "--worker=x,3,0", "--worker=1,3"] { assert read_post(w) is .None }
+}
+
+test "threads that can start are counted and gone again" {
+    provide { std.sys.Threads.Live } { for n in [0u64, 1, 5] { assert spare_threads(n) == n } }
+}

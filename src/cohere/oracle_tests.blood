@@ -1,0 +1,156 @@
+/// Stage-by-stage comparison against `transformers 5.27.1` (float32, dither=0) on the real
+/// `CohereLabs/cohere-transcribe-2.0-nano` checkpoint (`en_us-1671__row_000110.wav`).
+///
+/// Runs only when `BIE_COHERE_ORACLE=1` is set and `$BIE_COHERE` (default `~/cohere-nano`) exists:
+///
+///     BIE_COHERE_ORACLE=1 blood test --release src/cohere/oracle_tests.blood --show-output
+namespace bie.cohere
+
+priv fn shared_top(logits: [f32], ids: [u32]) -> u64 {
+    let shared: u64 = 0
+    for id in ids {
+        let v = logits[id.to_u64()]
+        let above: u64 = 0
+        for x in logits {
+            if x > v { above += 1 }
+        }
+        if above < ids.len() { shared += 1 }
+    }
+    shared
+}
+
+priv fn check_step_logits(name: str, logits: [f32], ids: [u32], vals: [f32]) needs { std.sys.Stdio } {
+    let best: u64 = 0
+    for i in 1..logits.len() {
+        if logits[i] > logits[best] { best = i }
+    }
+    let gap: f32 = 0.0
+    for i in 0..ids.len() {
+        gap = std.f32.max(gap, (logits[ids[i].to_u64()] - vals[i]).abs())
+    }
+    let sh = shared_top(logits, ids)
+    let top_diff = (logits[ids[0].to_u64()] - vals[0]).abs()
+    std.sys.Stdio.eprintln("  $name: top1=$best (want ${ids[0]}), top1_gap=$top_diff, top10_max_gap=$gap, shared_top10=$sh/10")
+    assert best == ids[0].to_u64()
+    assert sh >= 8
+    assert top_diff < 1.5
+}
+
+@timeout(ms: 120000)
+test "Cohere Transcribe 2 Nano matches transformers 5.27.1 stage by stage" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if std.sys.Env.var("BIE_COHERE_ORACLE") != .Some("1") { return }
+        let home = std.sys.Env.var("HOME") ?? ""
+        let dir = std.sys.Env.var("BIE_COHERE") ?? "$home/cohere-nano"
+        if !(std.sys.Fs.exists("$dir/model.safetensors") ?? false) {
+            std.sys.Stdio.eprintln("skipped: no $dir/model.safetensors")
+            return
+        }
+        let cfg = std.sys.Fs.read("$dir/config.json")?
+        let proc = std.sys.Fs.read("$dir/processor_config.json")?
+        let gen = std.sys.Fs.read("$dir/generation_config.json")?
+        let tok = std.sys.Fs.read("$dir/tokenizer.json")?
+        let atok = std.sys.Fs.read("$dir/alignment_tokenizer/tokenizer.json")?
+        let fd = std.sys.Fs.open("$dir/model.safetensors", .ReadNonBlock)?
+        defer std.sys.Fs.close(move fd) ?? ()
+        let m = load_model(cfg, proc, gen, tok, atok, fd)?
+
+        let wav = std.sys.Fs.read("$dir/tests/audio/en_us-1671__row_000110.wav")?
+        let pcm = bie.audio.decode_recording(wav, RATE, 60)?
+
+        // Stage 1: Log-mel features (1002 valid frames x 128; transformers pads 1 trailing zero frame to 1003)
+        let padded: Vec<f32> = []
+        let feats: Vec<f32> = []
+        let frames = extract_features(m.bank, pcm, m.config.processor.max_audio_clip_s * RATE.to_u64(), mut padded, mut feats)?
+        assert frames == 1002
+        let sample_rc: [(u64, u64); 12] = [
+            (0, 0), (0, 31), (0, 63), (0, 127),
+            (50, 0), (50, 31), (50, 63), (50, 127),
+            (200, 0), (200, 31), (200, 63), (200, 127),
+        ]
+        let feat_ref: [f32; 12] = [
+            -0.860339, -0.622943, -0.506763, -0.608778,
+            5.642254, 0.414855, 1.319276, 0.083298,
+            0.110379, -0.620299, -0.507465, 3.127762,
+        ]
+        let feat_max: f32 = 0.0
+        for i in 0..12u64 {
+            let (r, c) = sample_rc[i]
+            feat_max = std.f32.max(feat_max, (feats[r * 128 + c] - feat_ref[i]).abs())
+        }
+        std.sys.Stdio.eprintln("stage 1 features ($frames x 128): max_abs_diff=$feat_max")
+        assert feat_max < 0.0001
+
+        // Stage 2: FastConformer encoder rows (126 x 768 post-final_norm)
+        let ew = EncWorkspace.new()
+        let eo = EncOutput {}
+        m.encoder.encode(feats, frames, true, m.config.align, mut ew, mut eo)?
+        assert eo.t_enc == 126
+        let dim = m.config.encoder.hidden_size
+        let enc_rows: [u64; 3] = [0, 63, 125]
+        let enc_ref_norms: [f32; 3] = [0.855478, 2.547522, 3.121974]
+        let enc_ref16: [[f32; 16]; 3] = [
+            [-0.069197, 0.026839, 0.031901, -0.003786, 0.028935, -0.024591, 0.041245, 0.055248, -0.000524, -0.020644, -0.080504, 0.031825, 0.031167, -0.013647, 0.024892, -0.002662],
+            [0.048828, -0.15231, 0.001168, 0.029722, -0.017985, -0.055985, 0.06858, 0.066198, 0.16852, 0.020015, 0.088252, -0.104349, -0.172986, 0.015383, 0.075943, -0.096976],
+            [-0.214233, -0.048853, -0.068153, 0.021919, 0.02569, -0.393855, -0.004917, 0.209588, -0.060668, -0.106426, 0.130735, -0.091077, 0.189219, -0.057966, -0.004769, 0.043205],
+        ]
+        let enc_max: f32 = 0.0
+        let norm_max: f32 = 0.0
+        let row_buf = Vec.filled<f32>(dim, 0.0)
+        for k in 0..3u64 {
+            let r = enc_rows[k]
+            bie.kernel.rms_norm(ew.x[r * dim..(r + 1) * dim], m.encoder.final_norm, m.config.encoder.rms_norm_eps, mut row_buf.slice_mut(0, dim))
+            let l2 = bie.kernel.dot(row_buf, row_buf).sqrt()
+            norm_max = std.f32.max(norm_max, (l2 - enc_ref_norms[k]).abs())
+            let dot: f64 = 0.0
+            let na: f64 = 0.0
+            let nb: f64 = 0.0
+            for j in 0..16u64 {
+                let a = row_buf[j]
+                let b = enc_ref16[k][j]
+                enc_max = std.f32.max(enc_max, (a - b).abs())
+                dot += a.to_f64() * b.to_f64()
+                na += a.to_f64() * a.to_f64()
+                nb += b.to_f64() * b.to_f64()
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt())
+            std.sys.Stdio.eprintln("  enc row $r: l2=$l2 (ref ${enc_ref_norms[k]}), first16_cos=$cos")
+            assert cos > 0.99
+        }
+        std.sys.Stdio.eprintln("stage 2 encoder (126 x 768): max_abs_diff=$enc_max, norm_diff=$norm_max")
+        assert enc_max < 0.05
+
+        // Stage 3: Decoder logits at step 0, 1, 2
+        let cross: Vec<CrossCache> = [m.decoder.prepare_cross(eo.bridged, eo.t_enc)]
+        let caches: Vec<SelfCache> = [SelfCache.new(m.config.decoder, 64)]
+        let dw = DecWorkspace.new()
+        let prompt = m.tok.prompt(.Some("en"), .Verbatim)?
+        assert prompt == [13764u32, 7, 4, 5, 221, 62]
+        m.decoder.forward_batch(cross, [0u64], mut caches.view_of_mut(), prompt, prompt.len(), mut dw)?
+        check_step_logits(
+            "step0", dw.logits[..m.config.decoder.vocab_size],
+            [10994u32, 1805, 2155, 9342, 7248, 5102, 13764, 5920, 3683, 1418],
+            [22.413177f32, 15.151907, 12.653597, 12.446301, 12.010707, 11.15873, 10.711803, 10.495903, 10.360053, 10.344865],
+        )
+        m.decoder.forward_batch(cross, [0u64], mut caches.view_of_mut(), [10994u32], 1, mut dw)?
+        check_step_logits(
+            "step1", dw.logits[..m.config.decoder.vocab_size],
+            [3924u32, 2923, 586, 1188, 2138, 13784, 1360, 4662, 3731, 1805],
+            [27.062452f32, 14.757426, 14.16027, 13.771484, 12.821798, 12.297504, 11.617037, 11.609534, 11.251646, 10.953717],
+        )
+        m.decoder.forward_batch(cross, [0u64], mut caches.view_of_mut(), [3924u32], 1, mut dw)?
+        check_step_logits(
+            "step2", dw.logits[..m.config.decoder.vocab_size],
+            [8538u32, 2202, 10999, 1805, 8864, 9129, 4637, 736, 8325, 13830],
+            [22.445293f32, 14.94722, 14.082688, 11.797335, 11.727105, 11.463436, 11.338566, 11.118911, 10.803763, 10.716613],
+        )
+
+        // Stage 4: Full greedy decode + word alignment
+        let decs = decode_batch(m, [eo.bridged.clone()], [eo.t_enc], [pcm.len()], [prompt], mut dw)?
+        let text = decs[0].text.clone()
+        let ws = align_words(m, text, .Some("en"), eo, feats, frames, 0, frames * 10)?
+        std.sys.Stdio.eprintln("stage 4 text (${ws.len()} words): $text")
+        assert text == "Congress began funding the Obscenity Initiative in fiscal 2005 and specified that the FBI must devote 10 agents to adult pornography."
+        assert ws.len() == 21
+    }
+}

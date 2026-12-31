@@ -22,6 +22,7 @@ priv const LIVE_SLIDE_MAX: u64 = 96_000     // 6.0 s at 16 kHz
 priv const LIVE_SLIDE_OVERLAP: u64 = 32_000 // 2.0 s at 16 kHz
 priv const LIVE_SLIDE_MIN_STEP: u64 = 3_200 // 200 ms minimum trim step
 priv const LIVE_SILENCE_SKIP: u64 = 12_800  // 800 ms at 16 kHz
+priv const LIVE_KEEP: u64 = 16_000          // 1.0 s at 16 kHz
 priv const LIVE_TAIL_WORDS: u64 = 8
 priv const LIVE_MAX_SNAPSHOTS: u64 = 16
 
@@ -88,6 +89,11 @@ priv struct Snapshot {
 /// `MAX_PART` (20 s = 1.28 MiB), the settled anchor keeps at most 8 words, and snapshot history
 /// keeps at most 16 recent decodes.
 pub struct Live {
+    /// The language, or empty to find it, among `among` if that has any.
+    pub language: str = ""
+    pub among: Vec<str> = []
+    /// The sample at which the speech begins by which the language is found.
+    priv onset: Option<u64> = .None
     priv step_samples: u64
     priv buf: Vec<f32> = []
     priv win_start: u64 = 0
@@ -337,6 +343,12 @@ priv fn Live.trim_front(mut l: Live, drop: u64) {
     l.win_start += drop
 }
 
+/// Forgets the first `n` samples it holds, which weren't decoded.
+fn Live.skip(mut l: Live, n: u64) {
+    l.trim_front(n)
+    l.decoded_samples = std.num.max(l.decoded_samples, l.win_start)
+}
+
 priv fn Live.push_tail_word(mut l: Live, move w: TimedWord) {
     l.settled_tail.push(move w)
     if l.settled_tail.len() > LIVE_TAIL_WORDS {
@@ -373,7 +385,7 @@ priv fn run_decode_slice(
 ) -> Vec<TimedWord> needs { std.tasks.Tasks } fails { Error } {
     ls.ids.clear()
     ls.frames.clear()
-    if slice.is_empty() || silent(slice) { return [] }
+    if slice.is_empty() || silent(slice) || bie.hear.wordless(slice) { return [] }
     if slice.len() < MIN_PART {
         let _ = std.slice.copy_from(mut ls.padded.slice_mut(0, slice.len()), slice)
         for i in slice.len()..MIN_PART { ls.padded[i] = 0.0 }
@@ -450,7 +462,7 @@ priv fn Live.push_valid(
         let end = pos + (MAX_PART - l.buf.len())
         append_slice_f32(mut l.buf, samples[pos..end])
         pos = end
-        let cut_len = quietest(l.buf, MIN_CUT, MAX_PART)
+        let cut_len = bie.hear.quietest(l.buf, MIN_CUT, MAX_PART).1
         let cut_abs_ms = (l.win_start + cut_len) * 1000 / RATE.to_u64()
         let past_settled = l.settled_tail.is_empty()
             || cut_abs_ms > l.settled_tail[l.settled_tail.len() - 1].end_ms + 160
@@ -556,7 +568,7 @@ priv fn Live.push_valid(
         } else {
             0u64
         }
-        let max_start = if l.total_samples > MIN_PART { l.total_samples - MIN_PART } else { 0u64 }
+        let max_start = if l.total_samples > LIVE_KEEP { l.total_samples - LIVE_KEEP } else { 0u64 }
         let clamped = std.num.min(desired_start, max_start)
         if clamped > l.win_start + LIVE_SLIDE_MIN_STEP {
             l.trim_front(clamped - l.win_start)

@@ -1,0 +1,141 @@
+/// Gemma 4 text decoder. The last layers share the keys and values of two
+/// earlier layers, so only steps requesting logits need those last layers.
+namespace bie.model
+
+priv struct GemmaWork {
+    precision: GemmaPrecision = GemmaPrecision {}
+    cos: Vec<f32> = []
+    sin: Vec<f32> = []
+    inputs: Vec<f32> = []
+    token: Vec<f32> = []
+}
+
+priv fn softcap(mut out: [f32], cap: f32) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut out, 8192) { _, mut part =>
+        for v in mut part { v = cap * std.f32.tanh(v / cap) }
+    }
+}
+
+priv fn gelu_product(mut gate: [f32], up: [f32]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut gate, 8192) { k, mut part =>
+        for i in 0..part.len() {
+            let x = part[i]
+            let t = 0.79788456 * x * (1.0 + 0.044715 * x * x)
+            part[i] = 0.5 * x * (1.0 + std.f32.tanh(t)) * up[k * 8192 + i]
+        }
+    }
+}
+
+priv fn multiply(mut x: [f32], scale: f32) {
+    for v in mut x { v *= scale }
+}
+
+/// Combine one token lookup with a normalized projection of the initial residual
+/// for each layer. The local layers use a second table of rotary frequencies.
+priv fn prepare_gemma(g: GemmaInput, cfg: Config, data: [u8], mut w: Workspace) needs { std.tasks.Tasks } {
+    let n = w.live.len()
+    let width = cfg.gemma.input * cfg.layers
+    let half = g.freqs.len()
+    let scale = std.f32.sqrt(cfg.dim.to_f32())
+    let gain = std.f32.sqrt(cfg.gemma.input.to_f32())
+    grow(mut w.gemma.inputs, n * width)
+    grow(mut w.gemma.token, width)
+    grow(mut w.gemma.cos, n * half)
+    grow(mut w.gemma.sin, n * half)
+    grow(mut w.vector, cfg.gemma.input)
+    multiply(mut w.x.slice_mut(0, n * cfg.dim), scale)
+    project(g.project, .None, data, [], w.x[0..n * cfg.dim], n, mut w.gemma.inputs.slice_mut(0, n * width), mut w.vector, mut w.kernel)
+    multiply(mut w.gemma.inputs.slice_mut(0, n * width), 1.0 / scale)
+    normalize_heads(g.norm, data, cfg.rms_eps, mut w.gemma.inputs.slice_mut(0, n * width), mut w.vector)
+    let row = g.token.t.row_bytes(width)
+    for i in 0..n {
+        let token = w.live[i].token.to_u64()
+        if token < cfg.vocab {
+            let at = g.token.at + token * row
+            bie.kernel.dequantize(g.token.t, data[at..at + row], mut w.gemma.token.slice_mut(0, width))
+            bie.kernel.axpy(gain, w.gemma.token[0..width], mut w.gemma.inputs.slice_mut(i * width, (i + 1) * width))
+        }
+        for j in 0..half {
+            let (sin, cos) = std.f64.sin_cos(w.live[i].pos.to_f64() * g.freqs[j])
+            w.gemma.cos[i * half + j] = cos.to_f32()
+            w.gemma.sin[i * half + j] = sin.to_f32()
+        }
+    }
+    multiply(mut w.gemma.inputs.slice_mut(0, n * width), 1.0 / std.f32.sqrt(2.0))
+}
+
+/// Add a post-normalized branch to the residual stream.
+priv fn gemma_add(norm: Weight, eps: f32, data: [u8], n: u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    let count = n * norm.cols
+    normalize_heads(norm, data, eps, mut w.normed.slice_mut(0, count), mut w.vector)
+    bie.kernel.axpy(1.0, w.normed[0..count], mut w.x.slice_mut(0, count))
+}
+
+fn Model.gemma_layers(m: Model, data: [u8], mut c: Cache, mut w: Workspace, wanted: u64) -> u64 needs { std.tasks.Tasks } {
+    let cfg = m.config
+    let d = cfg.dim
+    let p = cfg.gemma.input
+    let eps = cfg.rms_eps
+    let n = w.live.len()
+    let .Some(input) = m.gemma else { return 0 }
+    prepare_gemma(input, cfg, data, mut w)
+    for l in 0..cfg.layers {
+        let layer = m.layers[l]
+        let .Some(g) = layer.gemma else { return 0 }
+        let .Full(a) = layer.mixer else { return 0 }
+        let hd = cfg.head_width(l)
+        let qdim = cfg.heads * hd
+        let kvdim = cfg.kv_heads * hd
+        let source = cfg.kv_source(l)
+        if l == cfg.full_layers() && wanted < n {
+            if wanted == 0 { return 0 }
+            keep_wanted(w.live, mut w.x, d)
+            keep_wanted(w.live, mut w.gemma.inputs, p * cfg.layers)
+            keep_wanted(w.live, mut w.cos, cfg.head_dim / 2)
+            keep_wanted(w.live, mut w.sin, cfg.head_dim / 2)
+            keep_wanted(w.live, mut w.gemma.cos, cfg.gemma.local_dim / 2)
+            keep_wanted(w.live, mut w.gemma.sin, cfg.gemma.local_dim / 2)
+            w.live.retain { s => s.logits }
+            n = wanted
+        }
+        let cos: [f32] = if cfg.local(l) { w.gemma.cos.view_of() } else { w.cos.view_of() }
+        let sin: [f32] = if cfg.local(l) { w.gemma.sin.view_of() } else { w.sin.view_of() }
+        normalize(layer.attn_norm, data, eps, w.x, n, mut w.normed.slice_mut(0, n * d), mut w.vector)
+        if source == l {
+            gemma_project(a.k, a.k_bias, data, m.tiles, w.normed[0..n * d], n, mut w.k.slice_mut(0, n * kvdim), mut w.vector, mut w.kernel, mut w.gemma.precision)
+            if a.k_norm is .Some(norm) { normalize_heads(norm, data, eps, mut w.k.slice_mut(0, n * kvdim), mut w.vector) }
+            gemma_project(a.v, a.v_bias, data, m.tiles, w.normed[0..n * d], n, mut w.v.slice_mut(0, n * kvdim), mut w.vector, mut w.kernel, mut w.gemma.precision)
+            for i in 0..hd { w.vector[i] = 1.0 }
+            for h in 0..n * cfg.kv_heads { rms_scale(mut w.v.slice_mut(h * hd, (h + 1) * hd), w.vector[0..hd], eps) }
+            c.store(l, w.live, mut w.k.slice_mut(0, n * kvdim), w.v, cos, sin)
+        }
+        gemma_project(a.q, a.q_bias, data, m.tiles, w.normed[0..n * d], n, mut w.q.slice_mut(0, n * qdim), mut w.vector, mut w.kernel, mut w.gemma.precision)
+        if a.q_norm is .Some(norm) { normalize_heads(norm, data, eps, mut w.q.slice_mut(0, n * qdim), mut w.vector) }
+        attend(c, source, w.live, w.q, cos, sin, mut w.work, mut w.mixed)
+        gemma_project(layer.o, layer.o_bias, data, m.tiles, w.mixed[0..n * qdim], n, mut w.normed.slice_mut(0, n * d), mut w.vector, mut w.kernel, mut w.gemma.precision)
+        gemma_add(g.post_attention, eps, data, n, mut w)
+
+        let ffn = layer.gate.rows
+        normalize(layer.ffn_norm, data, eps, w.x, n, mut w.normed.slice_mut(0, n * d), mut w.vector)
+        gemma_project(layer.gate, .None, data, m.tiles, w.normed[0..n * d], n, mut w.gate.slice_mut(0, n * ffn), mut w.vector, mut w.kernel, mut w.gemma.precision)
+        gemma_project(layer.up, .None, data, m.tiles, w.normed[0..n * d], n, mut w.up.slice_mut(0, n * ffn), mut w.vector, mut w.kernel, mut w.gemma.precision)
+        gelu_product(mut w.gate.slice_mut(0, n * ffn), w.up[0..n * ffn])
+        gemma_project(layer.down, .None, data, m.tiles, w.gate[0..n * ffn], n, mut w.normed.slice_mut(0, n * d), mut w.vector, mut w.kernel, mut w.gemma.precision)
+        gemma_add(g.post_ffn, eps, data, n, mut w)
+
+        grow(mut w.gate, n * p)
+        grow(mut w.up, n * p)
+        project(g.gate, .None, data, [], w.x[0..n * d], n, mut w.gate.slice_mut(0, n * p), mut w.vector, mut w.kernel)
+        for i in 0..n {
+            let from = (i * cfg.layers + l) * p
+            let _ = std.slice.copy_from(mut w.up.slice_mut(i * p, (i + 1) * p), w.gemma.inputs[from..from + p])
+        }
+        gelu_product(mut w.gate.slice_mut(0, n * p), w.up[0..n * p])
+        project(g.project, .None, data, [], w.gate[0..n * p], n, mut w.normed.slice_mut(0, n * d), mut w.vector, mut w.kernel)
+        gemma_add(g.post_input, eps, data, n, mut w)
+        bie.kernel.dequantize(g.scale.t, span(g.scale, data, []), mut w.vector.slice_mut(0, 1))
+        multiply(mut w.x.slice_mut(0, n * d), w.vector[0])
+    }
+    normalize(m.norm, data, eps, w.x, n, mut w.normed.slice_mut(0, n * d), mut w.vector)
+    n
+}

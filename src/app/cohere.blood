@@ -1,0 +1,107 @@
+/// Cohere Transcribe 2 (Nano 450M and 2B) folder loader and inspector for `bie`.
+namespace bie.app
+
+pub struct Cohere {
+    priv model: bie.cohere.Model
+    priv mode: bie.cohere.Mode
+    priv id: str
+}
+
+priv const COHERE_WEIGHTS: str = "model.safetensors"
+
+/// True when `path` is a folder whose `config.json` declares `model_type: "cohere_asr_v2"`.
+fn is_cohere(path: str) -> bool needs { std.sys.Fs } {
+    if !is_dir(path) { return false }
+    let .Ok(config) = try std.sys.Fs.read_regular_bounded("$path/config.json", 65_536) else { return false }
+    try {
+        std.json.Cursor.new(config.view_of()).str_or("model_type", "")? == "cohere_asr_v2"
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn read_cohere_req(path: str, max_bytes: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.read_regular_bounded(path, max_bytes) catch {
+        std.sys.IoError { kind, .. } => {
+            let what = if kind is .NotFound { "there is no file $path" } else { "can't read $path: ${kind.message()}" }
+            fail Failure { message: "$what. Cohere Transcribe needs config.json, tokenizer.json and $COHERE_WEIGHTS, see the README" }
+        }
+    }
+}
+
+priv fn read_cohere_opt(path: str, max_bytes: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.read_regular_bounded(path, max_bytes) catch {
+        std.sys.IoError { kind: .NotFound, .. } => std.bytes.Bytes.new()
+        std.sys.IoError { kind, .. } => fail Failure { message: "can't read $path: ${kind.message()}" }
+    }
+}
+
+priv fn open_cohere_fd(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { Failure } {
+    let path = "$dir/$COHERE_WEIGHTS"
+    std.sys.Fs.open(path, .ReadNonBlock) catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "can't open $path: ${kind.message()}. Cohere Transcribe needs config.json, tokenizer.json and $COHERE_WEIGHTS, see the README" }
+    }
+}
+
+fn Cohere.load(dir: str, clean: bool) -> Cohere needs { std.tasks.Tasks, std.sys.Fs } fails { Failure } {
+    let config = read_cohere_req("$dir/config.json", 262_144)?
+    let proc = read_cohere_opt("$dir/processor_config.json", 262_144)?
+    let gen = read_cohere_opt("$dir/generation_config.json", 262_144)?
+    let tok = read_cohere_req("$dir/tokenizer.json", 16_000_000)?
+    let atok = read_cohere_opt("$dir/alignment_tokenizer/tokenizer.json", 16_000_000)?
+    let fd = open_cohere_fd(dir)?
+    defer std.sys.Fs.close(move fd) ?? ()
+    let model = bie.cohere.load_model(config.view_of(), proc.view_of(), gen.view_of(), tok.view_of(), atok.view_of(), fd) catch {
+        bie.cohere.Error { message } => fail Failure { message: "can't use $dir: $message" }
+    }
+    let mode: bie.cohere.Mode = if clean { .Clean } else { bie.cohere.Mode.Verbatim }
+    Cohere { model: move model, mode, id: folder_id(dir, "Cohere-Transcribe-2") }
+}
+
+/// Validates `--language` and `--context` for Cohere Transcribe 2 and returns pool `Hints`.
+fn check_cohere(language: str, context: str) -> bie.hear.Hints fails { Misread } {
+    if context.trim() != "" {
+        fail Misread { param: "prompt", message: "Cohere Transcribe can't be told what may come up" }
+    }
+    let code = bie.cohere.parse_language(language) catch {
+        bie.cohere.Error { message } => fail Misread { param: "language", message }
+    }
+    bie.hear.Hints { language: code ?? "", context: "" }
+}
+
+/// `inspect` with a Cohere Transcribe 2 folder.
+fn inspect_cohere(o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Failure } {
+    let fd = open_cohere_fd(o.model)?
+    defer std.sys.Fs.close(move fd) ?? ()
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "can't inspect ${o.model}/$COHERE_WEIGHTS: ${kind.message()}" }
+    }
+    let label = "Cohere Transcribe 2 (8 bits on load)"
+    let source = "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano"
+    let status = try {
+        let c = Cohere.load(o.model, o.clean)?
+        if c.model.config.encoder.hidden_size == 768 && c.model.config.encoder.num_layers == 24 {
+            label = "Cohere Transcribe 2 Nano (450M, 8 bits on load)"
+        } else if c.model.config.encoder.hidden_size == 1280 && c.model.config.encoder.num_layers == 48 {
+            label = "Cohere Transcribe 2 (2B, 8 bits on load)"
+            source = "https://huggingface.co/CohereLabs/cohere-transcribe-2.0"
+        }
+        "yes, to transcribe ${bie.cohere.LANGUAGES.len()} languages"
+    } catch { Failure { message } => {
+        if o.all { fail Failure { message } }
+        "no: $message"
+    } }
+    let out = "${o.model}: $label in a folder\n\n"
+    line(mut out, "weights", "${size_text(st.len)} in $COHERE_WEIGHTS")
+    line(mut out, "runs here", status)
+    line(mut out, "languages", bie.cohere.language_list())
+    line(mut out, "modes", "verbatim (default), clean (--clean)")
+    line(mut out, "made by", "Cohere and Cohere Labs")
+    line(mut out, "licence", "Apache 2.0, https://www.apache.org/licenses/LICENSE-2.0")
+    line(mut out, "sources", source)
+    std.sys.Stdio.write_out(out)?
+    if o.all {
+        let parts = bie.cohere.contents(fd) catch {
+            bie.cohere.Error { message } => fail Failure { message: "can't use ${o.model}: $message" }
+        }
+        std.sys.Stdio.write_out("\n${table([[one_line(name), size_text(size)] for (name, size) in parts])}")?
+    }
+}

@@ -147,7 +147,9 @@ fn Seat.fit(mut s: Seat, c: Config, n: u64, positions: u64, least: u64, unit: bi
     grow(mut s.vector, widest)
     // Q6_K inputs are the largest but for those of Q4_0 in tiles, and its blocks have 256 weights.
     let cols = (widest + 255) / 256 * 256
-    let bytes = n * std.num.max(bie.kernel.ready_bytes(.Q6_K, unit, cols, n), bie.kernel.ready_bytes(.Q4_0x16, unit, cols, n))
+    let most: u64 = 0
+    for t in [bie.kernel.DType.Q6_K, .Q4_0x16, .Q8_0x16, .Q8_0x16m, .Q8_0x16s] { most = std.num.max(most, bie.kernel.ready_bytes(t, unit, cols, n)) }
+    let bytes = n * most
     if s.bytes.len() < bytes { s.bytes = Vec.filled(bytes, 0) }
 }
 
@@ -323,7 +325,7 @@ priv fn add_part(b: Option<Weight>, data: [u8], from: u64, mut y: [f32], mut vec
 }
 
 /// Leaves query `h` of row `i` in `s.work`, with its bias, norm and rotation.
-priv fn Model.turn_query(m: Model, data: [u8], layer: Layer, board: Board, base: u64, i: u64, h: u64, cos: [f32], sin: [f32], mut s: Seat) {
+priv fn Model.turn_query(m: Model, data: [u8], layer: Full, board: Board, base: u64, i: u64, h: u64, cos: [f32], sin: [f32], mut s: Seat) {
     let cfg = m.config
     let hd = cfg.head_dim
     let half = hd / 2
@@ -335,7 +337,7 @@ priv fn Model.turn_query(m: Model, data: [u8], layer: Layer, board: Board, base:
 
 /// Leaves key `k` of row `i` and the value behind it in `s.wide`, unless they are there. `attend_ahead` wants the two side by
 /// side, and the cache's copy leaves that way too.
-priv fn Model.turn_pair(m: Model, data: [u8], layer: Layer, board: Board, base: u64, i: u64, k: u64, cos: [f32], sin: [f32], mut s: Seat) {
+priv fn Model.turn_pair(m: Model, data: [u8], layer: Full, board: Board, base: u64, i: u64, k: u64, cos: [f32], sin: [f32], mut s: Seat) {
     let cfg = m.config
     if s.paired[i * cfg.kv_heads + k] { return }
     s.paired[i * cfg.kv_heads + k] = true
@@ -367,6 +369,7 @@ fn Model.crew_layers(m: Model, data: [u8], c: Cache, batch: [Step], cos: [f32], 
     for step in batch { longest = std.num.max(longest, step.pos.to_u64() + 1) }
     for l in 0..cfg.layers {
         let layer = m.layers[l]
+        let .Full(full) = layer.mixer else { return }
         let base = at + n * l * layout.end
         normalize(layer.attn_norm, data, cfg.rms_eps, s.x, n, mut s.normed.slice_mut(0, n * d), mut s.vector)
 
@@ -376,7 +379,7 @@ fn Model.crew_layers(m: Model, data: [u8], c: Cache, batch: [Step], cos: [f32], 
         let columns = split_of(rows, n * d, GRAIN, threads)
         let helped: u64 = 0
         while turns.claim(p, columns, mut helped) is .Some((from, to)) {
-            for (w, top) in [(layer.q, 0u64), (layer.k, q), (layer.v, q + kv)] {
+            for (w, top) in [(full.q, 0u64), (full.k, q), (full.v, q + kv)] {
                 let a = std.num.max(from, top)
                 let b = std.num.min(to, top + w.rows)
                 if a >= b { continue }
@@ -405,10 +408,10 @@ fn Model.crew_layers(m: Model, data: [u8], c: Cache, batch: [Step], cos: [f32], 
                 // The first row of the same slot. Those before `i` aren't in the cache yet.
                 let run = i
                 while run > 0 && batch[run - 1].slot == batch[i].slot { run -= 1 }
-                for r in run..i + 1 { m.turn_pair(data, layer, board, base, r, k, cos, sin, mut s) }
+                for r in run..i + 1 { m.turn_pair(data, full, board, base, r, k, cos, sin, mut s) }
                 let mine = 2 * (i * kv + k * hd)
                 if h % each == 0 { board.put(base + n * layout.kept + mine, s.wide[mine..mine + 2 * hd]) }
-                m.turn_query(data, layer, board, base, i, h, cos, sin, mut s)
+                m.turn_query(data, full, board, base, i, h, cos, sin, mut s)
                 let head = c.head_at(l, batch[i].slot.to_u64(), k)
                 let old = batch[run].pos.to_u64() * hd
                 attend_ahead(mut s.work.view_of_mut(), 0, hd, c.keys[head..head + old], c.vals[head..head + old], s.wide[2 * (run * kv + k * hd)..2 * n * kv], 2 * kv, i + 1 - run,

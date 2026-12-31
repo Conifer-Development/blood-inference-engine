@@ -41,6 +41,41 @@ priv fn join4(a: simd<i32, 4>, b: simd<i32, 4>) -> simd<i32, 8> {
     std.simd.i32x8.from_array([l[0], l[1], l[2], l[3], r[0], r[1], r[2], r[3]])
 }
 
+/// Packs `count <= 4` input rows into transposed 4-column groups for one quad.
+/// Uses `u32` (`.Sdot`) or widened `u64` stores (`.Madd`) instead of a byte loop.
+@inline(always)
+@overflow(wrap)
+priv fn pack_quad(signed: bool, m: Matrix, x: [f32], count: u64, mut row: [u8], mut q: [u8], mut scales: [f32], mut zeros: [i32]) {
+    let c = m.c
+    let blocks = c / 16
+    let groups = c / 4
+    let tmp: [u8; 32] = [0; 32]
+    for t in 0..count {
+        scales[t] = encode_input(m, x[t * c..(t + 1) * c], mut row, signed, mut zeros[t])
+        if signed {
+            for j in 0..groups {
+                std.bytes.store_u32_le_slice(mut q, j * 16 + t * 4, std.bytes.load_u32_le(row, j * 4))
+            }
+        } else {
+            for k in 0..blocks {
+                std.simd.i16x16.store(std.simd.i16x16.widen_u8(std.simd.u8x16.load(row, k * 16)), mut tmp, 0)
+                let base = k * 128 + t * 8
+                std.bytes.store_u64_le_slice(mut q, base, std.bytes.load_u64_le(tmp, 0))
+                std.bytes.store_u64_le_slice(mut q, base + 32, std.bytes.load_u64_le(tmp, 8))
+                std.bytes.store_u64_le_slice(mut q, base + 64, std.bytes.load_u64_le(tmp, 16))
+                std.bytes.store_u64_le_slice(mut q, base + 96, std.bytes.load_u64_le(tmp, 24))
+            }
+            for j in blocks * 4..groups {
+                for i in 0..4u64 {
+                    let pos = j * 16 + 4 * t + i
+                    q[2 * pos] = row[j * 4 + i]
+                    q[2 * pos + 1] = 0
+                }
+            }
+        }
+    }
+}
+
 @inline(always)
 @overflow(wrap)
 priv fn tile4(signed: bool, packed: bool, m: Matrix, q: [u8], scales: [f32], zeros: [i32], mut y: [f32], add: bool) {
@@ -97,7 +132,7 @@ priv fn tile4(signed: bool, packed: bool, m: Matrix, q: [u8], scales: [f32], zer
 }
 
 // Four rows of four-byte groups, transposed once. On x86 zero-extend
-// into the low bytes of the zeroed i16 buffer for a single broadcast.
+// into the low bytes of the i16 buffer for a single broadcast.
 @inline(never)
 @overflow(wrap)
 priv fn narrow(m: Matrix, x: [f32], mut y: [f32], add: bool) {
@@ -105,23 +140,15 @@ priv fn narrow(m: Matrix, x: [f32], mut y: [f32], add: bool) {
     let row: [u8; 4096] = [0; 4096]
     let zeros: [i32; 4] = [0; 4]
     let scales: [f32; 4] = [0.0; 4]
+    let signed = m.unit is .Sdot
     let n = y.len()/m.d
     for b in 0..(n+3)/4 {
         let start = b*4
         let count = std.num.min(n-start, 4u64)
-        for t in 0..count {
-            scales[t] = encode_input(m, x[(start+t)*m.c..(start+t+1)*m.c], mut row, m.unit is .Sdot, mut zeros[t])
-            for j in 0..m.c/4 {
-                for k in 0..4u64 {
-                    let pos = j*16+4*t+k
-                    if m.unit is .Sdot { q[pos] = row[j*4+k] }
-                    else { q[2*pos] = row[j*4+k] }
-                }
-            }
-        }
+        pack_quad(signed, m, x[start*m.c..(start+count)*m.c], count, mut row, mut q, mut scales, mut zeros)
         let scale = scales[0..count]
         let at = start*m.d
-        if m.unit is .Sdot {
+        if signed {
             if m.codes.is_empty() { tile4(true, false, m, q, scale, zeros, mut y[at..], add) }
             else { tile4(true, true, m, q, scale, zeros, mut y[at..], add) }
         } else {

@@ -9,7 +9,7 @@ functions in [Rattle](#the-rattle-track) sits beside it and is never needed to b
 | Kernels | `bie.kernel` | `src/kernel/` | Block formats, SIMD dot products, threaded matmul, norms, softmax |
 | GGUF | `bie.gguf` | `src/gguf/` | Parse metadata and tensor tables from a mapped file |
 | Tokenizer | `bie.tok` | `src/tok/` | Byte-level and SentencePiece BPE, special tokens, streaming UTF-8, chat templates |
-| Model | `bie.model` | `src/model/` | Qwen2, Qwen3 and Llama forward pass: GQA, RoPE, KV cache |
+| Model | `bie.model` | `src/model/` | Forward pass of Qwen2, Qwen3, Qwen3.5, Gemma 4 and Llama: GQA, RoPE, KV cache |
 | Sampling | `bie.sample` | `src/sample/` | Greedy, temperature, top-k, top-p, seeded |
 | Scheduler | `bie.sched` | `src/sched/` | Continuous batching over KV cache slots |
 | Audio | `bie.audio` | `src/audio/` | WAV, FLAC and MP3 files, resampling, the mel spectrogram, and Qwen3-ASR's audio encoder |
@@ -19,10 +19,14 @@ functions in [Rattle](#the-rattle-track) sits beside it and is never needed to b
 | Kitten voices | `bie.say` | `src/say/` | Cuts text into pieces, and speaks many texts at once with KittenTTS 2 |
 | Phonemes | `bie.phon` | `src/phon/` | Turns text in each of its languages into the phonemes that KittenTTS 2 reads |
 | Kitten networks | `bie.kitten` | `src/kitten/` | Turns phonemes into a 24 kHz wave |
-| Transcription pool | `bie.hear` | `src/hear/` | Schedules parts for SpeedASR, Phonon and Parakeet, puts results in order and formats timed transcripts |
-| SpeedASR's network | `bie.zipasr` | `src/zipasr/` | The Zipformer encoder: turns features into rows, in 8 bits |
-| SpeedASR | `bie.zipfront` | `src/zipfront/` | Features before the network and text after it |
+| Kokoro voices | `bie.kokoro` | `src/kokoro/` | Phonemes and network of Kokoro-82M, spoken through the pool of `bie.say` |
+| Layers of both | `bie.styletts` | `src/styletts/` | What the Kitten and Kokoro networks share: encoder, LSTM, filters, Fourier transform, 8-bit layers |
+| Transcription pool | `bie.hear` | `src/hear/` | Schedules parts for every listener but Qwen3-ASR, puts results in order and formats timed transcripts |
+| SpeedASR's and TinyASR's networks | `bie.zipasr` | `src/zipasr/` | The Zipformer and Zapformer encoders in 8 bits, and TinyLID |
+| SpeedASR and TinyASR | `bie.zipfront` | `src/zipfront/` | Features before the network and text after it |
 | Phonon and Parakeet | `bie.parakeet` | `src/parakeet/` | One FastConformer and decoder with 4-bit or 8-bit matrices |
+| Whisper | `bie.whisper` | `src/whisper/` | Windows of 30 seconds, language, segment times and translation |
+| Cohere Transcribe | `bie.cohere` | `src/cohere/` | Encoder, decoder and the alignment that gives word times |
 | Speech or noise | `bie.vad` | `src/vad/` | A small network that tells how likely somebody talks, for live turns |
 | Tensor files | `bie.safe` | `src/safe/` | Finds the tensors in a safetensors file or a PyTorch checkpoint |
 | Quantizer | `bie.quant` | `src/quant/` | Rewrites a GGUF file with Q4_0 weights |
@@ -119,13 +123,13 @@ pub struct ChatMessage { pub role: str, pub content: str }
 /// Token ids for a chat, ending with the assistant header. Message text is encoded without
 /// `parse_special`, so a user can't inject control tokens.
 pub fn Tokenizer.encode_chat(t: Tokenizer, messages: [ChatMessage], o: ChatOptions) -> Vec<u32> fails { Error }
-/// `thinking` turns the thoughts of Qwen3 and SmolLM3 on or off, and `date` is for templates that print it.
-pub struct ChatOptions { pub thinking: bool = true, pub date: Option<Date> = .None }
+/// `thinking` turns the thoughts of a model that has them on or off, `.None` leaves that to its template, and `date` is for templates that print it.
+pub struct ChatOptions { pub thinking: Option<bool> = .None, pub date: Option<Date> = .None }
 pub struct Date { pub year: u32, pub month: u32, pub day: u32 }
 ```
 
-The chat format comes from the file's own template. `bie.tok` has no Jinja interpreter: it knows ChatML, Qwen3,
-SmolLM3, Llama 3, Mistral and Zephyr templates by the expressions in them, and refuses a chat for any other.
+The chat format comes from the file's own template. `bie.tok` has no Jinja interpreter: it knows ChatML, Qwen3, Qwen3.5,
+Gemma 4, SmolLM3, Llama 3, Mistral and Zephyr templates by the expressions in them, and refuses a chat for any other.
 
 ### `bie.model`
 
@@ -285,7 +289,7 @@ status yet, so the answer can still be a 400 or a 500. `Turn.opened` or a refusa
 
 ### Timed transcription with `bie.hear`
 
-SpeedASR, Phonon and Parakeet use the same `bie.hear.Pool`. Each hand takes a part with its original sample range. The board holds completed parts
+Every listener but Qwen3-ASR uses the same `bie.hear.Pool`. Each hand takes a part with its original sample range. The board holds completed parts
 until their turn, then appends their words in the same order as their text. A silent part has no words but still advances the clock.
 
 Only a request with `timed` set keeps a list of words, the token scores and the spans of sound. Before returning the samples, `Clock.listen`
@@ -329,6 +333,11 @@ pub fn open(data: [u8]) -> bie.safe.File fails { Error }                       /
    numbers beside it, not compressed. `src/safe/torch.blood` runs no such program. It knows the operations that spell out dictionaries, tuples and numbers, and the names of an
    ordered dictionary, a tensor and six number types. It refuses everything else by name, and then gives the offsets of the tensors in the mapped file.
 
+**What the listeners never get to see.** `silent` and `wordless` (`src/hear/steady.blood`) hold back parts that are quiet, steady or shorter than a
+word, for which a recognizer makes up "Thank you." And the networks often mistake a first word without a pause before it, as in a clip from a push-to-talk
+button. So SpeedASR and TinyASR get 300 ms of silence before a recording that begins with speech (`src/hear/lead.blood`), and Phonon and Parakeet 0.32 s of
+faint noise on both sides of a part that begins or ends loudly (`src/parakeet/edge.blood`). `Clock.place` and `Scratch.lead` take it off the times again.
+
 `src/app/speedasr.blood` opens the folder and joins the pool to the commands. `src/zipasr/MEASUREMENTS.md` has the speed of the network.
 
 ### Phonon and Parakeet in `bie.parakeet`
@@ -357,13 +366,13 @@ pub fn run_pool(p: bie.hear.Pool, front: Front, encoder: Encoder) needs { std.ta
 
 ### Sharing the CPU: `src/app/beside.blood`
 
-Kitten voices, SpeedASR, Phonon and Parakeet each work in a pool of their own. In a server with any of them, the models that go in rounds, a language model
+Kitten and Kokoro voices, and every listener but Qwen3-ASR, work in a pool of their own. In a server with any of them, the models that go in rounds, a language model
 and Qwen3-ASR, run on a task of their own too (`Rounds`). The server's thread only carries requests and results, so neither a new recording nor a finished sound
 waits for a long prompt.
 
 `shares` divides the threads whenever something comes or goes. Each kind that has work counts once, and a pool in which someone still waits for the
 first words or the first sound counts three times. An assistant's delay is the sum of these waits, while an answer that is being written is ahead of its reader.
-Beside Qwen's voice, which has its own workers, SpeedASR, Phonon or Parakeet gets half of the threads, and a quarter while somebody waits for a first sound and nobody for
+Beside Qwen's voice, which has its own workers, such a listener gets half of the threads, and a quarter while somebody waits for a first sound and nobody for
 first words.
 
 ### `bie.server`
@@ -381,16 +390,25 @@ pub fn serve_live(..) needs { .., LiveEars }
 The server knows nothing about tokenizers or models. `bie.app` gives it the closures that do. The one exception is `Options.voices`, a `bie.vad.Net`: it
 is part of finding turns, and quick enough for the task that serves the sockets.
 
-`GET /health`, `GET /metrics`, `GET /v1/models`, `GET /v1/models/{id}`, and `POST` to `/v1/chat/completions`,
+`GET /health`, `/health/live` and `/health/ready`, `GET /metrics`, `GET /v1/models`, `GET /v1/models/{id}`, and `POST` to `/v1/chat/completions`,
 `/v1/completions`, `/v1/audio/transcriptions` and `/v1/audio/speech`. Errors use OpenAI's
 `{"error": {"message", "type", "param", "code"}}` shape. The `http` package refuses malformed requests by
 itself in plain text, so a layer over `std.sys.Net` turns those into the same JSON. With an API key set,
-everything but `/health` needs it.
+everything but the `/health` paths needs it.
 
 Requests go from the HTTP reactor to one of two reader threads, one that tokenizes texts and one that unpacks recordings, and on to the one
 thread that owns the engine, all over channels. The reactor never blocks on the engine, and no client can make the engine
 wait. A request for `n` choices becomes `n` jobs. A client that disconnects cancels its jobs and frees
 their slots. `http` closes the connection after a stream. Other replies keep it open.
+
+`Porter` (`porter.blood`) counts connections and unfinished bodies by address. It sits between `http` and the sockets, as a layer over `std.sys.Net` and `std.sys.Poll`. Blood
+has no call for a peer's address, so it looks it up in `/proc/net/tcp`, but only when an address could be over its share.
+
+`bie serve` is two processes. `keep` (`src/app/keeper.blood`) runs the program again as a worker, with what it knows as a first argument, `--worker=…`, and waits. The worker loads the models and
+serves. When it ends, `judge` says whether that was a crash. The worker's standard output tells the keeper that it is ready, and its standard input, a pipe, tells the
+worker that the keeper is gone. A new worker listens before it reads its models, so clients wait for those instead of being refused. A socket can only be inherited from systemd or the
+like, because Blood closes its own when it starts a program. In the worker a thread outside the pool watches for hangs (`watch.blood`): it counts how often the engine asks for `Tasks.width()`, and if that stops while jobs wait, whether any thread
+still runs, waits for a CPU or reads from the disk.
 
 `/v1/realtime` is a WebSocket, and nothing of the above touches it once it is open. The reactor checks the handshake, answers it and hands the socket to a
 task of its own, `run_live` in `live.blood`, which serves all of them with one `Poller`. `Wire` (`socket.blood`) turns bytes into messages and back and knows nothing of

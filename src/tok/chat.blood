@@ -16,8 +16,8 @@ pub struct Date { pub year: u32, pub month: u32, pub day: u32 }
 /// What a caller can tell a template. A template without the feature ignores the option.
 @derive(Copy)
 pub struct ChatOptions {
-    /// Whether a model with a thinking switch (Qwen3, SmolLM3) should think.
-    pub thinking: bool = true
+    /// Whether a model with a thinking switch (Qwen3, Qwen3.5, SmolLM3, Gemma 4) should think. `.None` is what its template does by itself.
+    pub thinking: Option<bool> = .None
     /// Today, for templates that print it. Without it, Llama 3.2 prints the fixed date in its template, and
     /// SmolLM3 prints none.
     pub date: Option<Date> = .None
@@ -33,6 +33,7 @@ priv enum Chat {
     Mistral(Mistral)
     /// `<|user|>`, a line break, the message and the end-of-text token: Zephyr and TinyLlama.
     Zephyr
+    Gemma4
 }
 
 priv struct ChatMl {
@@ -45,6 +46,8 @@ priv struct ChatMl {
     /// What follows the assistant header: with thinking, and without.
     think: str
     no_think: str
+    /// Whether it thinks unless told not to.
+    thinks: bool = true
 }
 
 /// What Qwen3 templates do with `<think>` sections in earlier assistant messages.
@@ -55,6 +58,8 @@ priv enum Thoughts {
     Holding
     /// or if it is one from start to end.
     Enclosing
+    /// Qwen3.5 trims each message and always supplies the opening thought tag.
+    Trimmed
 }
 
 priv struct SmolLm3 {
@@ -113,10 +118,11 @@ pub fn Tokenizer.encode_chat(t: Tokenizer, messages: [ChatMessage], o: ChatOptio
     let p = Prompt { ids: [], run: std.bytes.Bytes.new(), work: new_work() }
     match t.chat {
         .Unknown(_) => {}
-        .ChatMl(c) => put_chatml(t, c, messages, o, mut p)
+        .ChatMl(c) => put_chatml(t, c, messages, o, mut p)?
         .SmolLm3(c) => put_smollm3(t, c, messages, o, mut p)?
         .Llama3(c) => put_llama3(t, c, messages, o, mut p)
         .Mistral(c) => put_mistral(t, c, messages, mut p)?
+        .Gemma4 => put_gemma(t, messages, o, mut p)?
         .Zephyr => put_zephyr(t, messages, mut p)?
     }
     p.flush(t)
@@ -124,7 +130,7 @@ pub fn Tokenizer.encode_chat(t: Tokenizer, messages: [ChatMessage], o: ChatOptio
 }
 
 /// A prompt under construction.
-priv struct Prompt {
+struct Prompt {
     ids: Vec<u32>
     /// Text since the last control token. It is encoded in one go, since tokens can span the end of a message.
     run: std.bytes.Bytes
@@ -132,10 +138,10 @@ priv struct Prompt {
 }
 
 /// Appends a message's text.
-priv fn Prompt.text(mut p: Prompt, s: str) { p.run.push_str(s) }
+fn Prompt.text(mut p: Prompt, s: str) { p.run.push_str(s) }
 
 /// Appends the template's own text, in which control tokens count.
-priv fn Prompt.literal(mut p: Prompt, t: Tokenizer, s: str) {
+fn Prompt.literal(mut p: Prompt, t: Tokenizer, s: str) {
     let from: u64 = 0
     let at: u64 = 0
     let text: [u8] = s
@@ -165,49 +171,73 @@ priv fn Prompt.flush(mut p: Prompt, t: Tokenizer) {
     p.run.clear()
 }
 
-priv fn put_chatml(t: Tokenizer, c: ChatMl, messages: [ChatMessage], o: ChatOptions, mut p: Prompt) {
+priv fn chat_text(s: str, trimmed: bool) -> view str {
+    if trimmed { return trim(s) }
+    s
+}
+
+priv fn put_chatml(t: Tokenizer, c: ChatMl, messages: [ChatMessage], o: ChatOptions, mut p: Prompt) fails { Error } {
     if c.bos { p.token(t, t.bos_id) }
     if messages[0].role != "system" && c.system is .Some(s) {
         p.literal(t, "<|im_start|>system\n")
         p.text(s)
         p.literal(t, "<|im_end|>\n")
     }
+    let trimmed = c.thoughts == .Trimmed
     let question = last_question(c.thoughts, messages)
+    if trimmed && question == messages.len() { fail Error { message: "this model's chat template needs a user question" } }
     let i: u64 = 0
     while i < messages.len() {
         let m: view ChatMessage = messages[i]
+        if trimmed && i > 0 && m.role == "system" { fail Error { message: "this model's chat template takes a system message only at the start" } }
         p.literal(t, "<|im_start|>")
         if m.role == "tool" && c.tool_responses {
             // Results that follow each other share one user turn.
             p.literal(t, "user")
             while i < messages.len() && messages[i].role == "tool" {
                 p.literal(t, "\n<tool_response>\n")
-                p.text(messages[i].content)
+                p.text(chat_text(messages[i].content, trimmed))
                 p.literal(t, "\n</tool_response>")
                 i += 1
             }
         } else {
             p.text(m.role)
             p.text("\n")
+            let content: view str = chat_text(m.content, trimmed)
             if m.role == "assistant" && c.thoughts != .Keep {
-                put_answer(t, m.content, i > question, i + 1 == messages.len(), mut p)
+                put_answer(t, content, i > question, i + 1 == messages.len(), trimmed, mut p)
             } else {
-                p.text(m.content)
+                p.text(content)
             }
             i += 1
         }
         p.literal(t, "<|im_end|>\n")
     }
     p.literal(t, "<|im_start|>assistant\n")
-    p.literal(t, if o.thinking { c.think } else { c.no_think })
+    p.literal(t, if o.thinking ?? c.thinks { c.think } else { c.no_think })
 }
 
-/// The index of the last user message that isn't a tool response, or of the last message if there is none.
+/// The tag that a template wrote for the model at the end of `prompt`, as Qwen3.5's does when it thinks. The answer only closes it.
+pub fn Tokenizer.left_open(t: Tokenizer, prompt: [u32]) -> str {
+    let end = std.bytes.Bytes.new()
+    for id in prompt[prompt.len() - std.num.min(8u64, prompt.len())..] {
+        // A control token has no text, and what stands before one belongs to somebody's message.
+        if t.piece(id).is_empty() { end.clear() }
+        for b in t.piece(id) { end.push_byte(b) }
+    }
+    let tag = "<think>\n"
+    let (n, k) = (end.len(), tag.len())
+    if n < k { return "" }
+    for i in 0..k { if end.view_of()[n - k + i] != tag.byte(i) { return "" } }
+    tag
+}
+
+/// The index of the last user message that isn't a tool response, or the fallback for templates that permit none.
 priv fn last_question(rule: Thoughts, messages: [ChatMessage]) -> u64 {
     let i = messages.len()
     while i > 0 {
         i -= 1
-        let s: view str = messages[i].content
+        let s: view str = chat_text(messages[i].content, rule == .Trimmed)
         let response = if rule == .Holding {
             s.contains("<tool_response>") && s.contains("</tool_response>")
         } else {
@@ -215,11 +245,11 @@ priv fn last_question(rule: Thoughts, messages: [ChatMessage]) -> u64 {
         }
         if messages[i].role == "user" && !response { return i }
     }
-    messages.len() - 1
+    if rule == .Trimmed { messages.len() } else { messages.len() - 1 }
 }
 
 /// An assistant message of Qwen3. Its thoughts stay only after the last question.
-priv fn put_answer(t: Tokenizer, content: str, recent: bool, last: bool, mut p: Prompt) {
+priv fn put_answer(t: Tokenizer, content: str, recent: bool, last: bool, trimmed: bool, mut p: Prompt) {
     let answer: view str = content
     let thoughts: view str = ""
     if (try content.rfind("</think>")).ok() is .Some(at) {
@@ -228,9 +258,9 @@ priv fn put_answer(t: Tokenizer, content: str, recent: bool, last: bool, mut p: 
         let head = trim_lines_end(content[..first])
         thoughts = if (try head.rfind("<think>")).ok() is .Some(open) { trim_lines_start(head[open + 7..]) } else { trim_lines_start(head) }
     }
-    if recent && (last || thoughts.len() > 0) {
+    if recent && (trimmed || last || thoughts.len() > 0) {
         p.literal(t, "<think>\n")
-        p.text(trim_lines_end(thoughts))
+        p.text(if trimmed { trim(thoughts) } else { trim_lines_end(thoughts) })
         p.literal(t, "\n</think>\n\n")
         p.text(trim_lines_start(answer))
     } else {
@@ -239,7 +269,7 @@ priv fn put_answer(t: Tokenizer, content: str, recent: bool, last: bool, mut p: 
 }
 
 priv fn put_smollm3(t: Tokenizer, c: SmolLm3, messages: [ChatMessage], o: ChatOptions, mut p: Prompt) fails { Error } {
-    let thinking = o.thinking
+    let thinking = o.thinking ?? true
     let custom = ""
     let bare = false
     if messages[0].role == "system" {
@@ -358,10 +388,11 @@ priv fn chat_from(template: str, t: Tokenizer) -> Chat {
     if template.len() == 0 { return .Unknown("the file has no chat template") }
     // Files write the same expression with either quote, and line breaks as themselves or as `\n`.
     let s = template.replace("\\n", "\n").replace("\"", "'")
-    let found = smollm3_from(template, s) ?? chatml_from(template, s) ?? llama3_from(template, s) ?? mistral_from(s) ?? zephyr_from(s)
-        ?? Chat.Unknown("the file's chat template is not one of the known kinds: ChatML, Llama 3, Mistral, Qwen3, SmolLM3, Zephyr")
+    let found = gemma_from(s) ?? smollm3_from(template, s) ?? chatml_from(template, s) ?? llama3_from(template, s) ?? mistral_from(s) ?? zephyr_from(s)
+        ?? Chat.Unknown("the file's chat template is not one of the known kinds: ChatML, Gemma 4, Llama 3, Mistral, Qwen3, SmolLM3, Zephyr")
     let needed: [str] = match found {
         .ChatMl(_) | .SmolLm3(_) => ["<|im_start|>", "<|im_end|>"]
+        .Gemma4 => ["<bos>", "<|turn>", "<turn|>", "<|think|>"]
         .Llama3(_) => ["<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>"]
         _ => []
     }
@@ -382,6 +413,14 @@ priv fn chatml_from(template: str, s: str) -> Option<Chat> {
     if s.starts_with("<|im_start|>") || s.contains("}<|im_start|>") { return .None }
     let tool_responses = s.contains("'\n<tool_response>\n'")
     if !tool_responses && s.contains("<tool_response>") { return .None }
+    if s.contains("render_content(message.content, true)|trim") && s.contains("last_query_index")
+        && s.contains("'<think>\n'") && s.contains("'<think>\n\n</think>\n\n'")
+        && has_any(s, ["enable_thinking is true", "enable_thinking is false"]) {
+        return .Some(.ChatMl(ChatMl {
+            bos: false, system: .None, tool_responses, thoughts: .Trimmed
+            think: "<think>\n", no_think: "<think>\n\n</think>\n\n", thinks: s.contains("enable_thinking is false")
+        }))
+    }
     let thoughts: Thoughts = if !s.contains("last_query_index") {
         .Keep
     } else if s.contains("'<tool_response>' in message.content") {

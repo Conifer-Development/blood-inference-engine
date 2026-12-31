@@ -19,6 +19,8 @@ pub struct Request {
     pub stops: Vec<str>
     /// Added to these tokens' logits.
     pub logit_bias: Vec<(u32, f32)> = []
+    /// Goes before the completion's first text, and no stop string is looked for in it.
+    pub opening: str = ""
 }
 
 /// Why a completion ended.
@@ -84,6 +86,7 @@ priv struct Job {
     decoder: bie.tok.StreamDecoder
     /// Decoded text not emitted yet, because a stop string may have started in it.
     held: str = ""
+    opening: str = ""
     /// The newest sampled token. It isn't in the cache until the next round runs it.
     last: u32 = 0
     /// Tokens sampled so far.
@@ -111,6 +114,9 @@ priv struct Slot {
 pub struct CacheCopy { pub src: u64, pub dst: u64, pub start: u64, pub end: u64 }
 
 pub struct Engine {
+    /// A recurrent cache can be continued or copied at its current end only.
+    /// No speculation: a missed guess would need a rewind.
+    pub recurrent: bool = false
     /// Opt in to prompt lookup when only one sequence is decoding.
     pub lookup: bool = false
     /// Never reuse one request's cache for another. Reuse is faster, and that speed tells a client whether
@@ -166,9 +172,9 @@ pub fn Engine.submit(mut e: Engine, move r: Request) fails { Refused } {
         return
     }
     let sampler = bie.sample.Sampler.new(r.params, r.prompt, r.logit_bias)
-    let Request { id, prompt, max_tokens, stops, .. } = move r
+    let Request { id, prompt, max_tokens, stops, opening, .. } = move r
     stops.retain { s => !s.is_empty() }
-    e.waiting.push(Job { id, prompt, max_tokens, stops, sampler, decoder: bie.tok.StreamDecoder.new() })
+    e.waiting.push(Job { id, prompt, max_tokens, stops, opening, sampler, decoder: bie.tok.StreamDecoder.new() })
 }
 
 /// Ends a request, waiting or running, and frees its slot at once. Its `Done` comes with the next round.
@@ -204,13 +210,13 @@ priv fn round<V: Vocab>(mut e: Engine, t: V, mut events: Vec<Event>, forward: ([
     for a in mut e.active {
         if a.job.made == 0 && !e.isolate {
             let before = e.slots[a.slot].cache.len()
-            reuse(mut e.slots, mut e.copies, a.slot, a.job.prompt)
+            reuse(mut e.slots, mut e.copies, a.slot, a.job.prompt, e.recurrent)
             a.job.reused += e.slots[a.slot].cache.len() - before
         }
     }
     e.admit()
     e.fill_batch()
-    let drafted = e.lookup && draft(mut e)
+    let drafted = e.lookup && !e.recurrent && draft(mut e)
     if e.batch.is_empty() { return }
     forward(e.copies, e.batch, mut e.logits)
     let row: u64 = 0
@@ -236,7 +242,7 @@ pub fn Engine.accept_draft(mut e: Engine, t: bie.tok.Tokenizer, id: u64, input: 
 }
 
 priv fn accept_extra<V: Vocab>(mut e: Engine, t: V, id: u64, input: bie.model.Step, row: u64, mut events: Vec<Event>) -> bool {
-    if !input.logits || e.vocab == 0 || row >= e.logits.len() / e.vocab || row < e.batch.count({ s => s.logits }) { return false }
+    if e.recurrent || !input.logits || e.vocab == 0 || row >= e.logits.len() / e.vocab || row < e.batch.count({ s => s.logits }) { return false }
     let .Some(k) = e.active.find_index({ a => a.job.id == id }) else { return false }
     let slot = e.active[k].slot
     if slot != input.slot.to_u64() || e.slots[slot].cache.len() != input.pos.to_u64()
@@ -271,8 +277,9 @@ priv fn Engine.admit(mut e: Engine) {
         let slot = pick_slot(e.slots, job.prompt)
         // The last prompt token always runs, since sampling needs its logits.
         let keep = if e.isolate { 0 } else { std.num.min(common_prefix(e.slots[slot].cache, job.prompt), job.prompt.len() - 1) }
+        if e.recurrent && keep != e.slots[slot].cache.len() { keep = 0 }
         e.slots[slot].cache.truncate(keep)
-        if !e.isolate { reuse(mut e.slots, mut e.copies, slot, job.prompt) }
+        if !e.isolate { reuse(mut e.slots, mut e.copies, slot, job.prompt, e.recurrent) }
         job.reused = e.slots[slot].cache.len()
         e.slots[slot].busy = true
         e.active.push(Active { slot, job })
@@ -283,13 +290,14 @@ priv fn Engine.admit(mut e: Engine) {
 // A few boilerplate tokens aren't worth delaying a prompt for another forward pass.
 priv const SHARE: u64 = 8
 
-priv fn reuse(mut slots: Vec<Slot>, mut copies: Vec<CacheCopy>, dst: u64, prompt: [u32]) {
+priv fn reuse(mut slots: Vec<Slot>, mut copies: Vec<CacheCopy>, dst: u64, prompt: [u32], recurrent: bool) {
     let start = slots[dst].cache.len()
     let end = start
     let src = dst
     for i in 0..slots.len() {
         if i == dst || slots[i].cache.len() <= end || end >= prompt.len() - 1 { continue }
         let n = std.num.min(common_prefix(slots[i].cache, prompt), prompt.len() - 1)
+        if recurrent && n != slots[i].cache.len() { continue }
         if n > end {
             src = i
             end = n
@@ -321,10 +329,21 @@ priv fn Engine.fill_batch(mut e: Engine) {
             let older = e.active[i]
             if older.job.made > 0 || e.isolate { continue }
             let shared = std.num.min(common_prefix(e.slots[older.slot].cache, a.job.prompt), end - 1)
+            if e.recurrent && shared != e.slots[older.slot].cache.len() { continue }
             if shared >= SHARE && shared > from { break true }
         } else { false }
         if defer_chunk { continue }
-        for at in from..std.num.min(end, from + (e.max_batch - e.batch.len())) {
+        let limit = std.num.min(end, from + (e.max_batch - e.batch.len()))
+        if e.recurrent && !e.isolate {
+            // Stop at a fork so younger prompts can claim the state before we advance it.
+            for i in k + 1..e.active.len() {
+                let next = e.active[i]
+                if next.job.made > 0 { continue }
+                let shared = std.num.min(common_prefix(a.job.prompt, next.job.prompt), next.job.prompt.len() - 1)
+                if shared >= from + SHARE && shared > e.slots[next.slot].cache.len() { limit = std.num.min(limit, shared) }
+            }
+        }
+        for at in from..limit {
             e.batch.push(e.slots[a.slot].append(a.slot, a.job.prompt[at], at + 1 == end))
         }
     }
@@ -409,7 +428,8 @@ priv fn Job.accept<V: Vocab>(mut j: Job, t: V, token: u32, ctx: u64, mut events:
     let settled = stop ?? (if finish is .None { j.held.len() - stop_overlap(j.held, j.stops) } else { j.held.len() })
     if settled > 0 {
         let rest = j.held[settled..].clone()
-        events.push(.Text { id: j.id, text: j.held[..settled].clone() })
+        events.push(.Text { id: j.id, text: "${j.opening}${j.held[..settled]}" })
+        j.opening = ""
         j.held = rest
     }
     finish

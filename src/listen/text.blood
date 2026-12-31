@@ -9,6 +9,9 @@ priv const STUCK: u64 = 20
 /// The longest text, in characters, whose repetition is looked for.
 priv const LOOP: u64 = 20
 
+/// The same for whole sentences.
+priv const LONG_LOOP: u64 = 100
+
 /// Splits what the model wrote into the language and the text, once the tag between them is there. The language is empty if the model
 /// heard no speech.
 priv fn split_tag(raw: str) -> Option<(str, str)> {
@@ -25,12 +28,15 @@ priv fn repeats(s: [std.text.Char], i: u64, k: u64) -> u64 {
     (end - i) / k
 }
 
+/// How often `k` characters must repeat: a sentence six times is as odd as a word twenty times.
+priv fn too_often(k: u64) -> u64 { if k <= LOOP { STUCK } else { 6 } }
+
 /// Whether the text ends in one that repeats without end.
 fn is_stuck(text: str) -> bool {
     let s: Vec<std.text.Char> = [c for c in text.chars()]
-    for k in 1..=LOOP {
-        if s.len() < k * STUCK { break }
-        if repeats(s, s.len() - k * STUCK, k) >= STUCK { return true }
+    for k in 1..=LONG_LOOP {
+        let times = too_often(k)
+        if s.len() >= k * times && repeats(s, s.len() - k * times, k) >= times { return true }
     }
     false
 }
@@ -43,10 +49,10 @@ fn unstuck(text: str) -> str {
     while i < s.len() {
         let skip: u64 = 1
         let keep: u64 = 1
-        for k in 1..=LOOP {
-            if i + k * STUCK > s.len() { break }
+        for k in 1..=LONG_LOOP {
+            if i + k * too_often(k) > s.len() { continue }
             let n = repeats(s, i, k)
-            if n >= STUCK {
+            if n >= too_often(k) {
                 skip = n * k
                 keep = k
                 break

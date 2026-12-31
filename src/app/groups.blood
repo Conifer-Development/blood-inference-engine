@@ -1,0 +1,65 @@
+/// What the control groups of a container or a service allow. Linux has two versions of them, and groups can be nested: the tightest counts.
+namespace bie.app
+
+/// The folders that may hold the limits of `kind`, "memory" or "cpu", for a process whose `/proc/self/cgroup` is `text`, and those
+/// around it. In a container the paths may be those of the host, which don't exist there, so the roots always come along.
+fn group_folders(text: str, kind: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in text.lines() {
+        let parts = std.text.splitn(line, ":", 3)
+        if parts.len() < 3 { continue }
+        let root = if parts[0] == "0" && parts[1] == "" { "/sys/fs/cgroup" } else if parts[1].split(",").contains(kind) { "/sys/fs/cgroup/$kind" } else { continue }
+        let path = parts[2].clone()
+        while path.len() > 1 && !path.contains("/..") {
+            found.push("$root$path")
+            path = path[..std.bytes.rfind_byte(path, '/') ?? 0].clone()
+        }
+    }
+    found.push("/sys/fs/cgroup")
+    found.push("/sys/fs/cgroup/$kind")
+    found
+}
+
+priv fn read_or_nothing(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+/// Bytes that the groups leave this process. `.None` if they set no limit.
+fn group_memory() -> Option<u64> needs { std.sys.Fs } {
+    let least: Option<u64> = .None
+    for folder in group_folders(read_or_nothing("/proc/self/cgroup"), "memory") {
+        for (max, used) in [("memory.max", "memory.current"), ("memory.limit_in_bytes", "memory.usage_in_bytes")] {
+            let limit = read_or_nothing("$folder/$max")
+            if limit == "" { continue }
+            let l = Limits { cgroup: limit, cgroup_used: read_or_nothing("$folder/$used"), cgroup_stat: read_or_nothing("$folder/memory.stat") }
+            if l.free() is .Some(n) { least = .Some(std.num.min(n, least ?? n)) }
+        }
+    }
+    least
+}
+
+/// The CPUs that a quota of `quota` microseconds in each `period` comes to, at least one. `.None` for no quota.
+priv fn cpus(quota: str, period: str) -> Option<u64> {
+    let q = (try std.num.parse_u64(quota.trim())).ok()?
+    let p = (try std.num.parse_u64(period.trim())).ok()?
+    if p == 0 { return .None }
+    .Some(std.num.max(q / p + (if q % p > 0 { 1 } else { 0 }), 1))
+}
+
+/// How many CPUs' worth of time the groups allow. More threads than that would only be stopped in the middle of their work.
+fn group_cpus() -> Option<u64> needs { std.sys.Fs } {
+    let least: Option<u64> = .None
+    for folder in group_folders(read_or_nothing("/proc/self/cgroup"), "cpu") {
+        let both = read_or_nothing("$folder/cpu.max").trim().split(" ")
+        let found = if both.len() == 2 { cpus(both[0], both[1]) } else { cpus(read_or_nothing("$folder/cpu.cfs_quota_us"), read_or_nothing("$folder/cpu.cfs_period_us")) }
+        if found is .Some(n) { least = .Some(std.num.min(n, least ?? n)) }
+    }
+    least
+}
+
+/// How often the kernel ended a process of these groups because memory ran out.
+fn group_kills() -> u64 needs { std.sys.Fs } {
+    let most: u64 = 0
+    for folder in group_folders(read_or_nothing("/proc/self/cgroup"), "memory") {
+        for file in ["memory.events", "memory.oom_control"] { most = std.num.max(most, number_after(read_or_nothing("$folder/$file"), "oom_kill ") ?? 0) }
+    }
+    most
+}

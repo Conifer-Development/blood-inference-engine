@@ -123,3 +123,61 @@ test "silu_mul matches f64 at every length to 40" {
     silu_mul(mut edge, [1.0, 1.0, 1.0])
     assert edge[0].abs() < 1.0e-30 && edge[1] == 200.0 && edge[2] == 0.0
 }
+
+test "BF16 keeps the upper bits of each float and the same dot reduction for short rows and tails" {
+    provide { std.tasks.PoolTasks } {
+        for d in [1u64, 7, 8, 32, 51, 128] {
+            let w = std.bytes.Bytes.new()
+            let values: Vec<f32> = []
+            let x = [(i.to_f32() - 2.0) / 19.0 for i in 0..2 * d]
+            for i in 0..3 * d {
+                let hi = ((i.to_f32() - 17.0) / 13.0).to_bits() >> 16
+                w.push_u16_le(hi.to_u16())
+                values.push(std.f32.from_bits(hi << 16))
+            }
+            let tmp = Vec.filled(3 * d, 0.0f32)
+            dequantize(.BF16, w, mut tmp.view_of_mut())
+            assert tmp == values
+            let y: [f32; 6] = [0.0; 6]
+            let s = Scratch.new()
+            matmul(.BF16, w, 3, d, x, 2, mut y, mut s)
+            for i in 0..6 {
+                let at = i % 3 * d
+                let k = i / 3 * d
+                assert y[i].to_bits() == twin_float_dot(values[at..at + d], x[k..k + d]).to_bits()
+            }
+        }
+    }
+}
+
+test "Q4_1 includes each block's minimum on both input paths" {
+    provide { std.tasks.PoolTasks } {
+        let w = std.bytes.Bytes.new()
+        let values: Vec<f32> = []
+        for b in 0..32 {
+            let min = b.to_f32() - 9.0
+            w.push_u16_le(0.5f32.to_f16().to_bits())
+            w.push_u16_le(min.to_f16().to_bits())
+            for i in 0..16 { w.push_byte((i + (15 - i) * 16).to_u8()) }
+            for i in 0..16 { values.push(0.5 * i.to_f32() + min) }
+            for i in 0..16 { values.push(0.5 * (15 - i).to_f32() + min) }
+        }
+        let tmp = Vec.filled(values.len(), 0.0f32)
+        dequantize(.Q4_1, w, mut tmp.view_of_mut())
+        assert tmp == values
+        for n in [1u64, 8] {
+            let x = [(i % 27).to_f32() for i in 0..n * 64]
+            let s = Scratch.new()
+            let y = Vec.filled(16 * n, 0.0f32)
+            let z = y.clone()
+            matmul(.Q4_1, w, 16, 64, x, n, mut y.view_of_mut(), mut s)
+            ready_rows(.Q4_1, s.unit(), w, 0, 16, x, [], 64, n, mut Pack.new(), mut z.view_of_mut())
+            assert y == z
+            for i in 0..y.len() {
+                let at = i % 16 * 64
+                let k = i / 16 * 64
+                assert y[i] == dot(values[at..at + 64], x[k..k + 64])
+            }
+        }
+    }
+}

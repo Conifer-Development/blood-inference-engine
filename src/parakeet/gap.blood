@@ -1,0 +1,36 @@
+/// Finds speech that the model passes over.
+///
+/// Where a part begins in the middle of speech, Parakeet can answer blank for seconds or to the end, though its
+/// second choice is a word it is sure of. After a word it goes on by itself. So one that was suggested in a long gap
+/// is taken, and decoding goes on from there.
+namespace bie.parakeet
+
+/// A gap this long is looked into: 1.52 s of rows of 80 ms.
+priv const LONG_GAP: u64 = 19
+
+/// The model often sees a word some rows before it writes it. Only one that did not come within 0.64 s is lost.
+priv const LATE: u64 = 8
+
+@derive(Copy)
+struct Lost { row: u64, label: u64, duration: u64, score: f64 }
+
+/// The rows since the last label, and the first label suggested in them.
+@derive(Copy)
+struct Gap { from: u64, hint: Option<Lost> = .None }
+
+/// Looks at a row that got a blank. `logits` are those of the labels, with the blank last.
+fn Gap.watch(mut g: Gap, logits: [f32], row: u64, duration: u64) {
+    if g.hint is .Some(_) { return }
+    let blank = logits.len()-1
+    let label = best(logits[0..blank])
+    if logits[blank]-logits[label] >= 4.0 || bie.hear.logprob(logits[0..blank], label) <= -0.5 { return }
+    g.hint = .Some(Lost { row, label, duration, score: bie.hear.logprob(logits, label) })
+}
+
+/// The lost label to go back to when `row` of `rows` is next.
+fn Gap.lost(g: Gap, row: u64, rows: u64, nothing_yet: bool) -> Option<Lost> {
+    let .Some(hint) = g.hint else { return .None }
+    let over = row >= rows
+    if row >= g.from+LONG_GAP && (over || row >= hint.row+LATE) || over && nothing_yet { return .Some(hint) }
+    .None
+}

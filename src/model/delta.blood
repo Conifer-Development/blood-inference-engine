@@ -1,0 +1,145 @@
+/// The gated delta rule (Yang et al., arxiv.org/abs/2412.06464).
+/// One worker owns a value head across the batch. Within a slot the recurrence
+/// always runs in token order, even when a prompt fills many batches.
+namespace bie.model
+
+priv struct DeltaWork {
+    qkv: Vec<f32> = []
+    z: Vec<f32> = []
+    alpha: Vec<f32> = []
+    beta: Vec<f32> = []
+    conv: Vec<f32> = []
+    a: Vec<f32> = []
+    dt: Vec<f32> = []
+    norm: Vec<f32> = []
+}
+
+priv struct DeltaHead {
+    /// [slot][linear layer][convolution history, state]
+    state: Vec<f32>
+    qkv: Vec<f32>
+    result: Vec<f32>
+}
+
+priv fn sigmoid(x: f32) -> f32 { (1.0 / (1.0 + std.f64.exp(-x.to_f64()))).to_f32() }
+
+/// The full attention query projection interleaves one gate after each head.
+fn gate_attention(qg: [f32], mut out: [f32], d: u64) {
+    for h in 0..out.len() / d {
+        let at = (2 * h + 1) * d
+        for j in 0..d { out[h * d + j] *= sigmoid(qg[at + j]) }
+    }
+}
+
+priv fn unpack(w: Weight, data: [u8], mut v: Vec<f32>) {
+    let n = w.cols * w.rows
+    grow(mut v, n)
+    bie.kernel.dequantize(w.t, span(w, data, []), mut v.slice_mut(0, n))
+}
+
+fn Model.delta_layer(m: Model, a: Delta, data: [u8], layer: u64, batch: [Step], mut c: Cache, mut w: Workspace)
+    needs { std.tasks.Tasks }
+{
+    let h = m.config.hybrid
+    let n = batch.len()
+    let d = m.config.dim
+    grow(mut w.delta.qkv, n * h.channels())
+    grow(mut w.delta.z, n * h.inner())
+    grow(mut w.delta.alpha, n * h.heads)
+    grow(mut w.delta.beta, n * h.heads)
+    let x = w.normed[0..n * d]
+    project(a.qkv, .None, data, m.tiles, x, n, mut w.delta.qkv.slice_mut(0, n * h.channels()), mut w.vector, mut w.kernel)
+    project(a.gate, .None, data, m.tiles, x, n, mut w.delta.z.slice_mut(0, n * h.inner()), mut w.vector, mut w.kernel)
+    project(a.alpha, .None, data, m.tiles, x, n, mut w.delta.alpha.slice_mut(0, n * h.heads), mut w.vector, mut w.kernel)
+    project(a.beta, .None, data, m.tiles, x, n, mut w.delta.beta.slice_mut(0, n * h.heads), mut w.vector, mut w.kernel)
+    unpack(a.conv, data, mut w.delta.conv)
+    unpack(a.a, data, mut w.delta.a)
+    unpack(a.dt, data, mut w.delta.dt)
+    unpack(a.norm, data, mut w.delta.norm)
+    run_heads(m.config, layer, batch, w.delta, mut c.recurrent, mut w.mixed)
+    bie.kernel.silu_mul(mut w.delta.z.slice_mut(0, n * h.inner()), w.mixed[0..n * h.inner()])
+    let _ = std.slice.copy_from(mut w.mixed.slice_mut(0, n * h.inner()), w.delta.z[0..n * h.inner()])
+}
+
+priv fn run_heads(cfg: Config, layer: u64, batch: [Step], w: DeltaWork, mut heads: Vec<DeltaHead>, mut out: Vec<f32>)
+    needs { std.tasks.Tasks }
+{
+    let h = cfg.hybrid
+    let d = h.width
+    std.tasks.par_for_chunks_mut(mut heads.view_of_mut(), 1) { j, mut head =>
+        advance(mut head[0], cfg, layer, batch, w, j)
+    }
+    for i in 0..batch.len() {
+        for j in 0..h.heads {
+            let at = (i * h.heads + j) * d
+            let _ = std.slice.copy_from(mut out.slice_mut(at, at + d), heads[j].result[i * d..(i + 1) * d])
+        }
+    }
+}
+
+priv fn convolution(x: [f32], kernel: [f32], mut previous: [f32], mut y: [f32]) {
+    let d = x.len()
+    for j in 0..d {
+        let v = previous[j] * kernel[4 * j] + previous[d + j] * kernel[4 * j + 1]
+            + previous[2 * d + j] * kernel[4 * j + 2] + x[j] * kernel[4 * j + 3]
+        y[j] = v * sigmoid(v)
+        previous[j] = previous[d + j]
+        previous[d + j] = previous[2 * d + j]
+        previous[2 * d + j] = x[j]
+    }
+}
+
+priv fn unit_length(mut x: [f32], scale: f32) {
+    let s = scale / std.f32.sqrt(bie.kernel.dot(x, x) + 0.000001)
+    for v in mut x { v *= s }
+}
+
+/// Decay the old association, correct the error in its prediction of v,
+/// then read the new association at q. One row per value coordinate.
+fn update_delta(mut state: [f32], q: [f32], k: [f32], v: [f32], decay: f32, beta: f32, mut y: [f32]) {
+    let d = k.len()
+    for i in 0..d {
+        let at = i * d
+        let change = beta * (v[i] - decay * bie.kernel.dot(state[at..at + d], k))
+        let j: u64 = 0
+        let a = std.simd.f32x8.splat(decay)
+        let b = std.simd.f32x8.splat(change)
+        while j + 8 <= d {
+            let r = a * std.simd.f32x8.load_slice(state, at + j)
+            std.simd.f32x8.store_slice(std.simd.f32x8.fma(b, std.simd.f32x8.load_slice(k, j), r), mut state, at + j)
+            j += 8
+        }
+        while j < d {
+            state[at + j] = decay * state[at + j] + change * k[j]
+            j += 1
+        }
+        y[i] = bie.kernel.dot(state[at..at + d], q)
+    }
+}
+
+priv fn advance(mut head: DeltaHead, cfg: Config, layer: u64, batch: [Step], w: DeltaWork, j: u64) {
+    let h = cfg.hybrid
+    let d = h.width
+    let group = j % h.groups
+    grow(mut head.result, batch.len() * d)
+    for i in 0..batch.len() {
+        let at = batch[i].slot.to_u64() * cfg.head_state() + layer * h.stride()
+        let state = head.state.slice_mut(at, at + h.stride())
+        if batch[i].pos == 0 { for x in mut state { x = 0.0 } }
+        let qkv = head.qkv.view_of_mut()
+        for (part, channel) in [(0u64, group), (1u64, h.groups + group), (2u64, 2 * h.groups + j)] {
+            let from = i * h.channels() + channel * d
+            convolution(w.qkv[from..from + d], w.conv[channel * d * 4..(channel + 1) * d * 4],
+                mut state[part * 3 * d..(part + 1) * 3 * d], mut qkv[part * d..(part + 1) * d])
+        }
+        unit_length(mut qkv[..d], 1.0 / std.f32.sqrt(d.to_f32()))
+        unit_length(mut qkv[d..2 * d], 1.0)
+        let dt = (w.alpha[i * h.heads + j] + w.dt[j]).to_f64()
+        let softplus = if dt > 20.0 { dt } else { std.f64.ln(1.0 + std.f64.exp(dt)) }
+        let decay = std.f64.exp(w.a[j].to_f64() * softplus).to_f32()
+        let beta = sigmoid(w.beta[i * h.heads + j])
+        let y = head.result.slice_mut(i * d, (i + 1) * d)
+        update_delta(mut state[9 * d..], qkv[..d], qkv[d..2 * d], qkv[2 * d..], decay, beta, mut y)
+        rms_scale(mut y, w.norm[0..d], cfg.rms_eps)
+    }
+}

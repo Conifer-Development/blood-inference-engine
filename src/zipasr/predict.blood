@@ -1,0 +1,160 @@
+/// Prediction from recent symbols. Some Zipformers add an LSTM residual,
+/// while Zapformer combines the last four grouped convolutions.
+namespace bie.zipasr
+
+priv struct History {
+    last: u64 = 0
+    seen: u64 = 0
+    prior: u64 = 0
+    past: [f32;1536] = [0.0;1536]
+    h: [f32; 512] = [0.0; 512]
+    c: [f32; 512] = [0.0; 512]
+    pred: [f32; 512] = [0.0; 512]
+}
+
+priv fn sigmoid8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let e = negative_exp(-x.abs())
+    let one = broadcast(1.0)
+    std.simd.f32x8.select(x < broadcast(0.0), e, one)/(one+e)
+}
+
+priv fn tanh8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let e = negative_exp(broadcast(-2.0)*x.abs())
+    let one = broadcast(1.0)
+    let v = (one-e)/(one+e)
+    std.simd.f32x8.select(x < broadcast(0.0), -v, v)
+}
+
+priv fn remember(m: Memory, x: [f32], mut s: History, mut conv: [f32]) {
+    let z: [f32; 2048] = [0.0; 2048]
+    run_int(m.input, x, mut z, false)
+    run_int(m.hidden, s.h, mut z, true)
+    for j in 0..64u64 {
+        let p = j*8
+        let input = sigmoid8(load8(z,p))
+        let forget = sigmoid8(load8(z,512+p))
+        let cell = forget*load8(s.c,p)+input*tanh8(load8(z,1024+p))
+        store8(mut s.c,p,cell)
+        store8(mut s.h,p,sigmoid8(load8(z,1536+p))*tanh8(cell))
+    }
+    run_int(m.proj, s.h, mut z[0..512], false)
+    bie.kernel.axpy(m.gate, z[0..512], mut conv)
+}
+
+priv fn predict(d: Predictor, lang: u64, id: u64, mut state: History) {
+    let v: [f32; 512] = [0.0; 512]
+    let context = if d.second.is_empty() { 2u64 } else { 3u64 }
+    let ids = [state.prior,state.last,id]
+    for i in 0..512u64 {
+        let a: f32 = 0.0
+        for t in 0..context {
+            if state.seen+t+1 < context { continue }
+            for j in 0..4u64 {
+                let k = i/4*4+j
+                a += d.embed[ids[3-context+t]*512+k]*d.conv[(i*4+j)*context+t]
+            }
+        }
+        v[i] = std.num.max(a,0.0)
+    }
+    for m in d.second {
+        let x: [f32;512] = [0.0;512]
+        let z: [f32;512] = [0.0;512]
+        for j in 0..512u64 {
+            let a = m.bias[j]
+            for t in 0..3u64 { a += state.past[t*512+j]*m.taps[j*4+t] }
+            x[j] = a+v[j]*m.taps[j*4+3]
+            state.past[j] = state.past[512+j]
+            state.past[512+j] = state.past[1024+j]
+            state.past[1024+j] = v[j]
+        }
+        run_int(m.up,x,mut z,false)
+        silu_all(mut z[256..512])
+        for j in 0..256u64 { z[j] *= z[256+j] }
+        run_int(m.down,z[0..256],mut x,false)
+        bie.kernel.axpy(m.gate,x,mut v)
+    }
+    for m in d.memory { remember(m, d.embed.view_of()[id*512..id*512+512], mut state, mut v) }
+    if !d.lang.is_empty() { bie.kernel.axpy(1.0, d.lang.view_of()[lang*512..lang*512+512], mut v) }
+    run_int(d.proj, v, mut state.pred, false)
+    state.prior = state.last
+    state.last = id
+    state.seen += 1
+}
+
+priv fn best(logits: [f32]) -> u64 fails { Error } {
+    let win: u64 = 0
+    for i in 0..logits.len() {
+        if !logits[i].is_finite() { fail Error { message: "non-finite TinyASR score" } }
+        if logits[i] > logits[win] { win = i }
+    }
+    win
+}
+
+/// Keep the common symbols and the requested language. Earlier multilingual
+/// packs also allow the first (English) block for code switching.
+priv fn join(t: Tiny, lang: u64, row: [f32], s: History, mut logits: Vec<f32>) -> (u64,u64) fails { Error } {
+    let d = t.decoder
+    let x: [f32; 512] = [0.0; 512]
+    for j in 0..64u64 {
+        let p = j*8
+        store8(mut x, p, tanh8(load8(row,p)+load8(s.pred,p)))
+    }
+    let q: [u8; 4112] = [0; 4112]
+    let scale = encode_row(x, mut q, d.out.unit)
+    let prefix = if lang != 0 && t.english { 32+t.block } else { 32u64 }
+    let start = if d.out.d == 32+t.block { 32u64 } else { 32+lang*t.block }
+    let stride = q_stride(512,d.out.unit)
+    stripe_int(d.out, q, stride, [scale], 1, 0, prefix, mut logits.slice_mut(0,prefix))
+    stripe_int(d.out, q, stride, [scale], 1, start, t.block, mut logits.slice_mut(prefix,prefix+t.block))
+    let win = best(logits.view_of()[0..prefix+t.block])?
+    let step: u64 = 1
+    if !d.duration.is_empty() {
+        let times: [f32; 5] = [0.0; 5]
+        for i in 0..5u64 { times[i] = d.bias[i]+bie.kernel.dot(x,d.duration.view_of()[i*512..i*512+512]) }
+        step = best(times)?
+    }
+    (win, step)
+}
+
+priv fn accept(mut words: Vec<bie.hear.Word>, piece: str, id: u64, frame: u64, score: f64, mut boundary: bool) {
+    if piece.starts_with("<") && piece.ends_with(">") { return }
+    let start = piece.starts_with("▁")
+    let text = if start { piece[3..piece.len()].clone() } else { piece.clone() }
+    if text.is_empty() { boundary = true; return }
+    if start || boundary || words.is_empty() {
+        words.push(bie.hear.Word { text: "", start: frame*40, end: frame*40 })
+    }
+    boundary = false
+    let i = words.len()-1
+    words[i].text.push(text)
+    words[i].tokens.push(id.to_u32())
+    words[i].end = frame*40
+    words[i].logprob += score
+}
+
+/// Some checkpoints close a quote at the end of nearly every recording.
+/// Keep paired quotes and remove just an unmatched final one.
+priv fn close_quotes(mut words: Vec<bie.hear.Word>) {
+    if words.is_empty() { return }
+    let last = words.len()-1
+    if !words[last].text.ends_with("\"") { return }
+    let open = false
+    for word in words {
+        for ch in word.text.chars() { if ch == '"' { open = !open } }
+    }
+    if open {
+        let n = words[last].text.len()
+        if n == 1 { words.truncate(last) }
+        else { words[last].text = words[last].text[0..n-1].clone() }
+    }
+}
+
+/// One 1–20 second part, with word boundaries relative to the part.
+pub fn Tiny.hear(t: Tiny, lang: u64, features: [f32], timed: bool, mut w: Workspace, mut rows: Vec<f32>) -> Vec<bie.hear.Word> needs { std.tasks.Tasks } fails { Error } {
+    if lang >= t.languages.len() { fail Error { message: "unknown TinyASR language" } }
+    let n = match t.encoder {
+        .Zip(e) => encode_zip(e, [], features, t.lang.view_of()[lang*192..lang*192+192], mut w, mut rows)?,
+        .Zap(e) => encode_zap(e, features, t.lang.view_of()[lang*256..lang*256+256], mut w, mut rows)?,
+    }
+    search(t,lang,rows.view_of()[0..n*512],timed)?
+}

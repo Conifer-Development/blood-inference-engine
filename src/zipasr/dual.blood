@@ -1,0 +1,46 @@
+/// TinyASR's chunk-causal Zipformer in full-context mode. The entire part
+/// is one chunk. Near either edge, the centered filter has a learned gain.
+namespace bie.zipasr
+
+priv fn dual_filter(f: bie.safe.File, mut data: Loader, name: str, d: u64, k: u64, read: (u64, u64, mut std.bytes.Bytes) -> Result<(), Error>) -> Depth fails { Error } {
+    let both = depth(f, mut data, "$name.chunkwise_conv", [d, 1, k], read)?
+    let past = depth(f, mut data, "$name.causal_conv", [d, 1, k/2+1], read)?
+    let scale = read_tensor(f, mut data, "$name.chunkwise_conv_scale", [2, d, k], read)?
+    for side in 0..2u64 {
+        for t in 0..k {
+            for j in 0..d { both.edges.push(scale[(side*d+j)*k+t]) }
+        }
+    }
+    let Depth { taps, bias, .. } = move past
+    both.causal = move taps
+    both.causal_bias = move bias
+    move both
+}
+
+priv fn dual_rows(f: Depth, x: [f32], stride: u64, n: u64, start: u64, mut dst: [f32]) {
+    let d = f.bias.len()
+    let taps = f.taps.len()/d
+    let half = taps/2
+    for row in 0..dst.len()/d {
+        let i = start + row
+        let lo = if i < half { half-i } else { 0u64 }
+        let hi = std.num.min(taps, n+half-i)
+        for j in 0..d/8 {
+            let p = j*8
+            let a = load8(f.causal_bias, p)
+            let b = load8(f.bias, p)
+            for t in lo..=half {
+                let v = load8(x, (i+t-half)*stride+p)
+                a = madd(v, load8(f.causal, t*d+p), a)
+                b = madd(v, load8(f.taps, t*d+p), b)
+            }
+            for t in half+1..hi {
+                b = madd(load8(x, (i+t-half)*stride+p), load8(f.taps, t*d+p), b)
+            }
+            let gain = broadcast(1.0)
+            if i < taps { gain += load8(f.edges, i*d+p) }
+            if n-i <= taps { gain += load8(f.edges, (2*taps-(n-i))*d+p) }
+            store8(mut dst, row*d+p, swoosh8(madd(b, gain, a), false))
+        }
+    }
+}

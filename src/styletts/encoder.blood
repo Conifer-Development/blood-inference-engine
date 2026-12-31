@@ -1,0 +1,319 @@
+/// Shared token-rate encoder building blocks: ALBERT, bidirectional LSTM,
+/// layer normalization, style concatenation and duration alignment.
+namespace bie.styletts
+
+pub struct Affine { pub weight: Vec<f32>, pub bias: Vec<f32> }
+pub struct Layer { pub conv: Filter, pub norm: Affine }
+pub struct Direction { pub input: Filter, pub recurrent: Filter }
+pub struct Lstm { pub dirs: Vec<Direction> }
+
+pub struct Bert {
+    pub word: Vec<f32>
+    pub position: Vec<f32>
+    pub segment: Vec<f32>
+    pub norm: Affine
+    pub embed: Filter
+    pub qkv: Filter
+    pub project: Filter
+    pub attention: Affine
+    pub expand: Filter
+    pub contract: Filter
+    pub output: Affine
+    pub reduce: Filter
+}
+
+pub struct Encoder {
+    pub panels: Vec<f32> = []
+    pub x: Vec<f32> = []
+    pub y: Vec<f32> = []
+    pub qkv: Vec<f32> = []
+    pub a: Vec<f32> = []
+    pub b: Vec<f32> = []
+    pub gates: Vec<f32> = []
+    pub text: Vec<f32> = []
+    pub durations: Vec<u64> = []
+    pub shared: Vec<f32> = []
+    pub aligned: Vec<f32> = []
+}
+
+pub fn layer_norm(mut row: [f32], weight: [f32], bias: [f32], eps: f32, leaky: bool) {
+    let sum: f32 = 0.0
+    for v in row { sum += v }
+    let mean = sum / row.len().to_f32()
+    let sq: f32 = 0.0
+    for v in row { sq += (v - mean) * (v - mean) }
+    let scale = 1.0 / (sq / row.len().to_f32() + eps).sqrt()
+    for j in 0..row.len() {
+        let z = (row[j] - mean) * scale * weight[j] + bias[j]
+        row[j] = if leaky && z < 0.0 { 0.2 * z } else { z }
+    }
+}
+
+pub fn normalize(mut x: Vec<f32>, n: u64, norm: Affine, leaky: bool) {
+    let d = norm.bias.len()
+    for t in 0..n {
+        layer_norm(mut x.slice_mut(t*d, (t+1)*d), norm.weight, norm.bias, if leaky { 1e-5 } else { 1e-12 }, leaky)
+    }
+}
+
+pub fn attention(qkv: [f32], n: u64, h: u64, mut y: Vec<f32>) needs { std.tasks.Tasks } {
+    let width = std.tasks.Tasks.width()
+    let chunk = (n + width - 1) / width
+    grow(mut y, n * h)
+    std.tasks.par_for_chunks_mut(mut y.slice_mut(0, n * h), chunk * h) { part, mut dst =>
+        let score: [f32; 512] = [0.0; 512]
+        for i in 0..dst.len() / h {
+            for head in 0..h / 64 {
+                let off = head * 64
+                let a = (i + part * chunk) * 3*h + off
+                for j in 0..n {
+                    let b = (3*j+1)*h + off
+                    score[j] = bie.kernel.dot(qkv[a..a+64], qkv[b..b+64]) * 0.125
+                }
+                bie.kernel.softmax(mut score[0..n])
+                let at = i * h + off
+                for k in 0..64u64 { dst[at + k] = 0.0 }
+                for j in 0..n {
+                    let b = (3*j+2)*h + off
+                    bie.kernel.axpy(score[j], qkv[b..b+64], mut dst[at..at+64])
+                }
+            }
+        }
+    }
+}
+
+pub fn transformer(m: Bert, ids: [u32], mut e: Encoder) needs { std.tasks.Tasks } {
+    let n = ids.len()
+    let h = m.embed.d
+    grow(mut e.a, n * 128)
+    for i in 0..n {
+        for j in 0..128u64 {
+            e.a[i*128+j] = m.word[ids[i].to_u64()*128+j] + m.segment[j] + m.position[i*128+j]
+        }
+    }
+    normalize(mut e.a, n, m.norm, false)
+    project(m.embed, e.a, n, mut e.panels, mut e.x)
+    for _layer in 0..12 {
+        project(m.qkv, e.x, n, mut e.panels, mut e.qkv)
+        attention(e.qkv, n, h, mut e.a)
+        project(m.project, e.a, n, mut e.panels, mut e.y)
+        for j in 0..n*h { e.y[j] += e.x[j] }
+        normalize(mut e.y, n, m.attention, false)
+        project_rows(m.expand, e.y, n, true, mut e.panels, mut e.b)
+        project(m.contract, e.b, n, mut e.panels, mut e.x)
+        for j in 0..n*h { e.x[j] += e.y[j] }
+        normalize(mut e.x, n, m.output, false)
+    }
+    project(m.reduce, e.x, n, mut e.panels, mut e.y)
+}
+
+@inline(always)
+pub fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + (-x).exp()) }
+
+/// Four adjacent panels consume the same hidden state. Keep eight
+/// independent sums live, including the input projection as the initial term.
+@overflow(wrap)
+priv fn gates64(hidden: [f32], w: [f32], mut dst: [f32]) {
+    let span = hidden.len() * 16
+    let (a, b) = (get8(dst, 0), get8(dst, 8))
+    let (c, d) = (get8(dst, 16), get8(dst, 24))
+    let (e, f) = (get8(dst, 32), get8(dst, 40))
+    let (g, h) = (get8(dst, 48), get8(dst, 56))
+    let w0 = w[0..span]
+    let w1 = w[span..2*span]
+    let w2 = w[2*span..3*span]
+    let w3 = w[3*span..4*span]
+    for i in 0..hidden.len() {
+        let x = splat(hidden[i])
+        a = fma(x, get8(w0, i*16), a)
+        b = fma(x, get8(w0, i*16+8), b)
+        c = fma(x, get8(w1, i*16), c)
+        d = fma(x, get8(w1, i*16+8), d)
+        e = fma(x, get8(w2, i*16), e)
+        f = fma(x, get8(w2, i*16+8), f)
+        g = fma(x, get8(w3, i*16), g)
+        h = fma(x, get8(w3, i*16+8), h)
+    }
+    put8(mut dst, 0, a)
+    put8(mut dst, 8, b)
+    put8(mut dst, 16, c)
+    put8(mut dst, 24, d)
+    put8(mut dst, 32, e)
+    put8(mut dst, 40, f)
+    put8(mut dst, 48, g)
+    put8(mut dst, 56, h)
+}
+
+/// Compute the input terms for all times together. The recurrence only
+/// reads the preceding hidden state. Gate order in the file is I, F, G, O.
+/// Supports hidden sizes up to 256 per direction.
+pub fn recurrent(m: Lstm, x: [f32], n: u64, mut gates: Vec<f32>, mut y: Vec<f32>) needs { std.tasks.Tasks } {
+    let h = m.dirs[0].recurrent.c
+    grow(mut y, n * h * 2)
+    for direction in 0..2u64 {
+        let r = m.dirs[direction].recurrent
+        apply(m.dirs[direction].input, x, n, mut gates)
+        let cell: [f32; 256] = [0.0; 256]
+        let hidden: [f32; 256] = [0.0; 256]
+        for j in 0..n {
+            let t = if direction == 0 { j } else { n - 1 - j }
+            let base = t * 4 * h
+            for p in 0..4*h/64 {
+                let i = base + p * 64
+                gates64(hidden[0..h], r.weights.view_of()[p*h*64..(p+1)*h*64], mut gates.slice_mut(i, i+64))
+            }
+            for p in (4*h/64)*4..4*h/16 {
+                let i = base + p * 16
+                let (a, b) = accumulate(hidden[0..h], r.weights.view_of()[p*h*16..(p+1)*h*16], get8(gates, i), get8(gates, i+8))
+                put8(mut gates.view_of_mut(), i, a)
+                put8(mut gates.view_of_mut(), i+8, b)
+            }
+            for block in 0..h/8 {
+                let k = block * 8
+                let i = base + k
+                let state = sigmoid8(get8(gates, i+h)) * get8(cell, k) +
+                    sigmoid8(get8(gates, i)) * tanh8(get8(gates, i+2*h))
+                let value = sigmoid8(get8(gates, i+3*h)) * tanh8(state)
+                put8(mut cell, k, state)
+                put8(mut hidden, k, value)
+                put8(mut y.view_of_mut(), (t*2+direction)*h+k, value)
+            }
+        }
+    }
+}
+
+pub fn project_style(fc: Affine, style: [f32], mut params: [f32]) {
+    for i in 0..fc.bias.len() {
+        params[i] = fc.bias[i] + bie.kernel.dot(fc.weight.view_of()[i*128..(i+1)*128], style)
+    }
+}
+
+pub fn append_style(x: [f32], n: u64, d: u64, style: [f32], mut y: Vec<f32>) {
+    grow(mut y, n * (d + 128))
+    for i in 0..n {
+        let at = i * (d + 128)
+        for j in 0..d { y[at+j] = x[i*d+j] }
+        for j in 0..128u64 { y[at+d+j] = style[j] }
+    }
+}
+
+pub fn align(x: [f32], d: u64, times: [u64], frames: u64, mut y: Vec<f32>) {
+    grow(mut y, frames * d)
+    let at: u64 = 0
+    for i in 0..times.len() {
+        for _j in 0..times[i] {
+            for k in 0..d { y[at+k] = x[i*d+k] }
+            at += d
+        }
+    }
+}
+
+/// Shared StyleTTS 2 text/BERT/duration encoder pass returning aligned frame count.
+pub fn encode(
+    d: u64, text: [f32], cnn: [Layer], phonemes: Lstm, bert: Bert,
+    context: [Lstm], conditioning: [Affine], timing: Lstm, duration: Filter, shared: Lstm,
+    ids: [u32], style: [f32], speed: f32, mut e: Encoder,
+) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    let n = ids.len()
+    grow(mut e.x, n * d)
+    for i in 0..n {
+        let base = ids[i].to_u64() * d
+        for j in 0..d { e.x[i*d+j] = text[base+j] }
+    }
+    for layer in cnn {
+        apply(layer.conv, e.x, n, mut e.y)
+        normalize(mut e.y, n, layer.norm, true)
+        std.mem.swap(mut e.x, mut e.y)
+    }
+    recurrent(phonemes, e.x, n, mut e.gates, mut e.text)
+    transformer(bert, ids, mut e)
+    append_style(e.y, n, d, style, mut e.x)
+    for i in 0..context.len() {
+        recurrent(context[i], e.x, n, mut e.gates, mut e.y)
+        let params: [f32; 1024] = [0.0; 1024]
+        project_style(conditioning[i], style, mut params[0..2*d])
+        for j in 0..d { params[j] += 1.0 }
+        for t in 0..n {
+            layer_norm(mut e.y.slice_mut(t*d, (t+1)*d), params[0..d], params[d..2*d], 1e-5, false)
+        }
+        append_style(e.y, n, d, style, mut e.x)
+    }
+    recurrent(timing, e.x, n, mut e.gates, mut e.y)
+    apply(duration, e.y, n, mut e.a)
+    let frames: u64 = 0
+    e.durations.clear()
+    for i in 0..n {
+        let sum: f32 = 0.0
+        for j in 0..50u64 { sum += sigmoid(e.a[i*50+j]) }
+        let len = (sum / speed).round_ties_even()
+        if !len.is_finite() || len > 4096.0 { fail Error { message: "invalid duration" } }
+        let repeat = std.num.max(1, len.to_u64())
+        e.durations.push(repeat)
+        frames += repeat
+    }
+    // The graph has global instance norms. Bound the size of a single
+    // utterance before any duration-dependent allocation (102.4 seconds).
+    if frames > 4096 { fail Error { message: "split the utterance into shorter sentences" } }
+    align(e.x, d + 128, e.durations, frames, mut e.a)
+    recurrent(shared, e.a, frames, mut e.gates, mut e.shared)
+    align(e.text, d, e.durations, frames, mut e.aligned)
+    frames
+}
+
+/// Only shared, aligned and durations outlive the encoder. Exchange
+/// the dead vectors before and after decode so each phase can keep
+/// its own names and the next utterance reuses the same allocations.
+pub fn exchange_scratch(mut e: Encoder, mut d: Decoder) {
+    std.mem.swap(mut e.qkv, mut d.norm)
+    std.mem.swap(mut e.b, mut d.tmp)
+    std.mem.swap(mut e.gates, mut d.pool)
+    std.mem.swap(mut e.a, mut d.x)
+    std.mem.swap(mut e.panels, mut d.skip)
+    std.mem.swap(mut e.text, mut d.features)
+}
+
+pub fn copy_parallel(src: [f32], mut dst: Vec<f32>, size: u64) needs { std.tasks.Tasks } {
+    grow(mut dst, size)
+    std.tasks.par_for_chunks_mut(mut dst.slice_mut(0, size), 16384) { part, mut out =>
+        for j in 0..out.len() / 8 {
+            put8(mut out, j * 8, get8(src, part * 16384 + j * 8))
+        }
+    }
+}
+
+/// Lambert's continued fraction for tanh through denominator 25, collected
+/// into even polynomials. Outside [-9,9] the float32 result saturates.
+@inline(always)
+pub fn tanh8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let x = std.simd.f32x8.clamp(v, -9.0, 9.0)
+    let z = x * x
+    let a = z + splat(4095.0)
+    let b = fma(z, splat(91.0), splat(120120.0))
+    a = fma(a, z, splat(2552550.0))
+    b = fma(b, z, splat(41351310.0))
+    a = fma(a, z, splat(523783260.0))
+    b = fma(b, z, splat(5237832600.0))
+    a = fma(a, z, splat(41247931725.0))
+    b = fma(b, z, splat(252070693875.0))
+    a = fma(a, z, splat(1159525191825.0))
+    b = fma(b, z, splat(3794809718700.0))
+    a = fma(a, z, splat(7905853580625.0))
+    b = fma(b, z, splat(7905853580625.0))
+    std.simd.f32x8.clamp(x * a / b, -1.0, 1.0)
+}
+
+@overflow(wrap)
+pub fn gelu(mut x: [f32]) {
+    let i: u64 = 0
+    while i < x.len() {
+        let v = get8(x, i)
+        let u = splat(0.79788456) * fma(splat(0.044715) * v, v * v, v)
+        put8(mut x, i, splat(0.5) * v * (splat(1.0) + tanh8(u)))
+        i += 8
+    }
+}
+
+@inline(always)
+pub fn sigmoid8(x: simd<f32, 8>) -> simd<f32, 8> {
+    splat(0.5) * (splat(1.0) + tanh8(x * splat(0.5)))
+}

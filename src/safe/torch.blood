@@ -21,7 +21,8 @@ pub fn open(data: [u8]) -> File fails { Error } {
 /// Whether `data` starts like a zip archive, which is what `torch.save` writes.
 pub fn is_torch(data: [u8]) -> bool { data.len() >= 4 && std.bytes.load_u32_le(data, 0) == 0x04034b50 }
 
-/// Index of a checkpoint that holds one dictionary of plain tensors, at its top or under one name such as `model`.
+/// Index of a checkpoint that holds one tensor, a dictionary of plain tensors, or a dictionary of named sub-dictionaries
+/// (such as Kokoro's `bert`/`decoder` sections). A single-entry wrapper dictionary (such as `model`) is unwrapped without a prefix.
 /// The tensors must be dense and must not share bytes. Offsets count from the start of the file.
 pub fn parse_torch(data: [u8]) -> File fails { Error } {
     let zip = archive(data)?
@@ -477,36 +478,75 @@ priv fn Machine.storage(mut m: Machine) fails { Error } {
     m.push(.Bytes { entry: at, kind })?
 }
 
-/// The dictionary of tensors, which is the root or the only value in it.
+/// The tensor or dictionary of tensors at the root, including one level of sub-dictionaries.
 priv fn Machine.tensors_of(mut m: Machine, root: Value) -> File fails { Error } {
-    let .Dict(dict) = root else { fail Error { message: "the checkpoint holds something other than a dictionary" } }
     let tensors = std.mem.take(mut m.tensors)
+    if root is .Tensor(t) {
+        tensors[t].name = "tensor"
+        return File { entries: [tensors[t].clone()] }
+    }
+    let .Dict(dict) = root else { fail Error { message: "the checkpoint holds something other than a dictionary or tensor" } }
     let inside: u64 = 0
     for i in m.items {
         if i.dict == dict { inside += 1 }
     }
     if inside == 1 {
         for i in m.items {
-            if i.dict == dict && i.value is .Dict(d) {
+            if i.dict == dict && i.value is .Dict(d) && d != dict {
                 dict = d
                 break
             }
         }
     }
+    // Maps a direct sub-dictionary id to its key byte range in `m.program` (`len > 0` means active).
+    let sub_prefix: Vec<(u64, u64)> = Vec.filled(m.dicts, (0, 0))
+    let has_subs = false
     let name_bytes: u64 = 0
     for i in m.items {
         if i.dict != dict { continue }
         let .Text { from, len } = i.key else { fail Error { message: "refused the checkpoint: a tensor's name is not text" } }
-        let .Tensor(t) = i.value else {
-            fail Error { message: "refused the checkpoint: ${shown(m.program[from..from + len])} is not a tensor" }
-        }
-        if len == 0 || !tensors[t].name.is_empty() {
+        if len == 0 {
             fail Error { message: "refused the checkpoint: ${shown(m.program[from..from + len])} has no name of its own" }
         }
-        if len > m.program.len() - name_bytes { fail Error { message: "duplicate tensor name in the checkpoint" } }
-        name_bytes += len
-        let name = std.text.from_utf8_slice(m.program[from..from + len]) catch { _ => fail bad("a name that is not UTF-8") }
-        tensors[t].name = move name
+        match i.value {
+            .Tensor(t) => {
+                if !tensors[t].name.is_empty() {
+                    fail Error { message: "refused the checkpoint: ${shown(m.program[from..from + len])} has no name of its own" }
+                }
+                if len > m.program.len() - name_bytes { fail Error { message: "duplicate tensor name in the checkpoint" } }
+                name_bytes += len
+                let name = std.text.from_utf8_slice(m.program[from..from + len]) catch { _ => fail bad("a name that is not UTF-8") }
+                tensors[t].name = move name
+            }
+            .Dict(sub) => {
+                if sub == dict || sub_prefix[sub].1 != 0 {
+                    fail Error { message: "refused the checkpoint: ${shown(m.program[from..from + len])} is not a tensor" }
+                }
+                std.bytes.validate_utf8(m.program[from..from + len]) catch { _ => fail bad("a name that is not UTF-8") }
+                sub_prefix[sub] = (from, len)
+                has_subs = true
+            }
+            _ => fail Error { message: "refused the checkpoint: ${shown(m.program[from..from + len])} is not a tensor" }
+        }
+    }
+    if has_subs {
+        for i in m.items {
+            let (p_from, p_len) = sub_prefix[i.dict]
+            if p_len == 0 { continue }
+            let .Text { from, len } = i.key else { fail Error { message: "refused the checkpoint: a tensor's name is not text" } }
+            let .Tensor(t) = i.value else {
+                fail Error { message: "refused the checkpoint: ${shown(m.program[from..from + len])} is not a tensor" }
+            }
+            if len == 0 || !tensors[t].name.is_empty() {
+                fail Error { message: "refused the checkpoint: ${shown(m.program[from..from + len])} has no name of its own" }
+            }
+            let full_len = p_len + 1 + len
+            if full_len > m.program.len() - name_bytes { fail Error { message: "duplicate tensor name in the checkpoint" } }
+            name_bytes += full_len
+            let prefix = std.text.from_utf8_slice(m.program[p_from..p_from + p_len]) catch { _ => fail bad("a name that is not UTF-8") }
+            let inner = std.text.from_utf8_slice(m.program[from..from + len]) catch { _ => fail bad("a name that is not UTF-8") }
+            tensors[t].name = "$prefix.$inner"
+        }
     }
     let entries: Vec<Tensor> = []
     for t in move tensors {

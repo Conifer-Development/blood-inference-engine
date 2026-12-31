@@ -1,0 +1,546 @@
+/// Dual alignment heads (80 ms CTC forced alignment + 10 ms dilated word boundary refinement)
+/// producing `bie.hear.Word` timestamps directly from Cohere Transcribe 2's encoder heads.
+namespace bie.cohere
+
+/// Abramowitz-Stegun 7.1.26 approximation to `erf(x)` (max error < 1.5e-7, deterministic f64).
+priv fn erf_approx(x: f64) -> f64 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 }
+    let a = x.abs()
+    let t = 1.0 / (1.0 + 0.3275911 * a)
+    let p = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))))
+    sign * (1.0 - p * (-a * a).exp())
+}
+
+/// Exact GELU `0.5 * x * (1 + erf(x / sqrt(2)))`.
+@inline(always)
+priv fn gelu_scalar(x: f32) -> f32 {
+    let xf = x.to_f64()
+    (0.5 * xf * (1.0 + erf_approx(xf * 0.7071067811865475244))).to_f32()
+}
+
+/// Numerically stable `log(sigmoid(x))`.
+@inline(always)
+priv fn log_sigmoid(x: f32) -> f32 {
+    let xf = x.to_f64()
+    if xf >= 0.0 { -(1.0 + (-xf).exp()).ln().to_f32() }
+    else { (xf - (1.0 + xf.exp()).ln()).to_f32() }
+}
+
+/// Runs the 10 ms word boundary head (`enc_proj` + `subframe` + `mel_proj` -> 4 dilated residual blocks -> `out`),
+/// returning `t_mel * 2` logits (`[t * 2 + 0]` = word start logit, `[t * 2 + 1]` = word end logit).
+fn run_boundary_head(
+    heads: AlignmentHeads,
+    boundary_hidden: [f32],
+    t_enc: u64,
+    features: [f32],
+    t_mel: u64,
+) -> Vec<f32> needs { std.tasks.Tasks } fails { Error } {
+    let h = heads.config.hidden_size
+    let k = heads.config.kernel_size
+    let pad = k / 2
+    let enc_dim = heads.enc_proj.c
+    if t_mel == 0 || t_enc == 0 || boundary_hidden.len() != t_enc * enc_dim || features.len() != t_mel * 128 {
+        fail Error { message: "invalid inputs to word boundary head" }
+    }
+
+    // 1. Project encoder hidden state `[t_enc, enc_dim] -> [t_enc, H]`, then upsample 8x + subframe embeddings.
+    let ep = Vec.filled<f32>(t_enc * h, 0.0)
+    matmul(heads.enc_proj, boundary_hidden, t_enc, mut ep.slice_mut(0, t_enc * h), false)
+    let z = Vec.filled<f32>(t_mel * h, 0.0)
+    for t in 0..t_mel {
+        let e_idx = std.num.min(t / 8, t_enc - 1)
+        let sub_idx = t % 8
+        let z_off = t * h
+        let e_off = e_idx * h
+        let s_off = sub_idx * h
+        for j in 0..h { z[z_off + j] = ep[e_off + j] + heads.subframe[s_off + j] }
+    }
+
+    // 2. Mel Conv1d(128 -> H, k=5, pad=2) via gathered `[t_mel, 5 * 128]` matmul added into `z`.
+    let mel_cols = k * 128
+    let mel_in = Vec.filled<f32>(t_mel * mel_cols, 0.0)
+    for t in 0..t_mel {
+        let dst_row = t * mel_cols
+        for tap in 0..k {
+            let src_t = t.to_i64() + tap.to_i64() - pad.to_i64()
+            if src_t >= 0 && src_t.to_u64() < t_mel {
+                let s = src_t.to_u64() * 128
+                let d = dst_row + tap * 128
+                let _ = std.slice.copy_from(mut mel_in.slice_mut(d, d + 128), features[s..s + 128])
+            }
+        }
+    }
+    matmul(heads.mel_proj, mel_in, t_mel, mut z.slice_mut(0, t_mel * h), true)
+
+    // 3. Dilated residual blocks: MaskedGroupNorm(1, H) -> Dilated Conv1d -> GELU -> PW Conv1d + residual.
+    let zn = Vec.filled<f32>(t_mel * h, 0.0)
+    let conv_cols = k * h
+    let conv_in = Vec.filled<f32>(t_mel * conv_cols, 0.0)
+    let conv_out = Vec.filled<f32>(t_mel * h, 0.0)
+    let total = t_mel * h
+    for blk in heads.blocks {
+        // GroupNorm(1, H) over all `t_mel * H` elements.
+        let sum: f64 = 0.0
+        for v in z { sum += v.to_f64() }
+        let mean = sum / total.to_f64()
+        let var_sum: f64 = 0.0
+        for v in z {
+            let d = v.to_f64() - mean
+            var_sum += d * d
+        }
+        let inv = (1.0 / (var_sum / total.to_f64() + 0.00001).sqrt()).to_f32()
+        let mf = mean.to_f32()
+        for t in 0..t_mel {
+            let off = t * h
+            for c in 0..h {
+                zn[off + c] = ((z[off + c] - mf) * inv).fma(blk.norm_w[c], blk.norm_b[c])
+            }
+        }
+
+        // Gather dilated window `[t + (tap - pad) * dilation]`.
+        let dil = blk.dilation.to_i64()
+        for v in mut conv_in { v = 0.0 }
+        for t in 0..t_mel {
+            let dst_row = t * conv_cols
+            for tap in 0..k {
+                let src_t = t.to_i64() + (tap.to_i64() - pad.to_i64()) * dil
+                if src_t >= 0 && src_t.to_u64() < t_mel {
+                    let s = src_t.to_u64() * h
+                    let d = dst_row + tap * h
+                    let _ = std.slice.copy_from(mut conv_in.slice_mut(d, d + h), zn[s..s + h])
+                }
+            }
+        }
+        matmul(blk.conv, conv_in, t_mel, mut conv_out.slice_mut(0, total), false)
+        for i in 0..total { conv_out[i] = gelu_scalar(conv_out[i]) }
+        matmul(blk.pw, conv_out, t_mel, mut z.slice_mut(0, total), true)
+    }
+
+    // 4. Classifier `[2, H]` + bias `[2]` -> `[t_mel, 2]`.
+    let out = Vec.filled<f32>(t_mel * 2, 0.0)
+    let w0 = heads.out_w[0..h]
+    let w1 = heads.out_w[h..2 * h]
+    let (b0, b1) = (heads.out_b[0], heads.out_b[1])
+    for t in 0..t_mel {
+        let row = z[t * h..(t + 1) * h]
+        out[t * 2] = bie.kernel.dot(row, w0) + b0
+        out[t * 2 + 1] = bie.kernel.dot(row, w1) + b1
+    }
+    out
+}
+
+/// Runs the 80 ms CTC head and extracts log-probabilities only for `blank` and the unique target tokens `targets`.
+/// Returns `(target_index_map, log_probs)` where `log_probs[t * n_cols + col]` gives the log-prob at frame `t`,
+/// with `col == 0` being `blank`.
+priv fn ctc_target_logprobs(
+    ctc: Matrix,
+    ctc_hidden: [f32],
+    t_enc: u64,
+    blank: u32,
+    targets: [u32],
+) -> (Vec<u64>, Vec<f32>) needs { std.tasks.Tasks } {
+    let vocab = ctc.d
+    let logits = Vec.filled<f32>(t_enc * vocab, 0.0)
+    matmul(ctc, ctc_hidden, t_enc, mut logits.slice_mut(0, t_enc * vocab), false)
+
+    // Deduplicate target IDs into compact columns `[blank, u1, u2, ...]`.
+    let uniq: Vec<u32> = [blank]
+    let col_of = Map.new<u32, u64>()
+    col_of.insert(blank, 0)
+    let target_cols: Vec<u64> = []
+    target_cols.reserve(targets.len())
+    for tid in targets {
+        if col_of.lookup(tid) is .Some(c) {
+            target_cols.push(c)
+        } else {
+            let c = uniq.len()
+            col_of.insert(tid, c)
+            uniq.push(tid)
+            target_cols.push(c)
+        }
+    }
+    let n_cols = uniq.len()
+    let lp = Vec.filled<f32>(t_enc * n_cols, -1e9)
+    for t in 0..t_enc {
+        let row = logits[t * vocab..(t + 1) * vocab]
+        let peak = -std.f32.INFINITY
+        for v in row { if v > peak { peak = v } }
+        let sum_e: f64 = 0.0
+        for v in row {
+            let diff = (v - peak).to_f64()
+            if diff > -80.0 { sum_e += diff.exp() }
+        }
+        let lse = peak.to_f64() + sum_e.ln()
+        for c in 0..n_cols {
+            let tid = uniq[c].to_u64()
+            if tid < vocab { lp[t * n_cols + c] = (row[tid].to_f64() - lse).to_f32() }
+        }
+    }
+    (move target_cols, move lp)
+}
+
+/// CTC Viterbi forced alignment of `target_cols` (`M` tokens) over `t_enc` frames.
+/// Returns `.Some((starts, ends))` of length `M` in encoder frames (`start <= end`, inclusive),
+/// or `.None` if alignment is impossible (`M == 0` or `t_enc == 0` or too few frames for repeated tokens).
+fn ctc_viterbi(target_cols: [u64], log_probs: [f32], t_enc: u64, n_cols: u64) -> Option<(Vec<u64>, Vec<u64>)> {
+    let m = target_cols.len()
+    if m == 0 || t_enc == 0 { return .None }
+    let states = 2 * m + 1
+    let neg_inf: f32 = -1e30
+    let dp = Vec.filled<f32>(states, neg_inf)
+    let next = Vec.filled<f32>(states, neg_inf)
+    let back = Vec.filled<u32>(t_enc * states, 0)
+
+    dp[0] = log_probs[0]
+    if states > 1 { dp[1] = log_probs[target_cols[0]] }
+
+    for t in 1..t_enc {
+        for s in 0..states { next[s] = neg_inf }
+        let lp_off = t * n_cols
+        for s in 0..states {
+            let best = dp[s]
+            let prev: u64 = s
+            if s >= 1 && dp[s - 1] > best {
+                best = dp[s - 1]
+                prev = s - 1
+            }
+            if s >= 3 && (s % 2 == 1) && target_cols[(s - 1) / 2] != target_cols[(s - 3) / 2] && dp[s - 2] > best {
+                best = dp[s - 2]
+                prev = s - 2
+            }
+            if best > neg_inf * 0.5 {
+                let col = if s % 2 == 0 { 0u64 } else { target_cols[(s - 1) / 2] }
+                next[s] = best + log_probs[lp_off + col]
+                back[t * states + s] = prev.to_u32()
+            }
+        }
+        std.mem.swap(mut dp, mut next)
+    }
+
+    let last = states - 1
+    let cur = if dp[last] >= dp[last - 1] { last } else { last - 1 }
+    if dp[cur] <= neg_inf * 0.5 { return .None }
+
+    let starts = Vec.filled<u64>(m, t_enc)
+    let ends = Vec.filled<u64>(m, 0)
+    let t = t_enc
+    while t > 0 {
+        t -= 1
+        if cur % 2 == 1 {
+            let k = (cur - 1) / 2
+            if t < starts[k] { starts[k] = t }
+            if t > ends[k] { ends[k] = t }
+        }
+        if t > 0 { cur = back[t * states + cur].to_u64() }
+    }
+    for k in 0..m {
+        if starts[k] >= t_enc { return .None }
+    }
+    .Some((move starts, move ends))
+}
+
+/// Refines coarse 10 ms word anchors `(anc_start, anc_end)` using monotonic DP over `wb` (`[t_mel, 2]`).
+/// Maximizes `sum_i (log_sigmoid(wb[s_i, 0]) - pen*|s_i - a_s_i| + log_sigmoid(wb[e_i, 1]) - pen*|e_i - a_e_i|)`
+/// subject to `s_i + gap_i <= e_i <= s_{i+1}` and `|t - anc| <= window`.
+fn refine_boundaries(
+    anc_start: [u64],
+    anc_end: [u64],
+    wb: [f32],
+    t_mel: u64,
+    window: u64,
+    penalty: f32,
+    min_dur: u64,
+) -> (Vec<u64>, Vec<u64>) {
+    let w = anc_start.len()
+    if w == 0 || t_mel == 0 || wb.len() < t_mel * 2 {
+        return (anc_start.to_vec(), anc_end.to_vec())
+    }
+    let events = 2 * w
+    let lo = Vec.filled<u64>(events, 0)
+    let hi = Vec.filled<u64>(events, 0)
+    let anc = Vec.filled<u64>(events, 0)
+    let gap = Vec.filled<u64>(events, 0)
+    let last_f = t_mel - 1
+    for i in 0..w {
+        let a_s = std.num.min(anc_start[i], last_f)
+        let a_e = std.num.min(std.num.max(anc_end[i], a_s + 1), t_mel)
+        let a_e_idx = std.num.min(a_e, last_f)
+        anc[2 * i] = a_s
+        anc[2 * i + 1] = a_e_idx
+        lo[2 * i] = if a_s > window { a_s - window } else { 0 }
+        hi[2 * i] = std.num.min(last_f, a_s + window)
+        lo[2 * i + 1] = if a_e_idx > window { a_e_idx - window } else { 0 }
+        hi[2 * i + 1] = std.num.min(last_f, a_e_idx + window)
+        gap[2 * i] = 0
+        gap[2 * i + 1] = std.num.min(min_dur, std.num.max(1u64, a_e - a_s))
+    }
+
+    // Enforce feasibility along the monotonic chain so DP always finds a valid path.
+    for m in 1..events {
+        let min_here = lo[m - 1] + gap[m]
+        if lo[m] < min_here { lo[m] = min_here }
+        if hi[m] < lo[m] { hi[m] = std.num.min(last_f, lo[m]) }
+    }
+    let m_rev = events - 1
+    while m_rev > 0 {
+        m_rev -= 1
+        let max_prev = if hi[m_rev + 1] >= gap[m_rev + 1] { hi[m_rev + 1] - gap[m_rev + 1] } else { 0 }
+        if hi[m_rev] > max_prev { hi[m_rev] = max_prev }
+        if lo[m_rev] > hi[m_rev] { lo[m_rev] = hi[m_rev] }
+    }
+
+    let neg_inf: f32 = -1e30
+    let dp_offs = Vec.filled<u64>(events + 1, 0)
+    for m in 0..events { dp_offs[m + 1] = dp_offs[m] + (hi[m] - lo[m] + 1) }
+    let total_states = dp_offs[events]
+    let dp = Vec.filled<f32>(total_states, neg_inf)
+    let back = Vec.filled<u64>(total_states, 0)
+
+    // Event 0
+    for t in lo[0]..=hi[0] {
+        let dist = if t >= anc[0] { t - anc[0] } else { anc[0] - t }
+        dp[t - lo[0]] = log_sigmoid(wb[t * 2]) - penalty * dist.to_f32()
+    }
+
+    for m in 1..events {
+        let ch = m % 2
+        let p_lo = lo[m - 1]
+        let p_hi = hi[m - 1]
+        let p_off = dp_offs[m - 1]
+        let p_len = p_hi - p_lo + 1
+        // Prefix max over previous event's valid states.
+        let pref_v = Vec.filled<f32>(p_len, neg_inf)
+        let pref_t = Vec.filled<u64>(p_len, p_lo)
+        let run_v = neg_inf
+        let run_t = p_lo
+        for k in 0..p_len {
+            let v = dp[p_off + k]
+            if v > run_v { run_v = v; run_t = p_lo + k }
+            pref_v[k] = run_v
+            pref_t[k] = run_t
+        }
+        let c_off = dp_offs[m]
+        let g = gap[m]
+        for t in lo[m]..=hi[m] {
+            if t < p_lo + g { continue }
+            let lim = std.num.min(p_hi, t - g)
+            let prev_v = pref_v[lim - p_lo]
+            if prev_v <= neg_inf * 0.5 { continue }
+            let dist = if t >= anc[m] { t - anc[m] } else { anc[m] - t }
+            let sc = log_sigmoid(wb[t * 2 + ch]) - penalty * dist.to_f32()
+            dp[c_off + (t - lo[m])] = prev_v + sc
+            back[c_off + (t - lo[m])] = pref_t[lim - p_lo]
+        }
+    }
+
+    // Backtrack from best final event.
+    let last_m = events - 1
+    let best_v = neg_inf
+    let best_t = lo[last_m]
+    let last_off = dp_offs[last_m]
+    for t in lo[last_m]..=hi[last_m] {
+        let v = dp[last_off + (t - lo[last_m])]
+        if v > best_v { best_v = v; best_t = t }
+    }
+    if best_v <= neg_inf * 0.5 {
+        return (anc_start.to_vec(), anc_end.to_vec())
+    }
+    let chosen = Vec.filled<u64>(events, 0)
+    chosen[last_m] = best_t
+    let k = last_m
+    while k > 0 {
+        chosen[k - 1] = back[dp_offs[k] + (chosen[k] - lo[k])]
+        k -= 1
+    }
+    let out_s = Vec.filled<u64>(w, 0)
+    let out_e = Vec.filled<u64>(w, 0)
+    for i in 0..w {
+        out_s[i] = chosen[2 * i]
+        out_e[i] = std.num.max(chosen[2 * i] + 1, chosen[2 * i + 1])
+    }
+    (move out_s, move out_e)
+}
+
+/// So many Chinese or Japanese letters in a row are a sentence, not a name in a text of another language.
+priv const DENSE_RUN: u64 = 8
+
+/// Whether `text` is Chinese or Japanese, at least in part, for timing when nobody named the language: letters of these and no spaces at all, or a
+/// long run of them.
+priv fn looks_cjk_dense(text: str) -> bool {
+    let least = if text.contains(" ") { DENSE_RUN } else { 1 }
+    let run: u64 = 0
+    for c in text.chars() {
+        let u = c.to_u64()
+        if (u >= 0x3040 && u <= 0x30FF) || (u >= 0x4E00 && u <= 0x9FFF) || (u >= 0x3400 && u <= 0x4DBF) {
+            run += 1
+            if run >= least { return true }
+        } else { run = 0 }
+    }
+    false
+}
+
+/// Produces timed `bie.hear.Word` entries for `text` using Cohere's CTC + word-boundary alignment heads.
+/// The part of the recording lasts from `from_ms` to `to_ms`, in milliseconds, and so do the words.
+fn align_words(
+    m: Model,
+    text: str,
+    language: Option<str>,
+    enc: EncOutput,
+    features: [f32],
+    t_mel: u64,
+    from_ms: u64,
+    to_ms: u64,
+) -> Vec<bie.hear.Word> needs { std.tasks.Tasks } fails { Error } {
+    let trimmed = text.trim()
+    if trimmed.is_empty() || enc.t_enc == 0 || t_mel == 0 { return [] }
+    let .Some(heads) = m.align else { return [] }
+    let .Some(at) = m.align_tok else { return [] }
+    if enc.ctc_hidden.is_empty() { return [] }
+
+    let token_level = match language {
+        .Some(code) => is_cjk_token_timed(code)
+        .None => looks_cjk_dense(trimmed)
+    }
+
+    if token_level {
+        let raw_ids = at.encode(trimmed)
+        let ids: Vec<u32> = [id for id in raw_ids if id != at.blank_id]
+        if ids.is_empty() { return [] }
+        let (tcols, lp) = ctc_target_logprobs(heads.ctc, enc.ctc_hidden, enc.t_enc, at.blank_id, ids)
+        let n_cols = lp.len() / enc.t_enc
+        let .Some((starts, ends)) = ctc_viterbi(tcols, lp, enc.t_enc, n_cols) else { return [] }
+        let out: Vec<bie.hear.Word> = []
+        let said = Said.new(trimmed)
+        let k: u64 = 0
+        while k < ids.len() {
+            let idx = ids[k].to_u64()
+            if idx < at.pieces.len() && byte_token(at.pieces[idx]).is_some() {
+                // Group consecutive byte-fallback tokens into one valid UTF-8 piece.
+                let raw_b = std.bytes.Bytes.new()
+                let s0 = starts[k]
+                let e0 = ends[k]
+                while k < ids.len() {
+                    let ii = ids[k].to_u64()
+                    if ii >= at.pieces.len() { break }
+                    let .Some(b) = byte_token(at.pieces[ii]) else { break }
+                    raw_b.push_byte(b)
+                    e0 = ends[k]
+                    k += 1
+                    if (try std.text.from_utf8_slice(raw_b.view_of())).is_ok() { break }
+                }
+                let piece = lossy_utf8(raw_b.view_of()).trim()
+                if !piece.is_empty() {
+                    said.next(piece, from_ms + s0 * 80, from_ms + (e0 + 1) * 80, mut out)
+                }
+            } else {
+                let piece = at.piece_text(ids[k])
+                if !piece.is_empty() {
+                    said.next(piece, from_ms + starts[k] * 80, from_ms + (ends[k] + 1) * 80, mut out)
+                }
+                k += 1
+            }
+        }
+        said.finish(mut out)
+        keep_within(mut out, from_ms, to_ms)
+        return out
+    }
+
+    // Space-delimited words: split on whitespace, encode each word with alignment tokenizer.
+    // Drop standalone `blank_id` (`▁` = 14964) which would otherwise collide with the CTC blank class.
+    let raw_words: Vec<str> = [w.clone() for w in trimmed.split(" ") if !w.is_empty()]
+    let word_texts: Vec<str> = []
+    let tok_lo: Vec<u64> = []
+    let tok_hi: Vec<u64> = []
+    let all_ids: Vec<u32> = []
+    for w in raw_words {
+        let ids: Vec<u32> = [id for id in at.encode(w) if id != at.blank_id]
+        if ids.is_empty() {
+            // A dash between two words belongs to the first.
+            if !word_texts.is_empty() { word_texts[word_texts.len() - 1].push(" $w") }
+            continue
+        }
+        tok_lo.push(all_ids.len())
+        for id in ids { all_ids.push(id) }
+        tok_hi.push(all_ids.len())
+        word_texts.push(w.clone())
+    }
+    if all_ids.is_empty() { return [] }
+
+    let (tcols, lp) = ctc_target_logprobs(heads.ctc, enc.ctc_hidden, enc.t_enc, at.blank_id, all_ids)
+    let n_cols = lp.len() / enc.t_enc
+    let .Some((starts, ends)) = ctc_viterbi(tcols, lp, enc.t_enc, n_cols) else { return [] }
+
+    let anc_s: Vec<u64> = []
+    let anc_e: Vec<u64> = []
+    for i in 0..word_texts.len() {
+        anc_s.push(starts[tok_lo[i]] * 8)
+        anc_e.push((ends[tok_hi[i] - 1] + 1) * 8)
+    }
+
+    let (ref_s, ref_e) = if !enc.boundary_hidden.is_empty() {
+        let wb = run_boundary_head(heads, enc.boundary_hidden, enc.t_enc, features, t_mel)?
+        let p = m.config.processor
+        refine_boundaries(anc_s, anc_e, wb, t_mel, p.word_boundary_window_frames, p.word_boundary_penalty, p.word_boundary_min_duration_frames)
+    } else {
+        (move anc_s, move anc_e)
+    }
+
+    let out: Vec<bie.hear.Word> = []
+    for i in 0..word_texts.len() {
+        out.push(bie.hear.Word {
+            text: word_texts[i].clone()
+            start: from_ms + ref_s[i] * 10
+            end: from_ms + ref_e[i] * 10
+        })
+    }
+    keep_within(mut out, from_ms, to_ms)
+    out
+}
+
+/// The model's frames are longer than what is left at the end of a recording.
+priv fn keep_within(mut ws: Vec<bie.hear.Word>, from: u64, to: u64) {
+    for w in mut ws {
+        w.start = std.num.min(w.start, std.num.max(from + 1, to) - 1)
+        w.end = std.num.max(w.start + 1, std.num.min(w.end, to))
+    }
+}
+
+/// Gives the pieces that were aligned their letters back as they were written, with the marks that alignment leaves out.
+struct Said { letters: Vec<u32>, at: u64 = 0 }
+
+fn Said.new(text: str) -> Said {
+    let letters: Vec<u32> = []
+    for c in text.chars() { letters.push(c.to_u64().to_u32()) }
+    Said { letters }
+}
+
+/// Adds the word for `piece`, which has one letter for each that was aligned. A mark goes with the letter before it, but for one that opens.
+fn Said.next(mut s: Said, piece: str, start: u64, end: u64, mut out: Vec<bie.hear.Word>) {
+    let left = std.text.char_count(piece)
+    let text = ""
+    let tight = !out.is_empty()
+    while s.at < s.letters.len() {
+        let c = s.letters[s.at]
+        let counts = is_aligned(s.letters, s.at)
+        if left == 0 && (counts || is_ws_char(c) || opens(c)) { break }
+        if counts { left -= 1 }
+        if is_ws_char(c) && text == "" { tight = false } else { std.text.push_scalar(mut text, c) }
+        s.at += 1
+    }
+    if text != "" { out.push(bie.hear.Word { text: move text, start, end, tight }) }
+}
+
+/// Adds what is left to the last word.
+fn Said.finish(mut s: Said, mut out: Vec<bie.hear.Word>) {
+    if out.is_empty() { return }
+    let last = out.len() - 1
+    while s.at < s.letters.len() {
+        std.text.push_scalar(mut out[last].text, s.letters[s.at])
+        s.at += 1
+    }
+}
+
+/// Whether the mark `c` belongs to what follows it, like an opening bracket or quote.
+priv fn opens(c: u32) -> bool {
+    c is 0x28 | 0x5B | 0x7B | 0x3008 | 0x300A | 0x300C | 0x300E | 0x3010 | 0x3014 | 0x3016 | 0xFF08 | 0xFF3B | 0xFF5B | 0x2018 | 0x201C
+}

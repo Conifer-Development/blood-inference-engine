@@ -23,8 +23,8 @@ pub struct Options {
     pub stops: Vec<str> = []
     /// Continue the text as it is, without the chat template.
     pub raw: bool = false
-    /// Tell a model with a thinking switch, such as Qwen3, not to think.
-    pub no_think: bool = false
+    /// Tell a model with a thinking switch, such as Qwen3, to think or not to. `.None` leaves it to the model.
+    pub thinking: Option<bool> = .None
     /// Guess the next tokens from repeated text when one sequence runs alone.
     pub lookup: bool = false
     /// `serve`: never reuse one request's cache for another.
@@ -43,6 +43,10 @@ pub struct Options {
     /// The name clients ask for. Empty is the file's name.
     pub id: str = ""
     pub queue: u64 = 64
+    /// `serve`: the most connections from one address, 0 for any number. `.None` is the server's own limit.
+    pub per_address: Option<u64> = .None
+    /// `serve`: end when the server crashes.
+    pub no_restart: bool = false
     /// A file with the key clients must send. Empty is none. A key given as an argument would show in `ps`.
     pub key_file: str = ""
     /// The web origin whose pages may use the API, or `*`. Empty is none.
@@ -64,16 +68,19 @@ pub struct Options {
     pub language: str = ""
     /// `speak`: how to say it, for models that listen to that.
     pub directions: str = ""
-    /// `speak`: how fast, for the Kitten voices.
+    /// `speak`: how fast, for the Kitten and Kokoro voices.
     pub speed: f32 = 1.0
     /// Leave each Kitten voice as loud as the model makes it.
     pub own_loudness: bool = false
-    /// Use the Kitten voices with 8-bit weights.
+    /// Use the Kitten or Kokoro voices with 8-bit weights.
     pub fast_voice: bool = false
     /// `speak`: the sound file to write. Empty is none, `-` is standard output.
     pub output: str = ""
+    /// `transcribe` / `serve --asr`: omit fillers and disfluencies (Cohere Transcribe clean mode; verbatim by default).
+    pub clean: bool = false
     /// `transcribe`: names and terms that may come up.
     pub context: str = ""
+    pub translate: bool = false
     /// With a folder, optionally write subtitles or JSON with word and segment times.
     pub format: Option<bie.hear.Format> = .None
     /// `quantize`: limit conversion to tensors whose name contains this text. Empty is all eligible.
@@ -92,12 +99,13 @@ pub struct Options {
 pub struct Usage { pub message: str }
 
 /// The version in package.blood.
-pub const VERSION: str = "0.4.0"
+pub const VERSION: str = "0.5.0"
 
 pub const HELP: str = "usage: bie <command> MODEL [text] [options]
 
-MODEL is a .gguf file. For speak, serve --tts and inspect it can also be the folder of a Kitten model,
-and for transcribe, serve --asr and inspect that of SpeedASR, Phonon-2.5 or Parakeet TDT 0.6B v3.
+MODEL is a .gguf file. For speak, serve --tts and inspect it can also be the folder of a Kitten or Kokoro
+model, and for transcribe, serve --asr and inspect that of SpeedASR, TinyASR, Phonon-2.5,
+Parakeet TDT 0.6B v3, Whisper or Cohere Transcribe 2.
 
 commands
   speak      say a text with a speech model
@@ -114,29 +122,39 @@ commands
 
 speak MODEL.gguf --codec FILE [text]
 speak KITTEN-FOLDER [text]
-  --codec FILE      the decoder that makes sound of what the model says; a Kitten folder has its own
+speak KOKORO-FOLDER [text]
+  --codec FILE      the decoder that makes sound of what the model says; the folders have their own
   -o FILE           write a WAV file; without it, the sound goes to standard output as it is made
-  --voice NAME      a wrong name lists them all (aiden for Qwen, iris or edith for Kitten)
-  --language NAME   (the model tells by the text); Kitten voices speak English unless this
-                    or the voice says otherwise, and need the files of each language
-  --speed X         from 0.25 to 4, for Kitten voices (1)
+  --voice NAME      a wrong name lists them all (aiden for Qwen, iris or edith for Kitten,
+                    af_heart for Kokoro)
+  --language NAME   (the model tells by the text); Kitten and Kokoro voices speak English unless
+                    this or the voice says otherwise. Kitten needs the files of each language
+  --speed X         from 0.25 to 4, for Kitten and Kokoro voices (1)
   --own-loudness    leave each Kitten voice as loud as its model makes it, and don't make
                     them about equally loud; also for serve --tts
-  --fast-voice      Kitten voices in 8 bits: faster, and a slightly different sound; also for serve --tts
+  --fast-voice      Kitten and Kokoro voices in 8 bits: faster, and a slightly different sound;
+                    also for serve --tts
   --instructions T  how to say it, for the 1.7B model
-  --seed N          the same seed gives the same speech (0); Kitten voices have none
-  --slots N         parts of a long text that are made at once (4); Kitten voices use all threads
+  --seed N          the same seed gives the same speech (0); the folders have none
+  --slots N         parts of a long text that are made at once (4); the folders use all threads
 
 transcribe MODEL.gguf SOUND --mmproj FILE
 transcribe SPEEDASR-FOLDER SOUND
+transcribe TINYASR-FOLDER SOUND
 transcribe PHONON-FOLDER SOUND
 transcribe PARAKEET-FOLDER SOUND
+transcribe WHISPER-FOLDER SOUND
+transcribe COHERE-FOLDER SOUND
   SOUND             a WAV, FLAC or MP3 file; - is standard input
   --mmproj FILE     the audio encoder that belongs to the model; the folders have their own
   --language NAME   the language spoken, such as English or en (the model tells); SpeedASR only
-                    knows English. Phonon and Parakeet find the language among their 25
-  --format FORMAT   text (default), srt, vtt or json with word and segment times (folders only)
-  --context TEXT    names and terms that may come up; not for the folders
+                    knows English. Phonon and Parakeet find the language among their 25, and TinyASR
+                    needs to be told unless TinyLID is in its folder
+  --clean           omit fillers and repetitions (Cohere Transcribe; verbatim by default)
+  --format FORMAT   text (default), srt, vtt or json with segment times (folders only)
+                    JSON includes word times except with Whisper
+  --context TEXT    names and terms that may come up (Qwen3-ASR and Whisper)
+  --translate       translate to English with multilingual Whisper
   --slots N         parts of a long recording that run at once (4); the folders use all threads
 
 the text of speak, generate and tokenize
@@ -152,7 +170,8 @@ chat and generate
   --top-k N         sample among the N likeliest tokens, 0 for all (0)
   --top-p X         sample among the likeliest tokens that add up to X (1)
   --seed N          the same seed gives the same answer (0)
-  --no-think        answer at once, for models that can also think first
+  --think           think first, for models that can (Qwen3 does so by default)
+  --no-think        answer at once
   --raw             generate: continue the text instead of answering it
   --stats           chat: report the speed of each answer
 
@@ -166,12 +185,13 @@ bench
 
 serve [MODEL.gguf]
   --asr MODEL       also transcribe, with this model and its --mmproj FILE, or with a SpeedASR,
-                    Phonon or Parakeet folder alone
-  --tts MODEL       also speak, with this model and its --codec FILE, or with a Kitten folder alone
+                    TinyASR, Phonon, Parakeet, Whisper or Cohere folder alone
+  --tts MODEL       also speak, with this model and its --codec FILE, or with a Kitten or
+                    Kokoro folder alone
   --vad FILE        find the turns of live speech in noisy rooms too, with silero_vad_16k.safetensors;
-                    needs SpeedASR as --asr
+                    needs SpeedASR or TinyASR as --asr
   --max-audio N     largest recording in MiB (25)
-  --host ADDRESS    (127.0.0.1)
+  --host ADDRESS    0.0.0.0 for all IPv4 networks, :: for IPv6 too (127.0.0.1)
   --port N          0 picks a free one (8080)
   --slots N         requests that run at once (4)
   --queue N         requests that may wait (64)
@@ -180,6 +200,9 @@ serve [MODEL.gguf]
   --api-key-file F  clients must send the key in this file (no key)
   --cors ORIGIN     let web pages of this origin use the API, * for all (none)
   --max-body N      largest request in MiB (1)
+  --per-address N   most connections from one address, or one /64 network of IPv6; 0 for any number
+                    (half of all, which is at least one for each of --slots and --queue)
+  --no-restart      end when the server crashes or hangs, instead of starting it again
 
 inspect
   --all             list every key and tensor too
@@ -200,7 +223,7 @@ In a chat, Ctrl-C stops the answer, and at the prompt it leaves. So does Ctrl-D,
 priv const COMMANDS: [str; 9] = ["chat", "generate", "serve", "bench", "inspect", "tokenize", "speak", "transcribe", "quantize"]
 
 /// Each option, and the commands that take it.
-priv const TAKERS: [(str, str); 47] = [
+priv const TAKERS: [(str, str); 52] = [
     ("--codec", "speak serve")
     ("-o", "speak")
     ("--voice", "speak")
@@ -210,7 +233,9 @@ priv const TAKERS: [(str, str); 47] = [
     ("--own-loudness", "speak serve")
     ("--fast-voice", "speak serve")
     ("--mmproj", "transcribe serve")
+    ("--clean", "transcribe serve")
     ("--context", "transcribe")
+    ("--translate", "transcribe")
     ("--format", "transcribe")
     ("--asr", "serve")
     ("--vad", "serve")
@@ -225,6 +250,7 @@ priv const TAKERS: [(str, str); 47] = [
     ("--top-k", "chat generate")
     ("--top-p", "chat generate")
     ("--seed", "chat generate bench speak")
+    ("--think", "chat generate")
     ("--no-think", "chat generate")
     ("--raw", "generate")
     ("--stats", "chat")
@@ -247,6 +273,8 @@ priv const TAKERS: [(str, str); 47] = [
     ("--api-key-file", "serve")
     ("--cors", "serve")
     ("--max-body", "serve")
+    ("--per-address", "serve")
+    ("--no-restart", "serve")
     ("--lookup", "chat generate serve")
 ]
 
@@ -324,17 +352,21 @@ pub fn parse_args(args: [str]) -> Options fails { Usage } {
         let equals: Option<u64> = if arg.starts_with("--") { (try arg.find("=")).ok() } else { .None }
         let name = arg[..equals ?? arg.len()]
         check_taken(command, name)?
-        if name == "--raw" || name == "--no-think" || name == "--lookup" || name == "--isolate" || name == "--stats" || name == "--json" || name == "--all" || name == "--own-loudness" || name == "--fast-voice" {
+        if name == "--raw" || name == "--think" || name == "--no-think" || name == "--lookup" || name == "--isolate" || name == "--stats" || name == "--json" || name == "--all" || name == "--own-loudness" || name == "--fast-voice" || name == "--translate" || name == "--clean" || name == "--no-restart" {
             if equals.is_some() { fail Usage { message: "$name takes no value" } }
             match name {
                 "--raw" => { o.raw = true }
-                "--no-think" => { o.no_think = true }
+                "--think" => { o.thinking = .Some(true) }
+                "--no-think" => { o.thinking = .Some(false) }
                 "--lookup" => { o.lookup = true }
                 "--isolate" => { o.isolate = true }
                 "--stats" => { o.stats = true }
                 "--json" => { o.json = true }
                 "--own-loudness" => { o.own_loudness = true }
+                "--translate" => { o.translate = true }
                 "--fast-voice" => { o.fast_voice = true }
+                "--no-restart" => { o.no_restart = true }
+                "--clean" => { o.clean = true }
                 _ => { o.all = true }
             }
             continue
@@ -349,7 +381,7 @@ pub fn parse_args(args: [str]) -> Options fails { Usage } {
                 "text" => .None
                 "srt" => .Some(.Srt)
                 "vtt" => .Some(.Vtt)
-                "json" => .Some(.Verbose { words: true, segments: true })
+                "json" => .Some(.Verbose { words: true, segments: true, translated: false })
                 _ => fail Usage { message: "--format must be text, srt, vtt or json" }
             }
             "--file" => { o.file = some_text(name, value)? }
@@ -399,6 +431,7 @@ pub fn parse_args(args: [str]) -> Options fails { Usage } {
             "--id" => { o.id = some_text(name, value)? }
             "--queue" => { o.queue = count(name, value, 0)? }
             "--api-key-file" => { o.key_file = some_text(name, value)? }
+            "--per-address" => { o.per_address = .Some(count(name, value, 0)?) }
             "--cors" => { o.cors = some_text(name, value)? }
             "--max-body" => {
                 o.max_body = count(name, value, 1)?
@@ -428,7 +461,7 @@ pub fn parse_args(args: [str]) -> Options fails { Usage } {
     if words.len() > 1 && command != "generate" && command != "tokenize" && command != "speak" && command != "transcribe" && command != "quantize" {
         fail Usage { message: "$command takes a model file and options, not \"${words[1]}\"" }
     }
-    if o.raw && o.no_think { fail Usage { message: "--no-think needs the chat template, which --raw turns off" } }
+    if o.raw && o.thinking is .Some(on) { fail Usage { message: "--${if on { "think" } else { "no-think" }} needs the chat template, which --raw turns off" } }
     if o.raw && o.system != "" { fail Usage { message: "--system needs the chat template, which --raw turns off" } }
     o.model = words[0].clone()
     for w in words[1..] { o.text.push(w.clone()) }

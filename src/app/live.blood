@@ -133,10 +133,16 @@ fn LivePool.claim(p: LivePool, move wake: std.sys.Waker) {
 }
 
 fn LivePool.open(p: LivePool, id: u64, step_ms: u64) {
+    p.open_as(id,step_ms,[])
+}
+
+priv fn LivePool.open_as(p: LivePool, id: u64, step_ms: u64, among: [str]) {
     // It can't fail: both rates are constants, and they fit.
     let .Ok(resampler) = try bie.audio.Resampler.new((bie.server.SOUND_BYTES / 2).to_u32(), bie.zipfront.RATE) else { return }
     let step = std.num.clamp(step_ms, 20, 10_000) * MS_BYTES
-    let s = Option.Some(Stream { step, voice: .Some(Voice { live: bie.zipfront.Live.new(), resampler }) })
+    let live = bie.zipfront.Live.new()
+    live.among = among.to_vec()
+    let s = Option.Some(Stream { step, voice: .Some(Voice { live, resampler }) })
     p.with { mut b => if std.mem.replace(mut s, .None) is .Some(s) { b.streams.insert(id, s) } }
 }
 
@@ -311,14 +317,27 @@ fn read_samples(bytes: [u8], mut out: Vec<f32>) {
 }
 
 /// The way from the server to the streams. Without `on`, there is no model for them.
-layer LiveLane(p: LivePool, on: bool): bie.server.LiveEars {
+layer LiveLane(p: LivePool, on: bool, tags: Vec<str>): bie.server.LiveEars {
     fn room() -> u64 { if on { p.room() } else { 0 } }
     fn check(language: str, hint: str) -> Option<bie.server.Refusal> {
+        if !tags.is_empty() {
+            let _ = tiny_hints(language,hint) catch { Misread { param, message } => return .Some(.Bad { param, message: sentence(message) }) }
+            let _ = tiny_tag(tags,language) catch { Misread { param, message } => return .Some(.Bad { param, message: sentence(message) }) }
+            return .None
+        }
         check_heard(language, hint) catch { Misread { param, message } => return .Some(.Bad { param, message: sentence(message) }) }
         .None
     }
     fn claim(move wake: std.sys.Waker) { p.claim(move wake) }
-    fn open(id: u64, step_ms: u64) { p.open(id, step_ms) }
+    fn open(id: u64, step_ms: u64, language: str) {
+        if tags.is_empty() { p.open(id,step_ms) }
+        else {
+            let among = [tiny_tag(tags,one) ?? one.clone() for one in language.split(",") if one != ""]
+            // "auto" is any of them.
+            if among.contains("") { among.clear() }
+            p.open_as(id,step_ms,among)
+        }
+    }
     fn hear(id: u64, sound: [u8]) { p.hear(id, sound) }
     fn end(id: u64) { p.end(id) }
     fn forget(id: u64) { p.forget(id) }

@@ -1,0 +1,51 @@
+/// CLI folder detection, refusal messages, overwrite protection and inspect checks for Kokoro-82M.
+namespace bie.app
+
+priv fn put_kokoro_stub() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/koko/voices")?
+    std.sys.Fs.write("/koko/config.json", std.bytes.of_str("{}"))?
+    std.sys.Fs.write("/koko/kokoro-v1_0.pth", std.bytes.of_str("damaged"))?
+    std.sys.Fs.write("/koko/voices/af_heart.pt", std.bytes.of_str("damaged"))?
+}
+
+test "Kokoro folder detection, CLI refusals and overwrite guard" {
+    provide { Sandbox } {
+        put_kokoro_stub()?
+        assert is_kokoro("/koko") && !is_kitten("/koko")
+
+        // Wrong flags fail clearly before touching weights.
+        let r = run_with(["speak", "/koko", "hi", "--codec", "/m/gone", "-o", "/m/x.wav"], "", false)?
+        assert r.code == 2 && r.err.starts_with("bie: /koko makes its sound without a decoder: leave out --codec\n")
+        let r = run_with(["speak", "/koko", "hi", "--seed", "3", "-o", "/m/x.wav"], "", false)?
+        assert r.code == 2 && r.err.starts_with("bie: a Kokoro voice says a text the same way every time: leave out --seed\n")
+        let r = run_with(["speak", "/koko", "hi", "--own-loudness", "-o", "/m/x.wav"], "", false)?
+        assert r.code == 2 && r.err.starts_with("bie: only the Kitten voices take --own-loudness\n")
+        let r = run_with(["serve", "--tts", "/koko", "--own-loudness"], "", false)?
+        assert r.code == 2 && r.err.starts_with("bie: only the Kitten voices take --own-loudness\n")
+
+        // Wrong command advice mentions Kokoro.
+        for command in ["chat", "generate", "bench"] {
+            let r = run_with([command.clone(), "/koko"], "hi", false)?
+            assert r.code == 1 && r.err == "bie: /koko is a directory, not a GGUF file. It is a Kokoro model, for `bie speak` and `bie serve --tts`\n"
+        }
+        let r = run_with(["transcribe", "/koko", "/m/a.wav"], "", false)?
+        assert r.code == 1 && r.err == "bie: /koko is a Kokoro model, which speaks and can't listen\n"
+
+        // Overwriting model files or voices is refused.
+        for target in ["/koko/config.json", "/koko/kokoro-v1_0.pth", "/koko/voices/af_heart.pt"] {
+            let r = run_with(["speak", "/koko", "hi", "-o", target.clone()], "", false)?
+            assert r.code == 1 && r.err == "bie: -o $target would overwrite $target\n"
+        }
+
+        // Damaged checkpoint and missing checkpoint fail cleanly in one line.
+        let r = run_with(["speak", "/koko", "hi", "-o", "/m/x.wav"], "", false)?
+        assert r.code == 1 && r.err.starts_with("bie: can't use /koko: ")
+        let r = run_with(["inspect", "/koko"], "", false)?
+        assert r.code == 1 && r.err.starts_with("bie: can't use /koko/kokoro-v1_0.pth: ")
+
+        std.sys.Fs.remove("/koko/kokoro-v1_0.pth")?
+        assert is_kokoro("/koko")
+        let r = run_with(["speak", "/koko", "hi", "-o", "/m/x.wav"], "", false)?
+        assert r.code == 1 && r.err.contains("kokoro-v1_0.pth") && r.err.contains("A Kokoro folder needs")
+    }
+}

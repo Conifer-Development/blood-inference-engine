@@ -1,0 +1,432 @@
+/// FastConformer encoder with RMSNorm, SwiGLU Macaron FFs, QK-norm + half-split RoPE self-attention,
+/// fused-BatchNorm Conv1d module, and intermediate hidden-state capture for word-timestamp alignment heads.
+namespace bie.cohere
+
+/// Reusable buffers for running the FastConformer encoder (zero per-layer heap allocations once warm).
+struct EncWorkspace {
+    priv pad: Vec<f32> = []
+    priv flat: Vec<f32> = []
+    x: Vec<f32> = []
+    priv normed: Vec<f32> = []
+    priv packed: Vec<u8> = []
+    priv a: Vec<f32> = []
+    priv b: Vec<f32> = []
+    priv c: Vec<f32> = []
+    priv scratch: Vec<f32> = []
+    priv cos: Vec<f32> = []
+    priv sin: Vec<f32> = []
+    priv rope_len: u64 = 0
+}
+
+fn EncWorkspace.new() -> EncWorkspace { EncWorkspace {} }
+
+/// Encoder output: bridged decoder memory `[t_enc, D_dec]` plus optional raw encoder hidden states
+/// for the CTC word-timestamp head and 10 ms word-boundary head.
+struct EncOutput {
+    t_enc: u64 = 0
+    bridged: Vec<f32> = []
+    ctc_hidden: Vec<f32> = []
+    boundary_hidden: Vec<f32> = []
+}
+
+priv fn grow_f32(mut v: Vec<f32>, n: u64) {
+    if v.len() < n { v = Vec.filled<f32>(n, 0.0) }
+}
+
+priv fn grow_u8(mut v: Vec<u8>, n: u64) {
+    if v.len() < n { v = Vec.filled<u8>(n, 0) }
+}
+
+/// Ensures `cos` / `sin` contain half-split RoPE angles for positions `0..need`.
+fn fill_rope(mut cos: Vec<f32>, mut sin: Vec<f32>, mut rope_len: u64, need: u64, head_dim: u64, theta: f64) {
+    let half = head_dim / 2
+    if rope_len >= need && cos.len() >= need * half { return }
+    grow_f32(mut cos, need * half)
+    grow_f32(mut sin, need * half)
+    let freqs = Vec.filled<f64>(half, 0.0)
+    let ln_theta = theta.ln()
+    for j in 0..half {
+        freqs[j] = (-ln_theta * (2 * j).to_f64() / head_dim.to_f64()).exp()
+    }
+    for pos in 0..need {
+        let p = pos.to_f64()
+        let base = pos * half
+        for j in 0..half {
+            let (s, c) = std.f64.sin_cos(p * freqs[j])
+            cos[base + j] = c.to_f32()
+            sin[base + j] = s.to_f32()
+        }
+    }
+    rope_len = need
+}
+
+/// RMSNorm over `n` rows of width `dim`, parallelized across rows.
+fn rms_norm_rows(x: [f32], weight: [f32], eps: f32, n: u64, dim: u64, mut out: [f32]) needs { std.tasks.Tasks } {
+    let width = std.tasks.Tasks.width()
+    if width <= 1 || n * dim < 65_536 {
+        for t in 0..n {
+            bie.kernel.rms_norm(x[t * dim..(t + 1) * dim], weight, eps, mut out[t * dim..(t + 1) * dim])
+        }
+        return
+    }
+    let step = std.num.max(1u64, (n + width - 1) / width)
+    std.tasks.par_for_chunks_mut(mut out[..n * dim], step * dim) { c, mut part =>
+        let rows = part.len() / dim
+        for i in 0..rows {
+            let t = c * step + i
+            bie.kernel.rms_norm(x[t * dim..(t + 1) * dim], weight, eps, mut part[i * dim..(i + 1) * dim])
+        }
+    }
+}
+
+/// In-place half-split RoPE rotation on one head vector of length `2 * cos.len()`.
+fn apply_rope_half(mut v: [f32], cos: [f32], sin: [f32]) {
+    let half = cos.len()
+    for i in 0..half {
+        let a = v[i]
+        let b = v[i + half]
+        v[i] = a.fma(cos[i], -b * sin[i])
+        v[i + half] = a.fma(sin[i], b * cos[i])
+    }
+}
+
+/// Fused RMSNorm + `pack_eight` for `.Dot` projections in one parallel pass (zero intermediate RAM).
+priv fn norm_pack_dot(src: [f32], weight: [f32], eps: f32, n: u64, dim: u64, mut packed: Vec<u8>) needs { std.tasks.Tasks } {
+    let groups = (n + 7) / 8
+    let stride = pitch8(dim)
+    grow_u8(mut packed, groups * stride)
+    let width = std.tasks.Tasks.width()
+    let step = if width <= 1 || groups < 2 { groups } else { std.num.max(1u64, (groups + width - 1) / width) }
+    std.tasks.par_for_chunks_mut(mut packed.slice_mut(0, groups * stride), step * stride) { idx, mut part =>
+        let buf = Vec.filled<f32>(8 * dim, 0.0)
+        let count = part.len() / stride
+        for j in 0..count {
+            let g = idx * step + j
+            let t0 = g * 8
+            let rows = std.num.min(n - t0, 8u64)
+            for r in 0..rows {
+                bie.kernel.rms_norm(src[(t0 + r) * dim..(t0 + r + 1) * dim], weight, eps, mut buf.slice_mut(r * dim, (r + 1) * dim))
+            }
+            pack_eight(dim, buf[..rows * dim], mut part[j * stride..(j + 1) * stride])
+        }
+    }
+}
+
+/// Gathers channel-striped `[chunk][t][cols]` activations directly into packed `.Dot` input groups of 8 frames.
+priv fn gather_pack_stripes_dot(
+    striped: [f32], n: u64, total_dim: u64, stripe_w: u64, n_stripes: u64, block_f: u64, mut packed: Vec<u8>,
+) needs { std.tasks.Tasks } {
+    let groups = (n + 7) / 8
+    let stride = pitch8(total_dim)
+    grow_u8(mut packed, groups * stride)
+    let width = std.tasks.Tasks.width()
+    let step = if width <= 1 || groups < 2 { groups } else { std.num.max(1u64, (groups + width - 1) / width) }
+    std.tasks.par_for_chunks_mut(mut packed.slice_mut(0, groups * stride), step * stride) { idx, mut part =>
+        let buf = Vec.filled<f32>(8 * total_dim, 0.0)
+        let count = part.len() / stride
+        for j in 0..count {
+            let g = idx * step + j
+            let t0 = g * 8
+            let rows = std.num.min(n - t0, 8u64)
+            for k in 0..n_stripes {
+                let o0 = k * stripe_w
+                let cols = std.num.min(stripe_w, total_dim - o0)
+                let base = k * block_f
+                for r in 0..rows {
+                    let s = base + (t0 + r) * cols
+                    let d = r * total_dim + o0
+                    let _ = std.slice.copy_from(mut buf.slice_mut(d, d + cols), striped[s..s + cols])
+                }
+            }
+            pack_eight(total_dim, buf[..rows * total_dim], mut part[j * stride..(j + 1) * stride])
+        }
+    }
+}
+
+priv fn run_ffn(ff: Ffn, eps: f32, n: u64, dim: u64, inter: u64, mut w: EncWorkspace) needs { std.tasks.Tasks } {
+    if ff.gate.unit is .Dot && n >= 8 && inter % 32 == 0 {
+        norm_pack_dot(w.x, ff.norm, eps, n, dim, mut w.packed)
+        let width = std.tasks.Tasks.width()
+        let total_panels = inter / 32
+        let per_chunk = if width <= 1 { total_panels } else { std.num.max(1u64, (total_panels + width * 2 - 1) / (width * 2)) }
+        let chunks = (total_panels + per_chunk - 1) / per_chunk
+        let stripe_w = per_chunk * 32
+        let block_f = n * stripe_w
+        let need = chunks * block_f
+        grow_f32(mut w.a, need)
+        let pk = w.packed.view_of()
+        // Compute gate + up + silu_mul per output stripe in L2 cache.
+        std.tasks.par_for_chunks_mut(mut w.a.slice_mut(0, need), block_f) { k, mut part_g =>
+            let p0 = k * per_chunk
+            let p1 = std.num.min(total_panels, p0 + per_chunk)
+            let cols = (p1 - p0) * 32
+            let len = n * cols
+            let part_u = Vec.filled<f32>(len, 0.0)
+            panels_dot(ff.gate, p0, p1, n, pk, mut part_g[..len], cols, false)
+            panels_dot(ff.up, p0, p1, n, pk, mut part_u.slice_mut(0, len), cols, false)
+            bie.kernel.silu_mul(mut part_g[..len], part_u[..len])
+        }
+        gather_pack_stripes_dot(w.a, n, inter, stripe_w, chunks, block_f, mut w.packed)
+        matmul_packed_dot_scratch(ff.down, w.packed, n, mut w.x.slice_mut(0, n * dim), true, mut w.scratch)
+        return
+    }
+    grow_f32(mut w.normed, n * dim)
+    grow_f32(mut w.a, n * inter)
+    grow_f32(mut w.b, n * inter)
+    rms_norm_rows(w.x, ff.norm, eps, n, dim, mut w.normed.slice_mut(0, n * dim))
+    matmul(ff.gate, w.normed, n, mut w.a.slice_mut(0, n * inter), false)
+    matmul(ff.up, w.normed, n, mut w.b.slice_mut(0, n * inter), false)
+    let total = n * inter
+    let up_v = w.b.view_of()
+    let width = std.tasks.Tasks.width()
+    if width <= 1 || total < 65_536 {
+        bie.kernel.silu_mul(mut w.a.slice_mut(0, total), up_v[..total])
+    } else {
+        let step = ((total + width - 1) / width + 7) / 8 * 8
+        std.tasks.par_for_chunks_mut(mut w.a.slice_mut(0, total), step) { idx, mut part =>
+            let off = idx * step
+            bie.kernel.silu_mul(mut part, up_v[off..off + part.len()])
+        }
+    }
+    matmul(ff.down, w.a, n, mut w.x.slice_mut(0, n * dim), true)
+}
+
+/// Core per-head attention given head-contiguous `qh`, `kh`, `vh` of shape `[n, hd]`.
+priv fn run_head_core(
+    mut qh: [f32], mut kh: [f32], vh: [f32],
+    q_norm: [f32], k_norm: [f32], use_qk_norm: bool, eps: f32,
+    cos: [f32], sin: [f32], n: u64, hd: u64, mut out_h: [f32],
+) {
+    let half = hd / 2
+    let scale = 1.0 / hd.to_f32().sqrt()
+    for t in 0..n {
+        if use_qk_norm {
+            bie.kernel.rms_norm_inplace(mut qh[t * hd..(t + 1) * hd], q_norm, eps)
+            bie.kernel.rms_norm_inplace(mut kh[t * hd..(t + 1) * hd], k_norm, eps)
+        }
+        let c = cos[t * half..(t + 1) * half]
+        let s = sin[t * half..(t + 1) * half]
+        apply_rope_half(mut qh[t * hd..(t + 1) * hd], c, s)
+        apply_rope_half(mut kh[t * hd..(t + 1) * hd], c, s)
+    }
+    let scores = Vec.filled<f32>(n, 0.0)
+    for i in 0..n {
+        let qi = qh[i * hd..(i + 1) * hd]
+        for j in 0..n {
+            scores[j] = bie.kernel.dot(qi, kh[j * hd..(j + 1) * hd]) * scale
+        }
+        bie.kernel.softmax(mut scores.slice_mut(0, n))
+        for k in 0..hd { out_h[i * hd + k] = 0.0 }
+        for j in 0..n {
+            let p = scores[j]
+            if p != 0.0 {
+                bie.kernel.axpy(p, vh[j * hd..(j + 1) * hd], mut out_h[i * hd..(i + 1) * hd])
+            }
+        }
+    }
+}
+
+priv fn run_self_attn(attn: EncAttn, cfg: EncoderConfig, n: u64, mut w: EncWorkspace) needs { std.tasks.Tasks } {
+    let dim = cfg.hidden_size
+    let heads = cfg.num_heads
+    let hd = cfg.head_dim
+    let head_elems = n * hd
+    if attn.q.unit is .Dot && n >= 8 && hd % 32 == 0 {
+        norm_pack_dot(w.x, attn.norm, cfg.rms_norm_eps, n, dim, mut w.packed)
+        grow_f32(mut w.normed, heads * head_elems)
+        let pk = w.packed.view_of()
+        let cos_v = w.cos.view_of()
+        let sin_v = w.sin.view_of()
+        let p_h = hd / 32
+        // Fuse per-head Q/K/V projections + QK norm + RoPE + attention inside each head worker!
+        std.tasks.par_for_chunks_mut(mut w.normed.slice_mut(0, heads * head_elems), head_elems) { h, mut out_h =>
+            let qh = Vec.filled<f32>(head_elems, 0.0)
+            let kh = Vec.filled<f32>(head_elems, 0.0)
+            let vh = Vec.filled<f32>(head_elems, 0.0)
+            panels_dot(attn.q, h * p_h, (h + 1) * p_h, n, pk, mut qh.slice_mut(0, head_elems), hd, false)
+            panels_dot(attn.k, h * p_h, (h + 1) * p_h, n, pk, mut kh.slice_mut(0, head_elems), hd, false)
+            panels_dot(attn.v, h * p_h, (h + 1) * p_h, n, pk, mut vh.slice_mut(0, head_elems), hd, false)
+            run_head_core(mut qh.slice_mut(0, head_elems), mut kh.slice_mut(0, head_elems), vh, attn.q_norm, attn.k_norm, cfg.qk_norm, cfg.rms_norm_eps, cos_v, sin_v, n, hd, mut out_h)
+        }
+        gather_pack_stripes_dot(w.normed, n, dim, hd, heads, head_elems, mut w.packed)
+        matmul_packed_dot_scratch(attn.out, w.packed, n, mut w.x.slice_mut(0, n * dim), true, mut w.scratch)
+        return
+    }
+    grow_f32(mut w.normed, n * dim)
+    grow_f32(mut w.a, n * dim)
+    grow_f32(mut w.b, n * dim)
+    grow_f32(mut w.c, n * dim)
+    rms_norm_rows(w.x, attn.norm, cfg.rms_norm_eps, n, dim, mut w.normed.slice_mut(0, n * dim))
+    matmul(attn.q, w.normed, n, mut w.a.slice_mut(0, n * dim), false)
+    matmul(attn.k, w.normed, n, mut w.b.slice_mut(0, n * dim), false)
+    matmul(attn.v, w.normed, n, mut w.c.slice_mut(0, n * dim), false)
+    let q_v = w.a.view_of()
+    let k_v = w.b.view_of()
+    let v_v = w.c.view_of()
+    let cos_v = w.cos.view_of()
+    let sin_v = w.sin.view_of()
+    std.tasks.par_for_chunks_mut(mut w.normed.slice_mut(0, heads * head_elems), head_elems) { h, mut out_h =>
+        let qh = Vec.filled<f32>(head_elems, 0.0)
+        let kh = Vec.filled<f32>(head_elems, 0.0)
+        let vh = Vec.filled<f32>(head_elems, 0.0)
+        let h_off = h * hd
+        for t in 0..n {
+            let _ = std.slice.copy_from(mut qh.slice_mut(t * hd, (t + 1) * hd), q_v[t * dim + h_off..t * dim + h_off + hd])
+            let _ = std.slice.copy_from(mut kh.slice_mut(t * hd, (t + 1) * hd), k_v[t * dim + h_off..t * dim + h_off + hd])
+            let _ = std.slice.copy_from(mut vh.slice_mut(t * hd, (t + 1) * hd), v_v[t * dim + h_off..t * dim + h_off + hd])
+        }
+        run_head_core(mut qh.slice_mut(0, head_elems), mut kh.slice_mut(0, head_elems), vh, attn.q_norm, attn.k_norm, cfg.qk_norm, cfg.rms_norm_eps, cos_v, sin_v, n, hd, mut out_h)
+    }
+    for t in 0..n {
+        for h in 0..heads {
+            let from = (h * n + t) * hd
+            let to = t * dim + h * hd
+            let _ = std.slice.copy_from(mut w.a.slice_mut(to, to + hd), w.normed[from..from + hd])
+        }
+    }
+    matmul(attn.out, w.a, n, mut w.x.slice_mut(0, n * dim), true)
+}
+
+priv fn run_conv(conv: EncConv, cfg: EncoderConfig, n: u64, mut w: EncWorkspace) needs { std.tasks.Tasks } {
+    let dim = cfg.hidden_size
+    let ks = cfg.conv_kernel_size
+    let pad = ks / 2
+    if conv.pw1.unit is .Dot && n >= 8 && dim % 32 == 0 {
+        norm_pack_dot(w.x, conv.norm, cfg.rms_norm_eps, n, dim, mut w.packed)
+        let width = std.tasks.Tasks.width()
+        let total_panels = dim / 32
+        let per_chunk = if width <= 1 { total_panels } else { std.num.max(1u64, (total_panels + width * 2 - 1) / (width * 2)) }
+        let chunks = (total_panels + per_chunk - 1) / per_chunk
+        let stripe_w = per_chunk * 32
+        let block_f = n * stripe_w
+        let need = chunks * block_f
+        grow_f32(mut w.a, need)
+        let pk = w.packed.view_of()
+        // Fuse pw1 (val + gate) + GLU + depthwise conv + SiLU per channel stripe!
+        std.tasks.par_for_chunks_mut(mut w.a.slice_mut(0, need), block_f) { k, mut dst =>
+            let p0 = k * per_chunk
+            let p1 = std.num.min(total_panels, p0 + per_chunk)
+            let cols = (p1 - p0) * 32
+            let ch0 = p0 * 32
+            let padded_g = Vec.filled<f32>((n + 2 * pad) * cols, 0.0)
+            let gate_b = Vec.filled<f32>(n * cols, 0.0)
+            panels_dot(conv.pw1, p0, p1, n, pk, mut padded_g.slice_mut(pad * cols, (pad + n) * cols), cols, false)
+            panels_dot(conv.pw1, p0 + total_panels, p1 + total_panels, n, pk, mut gate_b.slice_mut(0, n * cols), cols, false)
+            for j in 0..(n * cols) / 8 {
+                let at = pad * cols + j * 8
+                let v = load8(padded_g, at) * bie.kernel.sigmoid8(load8(gate_b, j * 8))
+                store8(mut padded_g.view_of_mut(), at, v)
+            }
+            let cblocks = cols / 8
+            for t in 0..n {
+                for j in 0..cblocks {
+                    let acc = load8(conv.dw_bias, ch0 + j * 8)
+                    for tap in 0..ks {
+                        acc = madd(load8(conv.dw_taps, tap * dim + ch0 + j * 8), load8(padded_g, (t + tap) * cols + j * 8), acc)
+                    }
+                    store8(mut dst, t * cols + j * 8, bie.kernel.silu8(acc))
+                }
+            }
+        }
+        gather_pack_stripes_dot(w.a, n, dim, stripe_w, chunks, block_f, mut w.packed)
+        matmul_packed_dot_scratch(conv.pw2, w.packed, n, mut w.x.slice_mut(0, n * dim), true, mut w.scratch)
+        return
+    }
+    grow_f32(mut w.normed, n * dim)
+    grow_f32(mut w.a, n * 2 * dim)
+    grow_f32(mut w.b, (n + 2 * pad) * dim)
+    rms_norm_rows(w.x, conv.norm, cfg.rms_norm_eps, n, dim, mut w.normed.slice_mut(0, n * dim))
+    matmul(conv.pw1, w.normed, n, mut w.a.slice_mut(0, n * 2 * dim), false)
+    for i in 0..pad * dim {
+        w.b[i] = 0.0
+        w.b[(pad + n) * dim + i] = 0.0
+    }
+    let blocks = dim / 8
+    let gates = w.a.view_of()
+    let width = std.tasks.Tasks.width()
+    let tile_t = std.num.max(1u64, (n + width - 1) / width)
+    std.tasks.par_for_chunks_mut(mut w.b.slice_mut(pad * dim, (pad + n) * dim), tile_t * dim) { c, mut dst =>
+        let rows = dst.len() / dim
+        for i in 0..rows {
+            let t = c * tile_t + i
+            let g_at = t * 2 * dim
+            let d_at = i * dim
+            for j in 0..blocks {
+                store8(mut dst, d_at + j * 8, load8(gates, g_at + j * 8) * bie.kernel.sigmoid8(load8(gates, g_at + dim + j * 8)))
+            }
+        }
+    }
+    let padded_v = w.b.view_of()
+    std.tasks.par_for_chunks_mut(mut w.normed.slice_mut(0, n * dim), tile_t * dim) { c, mut dst =>
+        let rows = dst.len() / dim
+        for i in 0..rows {
+            let t = c * tile_t + i
+            for j in 0..blocks {
+                let acc = load8(conv.dw_bias, j * 8)
+                for tap in 0..ks {
+                    acc = madd(load8(conv.dw_taps, tap * dim + j * 8), load8(padded_v, (t + tap) * dim + j * 8), acc)
+                }
+                store8(mut dst, i * dim + j * 8, bie.kernel.silu8(acc))
+            }
+        }
+    }
+    matmul(conv.pw2, w.normed, n, mut w.x.slice_mut(0, n * dim), true)
+}
+
+/// Runs the FastConformer encoder + `encoder_bridge` on `frames` log-mel rows `[frames, 128]`.
+/// When `capture_align` is true and `align_cfg` is `.Some`, also captures raw hidden states at
+/// `word_timestamp_layer` and `word_boundary_layer`.
+fn Encoder.encode(
+    e: Encoder,
+    features: [f32],
+    frames: u64,
+    capture_align: bool,
+    align_cfg: Option<AlignConfig>,
+    mut w: EncWorkspace,
+    mut out: EncOutput,
+) needs { std.tasks.Tasks } fails { Error } {
+    out.bridged.clear()
+    out.ctc_hidden.clear()
+    out.boundary_hidden.clear()
+    out.t_enc = 0
+    if frames == 0 || features.len() != frames * 128 {
+        fail Error { message: "invalid feature buffer for encoder ($frames frames)" }
+    }
+    let cfg = e.config
+    let dim = cfg.hidden_size
+    let inter = cfg.intermediate_size
+    let n = subsample(e.stem, features, frames, cfg.subsampling_channels, mut w.pad, mut w.flat, mut w.x)
+    fill_rope(mut w.cos, mut w.sin, mut w.rope_len, n, cfg.head_dim, cfg.rope_theta)
+
+    let ctc_layer: Option<u64> = if capture_align && align_cfg is .Some(ac) { .Some(ac.word_timestamp_layer) } else { .None }
+    let bnd_layer: Option<u64> = if capture_align && align_cfg is .Some(ac) { .Some(ac.word_boundary_layer) } else { .None }
+
+    for i in 0..e.layers.len() {
+        let lyr = e.layers[i]
+        run_ffn(lyr.ff1, cfg.rms_norm_eps, n, dim, inter, mut w)
+        run_self_attn(lyr.attn, cfg, n, mut w)
+        run_conv(lyr.conv, cfg, n, mut w)
+        run_ffn(lyr.ff2, cfg.rms_norm_eps, n, dim, inter, mut w)
+        if ctc_layer == .Some(i) {
+            out.ctc_hidden = w.x[..n * dim].to_vec()
+        }
+        if bnd_layer == .Some(i) {
+            out.boundary_hidden = w.x[..n * dim].to_vec()
+        }
+    }
+
+    let dec_dim = e.bridge.d
+    out.bridged = Vec.filled<f32>(n * dec_dim, 0.0)
+    if e.bridge.unit is .Dot && n >= 8 {
+        norm_pack_dot(w.x, e.final_norm, cfg.rms_norm_eps, n, dim, mut w.packed)
+        matmul_packed_dot_scratch(e.bridge, w.packed, n, mut out.bridged.slice_mut(0, n * dec_dim), false, mut w.scratch)
+    } else {
+        grow_f32(mut w.normed, n * dim)
+        rms_norm_rows(w.x, e.final_norm, cfg.rms_norm_eps, n, dim, mut w.normed.slice_mut(0, n * dim))
+        matmul(e.bridge, w.normed, n, mut out.bridged.slice_mut(0, n * dec_dim), false)
+    }
+    for v in out.bridged {
+        if !v.is_finite() { fail Error { message: "non-finite encoder output" } }
+    }
+    out.t_enc = n
+}

@@ -1,0 +1,54 @@
+/// Tells steady noise from speech.
+///
+/// Recognizers write "Yeah." or "Thank you." for a fan, a hum or hiss. Speech, also in noise as loud as itself, has
+/// sounds that stand out from the rest by 5 dB and more. Steady noise stays within 2.5 dB.
+namespace bie.hear
+
+/// 5 ms at 16 kHz.
+priv const CELL: u64 = 80
+
+/// No word is shorter than 0.15 s.
+priv const SHORTEST_WORD: u64 = 2_400
+
+/// Whether `pcm` (mono, 16 kHz) is too short for a word, or nothing but steady noise: the loudest 25 ms have less
+/// than twice the power of the quietest tenth. Rumble counts little.
+pub fn wordless(pcm: [f32]) -> bool {
+    if pcm.len() < SHORTEST_WORD { return true }
+    let cells: Vec<f64> = []
+    let last: f64 = pcm[0].to_f64()
+    for i in 0..pcm.len() / CELL {
+        let sum: f64 = 0.0
+        for x in pcm[i * CELL..(i + 1) * CELL] {
+            let v = x.to_f64() - 0.97 * last
+            sum += v * v
+            last = x.to_f64()
+        }
+        // Whoever makes features of it refuses such sound.
+        if !sum.is_finite() { return false }
+        cells.push(sum)
+    }
+    let blocks: Vec<f32> = []
+    let i: u64 = 0
+    while i + 5 <= cells.len() {
+        blocks.push((cells[i] + cells[i + 1] + cells[i + 2] + cells[i + 3] + cells[i + 4]).to_f32())
+        i += 2
+    }
+    std.slice.sort_f32(mut blocks.view_of_mut())
+    blocks[blocks.len() - 1] <= 2.0 * blocks[blocks.len() / 10]
+}
+
+/// 400 ms at 16 kHz: long enough not to cut inside a stop consonant's closure.
+pub const QUIET_WINDOW: u64 = 6_400
+
+/// The sum over the quietest 400 ms in `x[from..to]`, and its midpoint.
+pub fn quietest(x: [f32], from: u64, to: u64) -> (f64, u64) {
+    let sum: f64 = 0.0
+    for i in from..from + QUIET_WINDOW { sum += x[i].abs().to_f64() }
+    let least = sum
+    let at = from + QUIET_WINDOW / 2
+    for i in from + QUIET_WINDOW..to {
+        sum += x[i].abs().to_f64() - x[i - QUIET_WINDOW].abs().to_f64()
+        if sum < least { least = sum; at = i - QUIET_WINDOW / 2 + 1 }
+    }
+    (least, at)
+}

@@ -1,0 +1,199 @@
+/// A TinyASR listener. The same packs, features, decoder and word grouper
+/// serve recordings and live windows. No stream owns a copy of the weights.
+namespace bie.zipfront
+
+pub struct Packs {
+    priv models: Vec<bie.zipasr.Tiny>
+    priv fbank: Fbank
+    pub lid: Option<bie.zipasr.Lid> = .None
+}
+
+pub fn Packs.new(move models: Vec<bie.zipasr.Tiny>) -> Packs {
+    Packs { models: move models, fbank: Fbank.new() }
+}
+
+pub fn Packs.languages(p: Packs) -> Vec<str> {
+    let tags: Vec<str> = []
+    for m in p.models {
+        for tag in m.languages() { if !tags.contains(tag) { tags.push(tag.clone()) } }
+    }
+    move tags
+}
+
+/// The caller resolves aliases. Prefer the first matching pack in the
+/// same stable order used for a missing hint.
+priv fn select_pack(p: Packs, language: str) -> (u64,u64) fails { Error } {
+    for i in 0..p.models.len() {
+        let tags = p.models[i].languages()
+        for j in 0..tags.len() {
+            if language == "" || tags[j] == language { return (i,j) }
+        }
+    }
+    fail Error { message: "no TinyASR pack for this language" }
+}
+
+/// How much of the speech tells its language, at least and at most.
+priv const SAMPLE_LEAST: u64 = 64_000
+priv const SAMPLE_MOST: u64 = 128_000
+
+/// The encoder takes no less than a second.
+priv const TINY_PART: u64 = 16_000
+
+priv fn prepare_tiny(p: Packs, raw: [f32], mut s: LiveScratch) fails { Error } {
+    if raw.len() >= TINY_PART { p.fbank.compute(raw, mut s.scratch.fbank, mut s.features)? }
+    else {
+        if s.padded.len() < TINY_PART { s.padded = Vec.filled<f32>(TINY_PART, 0.0) }
+        let _ = std.slice.copy_from(mut s.padded.slice_mut(0,raw.len()), raw)
+        for i in raw.len()..TINY_PART { s.padded[i] = 0.0 }
+        p.fbank.compute(s.padded, mut s.scratch.fbank, mut s.features)?
+    }
+}
+
+priv fn tiny_words(m: bie.zipasr.Tiny, lang: u64, timed: bool, mut s: LiveScratch) -> Vec<bie.hear.Word> needs { std.tasks.Tasks } fails { Error } {
+    m.hear(lang,s.features,timed,mut s.work,mut s.rows) catch {
+        bie.zipasr.Error { message } => fail Error { message }
+    }
+}
+
+priv fn tiny_part(p: Packs, width: std.sync.Shared<std.sync.Atomic<u64>>, move part: bie.hear.Part, mut s: LiveScratch) -> Result<bie.hear.Transcript,str> needs { std.tasks.Tasks } {
+    let language = part.hints.language.clone()
+    let excerpt: Vec<f32> = []
+    let clock = part.clock()
+    let voiced = false
+    let err: Option<str> = .None
+    part.consume { pcm =>
+        if !silent(pcm) && !bie.hear.wordless(pcm) {
+            voiced = true
+            clock.listen(pcm)
+            if language == "" && p.lid.is_some() {
+                let at = bie.hear.first_speech(pcm) ?? bie.hear.first_sound(pcm,std.f32.INFINITY)
+                append_slice_f32(mut excerpt,pcm[at..std.num.min(at+SAMPLE_MOST,pcm.len())])
+            }
+            let led: Vec<f32> = []
+            let sound = if clock.lead_in(pcm,MAX_PART,mut led) { led.view_of() } else { pcm }
+            if (try prepare_tiny(p,sound,mut s)) is .Err(e) { err = .Some(e.message.clone()) }
+        }
+    }
+    if move err is .Some(msg) { return .Err(msg) }
+    if !voiced { return .Ok(bie.hear.Transcript {}) }
+    provide { bie.hear.Gate(width) } {
+        if !excerpt.is_empty() { language = identify(p,excerpt,[]) catch { Error { message } => return .Err(message) } }
+        let (pack,lang) = select_pack(p,language) catch { Error { message } => return .Err(message) }
+        let words = tiny_words(p.models[pack],lang,clock.timed,mut s) catch { Error { message } => return .Err(message) }
+        let out = bie.hear.Transcript {}
+        for w in words {
+            if out.text != "" { out.text.push(" ") }
+            out.text.push(w.text)
+            out.tokens += w.tokens.len()
+        }
+        if out.text != "" { out.language = p.models[pack].languages()[lang].clone() }
+        if clock.timed {
+            clock.place(mut words,0)
+            out.words = move words
+        }
+        .Ok(move out)
+    }
+}
+
+pub fn tiny_pool(width: u64) -> bie.hear.Pool {
+    bie.hear.Pool.new(width,width,bie.hear.Config { max_short: MAX_PART, urgent_threads: 5 })
+}
+
+pub fn Packs.run(p: Packs, pool: bie.hear.Pool) needs { std.tasks.Tasks } {
+    let hands: Vec<u64> = [i for i in 0..pool.hands()]
+    let outer = std.sync.Shared.new_atomic(hands.len())
+    let idle = std.sync.Mutex.new(Vec.new<LiveScratch>())
+    provide { bie.hear.Gate(outer) } {
+        std.tasks.par_for(hands) { hand =>
+            pool.work(hand, { pcm,from => next_cut(pcm,from) }) { width, move part =>
+                let s = idle.with { mut v => (try v.pop()).ok() ?? LiveScratch.new() }
+                let out = tiny_part(p,width,move part,mut s)
+                idle.with { mut v => v.push(move s) }
+                out
+            }
+        }
+    }
+    outer.release_atomic()
+    let _ = std.sync.Mutex.into_inner(move idle)
+}
+
+priv fn tiny_window(p: Packs, pack: u64, lang: u64, slice: [f32], start: u64, mut s: LiveScratch) -> Vec<TimedWord> needs { std.tasks.Tasks } fails { Error } {
+    if silent(slice) || bie.hear.wordless(slice) { return [] }
+    prepare_tiny(p,slice,mut s)?
+    let words = tiny_words(p.models[pack],lang,false,mut s)?
+    tiny_timed(words,start)
+}
+
+/// A revised spelling can add several tokens to the same spoken word.
+/// Match at its first label. Keep the last one for sliding the window.
+priv fn tiny_timed(words: [bie.hear.Word], start: u64) -> Vec<TimedWord> {
+    let out: Vec<TimedWord> = []
+    for word in words {
+        out.push(TimedWord {
+            text: word.text.clone(), clean: clean_word(word.text), start_ms: start/16+word.start,
+            word_end_ms: start/16+word.start, end_ms: start/16+word.end,
+        })
+    }
+    move out
+}
+
+pub fn Packs.step(p: Packs, mut l: Live, sound: [f32], last: bool, mut s: LiveScratch) -> LiveUpdate needs { std.tasks.Tasks } fails { Error } {
+    // Wait for a short sample of speech, then keep the same language for the turn.
+    if l.language == "" && l.among.len() == 1 { l.language = l.among[0].clone() }
+    if l.language == "" && p.lid.is_some() {
+        let heard = l.buf.clone()
+        append_slice_f32(mut heard,sound)
+        // Once somebody has begun to speak, nothing of it is dropped, however much louder the next one is.
+        if l.onset.is_none() && bie.hear.first_speech(heard) is .Some(i) {
+            if !silent(heard[i..]) && !bie.hear.wordless(heard[i..]) { l.onset = .Some(l.win_start+i) }
+        }
+        let at = if l.onset is .Some(o) { std.u64.saturating_sub(o,l.win_start) } else { bie.hear.first_sound(heard,std.f32.INFINITY) }
+        let excerpt = heard[at..std.num.min(at+SAMPLE_MOST,heard.len())]
+        let clear = l.onset.is_some() || (last && !silent(excerpt) && !bie.hear.wordless(excerpt))
+        if !last && (!clear || excerpt.len() < SAMPLE_LEAST) {
+            let from = if clear { std.u64.saturating_sub(at,QUIET_WINDOW) } else { std.u64.saturating_sub(heard.len(),SAMPLE_LEAST) }
+            l.skip(std.num.min(from,l.buf.len()))
+            let step = l.step_samples
+            l.step_samples = std.u64.MAX
+            let update = try l.push_with(sound) { _,_ => .Ok([]) }
+            l.step_samples = step
+            return update?
+        }
+        if clear { l.language = identify(p,excerpt,l.among)? }
+    }
+    let (pack,lang) = select_pack(p,if l.language == "" && !l.among.is_empty() { l.among[0] } else { l.language })?
+    let u = l.push_with(sound) { slice,start => try tiny_window(p,pack,lang,slice,start,mut s) }?
+    if last {
+        let tail = l.finish_with { slice,start => try tiny_window(p,pack,lang,slice,start,mut s) }?
+        u.settled.push(tail.settled)
+        u.tentative = ""
+    }
+    move u
+}
+
+/// TinyLID has one class for several script and dialect variants. Keep
+/// the first supported variant, just as for a base-language hint.
+priv fn lid_code(tag: str) -> str {
+    if tag == "ku-Sorani" { return "ckb" }
+    if tag == "ku-Kurmanji" { return "kmr" }
+    tag.split("-")[0].clone()
+}
+
+priv fn top_loaded(scores: [(str,f32)], tags: [str]) -> str {
+    let win = ""
+    let best = -std.f32.INFINITY
+    for tag in tags {
+        let code = lid_code(tag)
+        for (name,score) in scores {
+            if name == code && score > best { best = score; win = tag.clone() }
+        }
+    }
+    win
+}
+
+/// The likeliest language of `samples`, of `among` if that has any, else of all the packs know.
+priv fn identify(p: Packs, samples: [f32], among: [str]) -> str needs { std.tasks.Tasks } fails { Error } {
+    let .Some(lid) = p.lid else { return "" }
+    let scores = lid.scores(samples) catch { bie.zipasr.Error { message } => fail Error { message } }
+    if among.is_empty() { top_loaded(scores,p.languages()) } else { top_loaded(scores,among) }
+}

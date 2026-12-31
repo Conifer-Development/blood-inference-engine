@@ -1,0 +1,206 @@
+/// High-level Kokoro-82M speaker: converts text to misaki phonemes for English (US/GB),
+/// Spanish, French, Italian and Brazilian Portuguese, encodes and splits cleanly to fit
+/// within Kokoro's 510-token window, runs the network, and trims surrounding silence.
+namespace bie.kokoro
+
+priv const SPACE_ID: u32 = 16
+
+/// Whether `ids` contains at least one spoken phoneme (not just padding, spaces, punctuation, or stress marks).
+priv fn has_sound(ids: [u32]) -> bool {
+    ids.any { x => x > 17 && x != 156 && x != 157 && x != 158 && x != 169 && x != 171 && x != 172 && x != 173 }
+}
+
+/// A loaded Kokoro-82M speaker ready for concurrent synthesis across voices and supported languages.
+pub struct Speaker {
+    priv net: Kokoro
+    priv voices: Voices
+    priv en: bie.phon.Phonemizer
+    priv es: bie.phon.Phonemizer
+    priv fr: bie.phon.Phonemizer
+    priv it: bie.phon.Phonemizer
+    priv pt: bie.phon.Phonemizer
+}
+
+/// Builds a [[Speaker]] from loaded weights and voices, unpacking the embedded BSD CMUdict once.
+pub fn Speaker.from_parts(move net: Kokoro, move voices: Voices) -> Speaker fails { Error } {
+    let cps = net.config.vocab.codepoints()
+    let (keys, vals, syms) = unpack_cmudict()?
+    let en = bie.phon.Phonemizer.load_packed(cps.view_of(), keys.view_of(), vals.view_of(), syms.view_of()) catch {
+        bie.phon.Error { message } => fail Error { message: move message }
+    }
+    let es = bie.phon.Phonemizer.load_rules(.Spanish, cps.view_of())
+    let fr = bie.phon.Phonemizer.load_rules(.French, cps.view_of())
+    let it = bie.phon.Phonemizer.load_rules(.Italian, cps.view_of())
+    let pt = bie.phon.Phonemizer.load_rules(.Portuguese, cps.view_of())
+    Speaker { net, voices, en: move en, es: move es, fr: move fr, it: move it, pt: move pt }
+}
+
+/// Names of all loaded voices.
+pub fn Speaker.voices(s: Speaker) -> Vec<str> { s.voices.names() }
+
+/// Resolves a voice by name (`af_heart`, `bm_george`, ...), refusing unsupported language prefixes clearly.
+pub fn Speaker.resolve_voice(s: Speaker, name: str, lang_hint: str) -> u64 fails { Error } {
+    let trimmed = name.trim()
+    if trimmed != "" { return s.voices.named(trimmed)? }
+    let lang = parse_language(lang_hint)?
+    match s.voices.default_for(lang) {
+        .Some(i) => i
+        .None => fail Error { message: "no Kokoro voice found for ${lang.name()}" }
+    }
+}
+
+/// Quantizes F32 matrix weights to int8 (`--fast-voice`), before speaking.
+pub fn Speaker.quantize(mut s: Speaker) needs { std.tasks.Tasks } {
+    s.net.quantize()
+}
+
+/// Converts `text` into misaki phoneme chunks for `lang` (for testing and diagnostics).
+pub fn Speaker.phonemes(s: Speaker, text: str, lang: Language) -> Vec<str> {
+    match lang {
+        .EnglishUS => s.en.phonemes(text)
+        .EnglishGB => s.en.phonemes_gb(text)
+        .Spanish => s.es.phonemes(text)
+        .French => s.fr.phonemes(text)
+        .Italian => s.it.phonemes(text)
+        .Portuguese => s.pt.phonemes(text)
+    }
+}
+
+/// Encodes a phoneme string into one or more framed `[0, ..., 0]` sequences, each with at most
+/// `MAX_PHONEMES` (510) inner tokens, splitting cleanly at spaces (or midpoint if spaceless).
+priv fn encode_split(v: Vocab, phonemes: str) -> Vec<Vec<u32>> {
+    let raw: Vec<u32> = Vec.with_capacity(phonemes.len())
+    for ch in phonemes.chars() {
+        if v.lookup(ch.to_u64().to_u32()) is .Some(id) {
+            raw.push(id)
+        }
+    }
+    let out: Vec<Vec<u32>> = []
+    let pos: u64 = 0
+    let n = raw.len()
+    while pos < n {
+        while pos < n && raw[pos] == SPACE_ID { pos += 1 }
+        if pos >= n { break }
+        let rem = n - pos
+        let cut = if rem <= MAX_PHONEMES {
+            n
+        } else {
+            let limit = pos + MAX_PHONEMES
+            let sp = limit
+            while sp > pos && raw[sp - 1] != SPACE_ID { sp -= 1 }
+            if sp > pos { sp - 1 } else { limit }
+        }
+        let end = cut
+        while end > pos && raw[end - 1] == SPACE_ID { end -= 1 }
+        if end > pos {
+            let seq: Vec<u32> = Vec.with_capacity(end - pos + 2)
+            seq.push(0)
+            for id in raw[pos..end] { seq.push(id) }
+            seq.push(0)
+            if has_sound(seq.view_of()) { out.push(move seq) }
+        }
+        pos = cut
+    }
+    out
+}
+
+/// Whether `text` produces at least one spoken phoneme for `voice`.
+pub fn Speaker.can_say(s: Speaker, text: str, voice: u64) -> bool {
+    if voice >= s.voices.len() { return false }
+    let lang = s.voices.get(voice).language
+    let c = bie.say.Cutter.new()
+    while c.next(text) is .Some(p) {
+        for ps in s.phonemes(p.text, lang) {
+            if !encode_split(s.net.config.vocab, ps).is_empty() { return true }
+        }
+    }
+    false
+}
+
+/// Appends the 24 kHz audio of `p` and its trailing pause. Deterministic across thread counts.
+pub fn Speaker.say(s: Speaker, mut w: Workspace, p: bie.say.Piece, voice: u64, speed: f32, mut out: Vec<f32>) needs { std.tasks.Tasks } fails { Error } {
+    if !speed.is_finite() || speed < 0.25 || speed > 4.0 {
+        fail Error { message: "speed must be from 0.25 to 4" }
+    }
+    if voice >= s.voices.len() { fail Error { message: "invalid voice" } }
+    let lang = s.voices.get(voice).language
+    let parts: Vec<Vec<u32>> = []
+    for ps in s.phonemes(p.text, lang) {
+        let seqs = encode_split(s.net.config.vocab, ps)
+        for seq in seqs {
+            parts.push(seq.clone())
+        }
+    }
+    for i in 0..parts.len() {
+        let then: bie.say.Stop = if i + 1 < parts.len() { .None } else { p.then }
+        s.utter(mut w, parts[i].view_of(), then, voice, speed, mut out)?
+    }
+}
+
+/// Runs one framed token sequence `[0, ..., 0]`, halving at a space if slow speed overflows the network frame cap.
+priv fn Speaker.utter(s: Speaker, mut w: Workspace, ids: [u32], then: bie.say.Stop, voice: u64, speed: f32, mut out: Vec<f32>) needs { std.tasks.Tasks } fails { Error } {
+    let raw: Vec<f32> = []
+    if (try s.net.speak(mut w, ids, s.voices.get(voice), speed, mut raw)) is .Err(e) {
+        let .Some((a, b)) = halves_kokoro(ids) else { fail Error { message: e.message.clone() } }
+        s.utter(mut w, a.view_of(), .None, voice, speed, mut out)?
+        s.utter(mut w, b.view_of(), then, voice, speed, mut out)?
+        return
+    }
+    trim_kokoro(raw.view_of(), then, speed, mut out)
+}
+
+/// Trims dead silence between Kokoro chunks while keeping the full natural lead-in at utterance start
+/// and full natural tail at `.End`, preserving soft consonant onsets with a -60 dB threshold (100 ms / 60 ms).
+priv fn trim_kokoro(x: [f32], then: bie.say.Stop, speed: f32, mut out: Vec<f32>) {
+    bie.say.trim(x, then, speed, mut out, 0.000001, 20, 12, true)
+}
+
+/// Memory budget for concurrent Kokoro workspaces in a [[bie.say.Pool]].
+pub const POOL_ROOM: u64 = 256
+
+/// Runs all hands of `pool` with this Kokoro [[Speaker]] until [[bie.say.Pool.close]].
+pub fn Speaker.run_pool(s: Speaker, pool: bie.say.Pool) needs { std.tasks.Tasks } {
+    pool.set_room(POOL_ROOM)
+    let slots = std.sync.Mutex.new(Map.new<u64, Workspace>())
+    let hands: Vec<u64> = [i for i in 0..pool.hands()]
+    provide { bie.say.Share(std.sync.Shared.new_atomic(pool.hands())) } {
+        std.tasks.par_for(hands) { _i =>
+            let sound: Vec<f32> = []
+            while pool.next_task() is .Some((task, space, evicted)) {
+                let slot = space.slot()
+                let w = slots.with { mut m =>
+                    for k in evicted { let _ = m.remove(k) }
+                    m.remove(slot)
+                } ?? Workspace.new()
+                sound.clear()
+                let why: Option<str> = provide { bie.say.Share(pool.threads()) } {
+                    match try s.say(mut w, task.piece, task.voice, task.speed, mut sound) {
+                        .Ok(_) => .None
+                        .Err(e) => .Some(e.message.clone())
+                    }
+                }
+                let ret: Option<Workspace> = .Some(move w)
+                slots.with { mut m => if std.mem.replace(mut ret, .None) is .Some(v) { let _ = m.insert(slot, move v) } }
+                pool.finish(task, move space, sound.view_of(), why)
+            }
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move slots)
+}
+
+/// Splits framed Kokoro `ids` (`[0, ..., 0]`) at the space nearest the middle, keeping `[0, ..., 0]` on both halves.
+priv fn halves_kokoro(ids: [u32]) -> Option<(Vec<u32>, Vec<u32>)> {
+    if ids.len() < 16 { return .None }
+    let middle = ids.len() / 2
+    let at = middle
+    for off in 0..middle - 4 {
+        if ids[middle - off] == SPACE_ID { at = middle - off; break }
+        if ids[middle + off] == SPACE_ID { at = middle + off; break }
+    }
+    let a: Vec<u32> = ids[..at].to_vec()
+    a.push(0)
+    let b: Vec<u32> = [0]
+    let start = at + (if ids[at] == SPACE_ID { 1 } else { 0 })
+    for x in ids[start..] { b.push(x) }
+    .Some((move a, move b))
+}

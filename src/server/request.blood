@@ -72,14 +72,14 @@ priv fn read_biases(v: std.json.DocNode) -> Vec<(u32, f32)> fails { ApiError } {
 }
 
 /// Reads `{"enable_thinking": true}`, as other servers spell it.
-priv fn read_template_options(v: std.json.DocNode) -> bool fails { ApiError } {
+priv fn read_template_options(v: std.json.DocNode) -> Option<bool> fails { ApiError } {
     if !v.is_object() { fail bad("chat_template_kwargs", "'chat_template_kwargs' must be an object.") }
-    let thinking = true
+    let thinking: Option<bool> = .None
     let it = v.fields()
     while it.next(v) is .Some(f) {
         let key = f.key_str()
         if key != "enable_thinking" { fail unsupported("chat_template_kwargs.$key") }
-        thinking = want_bool(f.value, "chat_template_kwargs.enable_thinking")?
+        thinking = .Some(want_bool(f.value, "chat_template_kwargs.enable_thinking")?)
     }
     thinking
 }
@@ -263,9 +263,9 @@ priv fn read_ask(chat: bool, body: [u8], o: Options, seed: u64) -> Ask fails { A
     if !root.is_object() { fail ApiError { message: "The body must be a JSON object." } }
     let input: Option<Input> = .None
     let messages: Option<Vec<Message>> = .None
-    let thinking = true
+    let thinking: Option<bool> = .None
     let limit: Option<u64> = .None
-    let job = Job { id: 0, work: .Write([]), max_tokens: 0, temperature: 1.0, top_p: 1.0, top_k: 0, seed, stops: [] }
+    let job = Job { id: 0, work: .Write([]), max_tokens: 0, temperature: 1.0, top_p: 1.0, top_k: 0, seed, stops: [], chat }
     let n: u64 = 1
     let stream = false
     let usage: Option<bool> = .None

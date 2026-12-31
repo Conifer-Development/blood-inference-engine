@@ -1,0 +1,30 @@
+namespace bie.app
+
+test "is_cohere distinguishes Cohere Transcribe 2 folders from Parakeet and rejects unknown languages" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cohere")?
+        std.sys.write_text("/cohere/config.json", r#"{"model_type":"cohere_asr_v2"}"#)?
+        std.sys.Fs.write("/cohere/model.safetensors", [0u8, 1, 2, 3])?
+        assert is_cohere("/cohere")
+        assert family_at("/cohere") == .Some(.Cohere)
+
+        std.sys.Fs.make_dir_all("/para")?
+        std.sys.write_text("/para/config.json", r#"{"model_type":"parakeet_tdt"}"#)?
+        std.sys.Fs.write("/para/model.safetensors", [0u8, 1, 2, 3])?
+        assert !is_cohere("/para")
+        assert family_at("/para") == .Some(.Parakeet)
+    }
+
+    let h_en = check_cohere("English", "")?
+    assert h_en.language == "en"
+    let h_auto = check_cohere("", "")?
+    assert h_auto.language == ""
+    assert (try check_cohere("Russian", "")).is_err()
+    assert (try check_cohere("en", "some prompt")).is_err()
+
+    assert !parse_args(["transcribe", "m", "a.wav"])?.clean
+    assert parse_args(["transcribe", "m", "a.wav", "--clean"])?.clean
+    assert parse_args(["serve", "--asr", "m", "--clean"])?.clean
+    assert (try parse_args(["transcribe", "m", "a.wav", "--clean=1"])).is_err()
+    assert (try parse_args(["generate", "m", "--clean"])).is_err()
+}

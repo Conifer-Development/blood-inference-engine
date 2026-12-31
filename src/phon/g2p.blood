@@ -457,7 +457,11 @@ priv fn add_suffix_ing(stem: str) -> str {
 // Function words & English prosody rules
 // ---------------------------------------------------------------------------
 
-priv fn lookup_function_word(word: str, lower: str, fv: i8, future_to: bool, ctx: WordCtx, cap: i8) -> Option<str> {
+/// Selects Kitten-exact US behavior vs Kokoro US/GB extensions.
+@derive(Copy, Eq)
+priv enum G2pMode { Kitten, KokoroUS, KokoroGB }
+
+priv fn lookup_function_word(word: str, lower: str, fv: i8, future_to: bool, ctx: WordCtx, cap: i8, mode: G2pMode) -> Option<str> {
     // Context-sensitive function words (the, a, an, to, in, am, I, by, used, that).
     if lower == "the" {
         return .Some(if fv == FV_VOWEL { "ði" } else { "ðə" })
@@ -493,6 +497,17 @@ priv fn lookup_function_word(word: str, lower: str, fv: i8, future_to: bool, ctx
         return .Some("tə")
     }
     if lower == "in" {
+        if mode != .Kitten && (ctx.next == "at" || ctx.next == "to" || fv == FV_NONE) {
+            let adv_prev = match ctx.prev {
+                "look" | "looked" | "looking" | "go" | "went" | "going" | "gone" |
+                "come" | "came" | "coming" | "walk" | "walked" | "step" | "stepped" |
+                "move" | "moved" | "get" | "got" | "bring" | "brought" | "let" |
+                "turn" | "turned" | "drop" | "dropped" | "check" | "checked" |
+                "give" | "gave" | "fill" | "filled" | "fit" | "fitted" | "settle" | "settled" => true
+                _ => false
+            }
+            if adv_prev { return .Some("ˈɪn") }
+        }
         return .Some(if fv == FV_NONE { "ˈɪn" } else { "ɪn" })
     }
     if lower == "am" {
@@ -552,6 +567,23 @@ priv fn lookup_function_word(word: str, lower: str, fv: i8, future_to: bool, ctx
             _ => false
         }
         let is_dem = fv == FV_NONE || (dem_prev && !conj_prev) || (dem_next && !conj_prev)
+        if mode != .Kitten && !is_dem && !conj_prev {
+            // Demonstrative determiner/pronoun after a transitive verb ("remember that time",
+            // "get that black eye", "archive that document", "lie that way", "cast that of").
+            let kok_dem_prev = match ctx.prev {
+                "remember" | "remembered" | "get" | "got" | "see" | "saw" | "seen" | "watch" | "watched" |
+                "archive" | "archived" | "cast" | "lie" | "lay" | "what's" | "who's" | "where's" |
+                "how's" | "do" | "did" | "does" | "done" | "make" | "made" | "take" | "took" |
+                "bring" | "brought" | "carry" | "carried" | "love" | "loved" | "hate" | "hated" |
+                "like" | "liked" | "call" | "called" | "check" | "checked" | "follow" | "followed" |
+                "use" | "used" | "find" | "found" | "leave" | "left" | "drop" | "dropped" | "throw" | "threw" => true
+                _ => false
+            }
+            if kok_dem_prev { is_dem = true }
+        }
+        if mode != .Kitten && is_dem && (ctx.prev == "is" || ctx.prev == "was") && (ctx.next == "all" || ctx.next == "it" || ctx.next == "the" || ctx.next == "a" || ctx.next == "he" || ctx.next == "she" || ctx.next == "they" || ctx.next == "we" || ctx.next == "i" || ctx.next == "you") {
+            is_dem = false
+        }
         return .Some(if is_dem { "ðˈæt" } else { apply_stress("ðæt", cap) })
     }
 
@@ -772,7 +804,7 @@ priv fn is_fish_word(w: str) -> bool {
     }
 }
 
-priv fn lookup_heteronym(word: str, lower: str, ctx: WordCtx, cap: i8) -> Option<str> {
+priv fn lookup_heteronym(word: str, lower: str, ctx: WordCtx, cap: i8, mode: G2pMode) -> Option<str> {
     let prev = ctx.prev
     let prev2 = ctx.prev2
     let next = ctx.next
@@ -985,6 +1017,20 @@ priv fn lookup_heteronym(word: str, lower: str, ctx: WordCtx, cap: i8) -> Option
                 "ɹəzˈum"
             }
         }
+        "console" if mode != .Kitten => {
+            let v = is_verb_lead(prev) || prev == "not" || match next {
+                "me" | "him" | "her" | "them" | "us" | "you" | "myself" | "himself" | "herself" => true
+                _ => false
+            }
+            if v { "kənsˈOl" } else { "kˈɑnsˌOl" }
+        }
+        "upset" if mode != .Kitten => {
+            if is_det_or_poss(prev) && (next == "" || is_prep_w(next) || next == "was" || next == "is" || next == "however") {
+                "ˈʌpsˌɛt"
+            } else {
+                "ˌʌpsˈɛt"
+            }
+        }
         _ => ""
     }
     if ps.len() > 0 {
@@ -1025,6 +1071,10 @@ priv fn lookup_heteronym(word: str, lower: str, ctx: WordCtx, cap: i8) -> Option
         }
     }
     if hit_n.len() > 0 {
+        if mode != .Kitten {
+            if lower == "object" { hit_n = "ˈɑbʤəkt" }
+            else if lower == "contract" { hit_n = "kˈɑntɹˌækt" }
+        }
         let is_v = if is_plur {
             prev != "" && !is_det_or_poss(prev) && !is_prep_w(prev) &&
             (prev == "he" || prev == "she" || prev == "it" || prev == "who" || prev == "that" || prev == "which" ||
@@ -1057,17 +1107,17 @@ priv fn lookup_contraction(w: str) -> str {
     }
 }
 
-priv fn resolve_contraction_stem(dict: Dict, stem: str, cap: i8, depth: u64) -> Option<str> {
+priv fn resolve_contraction_stem(dict: Dict, stem: str, cap: i8, depth: u64, kokoro: bool) -> Option<str> {
     let known = lookup_contraction(stem)
     if known.len() > 0 { return .Some(apply_stress(known, cap)) }
-    dict_lookup_with_suffixes_d(dict, stem, cap, depth)
+    dict_lookup_with_suffixes_ex(dict, stem, cap, depth, kokoro)
 }
 
 priv fn dict_lookup_with_suffixes(dict: Dict, lower: str, cap: i8) -> Option<str> {
-    dict_lookup_with_suffixes_d(dict, lower, cap, 0)
+    dict_lookup_with_suffixes_ex(dict, lower, cap, 0, false)
 }
 
-priv fn dict_lookup_with_suffixes_d(dict: Dict, lower: str, cap: i8, depth: u64) -> Option<str> {
+priv fn dict_lookup_with_suffixes_ex(dict: Dict, lower: str, cap: i8, depth: u64, kokoro: bool) -> Option<str> {
     if lower.len() == 0 { return .None }
     if dict_get(dict, lower) is .Some(ps) {
         return .Some(apply_stress(fold_flap_glottal(ps), cap))
@@ -1083,26 +1133,26 @@ priv fn dict_lookup_with_suffixes_d(dict: Dict, lower: str, cap: i8, depth: u64)
     if depth < 3 && lower.contains("'") {
         if n > 3 && b[n - 3] == '\'' && b[n - 2] == 'v' && b[n - 1] == 'e' {
             let stem_w = lower[0..n - 3].clone()
-            if resolve_contraction_stem(dict, stem_w, cap, depth + 1) is .Some(sp) {
+            if resolve_contraction_stem(dict, stem_w, cap, depth + 1, kokoro) is .Some(sp) {
                 return .Some("${sp}əv")
             }
         }
         if n > 2 && b[n - 2] == '\'' && b[n - 1] == 'd' {
             let stem_w = lower[0..n - 2].clone()
-            if resolve_contraction_stem(dict, stem_w, cap, depth + 1) is .Some(sp) {
+            if resolve_contraction_stem(dict, stem_w, cap, depth + 1, kokoro) is .Some(sp) {
                 let (_, last, _) = last_two_scalars(sp)
                 return .Some(if last == 't' || last == 'd' { "${sp}əd" } else { "${sp}d" })
             }
         }
         if n > 3 && b[n - 3] == '\'' && b[n - 2] == 'r' && b[n - 1] == 'e' {
             let stem_w = lower[0..n - 3].clone()
-            if resolve_contraction_stem(dict, stem_w, cap, depth + 1) is .Some(sp) {
+            if resolve_contraction_stem(dict, stem_w, cap, depth + 1, kokoro) is .Some(sp) {
                 return .Some("${sp}əɹ")
             }
         }
         if n > 3 && b[n - 3] == '\'' && b[n - 2] == 'l' && b[n - 1] == 'l' {
             let stem_w = lower[0..n - 3].clone()
-            if resolve_contraction_stem(dict, stem_w, cap, depth + 1) is .Some(sp) {
+            if resolve_contraction_stem(dict, stem_w, cap, depth + 1, kokoro) is .Some(sp) {
                 return .Some("${sp}əl")
             }
         }
@@ -1177,12 +1227,18 @@ priv fn dict_lookup_with_suffixes_d(dict: Dict, lower: str, cap: i8, depth: u64)
     // -ing
     if n >= 5 && b[n - 3] == 'i' && b[n - 2] == 'n' && b[n - 1] == 'g' {
         let ing_cap = if cap == STRESS_NONE { STRESS_CAP_TITLE } else { cap }
-        if n > 5 {
-            if dict_get(dict, lower[0..n - 3]) is .Some(stem) {
+        let stem_ing = lower[0..n - 3]
+        let estem = "${stem_ing}e"
+        if kokoro && n > 5 && is_cvc_silent_e(stem_ing) {
+            if dict_get(dict, estem) is .Some(stem) {
                 return .Some(apply_stress(add_suffix_ing(fold_flap_glottal(stem)), ing_cap))
             }
         }
-        let estem = "${lower[0..n - 3]}e"
+        if n > 5 {
+            if dict_get(dict, stem_ing) is .Some(stem) {
+                return .Some(apply_stress(add_suffix_ing(fold_flap_glottal(stem)), ing_cap))
+            }
+        }
         if dict_get(dict, estem) is .Some(stem) {
             return .Some(apply_stress(add_suffix_ing(fold_flap_glottal(stem)), ing_cap))
         }
@@ -1206,10 +1262,14 @@ priv fn dict_lookup_with_suffixes_d(dict: Dict, lower: str, cap: i8, depth: u64)
             if lower.ends_with(tail) {
                 let s_idx = n - tail.len() + 1
                 let us = "${lower[0..s_idx]}z${lower[s_idx + 1..n]}"
-                if dict_lookup_with_suffixes(dict, us, cap) is .Some(ps) { return .Some(ps) }
+                if dict_lookup_with_suffixes_ex(dict, us, cap, depth + 1, kokoro) is .Some(ps) { return .Some(ps) }
                 break
             }
         }
+    }
+
+    if kokoro {
+        if kokoro_derivational_lookup(dict, lower, cap, depth) is .Some(ps) { return .Some(ps) }
     }
 
     .None
@@ -1223,7 +1283,26 @@ priv fn lookup_single_word(
     fv: i8,
     future_to: bool,
     ctx: WordCtx,
+    mode: G2pMode,
 ) -> str {
+    let us = lookup_single_word_us(dict, bart, word, lower, fv, future_to, ctx, mode)
+    if mode == .KokoroGB {
+        return us_to_gb_word(word, lower, us, fv, cap_stress_mode(word))
+    }
+    us
+}
+
+priv fn lookup_single_word_us(
+    dict: Dict,
+    bart: Option<BartG2P>,
+    word: str,
+    lower: str,
+    fv: i8,
+    future_to: bool,
+    ctx: WordCtx,
+    mode: G2pMode,
+) -> str {
+    let kokoro = mode != .Kitten
     if word.len() == 0 { return "" }
 
     // Bare digits (e.g. from alphanumeric split like "AA1234", "ARM64", "Q3", "221B", "305A").
@@ -1304,18 +1383,18 @@ priv fn lookup_single_word(
     // 1. Single-letter word.
     if word.len() == 1 && is_ascii_alpha(word.byte(0)) {
         if lower == "a" || word == "I" {
-            if lookup_function_word(word, lower, fv, future_to, ctx, cap) is .Some(ps) { return ps }
+            if lookup_function_word(word, lower, fv, future_to, ctx, cap, mode) is .Some(ps) { return ps }
         }
         return letter_phoneme(word.byte(0))
     }
 
     // 2. Function words & prosody rules.
-    if lookup_function_word(word, lower, fv, future_to, ctx, cap) is .Some(ps) {
+    if lookup_function_word(word, lower, fv, future_to, ctx, cap, mode) is .Some(ps) {
         return ps
     }
 
     // 3. Common English heteronyms.
-    if lookup_heteronym(word, lower, ctx, cap) is .Some(ps) {
+    if lookup_heteronym(word, lower, ctx, cap, mode) is .Some(ps) {
         return ps
     }
 
@@ -1339,7 +1418,7 @@ priv fn lookup_single_word(
             return fold_flap_glottal(ps)
         }
         if word.len() >= 5 {
-            if dict_lookup_with_suffixes(dict, lower, STRESS_NONE) is .Some(ps) {
+            if dict_lookup_with_suffixes_ex(dict, lower, STRESS_NONE, 0, kokoro) is .Some(ps) {
                 return ps
             }
             if dict_lookup_compound(dict, lower, STRESS_NONE) is .Some(ps) {
@@ -1353,7 +1432,7 @@ priv fn lookup_single_word(
     if word.contains("é") && to_ascii_lower(fold_latin_accents(word)) == "resume" {
         return "ɹˈɛzəmˌA"
     }
-    if dict_lookup_with_suffixes(dict, lower, cap) is .Some(ps) {
+    if dict_lookup_with_suffixes_ex(dict, lower, cap, 0, kokoro) is .Some(ps) {
         return ps
     }
 
@@ -1363,7 +1442,7 @@ priv fn lookup_single_word(
     if folded_clean.len() > 0 {
         let fl = to_ascii_lower(folded_clean)
         if fl != lower {
-            if dict_lookup_with_suffixes(dict, fl, cap) is .Some(ps) {
+            if dict_lookup_with_suffixes_ex(dict, fl, cap, 0, kokoro) is .Some(ps) {
                 return ps
             }
         }
@@ -1382,6 +1461,11 @@ priv fn lookup_single_word(
         // 8. BART unknown-word model (if provided).
         if bart is .Some(model) {
             let pred = bart_predict(model, folded_clean)
+            if pred.len() > 0 { return pred }
+        }
+        // 9. Kokoro compound + rule-based G2P fallback (when no BART model is attached).
+        if kokoro {
+            let pred = kokoro_compound_or_fallback(dict, folded_clean, fl, cap)
             if pred.len() > 0 { return pred }
         }
     }
@@ -1500,9 +1584,10 @@ priv fn is_kept_punct(c: u8) -> bool {
 }
 
 /// Splits a whitespace-delimited raw word into punctuation and word/subword tokens.
-priv fn tokenize_normalized(text: str) -> Vec<Tok> {
+priv fn tokenize_normalized(text: str, kokoro: bool = false) -> Vec<Tok> {
     let tokens: Vec<Tok> = []
     let quote_open = true
+    let single_quote_open = false
     let b: [u8] = text
     let n = b.len()
     let i: u64 = 0
@@ -1553,8 +1638,21 @@ priv fn tokenize_normalized(text: str) -> Vec<Tok> {
             })
             lo += 1
         }
-        // Strip leading single quotes if not a contraction like 'em/'tis.
+        // Strip leading single quotes if not a contraction like 'em/'tis; in Kokoro mode,
+        // treat leading `'` before an uppercase letter (e.g. `'Hear!'`) as an opening quote.
         while lo < hi && b[lo] == '\'' {
+            if kokoro && !single_quote_open && lo + 1 < hi && is_ascii_upper(b[lo + 1]) {
+                tokens.push(Tok {
+                    text: "“"
+                    lower: ""
+                    is_punct: true
+                    space_after: false
+                    joined_prev: false
+                    phonemes: "“"
+                    resolved: true
+                })
+                single_quote_open = true
+            }
             lo += 1
         }
 
@@ -1564,6 +1662,12 @@ priv fn tokenize_normalized(text: str) -> Vec<Tok> {
         while hi > lo {
             let ch = b[hi - 1]
             if ch == '\'' {
+                if kokoro && single_quote_open {
+                    trail.push("”")
+                    single_quote_open = false
+                    hi -= 1
+                    continue
+                }
                 // Keep possessive `s'` when attached directly to a word (no punct stripped yet).
                 if trail.len() == 0 && hi >= lo + 2 && ascii_lower_byte(b[hi - 2]) == 's' {
                     break
@@ -1619,9 +1723,14 @@ priv fn tokenize_normalized(text: str) -> Vec<Tok> {
             ti -= 1
             let p = trail[ti]
             let pstr = if p == "\"" {
-                let q = if quote_open { "“" } else { "”" }
-                quote_open = !quote_open
-                q
+                if kokoro && quote_open && body_end_idx > body_start_idx {
+                    // Trailing `"` after a word with no prior opening `"` is a closing quote (`My name,"`).
+                    "”"
+                } else {
+                    let q = if quote_open { "“" } else { "”" }
+                    quote_open = !quote_open
+                    q
+                }
             } else {
                 p.clone()
             }
@@ -1920,9 +2029,9 @@ priv fn has_sentence_past_cue(tokens: [Tok]) -> bool {
     false
 }
 
-/// Converts normalized English text into a misaki/KittenTTS-2 phoneme string, filtered to `vocab`.
-priv fn phonemize_normalized(vocab: Vocab, dict: Dict, bart: Option<BartG2P>, text: str) -> str {
-    let tokens = tokenize_normalized(text)
+priv fn phonemize_normalized_mode(vocab: Vocab, dict: Dict, bart: Option<BartG2P>, text: str, mode: G2pMode) -> str {
+    let kokoro = mode != .Kitten
+    let tokens = tokenize_normalized(text, kokoro)
     if tokens.len() == 0 { return "" }
     let past_cue = has_sentence_past_cue(tokens)
     let all_caps_sent = is_all_caps_sentence(tokens)
@@ -1951,7 +2060,8 @@ priv fn phonemize_normalized(vocab: Vocab, dict: Dict, bart: Option<BartG2P>, te
             }
             if whole_hit is .Some(ps) {
                 let cap = cap_stress_mode(tokens[g].text)
-                tokens[g].phonemes = apply_stress(fold_flap_glottal(ps), cap)
+                let base_ps = apply_stress(fold_flap_glottal(ps), cap)
+                tokens[g].phonemes = if mode == .KokoroGB { us_to_gb_word(tokens[g].text, jstr, base_ps, FV_NONE, cap) } else { move base_ps }
                 tokens[g].resolved = true
                 for k in g + 1..end {
                     tokens[k].phonemes = ""
@@ -2006,7 +2116,7 @@ priv fn phonemize_normalized(vocab: Vocab, dict: Dict, bart: Option<BartG2P>, te
                         next2_w = tokens[q].lower.clone()
                         break
                     }
-                } else if tokens[q].text == "." || tokens[q].text == "!" || tokens[q].text == "?" || tokens[q].text == ";" {
+                } else if tokens[q].text == "." || tokens[q].text == "!" || tokens[q].text == "?" || tokens[q].text == ";" || (kokoro && tokens[q].text == ",") {
                     break
                 }
             }
@@ -2019,6 +2129,7 @@ priv fn phonemize_normalized(vocab: Vocab, dict: Dict, bart: Option<BartG2P>, te
                 fv,
                 future_to,
                 WordCtx { prev: move prev_w, prev2: move prev2_w, next: move next_w, next2: move next2_w, next_cap, after_open_punct, past_cue, asked, all_caps_sent },
+                mode,
             )
             tokens[i].phonemes = move ps
             tokens[i].resolved = true

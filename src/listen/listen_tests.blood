@@ -14,9 +14,9 @@ test "a short recording stays whole" {
 test "a long recording is cut where it is quiet, without losing a sample" {
     let x = Vec.filled<f32>(PART * 3 + 5, 0.5)
     let pause = PART - 140_000
-    for i in pause..pause + QUIET { x[i] = 0.01 }
+    for i in pause..pause + bie.hear.QUIET_WINDOW { x[i] = 0.01 }
     let parts = cuts(x)
-    assert parts[0] == (0, pause + QUIET / 2)
+    assert parts[0] == (0, pause + bie.hear.QUIET_WINDOW / 2)
     let at: u64 = 0
     for (from, to) in parts {
         assert from == at && to > from && to - from <= PART
@@ -46,6 +46,9 @@ test "a text that repeats itself for ever is noticed and cut" {
     for _ in 0..40 { dots.push("呃") }
     assert is_stuck(dots) && unstuck("$dots。") == "呃。"
     assert !is_stuck("") && unstuck("") == ""
+    let line = "She buys, she buys, she buys. "
+    assert is_stuck("Yes. ${line.repeat(6)}") && unstuck("Yes. ${line.repeat(30)}") == "Yes. $line"
+    assert !is_stuck(line.repeat(4)) && unstuck(line.repeat(4)) == line.repeat(4)
 }
 
 test "parts are joined as the script wants it" {

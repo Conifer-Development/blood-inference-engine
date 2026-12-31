@@ -1,0 +1,114 @@
+namespace bie.whisper
+
+priv fn example() -> Config {
+    Config { width: 64, enc: 1, dec: 1, mels: 80, eos: 6, vocab: 1517, stamp: 16, initial: 50,
+        languages: ["en","fr"], suppress: [3], begin: [5,6] }
+}
+
+test "no-speech scoring preserves the English-only first timestamp logits" {
+    let c = example()
+    let x = Vec.filled<f32>(c.vocab,0.0)
+    x[c.stamp-2] = 12.0
+    x[c.stamp+8] = 9.0
+    let silence = probability(x,c.stamp-2)
+    assert silence > 0.9 && silence < 1.0
+    constrain(c,[],0,true,mut x.view_of_mut())
+    assert x[c.stamp+8] == 9.0 && best(x) == c.stamp+8
+}
+
+test "timestamps open with text, close with a new start or EOT and advance" {
+    let c = example()
+    let x = Vec.filled<f32>(c.vocab,1.0)
+    constrain(c,[],0,true,mut x.view_of_mut())
+    assert !x[5].is_finite() && x[16] == 1.0 && x[66] == 1.0 && !x[67].is_finite()
+    x = Vec.filled(c.vocab,1.0)
+    constrain(c,[16],16,true,mut x.view_of_mut())
+    assert x[2] == 1.0 && !x[3].is_finite() && !x[18].is_finite()
+    x = Vec.filled(c.vocab,1.0)
+    constrain(c,[16,2],16,true,mut x.view_of_mut())
+    assert !x[2].is_finite() && !x[16].is_finite() && x[17] == 1.0
+    x = Vec.filled(c.vocab,1.0)
+    constrain(c,[16,2,24],24,true,mut x.view_of_mut())
+    assert !x[2].is_finite() && x[6] == 1.0 && !x[23].is_finite() && x[24] == 1.0
+    x = Vec.filled(c.vocab,1.0)
+    constrain(c,[],0,false,mut x.view_of_mut())
+    assert x[2] == 1.0 && !x[6].is_finite() && !x[16].is_finite()
+}
+
+test "timestamp seek discards the unfinished tail and guarantees progress" {
+    let c = example()
+    let ids: Vec<u64> = [16,2,800,804,3,1011]
+    assert seek(c,mut ids) == (800-16)*320
+    assert ids == [16,2,800]
+    ids = [16,2,16,16,4]
+    assert seek(c,mut ids) == WINDOW
+}
+
+test "even the last temperature retry must finish with adequate confidence" {
+    assert !confident(Attempt { temperature: 1.0, silence: 0.0025, avg: -5.54, ended: true })
+    assert !confident(Attempt { avg: -0.1 })
+    assert confident(Attempt { avg: -1.0, ended: true })
+}
+
+test "stationary audio, invalid samples, and repetition" {
+    assert !audible(Vec.filled<f32>(3200,0.0))?
+    assert !audible(Vec.filled<f32>(3200,0.09))?
+    assert (try audible([0.0,std.f32.NAN])).is_err()
+    assert (try audible([std.f32.INFINITY])).is_err()
+    assert audible([0.25,-0.2])?
+    assert !repeated("Thank you.")
+    assert repeated(std.text.join(["please wait" for _ in 0..24u64]," "))
+}
+
+test "a repetition can be real if there was time to say it" {
+    let said = std.text.join(["The meeting moved to Thursday at half past nine." for _ in 0..4u64]," ")
+    assert repeated(said) && sayable(said,16000*14) && !sayable(said,16000*3)
+    // A loop on a sound that stops early: 200 times in a window of 30 seconds.
+    assert !sayable(std.text.join(["Thank you." for _ in 0..200u64]," "),WINDOW)
+}
+
+test "retries that say one thing differently often agree on it" {
+    let say: fn(u64) -> str = { n => std.text.join(["What is the capital of France?" for _ in 0..n]," ") }
+    assert agreed([say(9),say(12),say(15),say(13)]) == .Some(1)
+    assert agreed([say(9),say(12)]) == .None && agreed([]) == .None
+    assert agreed([say(9),say(12),"What is the capital of Spain?"]) == .None
+    // Marks and capitals don't count, and neither does one that says something else.
+    assert agreed(["Hello I'm here. Hello I'm here.","So long.","Hello, I'm here! Hello, I'm here! Hello, I'm here!","hello I'm here"]) == .Some(0)
+}
+
+test "amplitude modulation alone does not make a steady tone or hiss speech" {
+    let tone: Vec<f32> = []
+    let hiss: Vec<f32> = []
+    let mixed: Vec<f32> = []
+    let seed = 576u64
+    for i in 0..19200u64 {
+        let level = if i%640 < 320 { 0.1f32 } else { 0.4f32 }
+        seed = (seed*1664525+1013904223)%4294967296
+        let noise = if seed >= 2147483648 { level } else { -level }
+        let wave = if i%40 < 20 { level } else { -level }
+        tone.push(wave)
+        hiss.push(noise)
+        mixed.push(if i < 9600 { wave } else { noise })
+    }
+    assert !audible(tone)? && !audible(hiss)?
+    assert audible(mixed)?
+}
+
+test "Whisper checks language codes and limits before decoding" {
+    let c = example()
+    assert language_id(c,"auto")? == 0
+    assert language_id(c,"FR-ca")? == 9
+    assert (try language_id(c,"unknown")).is_err()
+    c.languages.clear()
+    assert language_id(c,"English")? == 0
+    assert (try language_id(c,"fr")).is_err()
+}
+
+test "invalid token and suppression indices are rejected" {
+    let v: Option<Vec<Vec<u8>>> = try vocabulary(std.json.Cursor.new(r#"{"a":0,"b":0}"#),2)
+    assert v.is_none()
+    let v: Option<Vec<Vec<u8>>> = try vocabulary(std.json.Cursor.new(r#"{"a":9999999999}"#),2)
+    assert v.is_none()
+    let ids: Option<Vec<u64>> = try tokens(std.json.Cursor.new(r#"{"ids":[8]}"#),"ids",8)
+    assert ids.is_none()
+}

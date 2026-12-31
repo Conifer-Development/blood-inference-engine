@@ -2,13 +2,13 @@
 namespace bie.app
 
 /// Runs the program with `args`, the words after its name, and answers its exit status: 0, 1 for a failure,
-/// 2 for a command line that makes no sense, 130 when Ctrl-C ended it.
-pub fn launch(args: [str]) -> u8 needs {
-    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random
+/// 2 for a command line that makes no sense, 130 when Ctrl-C ended it. A server is told its `post`.
+fn launch(args: [str], post: Post = Post {}) -> u8 needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, bie.server.Pulse
 } {
     let code: u8 = 1
     let message = try {
-        return run(parse_args(args)?)?
+        return run(parse_args(args)?, post)?
     } catch {
         Usage { message } => {
             code = 2
@@ -35,8 +35,8 @@ priv fn model_error(e: bie.model.Error) -> str {
     }
 }
 
-priv fn run(o: Options) -> u8 needs {
-    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random
+priv fn run(o: Options, post: Post) -> u8 needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, bie.server.Pulse
 } fails { std.sys.IoError, bie.model.Error, bie.tok.Error, Usage, Failure } {
     if o.command == "version" {
         say("bie $VERSION")?
@@ -48,34 +48,61 @@ priv fn run(o: Options) -> u8 needs {
     }
     // Wrapped even without a limit. A second, unwrapped call would compile the whole engine twice, and the
     // copies are inlined less: prompts ran 6% slower.
-    provide { Threads(if o.threads == 0 { std.u64.MAX } else { o.threads }) } {
-        if o.command == "serve" { serve(o)? }
+    let most = std.num.min(if o.threads == 0 { std.u64.MAX } else { o.threads }, group_cpus() ?? std.u64.MAX)
+    if o.command == "serve" { most = std.num.min(most, thread_room(o, post.room)?) }
+    provide { Threads(most) } {
+        if o.command == "serve" { serve(o, post)? }
         else if o.command != "quantize" && on_folder(o)? { 0 }
         else if o.command == "quantize" { quantize_cmd(o)? }
         else { on_model(o)? }
     }
 }
 
+/// Tasks of a server that wait for the most part: the engine's, the reactor, two readers, live streams, and those that start pools.
+const WAITERS: u64 = 8
+
+const TOO_FEW: str = "the system allows too few threads for a server. Raise the limit on processes (`ulimit -u`, Docker's --pids-limit, TasksMax of systemd), best to 200 or more"
+
+/// How many threads each pool of the server for `o` may have, if the system lets the process start `room`. A waiting task keeps
+/// its thread, so with too few of them the server would wait for itself.
+priv fn thread_room(o: Options, room: u64) -> u64 needs { std.tasks.Tasks, std.sys.Fs } fails { Failure } {
+    let pools: u64 = 1
+    if is_kitten(o.speaker) || is_kokoro(o.speaker) { pools += 1 }
+    // One for recordings and one for live streams.
+    if family_at(o.listener).is_some() { pools += 2 }
+    let most = std.num.min(std.tasks.Tasks.carrier_limit(), room)
+    if most < WAITERS + pools {
+        fail Failure { message: TOO_FEW }
+    }
+    (most - WAITERS) / pools
+}
+
 /// Runs a command that also takes the folder of a model. Answers whether the model was one.
 priv fn on_folder(o: Options) -> bool needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Usage, Failure } {
-    let folder = is_kitten(o.model)
+    let kitten = is_kitten(o.model)
+    let kokoro = is_kokoro(o.model)
+    let folder = kitten || kokoro
     if o.command == "speak" {
         check_pair(o.model, o.codec, "speak needs --codec, the file of the sound decoder")?
-        if !folder && o.speed != 1.0 { fail Usage { message: "only the Kitten voices have a --speed" } }
+        if !folder && o.speed != 1.0 { fail Usage { message: "only the Kitten and Kokoro voices have a --speed" } }
         if !folder { check_only_kitten(o)? }
-        if folder { speak_kitten(o)? }
+        if kitten { speak_kitten(o)? } else if kokoro { speak_kokoro(o)? }
         return folder
     }
     if o.command == "transcribe" {
         if is_dir(o.text[0]) && !is_dir(o.model) { fail Usage { message: "the model comes first, then the recording: bie transcribe ${o.text[0]} ${o.model}" } }
+        if o.translate && !(family_at(o.model) is .Some(.Whisper(n)) && n > 1) {
+            fail Usage { message: "--translate requires a multilingual Whisper folder" }
+        }
         check_ears(o.model, o.encoder, "transcribe needs --mmproj, the file of the audio encoder")?
         if family_at(o.model) is .Some(f) { transcribe_folder(f, o)? }
-        else if o.format.is_some() { fail Usage { message: "Qwen3-ASR has no timestamps. Use --format text or a SpeedASR, Phonon or Parakeet folder" } }
+        else if o.clean { fail Usage { message: "only Cohere Transcribe has --clean" } }
+        else if o.format.is_some() { fail Usage { message: "Qwen3-ASR has no timestamps. Use --format text, or a model in a folder, such as Parakeet or SpeedASR" } }
         else { return false }
         return true
     }
     if o.command != "inspect" { return false }
-    if folder { inspect_kitten(o)? } else if family_at(o.model) is .Some(f) { f.inspect(o)? } else { return false }
+    if kitten { inspect_kitten(o)? } else if kokoro { inspect_kokoro(o)? } else if family_at(o.model) is .Some(f) { f.inspect(o)? } else { return false }
     true
 }
 
@@ -159,15 +186,20 @@ priv fn close_if(move map: Option<std.ReadMap>) {
     if move map is .Some(m) { std.ReadMap.close(move m) ?? () }
 }
 
-priv fn serve(o: Options) -> u8 needs {
-    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random
+priv fn serve(o: Options, post: Post) -> u8 needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, bie.server.Pulse
 } fails { std.sys.IoError, bie.model.Error, bie.tok.Error, Usage, Failure } {
     check_pair(o.speaker, o.codec, "--tts and --codec go together: the model and its sound decoder")?
-    check_ears(o.listener, o.encoder, "--asr and --mmproj go together: the model and its audio encoder")?
-    if o.voices != "" && !is_speedasr(o.listener) { fail Usage { message: "--vad needs a SpeedASR folder as --asr: nothing else transcribes while someone talks" } }
-    let folder = is_kitten(o.speaker)
-    if !folder { check_only_kitten(o)? }
     let family = family_at(o.listener)
+    check_ears(o.listener, o.encoder, "--asr and --mmproj go together: the model and its audio encoder")?
+    if o.voices != "" && !(family is .Some(f) && f.hears_live()) { fail Usage { message: "--vad needs a SpeedASR or TinyASR folder as --asr: nothing else transcribes while someone talks" } }
+    let folder = is_kitten(o.speaker) || is_kokoro(o.speaker)
+    if !folder { check_only_kitten(o)? }
+    if is_kokoro(o.speaker) && o.own_loudness { fail Usage { message: "only the Kitten voices take --own-loudness" } }
+    let width = std.tasks.Tasks.width()
+    if width < o.threads { note("--threads ${o.threads} is more than the CPUs or limits here allow, so it is ${many(width, "thread")}") }
+    // Before the models are read, which can take a while. After a crash, clients then wait for that instead of being refused.
+    let socket: Option<i32> = if post.kept && post.socket is .None { .Some(bie.server.open_door(o.host, if o.port == 0 { post.port } else { o.port })?) } else { post.socket }
     let writer = open_if(o.model)?
     defer close_if(move writer)
     let ears: Option<std.ReadMap> = if family.is_some() { .None } else { open_if(o.listener)? }
@@ -186,7 +218,7 @@ priv fn serve(o: Options) -> u8 needs {
         mouth: if mouth is .Some(m) { m.view_of() } else { none }
         codec: if codec is .Some(m) { m.view_of() } else { none }
     }
-    serve_files(shelf, o) {
+    serve_files(shelf, o, socket, post.restarts) {
         if writer is .Some(m) { release(m) }
         if ears is .Some(m) { release(m) }
         if mouth is .Some(m) { release(m) }
@@ -196,8 +228,8 @@ priv fn serve(o: Options) -> u8 needs {
 }
 
 /// `loaded` runs when the pages of the files that were read so far aren't needed for a while.
-priv fn serve_files(s: Shelf, o: Options, loaded: () -> ()) needs {
-    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random
+priv fn serve_files(s: Shelf, o: Options, socket: Option<i32>, restarts: u64, loaded: () -> ()) needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, bie.server.Pulse
 } fails { std.sys.IoError, bie.model.Error, bie.tok.Error, Usage, Failure } {
     // The pool's threads must start with these blocked, or a signal would end the process at once.
     let mask = std.sys.Signals.open([.Int, .Term])?
@@ -207,6 +239,9 @@ priv fn serve_files(s: Shelf, o: Options, loaded: () -> ()) needs {
     let options = bie.server.Options {
         host: o.host.clone()
         port: o.port
+        socket
+        per_address: o.per_address
+        restarts
         slots: o.slots
         max_queue: o.queue
         api_key: read_key(o.key_file)?
@@ -225,18 +260,24 @@ priv fn serve_files(s: Shelf, o: Options, loaded: () -> ()) needs {
     }
     let ears: Vec<Listener> = []
     if family_at(o.listener) is .Some(f) {
-        let l = f.load(o.listener)?
+        if o.clean && !(f is .Cohere) { fail Usage { message: "only Cohere Transcribe has --clean" } }
+        let l = f.load(o.listener, o.clean)?
         options.listener_id = l.id()
         options.timestamps = true
+        options.word_times = !(f is .Whisper(_))
         desk.folder = .Some(f)
+        if l is .Tiny(e) { desk.pack_languages = e.packs.languages() }
         ears.push(move l)
     } else if o.listener != "" {
+        if o.clean { fail Usage { message: "only Cohere Transcribe has --clean" } }
         let e = new_ears(read_tables(o.listener, s.ears)?, s.ears, read_tables(o.encoder, s.encoder)?, o.slots, o.batch, loaded)?
+        e.set_isolated(o.isolate)
         options.listener_id = file_stem(o.listener)
         desk.ears = .Some(e.tok.clone())
         house.ears.push(move e)
     }
     let kits: Vec<Kit> = []
+    let kokos: Vec<Koko> = []
     if is_kitten(o.speaker) {
         let k = Kit.open(o.speaker)?
         if !o.own_loudness { k.even_out() }
@@ -245,6 +286,13 @@ priv fn serve_files(s: Shelf, o: Options, loaded: () -> ()) needs {
         options.wav_head = bie.audio.wav_header(bie.say.RATE, .None)
         options.speeds = true
         kits.push(move k)
+    } else if is_kokoro(o.speaker) {
+        let k = Koko.open(o.speaker)?
+        if o.fast_voice { k.quantize() }
+        options.speaker_id = k.id.clone()
+        options.wav_head = bie.audio.wav_header(bie.kokoro.RATE, .None)
+        options.speeds = true
+        kokos.push(move k)
     } else if o.speaker != "" {
         let m = Mouth.new(read_tables(o.speaker, s.mouth)?, s.mouth, read_tables(o.codec, s.codec)?, s.codec, o.slots, o.batch, loaded)?
         m.engine.isolate = o.isolate
@@ -255,7 +303,7 @@ priv fn serve_files(s: Shelf, o: Options, loaded: () -> ()) needs {
         house.mouth.push(move m)
     }
     loaded()
-    house.run_beside(s, options, desk, kits, ears)?
+    house.run_beside(s, options, desk, kits, kokos, ears)?
 }
 
 /// Loads the network that tells speech from noise.

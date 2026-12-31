@@ -29,6 +29,7 @@ priv struct Space {
     work: bie.zipasr.Workspace
     scratch: Scratch
     padded: Vec<f32> = []
+    led: Vec<f32> = []
     features: Vec<f32> = []
     rows: Vec<f32> = []
     ids: Vec<u32> = []
@@ -118,10 +119,11 @@ pub fn run_pool(p: bie.hear.Pool, front: Front, encoder: bie.zipasr.Encoder, wei
                 let feat_err: Option<str> = .None
                 part.consume { raw =>
                     clock.listen(raw)
-                    if !silent(raw) {
-                        let est = fbank_frames(std.num.max(raw.len(), MIN_PART))
+                    if !silent(raw) && !bie.hear.wordless(raw) {
+                        let est = fbank_frames(std.num.max(raw.len() + bie.hear.LEAD, MIN_PART))
                         let s = rack.with { mut r => r.checkout(est) }
-                        feat_err = extract_raw(front, raw, mut s.padded, mut s.scratch, mut s.features)
+                        let led = clock.lead_in(raw, MAX_PART, mut s.led)
+                        feat_err = extract_raw(front, if led { s.led.view_of() } else { raw }, mut s.padded, mut s.scratch, mut s.features)
                         held = .Some(move s)
                     }
                 }

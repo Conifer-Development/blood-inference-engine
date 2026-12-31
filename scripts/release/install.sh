@@ -27,7 +27,7 @@ lib=$prefix/lib/bie
 new=$(mktemp -d "$prefix/lib/bie.XXXXXX")
 trap 'rm -rf "$new"' EXIT
 chmod 755 "$new"
-cp -Rp bie bie-* install.sh LICENSE licenses SHA256SUMS "$new"
+cp -Rp bie bie-* install.sh LICENSE licenses deploy SHA256SUMS "$new"
 rm -rf "$lib"
 mv "$new" "$lib"
 trap - EXIT

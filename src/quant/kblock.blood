@@ -32,7 +32,7 @@ priv fn clamp_round_u8(v: f32, top: u8) -> u8 {
 
 /// Quantizes `src` (a multiple of 32 floats) to Q8_0 bytes, used as fallback when rows aren't a
 /// multiple of 256 weights.
-priv fn quantize_q8_0_blocks(src: [f32], mut dst: [u8])
+fn quantize_q8_0_blocks(src: [f32], mut dst: [u8])
     requires src.len() % BLOCK == 0 && dst.len() == src.len() / BLOCK * Q8_0_BYTES
 {
     let blocks = src.len() / BLOCK

@@ -155,7 +155,7 @@ def spread(xs):
 
 
 def cpu_seconds(pid):
-    f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+    f = open(f"/proc/{machine.worker(pid)}/stat").read().rsplit(")", 1)[1].split()
     return (int(f[11]) + int(f[12])) / os.sysconf("SC_CLK_TCK")
 
 
@@ -165,7 +165,7 @@ def stolen():
 
 
 def memory_mb(pid):
-    return next(int(x.split()[1]) // 1024 for x in open(f"/proc/{pid}/status") if x.startswith("VmRSS"))
+    return next(int(x.split()[1]) // 1024 for x in open(f"/proc/{machine.worker(pid)}/status") if x.startswith("VmRSS"))
 
 
 async def upload(port, path, times):

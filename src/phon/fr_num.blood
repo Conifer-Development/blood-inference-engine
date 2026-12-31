@@ -199,7 +199,7 @@ priv fn fr_quantity(text: str, start: u64, mut out: Vec<str>) -> u64 {
             while b < a + 5 && is_ascii_alpha(letter(text, b)) { b += 1 }
         }
         let key = text[a..b].lower()
-        if fr_unit(key, false) != "" && (b == text.len() || !fr_letter(std.text.decode_char(text, b).c.to_u64())) {
+        if fr_unit(key, false) != "" && !elided(text, b) && (b == text.len() || !fr_letter(std.text.decode_char(text, b).c.to_u64())) {
             unit = move key
             end = b
         }

@@ -1,73 +1,129 @@
 namespace bie.zipasr
 
-/// Four query rows reuse the same value vectors. Head zero also carries
-/// the wide nonlinear branch. Preserve ascending key order in every sum.
+/// Eight queries share each value load. Repeat the last row on a partial
+/// tile, keeping every reduction in increasing key order.
 @overflow(wrap)
-priv fn values4(x: [f32], a: [f32], n: u64, heads: u64, d: u64, nonlinear: bool, mut y: [f32]) {
+priv fn values8(x: [f32], a: [f32], n: u64, heads: u64, d: u64, nonlinear: bool, mut y: [f32]) {
     let stride = heads*n
+    let last = y.len()/d-1
+    let r1 = std.num.min(last,1u64)
+    let r2 = std.num.min(last,2u64)
+    let r3 = std.num.min(last,3u64)
+    let r4 = std.num.min(last,4u64)
+    let r5 = std.num.min(last,5u64)
+    let r6 = std.num.min(last,6u64)
+    let r7 = std.num.min(last,7u64)
     if nonlinear {
         for p in 0..d/16 {
             let k = p*16
+            let a0 = a[0..n]
+            let a1 = a[r1*stride..r1*stride+n]
+            let a2 = a[r2*stride..r2*stride+n]
+            let a3 = a[r3*stride..r3*stride+n]
+            let a4 = a[r4*stride..r4*stride+n]
+            let a5 = a[r5*stride..r5*stride+n]
+            let a6 = a[r6*stride..r6*stride+n]
+            let a7 = a[r7*stride..r7*stride+n]
             let (u0, v0) = (broadcast(0.0), broadcast(0.0))
             let (u1, v1) = (broadcast(0.0), broadcast(0.0))
             let (u2, v2) = (broadcast(0.0), broadcast(0.0))
             let (u3, v3) = (broadcast(0.0), broadcast(0.0))
+            let (u4, v4) = (broadcast(0.0), broadcast(0.0))
+            let (u5, v5) = (broadcast(0.0), broadcast(0.0))
+            let (u6, v6) = (broadcast(0.0), broadcast(0.0))
+            let (u7, v7) = (broadcast(0.0), broadcast(0.0))
             for j in 0..n {
                 let at = j*3*d+k
                 let (u, v) = (load8(x, at), load8(x, at+8))
-                let q0 = broadcast(a[0*stride+j])
-                u0 = madd(q0, u, u0)
-                v0 = madd(q0, v, v0)
-                let q1 = broadcast(a[1*stride+j])
-                u1 = madd(q1, u, u1)
-                v1 = madd(q1, v, v1)
-                let q2 = broadcast(a[2*stride+j])
-                u2 = madd(q2, u, u2)
-                v2 = madd(q2, v, v2)
-                let q3 = broadcast(a[3*stride+j])
-                u3 = madd(q3, u, u3)
-                v3 = madd(q3, v, v3)
+                u0 = madd(broadcast(a0[j]), u, u0)
+                v0 = madd(broadcast(a0[j]), v, v0)
+                u1 = madd(broadcast(a1[j]), u, u1)
+                v1 = madd(broadcast(a1[j]), v, v1)
+                u2 = madd(broadcast(a2[j]), u, u2)
+                v2 = madd(broadcast(a2[j]), v, v2)
+                u3 = madd(broadcast(a3[j]), u, u3)
+                v3 = madd(broadcast(a3[j]), v, v3)
+                u4 = madd(broadcast(a4[j]), u, u4)
+                v4 = madd(broadcast(a4[j]), v, v4)
+                u5 = madd(broadcast(a5[j]), u, u5)
+                v5 = madd(broadcast(a5[j]), v, v5)
+                u6 = madd(broadcast(a6[j]), u, u6)
+                v6 = madd(broadcast(a6[j]), v, v6)
+                u7 = madd(broadcast(a7[j]), u, u7)
+                v7 = madd(broadcast(a7[j]), v, v7)
             }
-            store8(mut y, 0*d+k, u0)
-            store8(mut y, 0*d+k+8, v0)
-            store8(mut y, 1*d+k, u1)
-            store8(mut y, 1*d+k+8, v1)
-            store8(mut y, 2*d+k, u2)
-            store8(mut y, 2*d+k+8, v2)
-            store8(mut y, 3*d+k, u3)
-            store8(mut y, 3*d+k+8, v3)
+            store8(mut y, k, u0)
+            store8(mut y, k+8, v0)
+            store8(mut y, r1*d+k, u1)
+            store8(mut y, r1*d+k+8, v1)
+            store8(mut y, r2*d+k, u2)
+            store8(mut y, r2*d+k+8, v2)
+            store8(mut y, r3*d+k, u3)
+            store8(mut y, r3*d+k+8, v3)
+            store8(mut y, r4*d+k, u4)
+            store8(mut y, r4*d+k+8, v4)
+            store8(mut y, r5*d+k, u5)
+            store8(mut y, r5*d+k+8, v5)
+            store8(mut y, r6*d+k, u6)
+            store8(mut y, r6*d+k+8, v6)
+            store8(mut y, r7*d+k, u7)
+            store8(mut y, r7*d+k+8, v7)
         }
     } else {
         for h in 0..heads {
             let k = h*12
+            let a0 = a[h*n..h*n+n]
+            let a1 = a[r1*stride+h*n..r1*stride+h*n+n]
+            let a2 = a[r2*stride+h*n..r2*stride+h*n+n]
+            let a3 = a[r3*stride+h*n..r3*stride+h*n+n]
+            let a4 = a[r4*stride+h*n..r4*stride+h*n+n]
+            let a5 = a[r5*stride+h*n..r5*stride+h*n+n]
+            let a6 = a[r6*stride+h*n..r6*stride+h*n+n]
+            let a7 = a[r7*stride+h*n..r7*stride+h*n+n]
             let (u0, v0) = (broadcast(0.0), std.simd.f32x4.splat(0.0))
             let (u1, v1) = (broadcast(0.0), std.simd.f32x4.splat(0.0))
             let (u2, v2) = (broadcast(0.0), std.simd.f32x4.splat(0.0))
             let (u3, v3) = (broadcast(0.0), std.simd.f32x4.splat(0.0))
+            let (u4, v4) = (broadcast(0.0), std.simd.f32x4.splat(0.0))
+            let (u5, v5) = (broadcast(0.0), std.simd.f32x4.splat(0.0))
+            let (u6, v6) = (broadcast(0.0), std.simd.f32x4.splat(0.0))
+            let (u7, v7) = (broadcast(0.0), std.simd.f32x4.splat(0.0))
             for j in 0..n {
                 let at = j*d+k
                 let (u, v) = (load8(x, at), std.simd.f32x4.load_slice(x, at+8))
-                let q0 = a[0*stride+h*n+j]
-                u0 = madd(broadcast(q0), u, u0)
-                v0 = std.simd.f32x4.fma(std.simd.f32x4.splat(q0), v, v0)
-                let q1 = a[1*stride+h*n+j]
-                u1 = madd(broadcast(q1), u, u1)
-                v1 = std.simd.f32x4.fma(std.simd.f32x4.splat(q1), v, v1)
-                let q2 = a[2*stride+h*n+j]
-                u2 = madd(broadcast(q2), u, u2)
-                v2 = std.simd.f32x4.fma(std.simd.f32x4.splat(q2), v, v2)
-                let q3 = a[3*stride+h*n+j]
-                u3 = madd(broadcast(q3), u, u3)
-                v3 = std.simd.f32x4.fma(std.simd.f32x4.splat(q3), v, v3)
+                u0 = madd(broadcast(a0[j]), u, u0)
+                v0 = std.simd.f32x4.fma(std.simd.f32x4.splat(a0[j]), v, v0)
+                u1 = madd(broadcast(a1[j]), u, u1)
+                v1 = std.simd.f32x4.fma(std.simd.f32x4.splat(a1[j]), v, v1)
+                u2 = madd(broadcast(a2[j]), u, u2)
+                v2 = std.simd.f32x4.fma(std.simd.f32x4.splat(a2[j]), v, v2)
+                u3 = madd(broadcast(a3[j]), u, u3)
+                v3 = std.simd.f32x4.fma(std.simd.f32x4.splat(a3[j]), v, v3)
+                u4 = madd(broadcast(a4[j]), u, u4)
+                v4 = std.simd.f32x4.fma(std.simd.f32x4.splat(a4[j]), v, v4)
+                u5 = madd(broadcast(a5[j]), u, u5)
+                v5 = std.simd.f32x4.fma(std.simd.f32x4.splat(a5[j]), v, v5)
+                u6 = madd(broadcast(a6[j]), u, u6)
+                v6 = std.simd.f32x4.fma(std.simd.f32x4.splat(a6[j]), v, v6)
+                u7 = madd(broadcast(a7[j]), u, u7)
+                v7 = std.simd.f32x4.fma(std.simd.f32x4.splat(a7[j]), v, v7)
             }
-            store8(mut y, 0*d+k, u0)
-            std.simd.f32x4.store_slice(v0, mut y, 0*d+k+8)
-            store8(mut y, 1*d+k, u1)
-            std.simd.f32x4.store_slice(v1, mut y, 1*d+k+8)
-            store8(mut y, 2*d+k, u2)
-            std.simd.f32x4.store_slice(v2, mut y, 2*d+k+8)
-            store8(mut y, 3*d+k, u3)
-            std.simd.f32x4.store_slice(v3, mut y, 3*d+k+8)
+            store8(mut y, k, u0)
+            std.simd.f32x4.store_slice(v0, mut y, k+8)
+            store8(mut y, r1*d+k, u1)
+            std.simd.f32x4.store_slice(v1, mut y, r1*d+k+8)
+            store8(mut y, r2*d+k, u2)
+            std.simd.f32x4.store_slice(v2, mut y, r2*d+k+8)
+            store8(mut y, r3*d+k, u3)
+            std.simd.f32x4.store_slice(v3, mut y, r3*d+k+8)
+            store8(mut y, r4*d+k, u4)
+            std.simd.f32x4.store_slice(v4, mut y, r4*d+k+8)
+            store8(mut y, r5*d+k, u5)
+            std.simd.f32x4.store_slice(v5, mut y, r5*d+k+8)
+            store8(mut y, r6*d+k, u6)
+            std.simd.f32x4.store_slice(v6, mut y, r6*d+k+8)
+            store8(mut y, r7*d+k, u7)
+            std.simd.f32x4.store_slice(v7, mut y, r7*d+k+8)
         }
     }
 }

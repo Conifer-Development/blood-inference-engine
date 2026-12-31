@@ -3,6 +3,25 @@ namespace bie.zipasr
 /// The first filter has a single input channel and a padded frequency
 /// axis. Work directly on the feature rows without an im2col buffer.
 priv fn first(m: Matrix, features: [f32], n: u64, mut y: Vec<f32>) needs { std.tasks.Tasks } {
+    if m.d == 16 {
+        grow(mut y,n*1280)
+        std.tasks.par_for_chunks_mut(mut y.slice_mut(0,n*1280),16*1280) { part,mut dst =>
+            for i in 0..dst.len()/16 {
+                let at = part*1280+i
+                for h in 0..2u64 {
+                    let v = load8(m.bias,h*8)
+                    for t in 0..9u64 {
+                        let col = at%80+t%3
+                        if col >= 1 && col <= 80 {
+                            v = madd(broadcast(features[at+80*(t/3)+t%3-1]),load8(m.w,h*72+t*8),v)
+                        }
+                    }
+                    store8(mut dst,i*16+h*8,swash(v))
+                }
+            }
+        }
+        return
+    }
     grow(mut y, n*640)
     std.tasks.par_for_chunks_mut(mut y.slice_mut(0, n*640), 16*640) { part, mut dst =>
         for i in 0..dst.len()/640 {
@@ -22,7 +41,7 @@ priv fn first(m: Matrix, features: [f32], n: u64, mut y: Vec<f32>) needs { std.t
     }
 }
 
-/// At most 30 spatial locations at once. The middle layer strides by two
+/// At most 32 spatial locations at once. The middle layer strides by two
 /// in both directions, the last layer by two in frequency only.
 @overflow(wrap)
 priv fn patches(m: Matrix, x: [f32], width: u64, cols: u64, step: u64, first: u64, mut dst: [f32]) {
@@ -39,17 +58,20 @@ priv fn patches(m: Matrix, x: [f32], width: u64, cols: u64, step: u64, first: u6
         }
     }
     apply(m, patch[0..m.c*count], mut dst, false)
-    activate(mut dst, false)
+    if channels == 16 || channels == 64 { swash_all(mut dst) } else { activate(mut dst, false) }
 }
 
 priv fn reduce(m: Matrix, x: [f32], width: u64, rows: u64, cols: u64, step: u64, mut y: Vec<f32>) needs { std.tasks.Tasks } {
     let size = rows*cols*m.d
     grow(mut y, size)
-    let tile: u64 = 30*16
+    // The integer kernel processes eight rows at once, the float kernel
+    // six. The wider Zapformer filter fits 16 rows in the same scratch.
+    let batch = if m.c > 288 { 16u64 } else if m.bytes.is_empty() { 30u64 } else { 32u64 }
+    let tile = batch*16
     std.tasks.par_for_chunks_mut(mut y.slice_mut(0, size), tile*m.d) { part, mut dest =>
         let count = dest.len()/m.d
-        for p in 0..(count+29)/30 {
-            patches(m, x, width, cols, step, part*tile+p*30, mut dest[p*30*m.d..std.num.min((p+1)*30, count)*m.d])
+        for p in 0..(count+batch-1)/batch {
+            patches(m, x, width, cols, step, part*tile+p*batch, mut dest[p*batch*m.d..std.num.min((p+1)*batch, count)*m.d])
         }
     }
 }
@@ -123,9 +145,12 @@ priv fn spatial(f: Depth, x: [f32], n: u64, i: u64, j: u64, mut y: [f32]) {
 priv fn next_row(m: Embed, x: [f32], n: u64, i: u64, mut y: [f32]) {
     let tmp: [f32; 2432] = [0.0; 2432]
     let wide: [f32; 7296] = [0.0; 7296]
+    let zap = m.out.d == 256
+    // Both models see a complete window here. The seven-row ConvNeXt
+    // kernel is centered even when later convolutions are causal.
     for j in 0..19u64 { spatial(m.depth, x, n, i, j, mut tmp[j*128..j*128+128]) }
     apply(m.point.up, tmp, mut wide, false)
-    activate(mut wide, true)
+    if zap { swash_all(mut wide) } else { activate(mut wide, true) }
     apply(m.point.down, wide, mut tmp, false)
     for j in 0..19u64 {
         for c in 0..128u64 { y[c*19+j] = x[i*2432+j*128+c]+tmp[j*128+c] }
@@ -149,5 +174,5 @@ priv fn embed(m: Embed, features: [f32], frames: u64, n: u64, mut w: Workspace) 
         }
     }
     project(m.out, w.b, n, mut w.x, false, .None)
-    normalize(m.norm, n, mut w.x)
+    if m.out.d == 256 { for i in 0..n*256 { w.x[i] *= m.norm.scale } } else { normalize(m.norm, n, mut w.x) }
 }

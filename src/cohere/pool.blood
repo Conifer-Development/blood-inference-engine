@@ -1,0 +1,244 @@
+/// Transcription pool for Cohere Transcribe 2, backed by the shared [[bie.hear.Pool]],
+/// with dynamic multi-part decoder batching across concurrent hands.
+namespace bie.cohere
+
+/// Maximum chunks decoded together in one lockstep decoder batch.
+priv const MAX_DEC_BATCH: u64 = 8
+
+/// Reusable per-hand feature & encoder workspace.
+priv struct Lane {
+    padded: Vec<f32> = []
+    features: Vec<f32> = []
+    enc_work: EncWorkspace = EncWorkspace.new()
+}
+
+/// One encoded part waiting to be decoded in a lockstep batch.
+priv linear struct DecodeTicket {
+    bridged: Vec<f32>
+    prompt: Vec<u32>
+    t_enc: u64
+    samples: u64
+    reply: std.sync.Sink<Result<DecodeResult, str>>
+}
+
+priv linear struct BatchState {
+    decoding: bool = false
+    waiting: Vec<DecodeTicket>
+}
+
+/// Coordinates lockstep batched decoding across pool hands.
+/// When a single clip arrives, it decodes immediately with zero wait (`B = 1`).
+/// When multiple parts finish encoding concurrently (e.g. a long recording across 8 lanes),
+/// they coalesce into one `decode_batch` of up to `MAX_DEC_BATCH` parts so decoder weights
+/// are read from RAM once instead of `B` times, preserving exact bit-for-bit results.
+priv struct DecodeBatcher {
+    state: std.sync.Mutex<BatchState>
+    /// Hands that wait for the one that decodes.
+    others: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv fn DecodeBatcher.new() -> DecodeBatcher {
+    DecodeBatcher { state: std.sync.Mutex.new(BatchState { waiting: Vec.new_linear<DecodeTicket>() }), others: std.sync.Shared.new_atomic(0) }
+}
+
+priv fn DecodeBatcher.release(move b: DecodeBatcher) {
+    let DecodeBatcher { state, others } = move b
+    others.release_atomic()
+    let BatchState { waiting, .. } = std.sync.Mutex.into_inner(move state)
+    waiting.drain_with { move t =>
+        let DecodeTicket { reply, .. } = move t
+        reply.release()
+    }
+}
+
+priv fn DecodeBatcher.decode(
+    b: DecodeBatcher,
+    m: Model,
+    move prompt: Vec<u32>,
+    move bridged: Vec<f32>,
+    t_enc: u64,
+    samples: u64,
+    width: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> Result<DecodeResult, str> needs { std.tasks.Tasks } {
+    let ch = std.sync.Channel.new<Result<DecodeResult, str>>(1)
+    let sink = ch.sink()
+    let is_leader = b.state.with { mut s =>
+        s.waiting.push_linear(DecodeTicket { bridged: move bridged, prompt: move prompt, t_enc, samples, reply: move sink })
+        if !s.decoding { s.decoding = true; true } else { false }
+    }
+    if !is_leader { let _ = b.others.with { o => o.fetch_add(1, .Relaxed) } }
+    if is_leader {
+        let dw = DecWorkspace.new()
+        loop {
+            let batch = b.state.with { mut s =>
+                let out = Vec.new_linear<DecodeTicket>()
+                let take = std.num.min(MAX_DEC_BATCH, s.waiting.len_linear())
+                for _ in 0..take {
+                    if (try s.waiting.swap_remove(0)).ok() is .Some(t) { out.push_linear(move t) }
+                }
+                if out.len_linear() == 0 { s.decoding = false }
+                move out
+            }
+            let bridged_list: Vec<Vec<f32>> = []
+            let prompts: Vec<Vec<u32>> = []
+            let t_enc_list: Vec<u64> = []
+            let sample_lens: Vec<u64> = []
+            let replies = Vec.new_linear<std.sync.Sink<Result<DecodeResult, str>>>()
+            batch.drain_with { move t =>
+                let DecodeTicket { bridged: br, prompt: pr, t_enc: te, samples: sl, reply: rp } = move t
+                bridged_list.push(move br)
+                prompts.push(move pr)
+                t_enc_list.push(te)
+                sample_lens.push(sl)
+                replies.push_linear(move rp)
+            }
+            if bridged_list.is_empty() {
+                replies.drain_with { move rp => rp.release() }
+                break
+            }
+            // When batching multiple waiting parts, allow full underlying pool threads for the shared decode GEMM.
+            let res = if bridged_list.len() > 1 {
+                try decode_batch(m, bridged_list, t_enc_list, sample_lens, prompts, mut dw)
+            } else {
+                provide { bie.hear.Lead(width, b.others) } {
+                    try decode_batch(m, bridged_list, t_enc_list, sample_lens, prompts, mut dw)
+                }
+            }
+            match move res {
+                .Ok(decs) => {
+                    let i: u64 = 0
+                    replies.drain_with { move rp =>
+                        let _ = rp.try_send(.Ok(std.mem.replace(mut decs[i], DecodeResult {})))
+                        rp.release()
+                        i += 1
+                    }
+                }
+                .Err(Error { message }) => {
+                    replies.drain_with { move rp =>
+                        let _ = rp.try_send(.Err(message.clone()))
+                        rp.release()
+                    }
+                }
+            }
+        }
+    }
+    let out = match try ch.recv() {
+        .Ok(r) => move r
+        .Err(_) => .Err("decoder batch cancelled")
+    }
+    if !is_leader { let _ = b.others.with { o => o.fetch_sub(1, .Relaxed) } }
+    ch.release()
+    out
+}
+
+/// Shared pool configuration for Cohere Transcribe 2.
+pub fn pool_config(m: Model) -> bie.hear.Config {
+    bie.hear.Config {
+        max_short: m.config.processor.max_audio_clip_s * RATE.to_u64()
+        first_urgent: true
+        urgent_threads: 0
+        spare: 6
+        language: ""
+    }
+}
+
+/// Creates a shared [[bie.hear.Pool]] configured for Cohere Transcribe 2.
+pub fn new_pool(m: Model, threads: u64) -> bie.hear.Pool {
+    bie.hear.Pool.new(threads, threads, pool_config(m))
+}
+
+/// Runs Cohere Transcribe 2 across all hands of `p` until [[bie.hear.Pool.close]].
+pub fn run_pool(p: bie.hear.Pool, m: Model, opt: Options) needs { std.tasks.Tasks } {
+    let max_samples = m.config.processor.max_audio_clip_s * RATE.to_u64()
+    let idle = std.sync.Mutex.new(Vec.new<Lane>())
+    let batcher = DecodeBatcher.new()
+    let hands: Vec<u64> = [i for i in 0..p.hands()]
+    let outer = std.sync.Shared.new_atomic(hands.len())
+    provide { bie.hear.Gate(outer) } {
+        std.tasks.par_for(hands) { hand =>
+            p.work(hand, { pcm, from => from + cut_part(pcm[from..], max_samples) }) { width, move part =>
+                let lane = idle.with { mut v => (try v.pop()).ok() ?? Lane {} }
+                let out = hear_part(batcher, width, m, opt, max_samples, move part, mut lane)
+                idle.with { mut v => v.push(move lane) }
+                out
+            }
+        }
+    }
+    outer.release_atomic()
+    batcher.release()
+    let _ = std.sync.Mutex.into_inner(move idle)
+}
+
+priv fn hear_part(
+    batcher: DecodeBatcher,
+    width: std.sync.Shared<std.sync.Atomic<u64>>,
+    m: Model,
+    opt: Options,
+    max_samples: u64,
+    move part: bie.hear.Part,
+    mut lane: Lane,
+) -> Result<bie.hear.Transcript, str> needs { std.tasks.Tasks } {
+    let timed = part.timed
+    let from_ms = part.from / 16
+    let samples = part.to - part.from
+    let lang: Option<str> = if part.hints.language != "" {
+        match try parse_language(part.hints.language) {
+            .Ok(code) => move code
+            .Err(Error { message }) => {
+                part.consume { _ => () }
+                return .Err(move message)
+            }
+        }
+    } else {
+        .None
+    }
+    let prompt = match try m.tok.prompt(lang, opt.mode) {
+        .Ok(pr) => move pr
+        .Err(Error { message }) => {
+            part.consume { _ => () }
+            return .Err(move message)
+        }
+    }
+    let frames: u64 = 0
+    let is_voiced = false
+    let err: Option<str> = .None
+    part.consume { pcm =>
+        match try voiced(pcm) {
+            .Ok(true) => if !bie.hear.wordless(pcm) { match try extract_features(m.bank, pcm, max_samples, mut lane.padded, mut lane.features) {
+                .Ok(n) => { frames = n; is_voiced = n > 0 }
+                .Err(e) => { err = .Some(e.message.clone()) }
+            } }
+            .Ok(false) => {}
+            .Err(e) => { err = .Some(e.message.clone()) }
+        }
+    }
+    if err is .Some(msg) { return .Err(move msg) }
+    if !is_voiced { return .Ok(bie.hear.Transcript {}) }
+
+    let eo = EncOutput {}
+    let enc_res = provide { bie.hear.Gate(width) } {
+        try m.encoder.encode(lane.features, frames, timed, m.config.align, mut lane.enc_work, mut eo)
+    }
+    if enc_res is .Err(Error { message }) { return .Err(move message) }
+
+    let bridged = std.mem.take(mut eo.bridged)
+    let dec = match batcher.decode(m, move prompt, move bridged, eo.t_enc, samples, width) {
+        .Ok(d) => move d
+        .Err(msg) => return .Err(move msg)
+    }
+    let out = bie.hear.Transcript {
+        text: dec.text.clone()
+        tokens: dec.tokens.len()
+        language: match lang { .Some(code) => language_name(code), .None => "" }
+    }
+    if timed && !out.text.is_empty() {
+        let al_res = provide { bie.hear.Gate(width) } {
+            try align_words(m, out.text, lang, eo, lane.features, frames, from_ms, from_ms + samples / 16)
+        }
+        match move al_res {
+            .Ok(ws) => { out.words = move ws }
+            .Err(Error { message }) => return .Err(move message)
+        }
+    }
+    .Ok(move out)
+}

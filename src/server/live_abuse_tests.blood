@@ -41,7 +41,7 @@ priv fn Phone.rest(mut p: Phone) -> str needs { std.sys.Net } {
 
 /// Runs a server with fake ears while `client` has its port.
 priv fn with_ears(o: Options, ears: bie.server.fake.Ears, client: (u16) -> bool) -> bool needs {
-    std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Signals.TestControl
+    std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Signals.TestControl
 } {
     let ports = std.sync.Channel.new<u16>(1)
     let served_well = true
@@ -52,7 +52,7 @@ priv fn with_ears(o: Options, ears: bie.server.fake.Ears, client: (u16) -> bool)
             let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
             defer handle.release()
             let _ = ports.try_send(handle.port())
-            provide { bie.server.fake.LiveFake(ears) } {
+            provide { bie.server.fake.LiveFake(ears), Pulse.None } {
                 let f = bie.server.fake.Fake { slots: 2, ctx: 100, delay_ms: 1 }
                 run_all(o, move server, handle, bie.server.fake.tokenize, { mut t => f.round(mut t) })?
             }
@@ -78,7 +78,7 @@ priv fn soon(done: () -> bool) -> bool needs { std.sys.Clock } {
 @timeout(ms: 20000)
 test "a client over a socket: a greeting, text while it talks, and a clean end" {
     provide {
-        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.SystemFs, std.sys.Poll.Live, std.sys.Clock.Live,
         std.sys.Random.Live, std.sys.Signals.Test
     } {
         let ears = bie.server.fake.Ears.new()
@@ -117,7 +117,7 @@ priv fn reply_to(port: u16, head: str) -> str needs { std.sys.Net } {
 @timeout(ms: 20000)
 test "who isn't let in is told why" {
     provide {
-        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.SystemFs, std.sys.Poll.Live, std.sys.Clock.Live,
         std.sys.Random.Live, std.sys.Signals.Test
     } {
         let ears = bie.server.fake.Ears.new()
@@ -177,7 +177,7 @@ priv fn Phone.welcome(mut p: Phone) -> Welcome needs { std.sys.Net } {
 @timeout(ms: 20000)
 test "of many who come at the same moment, as many get in as there is room for, and all others are told" {
     provide {
-        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.SystemFs, std.sys.Poll.Live, std.sys.Clock.Live,
         std.sys.Random.Live, std.sys.Signals.Test
     } {
         let ears = bie.server.fake.Ears.new()
@@ -211,7 +211,7 @@ test "of many who come at the same moment, as many get in as there is room for, 
 @timeout(ms: 20000)
 test "whoever breaks a rule, leaves or floods costs nothing afterwards, and the others go on" {
     provide {
-        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.SystemFs, std.sys.Poll.Live, std.sys.Clock.Live,
         std.sys.Random.Live, std.sys.Signals.Test
     } {
         let ears = bie.server.fake.Ears.new()
@@ -269,7 +269,7 @@ test "whoever breaks a rule, leaves or floods costs nothing afterwards, and the 
 @timeout(ms: 20000)
 test "many events at once are all answered without waiting for more to come" {
     provide {
-        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.SystemFs, std.sys.Poll.Live, std.sys.Clock.Live,
         std.sys.Random.Live, std.sys.Signals.Test
     } {
         let ears = bie.server.fake.Ears.new()
@@ -300,7 +300,7 @@ test "the silent get a ping, and those who are gone, don't read or want nothing 
         defer lobby.release()
         let poller = std.sys.Poll.open()?
         defer std.sys.Poll.close(mut poller) ?? ()
-        provide { bie.server.fake.LiveFake(ears) } {
+        provide { bie.server.fake.LiveFake(ears), Pulse.None } {
             let h = Hall {}
             let at: u64 = 1_000_000
             for id in 0..5 {

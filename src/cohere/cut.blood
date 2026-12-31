@@ -1,0 +1,40 @@
+/// Audio cutting at quiet pauses and deterministic voice-activity check for Cohere Transcribe 2.
+namespace bie.cohere
+
+/// Target split length in samples (~24 s, safely below 35 s max_audio_clip_s so chunks balance well across lanes).
+priv const TARGET_PART: u64 = 384_000
+
+/// Quiet window width: 400 ms (6,400 samples at 16 kHz) so cuts avoid mid-word stop closures.
+priv const QUIET_WIN: u64 = 6_400
+
+/// Chooses the end index for the next chunk of `pcm` (<= `max_samples`), cutting at the quietest
+/// 400 ms window near a balanced split point.
+fn cut_part(pcm: [f32], max_samples: u64) -> u64 {
+    if pcm.len() <= max_samples { return pcm.len() }
+    let target = std.num.min(TARGET_PART, max_samples)
+    let parts = (pcm.len() + target - 1) / target
+    let center = std.num.min(pcm.len() / parts, max_samples - QUIET_WIN)
+    let radius = std.num.min(48_000u64, max_samples / 6)
+    let lo = if center > radius + QUIET_WIN { std.num.max(center - radius, 160_000u64) } else { QUIET_WIN }
+    let hi = std.num.min(max_samples, center + radius)
+    if hi <= lo + QUIET_WIN { return std.num.min(pcm.len(), max_samples) }
+    bie.hear.quietest(pcm, lo, hi).1
+}
+
+/// Validates sample finiteness/range and returns whether `pcm` contains non-silent energy.
+/// Digital silence, near-silence (peak <= 0.0005), and clips shorter than 150 ms (too brief
+/// for the 8x subsampler + 9-frame conv to avoid boilerplate hallucinations) return `false`.
+fn voiced(pcm: [f32]) -> bool fails { Error } {
+    let peak: f32 = 0.0
+    let sq: f64 = 0.0
+    for v in pcm {
+        if !(v.abs() <= 16.0) { fail Error { message: "audio samples go far beyond full scale or contain NaN/Inf" } }
+        let a = v.abs()
+        if a > peak { peak = a }
+        sq += a.to_f64() * a.to_f64()
+    }
+    if pcm.len() < 2_400 { return false }
+    if peak <= 0.0005 { return false }
+    let rms = (sq / pcm.len().to_f64()).sqrt()
+    rms > 0.00015
+}

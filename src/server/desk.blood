@@ -181,7 +181,8 @@ fn Desk.let_go(mut d: Desk, link: Link, job: u64) -> Option<Seat> {
 /// Checks `body`, sent as `media` to the endpoint for `kind`.
 priv fn read_any(kind: Kind, media: str, body: [u8], o: Options, seed: u64) -> Ask fails { ApiError } {
     // The head may not have said how long the body is.
-    if !(kind is .Listen) && body.len() > o.max_body { fail ApiError.body_too_large(o.max_body) }
+    let most = if kind is .Listen { o.max_audio } else { o.max_body }
+    if body.len() > most { fail ApiError.body_too_large(most) }
     match kind {
         .Listen => read_recording(media, body, o)?
         .Speak => read_script(body, o, seed)?
@@ -190,15 +191,18 @@ priv fn read_any(kind: Kind, media: str, body: [u8], o: Options, seed: u64) -> A
     }
 }
 
+/// How many more jobs it may take.
+fn Desk.room(d: Desk, o: Options) -> u64 {
+    // A reply that a slow client hasn't read yet counts too, since a speech takes megabytes.
+    let open = std.num.max(d.held.len(), d.flights.len())
+    std.u64.saturating_sub(std.u64.saturating_add(o.slots, o.max_queue), open)
+}
+
 /// Checks `body` and sends it to the engine, or queues the error it deserves.
 fn Desk.submit(mut d: Desk, link: Link, o: Options, kind: Kind, media: str, body: [u8], conn: http.ConnId, id: u64, dice: Dice, at: Arrival) {
     // It may have let go of some jobs since.
     d.catch_up(link)
-    // A reply that a slow client hasn't read yet counts too, since a speech takes megabytes.
-    let held = d.held.len()
-    let flights = d.flights.len()
-    let open = if held > flights { held } else { flights }
-    let room = std.u64.saturating_sub(std.u64.saturating_add(o.slots, o.max_queue), open)
+    let room = d.room(o)
     let bytes: u64 = if kind is .Listen { body.len() } else { 0 }
     // First, so a full server doesn't parse.
     if room == 0 || (bytes > 0 && d.loud > 0 && d.loud + bytes > RECORDINGS * o.max_audio) {
@@ -236,7 +240,8 @@ fn Desk.submit(mut d: Desk, link: Link, o: Options, kind: Kind, media: str, body
     }
     if !link.ask(kind is .Listen, .Submit { input, jobs }) {
         // The engine stopped, which only happens while the server shuts down.
-        d.fail_request(link, id, .Failed("The server is shutting down."))
+        if d.flights.remove(id) is .Some(f) { d.cancel_jobs(link, f) }
+        d.answer(conn, ApiError.stopping().response())
     }
 }
 
@@ -254,6 +259,7 @@ fn Desk.fail_request(mut d: Desk, link: Link, id: u64, why: Refusal) {
     let e = ApiError.refused(why, f.kind)
     if f.started {
         f.push_error(e)
+        f.finish(std.perf.now_ns())
         d.flights.insert(id, move f)
     } else {
         d.answer(f.conn, e.response())
@@ -329,7 +335,10 @@ fn Desk.hear(mut d: Desk, link: Link, reply: Reply, now_ns: u64) {
             }
             let .Some(f) = d.flights.remove(seat.flight) else { return }
             let last = f.end_choice(seat.choice, finish, Counts { prompt: prompt_tokens, completion: completion_tokens })
-            if last { d.stats.duration.add(std.u64.saturating_sub(now_ns, f.born_ns)) }
+            if last {
+                d.stats.duration.add(std.u64.saturating_sub(now_ns, f.born_ns))
+                f.finish(now_ns)
+            }
             if last && !f.stream { d.answer(f.conn, http.Response { status: 200, content_type: f.media(), headers: "", body: .Bytes(std.bytes.Bytes.into_vec(f.body())) }) } else { d.flights.insert(seat.flight, move f) }
         }
         .Refused { id, why } => if d.let_go(link, id) is .Some(seat) { d.fail_request(link, seat.flight, why) }
@@ -347,8 +356,12 @@ fn Desk.catch_up(mut d: Desk, link: Link) {
 }
 
 /// Takes the next piece of stream `id`.
-fn Desk.pull(mut d: Desk, id: u64) -> (http.PullStep, std.bytes.Bytes) {
+fn Desk.pull(mut d: Desk, id: u64, now_ns: u64) -> (http.PullStep, std.bytes.Bytes) {
     let .Some(f) = d.flights.remove(id) else { return (.Abort, std.bytes.Bytes.new()) }
+    if f.due_ns > 0 && now_ns > f.due_ns {
+        d.stats.cancelled += 1
+        return (.Abort, std.bytes.Bytes.new())
+    }
     let piece = if f.out.len() <= PULL_BYTES {
         std.mem.take(mut f.out)
     } else {

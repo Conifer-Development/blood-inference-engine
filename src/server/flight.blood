@@ -35,9 +35,19 @@ struct Flight {
     /// The `200` head of a stream is out, so an error can't have its own status any more.
     started: bool = false
     done: bool = false
+    /// When a client that reads at a tolerable speed has all of it, on the monotonic clock. 0 while it isn't done.
+    due_ns: u64 = 0
     /// It can't go on, and what a client has so far can't say so.
     broken: bool = false
 }
+
+/// How long a client may take to read what is left of a finished reply: a pause, and the time it takes at a slow 128 kbit/s. A reply
+/// keeps its place among those that count against the queue until then.
+priv const LAST_WORDS_NS: u64 = 30_000_000_000
+priv const NS_PER_BYTE: u64 = 62_500
+
+/// The reply is all there, or as much as there will be.
+fn Flight.finish(mut f: Flight, now_ns: u64) { f.due_ns = now_ns + LAST_WORDS_NS + f.out.len() * NS_PER_BYTE }
 
 /// One of the `n` replies a client asked for.
 struct Choice {

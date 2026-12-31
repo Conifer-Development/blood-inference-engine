@@ -1,12 +1,21 @@
 namespace bie.model
 
 /// Copy already rotated keys and values at the same positions in another slot.
+/// For recurrent models the range must reach the source's current end. The
+/// destination already shares the prefix up to start, so copy its whole state.
 pub fn Cache.copy_range(mut c: Cache, src: u64, dst: u64, start: u64, end: u64)
     requires src < c.slots && dst < c.slots && start <= end && end <= c.ctx
 {
-    let hd = c.shape.head_dim
-    let count = (end - start) * hd
-    for layer in 0..c.shape.layers {
+    if start == end { return }
+    if c.shape.recurrent() {
+        assert c.positions[src] == end
+        let size = c.shape.head_state()
+        for head in mut c.recurrent { head.state.copy_within(dst * size, src * size, size) }
+        c.positions[dst] = end
+    }
+    for layer in 0..c.shape.full_layers() {
+        let hd = c.shape.head_width(layer)
+        let count = (end - start) * hd
         for h in 0..c.shape.kv_heads {
             let from = c.head_at(layer, src, h) + start * hd
             let to = c.head_at(layer, dst, h) + start * hd

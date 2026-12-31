@@ -1,13 +1,14 @@
 /// Serves the models that have a pool of their own, the Kitten voices and the [[Listener]]s, beside those that run in rounds.
 namespace bie.app
 
-/// Runs a server for the models of `h`, the voices of `kits` and the model of `ears`. Each is empty or has one.
-fn House.run_beside(move h: House, s: Shelf, move options: bie.server.Options, desk: Desk, kits: [Kit], ears: [Listener]) needs {
-    std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio
+/// Runs a server for the models of `h`, the voices of `kits` or `kokos` and the model of `ears`. Each is empty or has one.
+fn House.run_beside(move h: House, s: Shelf, move options: bie.server.Options, desk: Desk, kits: [Kit], kokos: [Koko], ears: [Listener]) needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio, bie.server.Pulse
 } fails { std.sys.IoError } {
     let width = std.tasks.Tasks.width()
     let says = Vec.new_linear<bie.say.Pool>()
     for _ in kits { says.push_linear(bie.say.Pool.new(width, true)) }
+    for _ in kokos { says.push_linear(bie.say.Pool.new(width, true)) }
     let hears = Vec.new_linear<bie.hear.Pool>()
     for l in ears { hears.push_linear(l.new_pool(width)) }
     let live = LivePool.new(width)
@@ -16,13 +17,16 @@ fn House.run_beside(move h: House, s: Shelf, move options: bie.server.Options, d
         let says = says.view_linear()
         let hears = hears.view_linear()
         scope {
-            let hands = fork { for i in 0..kits.len() { says[i].run(kits[i].say) } }
+            let hands = fork {
+                for i in 0..kits.len() { says[i].run(kits[i].say) }
+                for i in 0..kokos.len() { kokos[i].say.run_pool(says[kits.len() + i]) }
+            }
             let fetcher = fork { for i in 0..kits.len() { if kits[i].has_more() { says[i].fetch { k => kits[i].fetch(says[i], k) } } } }
             let lanes = fork { for i in 0..ears.len() { ears[i].run(hears[i]) } }
             let talkers = fork { for l in ears { l.run_live(live) } }
-            let res = provide { LiveLane(live, ears.any({ l => l.hears_live() })) } {
+            let res = provide { LiveLane(live, ears.any({ l => l.hears_live() }), desk.pack_languages) } {
                 if h.mouth.is_empty() && says.len() + hears.len() > 0 {
-                    try h.run_pools(s, options, desk, kits, says, hears, live)
+                    try h.run_pools(s, options, desk, kits, kokos, says, hears, live)
                 } else { try h.run_server(s, options, desk, hears, live) }
             }
             if res is .Err(e) { err = .Some(e) }
@@ -43,8 +47,8 @@ fn House.run_beside(move h: House, s: Shelf, move options: bie.server.Options, d
 
 /// Runs the server without Qwen's voice. The models that go in rounds do so on a task of their own: a round can take 0.1 seconds, and
 /// neither finished words and sound nor new requests for the pools should wait for it.
-priv fn House.run_pools(move h: House, s: Shelf, move options: bie.server.Options, desk: Desk, kits: [Kit], says: [bie.say.Pool], hears: [bie.hear.Pool], live: LivePool) needs {
-    std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio, bie.server.LiveEars
+priv fn House.run_pools(move h: House, s: Shelf, move options: bie.server.Options, desk: Desk, kits: [Kit], kokos: [Koko], says: [bie.say.Pool], hears: [bie.hear.Pool], live: LivePool) needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio, bie.server.LiveEars, bie.server.Pulse
 } fails { std.sys.IoError } {
     let width = std.tasks.Tasks.width()
     // The pools take everything at once and let it take turns, so what is short never waits for a slot.
@@ -54,7 +58,7 @@ priv fn House.run_pools(move h: House, s: Shelf, move options: bie.server.Option
     let err: Option<std.sys.IoError> = .None
     scope {
         let others = fork { rounds.run(s) }
-        let res = try bie.server.serve_live(options, { input => read_beside(kits, desk, input) }) { mut t => beside_turn(says, hears, live, rounds, mut hearing, width, mut t) }
+        let res = try bie.server.serve_live(options, { input => read_beside_all(kits, kokos, desk, input) }) { mut t => beside_turn(says, hears, live, rounds, mut hearing, width, mut t) }
         if res is .Err(e) { err = .Some(e) }
         rounds.close()
         std.tasks.Task.join(move others)
@@ -166,11 +170,16 @@ fn Rounds.run(r: Rounds, s: Shelf) needs { std.tasks.Tasks } {
 
 fn House.has_work(h: House) -> bool { h.writer.any({ w => w.engine.has_work() }) || h.ears.any({ e => e.has_work() }) }
 
-/// [[Desk.read]] with the voices of `kits`.
-priv fn read_beside(kits: [Kit], desk: Desk, input: bie.server.Input) -> Result<bie.server.Work, bie.server.Refusal> needs { std.sys.Clock } {
-    if kits.len() == 0 { return desk.read(input) }
+/// [[Desk.read]] with Kitten or Kokoro folder voices.
+priv fn read_beside_all(kits: [Kit], kokos: [Koko], desk: Desk, input: bie.server.Input) -> Result<bie.server.Work, bie.server.Refusal> needs { std.sys.Clock } {
+    if kits.len() == 0 && kokos.len() == 0 { return desk.read(input) }
     let .Script { text, voice, language, directions, speed } = input else { return desk.read(input) }
-    let at = kits[0].read(Part { text: text.clone(), voice: voice.clone(), language: language.clone(), directions: directions.clone() }) catch { Misread { param, message } => return .Err(.Bad { param, message: sentence(message) }) }
+    let part = Part { text: text.clone(), voice: voice.clone(), language: language.clone(), directions: directions.clone() }
+    let at = if kits.len() > 0 {
+        kits[0].read(part) catch { Misread { param, message } => return .Err(.Bad { param, message: sentence(message) }) }
+    } else {
+        kokos[0].read(part) catch { Misread { param, message } => return .Err(.Bad { param, message: sentence(message) }) }
+    }
     .Ok(.Say { text: text.clone(), voice: at, speed })
 }
 

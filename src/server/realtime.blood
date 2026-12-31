@@ -149,6 +149,9 @@ fn Session.is_full(s: Session) -> bool {
     waiting >= MAX_WAITING || s.ending.len() >= MAX_ENDING
 }
 
+/// Whether the ears owe it something: they are seconds behind, or a turn is over and its text isn't there yet.
+fn Session.waits(s: Session) -> bool { !s.ending.is_empty() || s.now is .Some(i) && i.came - i.taken >= 2 * SOUND_BYTES }
+
 /// The client that a stream belongs to.
 fn caller_of(stream: u64) -> u64 { stream >> 32 }
 
@@ -288,7 +291,8 @@ priv fn Session.begin(mut s: Session) needs { LiveEars } {
     let name = s.new_name("item_")
     let stream = s.caller << 32 | (s.named & 0xffff_ffff)
     s.now = .Some(Item { stream, name })
-    LiveEars.open(stream, DELAYS[s.wishes.delay].1)
+    let language = if s.wishes.languages.is_empty() { s.wishes.language.clone() } else { std.text.join(s.wishes.languages, ",") }
+    LiveEars.open(stream, DELAYS[s.wishes.delay].1, language)
     let held = std.mem.take(mut s.held)
     s.pass_on(held)
 }

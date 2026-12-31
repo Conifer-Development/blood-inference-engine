@@ -59,7 +59,7 @@ pub layer LiveFake(e: Ears): bie.server.LiveEars {
         e.parts.with { p => p.wake.with { mut w => std.mem.swap(mut w, mut slot) } }
         if move slot is .Some(w) { w.release() }
     }
-    fn open(id: u64, step_ms: u64) { e.with { mut s => s.streams.insert(id, Heard { step: step_ms * 48 }) } }
+    fn open(id: u64, step_ms: u64, _language: str) { e.with { mut s => s.streams.insert(id, Heard { step: step_ms * 48 }) } }
     fn hear(id: u64, sound: [u8]) {
         e.with { mut s =>
             let .Some(h) = s.streams.remove(id) else { return }

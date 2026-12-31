@@ -154,7 +154,7 @@ priv fn run_k_chat(bytes: [u8]) -> bool needs { std.tasks.Tasks, std.sys.Fs, std
     let none: [u8] = []
     let shelf = Shelf { writer: bytes, ears: none, encoder: none, mouth: none, codec: none }
     let t = bie.server.Turn {}
-    let input = bie.server.Input.Chat { messages: [bie.server.Message { role: "user", content: "hello" }], thinking: true }
+    let input = bie.server.Input.Chat { messages: [bie.server.Message { role: "user", content: "hello" }], thinking: .None }
     let .Ok(ids) = move read_input(r.tok, r.ctx, input) else { return false }
     t.jobs.push(bie.server.Job {
         id: 1, work: .Write(move ids), max_tokens: 4,

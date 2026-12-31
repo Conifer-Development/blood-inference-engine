@@ -1,0 +1,458 @@
+/// Grouped-query Transformer decoder with cross-attention KV caching, batched multi-part
+/// decoding, and deterministic guards against repetition loops, nospeech, and runaway length.
+namespace bie.cohere
+
+/// Precomputed cross-attention keys (post-`k_norm`) and values for one audio chunk,
+/// stored head-major `[layer][head][t_enc][head_dim]` for contiguous L1/L2 access.
+pub struct CrossCache {
+    pub t_enc: u64
+    pub layers: u64
+    pub heads: u64
+    pub head_dim: u64
+    pub k: Vec<f32>
+    pub v: Vec<f32>
+}
+
+/// Causal self-attention KV cache for one decoding sequence,
+/// stored `[layer][kv_head][pos][head_dim]`.
+pub struct SelfCache {
+    pub max_len: u64
+    pub len: u64 = 0
+    pub layers: u64
+    pub kv_heads: u64
+    pub head_dim: u64
+    pub k: Vec<f32>
+    pub v: Vec<f32>
+}
+
+/// Reusable decoder scratch buffers (precomputed RoPE table + working activations).
+pub struct DecWorkspace {
+    priv cos: Vec<f32> = []
+    priv sin: Vec<f32> = []
+    priv rope_len: u64 = 0
+    priv x: Vec<f32> = []
+    priv normed: Vec<f32> = []
+    priv q: Vec<f32> = []
+    priv k: Vec<f32> = []
+    priv v: Vec<f32> = []
+    priv attn: Vec<f32> = []
+    priv gate: Vec<f32> = []
+    priv up: Vec<f32> = []
+    priv scores: Vec<f32> = []
+    logits: Vec<f32> = []
+}
+
+fn DecWorkspace.new() -> DecWorkspace { DecWorkspace {} }
+
+/// Output of decoding one chunk.
+pub struct DecodeResult {
+    pub tokens: Vec<u32> = []
+    pub text: str = ""
+}
+
+/// Precomputes normalized cross-attention K and V for all decoder layers from bridged encoder rows `[t_enc, D_dec]`.
+fn Decoder.prepare_cross(d: Decoder, bridged: [f32], t_enc: u64) -> CrossCache needs { std.tasks.Tasks } {
+    let cfg = d.config
+    let layers = cfg.num_layers
+    let heads = cfg.num_heads
+    let hd = cfg.head_dim
+    let dim = cfg.hidden_size
+    let layer_elems = heads * t_enc * hd
+    let ck = Vec.filled<f32>(layers * layer_elems, 0.0)
+    let cv = Vec.filled<f32>(layers * layer_elems, 0.0)
+    let tmp_k = Vec.filled<f32>(t_enc * dim, 0.0)
+    let tmp_v = Vec.filled<f32>(t_enc * dim, 0.0)
+    for l in 0..layers {
+        let lyr = d.layers[l]
+        matmul(lyr.cross_k, bridged, t_enc, mut tmp_k.slice_mut(0, t_enc * dim), false)
+        matmul(lyr.cross_v, bridged, t_enc, mut tmp_v.slice_mut(0, t_enc * dim), false)
+        let base = l * layer_elems
+        for h in 0..heads {
+            let h_off = h * hd
+            let h_base = base + h * t_enc * hd
+            for t in 0..t_enc {
+                let dst = h_base + t * hd
+                let _ = std.slice.copy_from(mut ck.slice_mut(dst, dst + hd), tmp_k[t * dim + h_off..t * dim + h_off + hd])
+                bie.kernel.rms_norm_inplace(mut ck.slice_mut(dst, dst + hd), lyr.cross_k_norm, cfg.rms_norm_eps)
+                let _ = std.slice.copy_from(mut cv.slice_mut(dst, dst + hd), tmp_v[t * dim + h_off..t * dim + h_off + hd])
+            }
+        }
+    }
+    CrossCache { t_enc, layers, heads, head_dim: hd, k: move ck, v: move cv }
+}
+
+fn SelfCache.new(cfg: DecoderConfig, max_len: u64) -> SelfCache {
+    let total = cfg.num_layers * cfg.num_kv_heads * max_len * cfg.head_dim
+    SelfCache {
+        max_len, len: 0
+        layers: cfg.num_layers, kv_heads: cfg.num_kv_heads, head_dim: cfg.head_dim
+        k: Vec.filled<f32>(total, 0.0)
+        v: Vec.filled<f32>(total, 0.0)
+    }
+}
+
+/// Deterministic maximum generated tokens for a clip of `samples` at 16 kHz.
+/// Prevents runaway generation on short/noisy clips while giving >2x headroom for dense CJK speech.
+fn max_tokens_for(samples: u64, cfg_max: u64) -> u64 {
+    let by_len = 8 + (samples * 22 + 15_999) / 16_000
+    std.num.min(cfg_max, std.num.max(10u64, by_len))
+}
+
+/// For a chunk that ran out of tokens before the model ended it. People do repeat themselves, but then the model goes on and ends. One
+/// that is stuck in a loop never does.
+fn DecodeResult.end_loop(mut r: DecodeResult) {
+    if detect_repetition(r.tokens) is .Some(keep) {
+        r.tokens.truncate(keep)
+    }
+}
+
+/// Checks whether `tokens` ends in a deterministic repetition loop or low-entropy stall.
+/// Returns `.Some(keep_len)` indicating how many prefix tokens to keep if trapped, or `.None`.
+fn detect_repetition(tokens: [u32]) -> Option<u64> {
+    let n = tokens.len()
+    // Period 1: >= 6 identical tokens in a row -> trim to 1 copy.
+    if n >= 6 {
+        let last = tokens[n - 1]
+        let run: u64 = 1
+        while run < n && tokens[n - 1 - run] == last { run += 1 }
+        if run >= 6 { return .Some(n - run + 1) }
+    }
+    // Periods 2..=8: >= 4 consecutive copies -> trim to 1 copy.
+    for p in 2..=8u64 {
+        if n < p * 4 { break }
+        let matched: u64 = 1
+        while (matched + 1) * p <= n {
+            let ok = true
+            let a = n - (matched + 1) * p
+            let b = n - matched * p
+            for k in 0..p {
+                if tokens[a + k] != tokens[b + k] { ok = false; break }
+            }
+            if !ok { break }
+            matched += 1
+        }
+        if matched >= 4 { return .Some(n - (matched - 1) * p) }
+    }
+    // Periods 9..=24: >= 3 consecutive copies -> trim to 1 copy.
+    for p in 9..=24u64 {
+        if n < p * 3 { break }
+        let matched: u64 = 1
+        while (matched + 1) * p <= n {
+            let ok = true
+            let a = n - (matched + 1) * p
+            let b = n - matched * p
+            for k in 0..p {
+                if tokens[a + k] != tokens[b + k] { ok = false; break }
+            }
+            if !ok { break }
+            matched += 1
+        }
+        if matched >= 3 { return .Some(n - (matched - 1) * p) }
+    }
+    // Sliding 48-token low-entropy guard (catches oscillating near-loops like "a b a c a b ...").
+    if n >= 48 {
+        let win = tokens[n - 48..n]
+        let uniq: Vec<u32> = []
+        for t in win {
+            if !uniq.contains(t) {
+                uniq.push(t)
+                if uniq.len() > 5 { break }
+            }
+        }
+        if uniq.len() <= 5 { return .Some(n - 40) }
+    }
+    .None
+}
+
+/// Runs one forward step for `batch` sequences each supplying `seq_len` contiguous tokens (`tokens.len() == batch * seq_len`).
+/// Updates each sequence's `SelfCache` and writes `batch * vocab` logits for the LAST token of each sequence into `w.logits`.
+fn Decoder.forward_batch(
+    d: Decoder,
+    cross: [CrossCache],
+    active: [u64],
+    mut caches: [SelfCache],
+    tokens: [u32],
+    seq_len: u64,
+    mut w: DecWorkspace,
+) needs { std.tasks.Tasks } fails { Error } {
+    let cfg = d.config
+    let batch = active.len()
+    if batch == 0 || seq_len == 0 || tokens.len() != batch * seq_len {
+        fail Error { message: "invalid decoder batch dimensions" }
+    }
+    let total = batch * seq_len
+    let dim = cfg.hidden_size
+    let inter = cfg.intermediate_size
+    let heads = cfg.num_heads
+    let kv_heads = cfg.num_kv_heads
+    let hd = cfg.head_dim
+    let kv_dim = kv_heads * hd
+    let half = hd / 2
+    let group = heads / kv_heads
+    let scale = 1.0 / hd.to_f32().sqrt()
+
+    let max_pos: u64 = 0
+    for b in 0..batch {
+        let idx = active[b]
+        let end_pos = caches[idx].len + seq_len
+        if end_pos > caches[idx].max_len {
+            fail Error { message: "decoder KV cache overflow ($end_pos > ${caches[idx].max_len})" }
+        }
+        max_pos = std.num.max(max_pos, end_pos)
+    }
+    fill_rope(mut w.cos, mut w.sin, mut w.rope_len, max_pos, hd, cfg.rope_theta)
+
+    grow_f32(mut w.x, total * dim)
+    grow_f32(mut w.normed, total * dim)
+    grow_f32(mut w.q, total * dim)
+    grow_f32(mut w.k, total * kv_dim)
+    grow_f32(mut w.v, total * kv_dim)
+    grow_f32(mut w.attn, total * dim)
+    grow_f32(mut w.gate, total * inter)
+    grow_f32(mut w.up, total * inter)
+
+    // Embedding lookup from exact BF16 table.
+    for i in 0..total {
+        let tid = tokens[i].to_u64()
+        if tid >= cfg.vocab_size { fail Error { message: "decoder token id $tid out of range" } }
+        let src = tid * dim
+        let dst = i * dim
+        for j in 0..dim { w.x[dst + j] = bf16_to_f32(d.embed_bf16[src + j]) }
+    }
+
+    for l in 0..cfg.num_layers {
+        let lyr = d.layers[l]
+        // 1. Causal GQA Self-Attention
+        rms_norm_rows(w.x, lyr.self_norm, cfg.rms_norm_eps, total, dim, mut w.normed.slice_mut(0, total * dim))
+        if total == 1 {
+            let qrow: [u8; 4096] = [0; 4096]
+            let z: i32 = 0
+            let sc = encode_input_row(w.normed[..dim], mut qrow, lyr.self_q.unit is .Sdot, mut z)
+            matvec_prequant(lyr.self_q, qrow, sc, z, mut w.q.slice_mut(0, dim), false)
+            matvec_prequant(lyr.self_k, qrow, sc, z, mut w.k.slice_mut(0, kv_dim), false)
+            matvec_prequant(lyr.self_v, qrow, sc, z, mut w.v.slice_mut(0, kv_dim), false)
+        } else {
+            matmul(lyr.self_q, w.normed, total, mut w.q.slice_mut(0, total * dim), false)
+            matmul(lyr.self_k, w.normed, total, mut w.k.slice_mut(0, total * kv_dim), false)
+            matmul(lyr.self_v, w.normed, total, mut w.v.slice_mut(0, total * kv_dim), false)
+        }
+
+        for b in 0..batch {
+            let idx = active[b]
+            let pos0 = caches[idx].len
+            let max_l = caches[idx].max_len
+            let l_base = l * kv_heads * max_l * hd
+            // QK norm + RoPE + write KV cache
+            for s in 0..seq_len {
+                let row = b * seq_len + s
+                let pos = pos0 + s
+                let cos = w.cos[pos * half..(pos + 1) * half]
+                let sin = w.sin[pos * half..(pos + 1) * half]
+                for h in 0..heads {
+                    let q_off = row * dim + h * hd
+                    bie.kernel.rms_norm_inplace(mut w.q.slice_mut(q_off, q_off + hd), lyr.self_q_norm, cfg.rms_norm_eps)
+                    apply_rope_half(mut w.q.slice_mut(q_off, q_off + hd), cos, sin)
+                }
+                for kh in 0..kv_heads {
+                    let k_off = row * kv_dim + kh * hd
+                    bie.kernel.rms_norm_inplace(mut w.k.slice_mut(k_off, k_off + hd), lyr.self_k_norm, cfg.rms_norm_eps)
+                    apply_rope_half(mut w.k.slice_mut(k_off, k_off + hd), cos, sin)
+                    let dst = l_base + (kh * max_l + pos) * hd
+                    let _ = std.slice.copy_from(mut caches[idx].k.slice_mut(dst, dst + hd), w.k[k_off..k_off + hd])
+                    let _ = std.slice.copy_from(mut caches[idx].v.slice_mut(dst, dst + hd), w.v[k_off..k_off + hd])
+                }
+            }
+            // Causal GQA attention
+            let max_ctx = pos0 + seq_len
+            grow_f32(mut w.scores, max_ctx)
+            for s in 0..seq_len {
+                let row = b * seq_len + s
+                let ctx = pos0 + s + 1
+                for h in 0..heads {
+                    let kh = h / group
+                    let kv_base = l_base + kh * max_l * hd
+                    let qv = w.q[row * dim + h * hd..row * dim + (h + 1) * hd]
+                    for t in 0..ctx {
+                        w.scores[t] = bie.kernel.dot(qv, caches[idx].k[kv_base + t * hd..kv_base + (t + 1) * hd]) * scale
+                    }
+                    bie.kernel.softmax(mut w.scores.slice_mut(0, ctx))
+                    let out_off = row * dim + h * hd
+                    for j in 0..hd { w.attn[out_off + j] = 0.0 }
+                    for t in 0..ctx {
+                        let p = w.scores[t]
+                        if p != 0.0 {
+                            bie.kernel.axpy(p, caches[idx].v[kv_base + t * hd..kv_base + (t + 1) * hd], mut w.attn.slice_mut(out_off, out_off + hd))
+                        }
+                    }
+                }
+            }
+        }
+        matmul(lyr.self_o, w.attn, total, mut w.x.slice_mut(0, total * dim), true)
+
+        // 2. Cross-Attention (QK norm, no RoPE, cached cross K/V)
+        rms_norm_rows(w.x, lyr.cross_norm, cfg.rms_norm_eps, total, dim, mut w.normed.slice_mut(0, total * dim))
+        matmul(lyr.cross_q, w.normed, total, mut w.q.slice_mut(0, total * dim), false)
+        for b in 0..batch {
+            let idx = active[b]
+            let cc = cross[idx]
+            let t_enc = cc.t_enc
+            let l_base = l * heads * t_enc * hd
+            grow_f32(mut w.scores, t_enc)
+            for s in 0..seq_len {
+                let row = b * seq_len + s
+                for h in 0..heads {
+                    let q_off = row * dim + h * hd
+                    bie.kernel.rms_norm_inplace(mut w.q.slice_mut(q_off, q_off + hd), lyr.cross_q_norm, cfg.rms_norm_eps)
+                    let qv = w.q[q_off..q_off + hd]
+                    let h_base = l_base + h * t_enc * hd
+                    for t in 0..t_enc {
+                        w.scores[t] = bie.kernel.dot(qv, cc.k[h_base + t * hd..h_base + (t + 1) * hd]) * scale
+                    }
+                    bie.kernel.softmax(mut w.scores.slice_mut(0, t_enc))
+                    let out_off = row * dim + h * hd
+                    for j in 0..hd { w.attn[out_off + j] = 0.0 }
+                    for t in 0..t_enc {
+                        let p = w.scores[t]
+                        if p != 0.0 {
+                            bie.kernel.axpy(p, cc.v[h_base + t * hd..h_base + (t + 1) * hd], mut w.attn.slice_mut(out_off, out_off + hd))
+                        }
+                    }
+                }
+            }
+        }
+        matmul(lyr.cross_o, w.attn, total, mut w.x.slice_mut(0, total * dim), true)
+
+        // 3. SwiGLU FFN
+        rms_norm_rows(w.x, lyr.ffn_norm, cfg.rms_norm_eps, total, dim, mut w.normed.slice_mut(0, total * dim))
+        if total == 1 {
+            let qrow: [u8; 4096] = [0; 4096]
+            let z: i32 = 0
+            let sc = encode_input_row(w.normed[..dim], mut qrow, lyr.gate.unit is .Sdot, mut z)
+            matvec_pair_silu(lyr.gate, lyr.up, qrow, sc, z, mut w.gate.slice_mut(0, inter))
+        } else {
+            matmul(lyr.gate, w.normed, total, mut w.gate.slice_mut(0, total * inter), false)
+            matmul(lyr.up, w.normed, total, mut w.up.slice_mut(0, total * inter), false)
+            bie.kernel.silu_mul(mut w.gate.slice_mut(0, total * inter), w.up[..total * inter])
+        }
+        matmul(lyr.down, w.gate, total, mut w.x.slice_mut(0, total * dim), true)
+    }
+
+    for b in 0..batch {
+        caches[active[b]].len += seq_len
+    }
+
+    // Extract last token of each sequence, apply final RMSNorm, and project via tied lm_head.
+    for b in 0..batch {
+        let last_row = b * seq_len + (seq_len - 1)
+        bie.kernel.rms_norm(w.x[last_row * dim..(last_row + 1) * dim], d.final_norm, cfg.rms_norm_eps, mut w.normed.slice_mut(b * dim, (b + 1) * dim))
+    }
+    let vocab = cfg.vocab_size
+    grow_f32(mut w.logits, batch * vocab)
+    matmul(d.lm_head, w.normed[..batch * dim], batch, mut w.logits.slice_mut(0, batch * vocab), false)
+}
+
+/// Greedy argmax over `logits` (NaN never wins; ties broken by lowest token id).
+priv fn argmax_greedy(logits: [f32]) -> u32 {
+    let best_i: u64 = 0
+    let best_v = -std.f32.INFINITY
+    for i in 0..logits.len() {
+        let v = logits[i]
+        if v > best_v { best_v = v; best_i = i }
+    }
+    best_i.to_u32()
+}
+
+/// Greedily decodes one or more encoded chunks in lockstep batch, reading decoder weights once per step
+/// across all active chunks. Each chunk supplies its own 6-token prompt (so different languages/modes
+/// batch cleanly). Guarantees bit-identical tokens for any batch size `1..N`.
+fn decode_batch(
+    m: Model,
+    bridged_list: [Vec<f32>],
+    t_enc_list: [u64],
+    sample_lens: [u64],
+    prompts: [Vec<u32>],
+    mut w: DecWorkspace,
+) -> Vec<DecodeResult> needs { std.tasks.Tasks } fails { Error } {
+    let n = bridged_list.len()
+    if n == 0 { return [] }
+    if prompts.len() != n { fail Error { message: "prompt count mismatch in decode_batch" } }
+    let p_len = prompts[0].len()
+    for p in prompts {
+        if p.len() != p_len || p_len == 0 { fail Error { message: "all prompts in a batch must have equal non-zero length" } }
+    }
+    let cfg = m.decoder.config
+    let max_cfg = m.config.processor.max_length
+    let cross: Vec<CrossCache> = []
+    let caches: Vec<SelfCache> = []
+    let limits: Vec<u64> = []
+    let results: Vec<DecodeResult> = []
+    let active: Vec<u64> = []
+    for i in 0..n {
+        let lim = max_tokens_for(sample_lens[i], max_cfg)
+        let cap = std.num.min(cfg.max_position_embeddings, p_len + lim + 2)
+        cross.push(m.decoder.prepare_cross(bridged_list[i], t_enc_list[i]))
+        caches.push(SelfCache.new(cfg, cap))
+        limits.push(lim)
+        results.push(DecodeResult {})
+        active.push(i)
+    }
+
+    // 1. Prefill the 6-token control prompt for all parts in one batch.
+    let prefill_toks: Vec<u32> = []
+    prefill_toks.reserve(n * p_len)
+    for i in 0..n {
+        for t in prompts[i] { prefill_toks.push(t) }
+    }
+    m.decoder.forward_batch(cross, active, mut caches.view_of_mut(), prefill_toks, p_len, mut w)?
+
+    let vocab = cfg.vocab_size
+    let eos = cfg.eos_token_id
+    let nospeech = m.tok.nospeech
+    let next_toks: Vec<u32> = []
+    let next_active: Vec<u64> = []
+
+    // Process first generated token from prefill logits.
+    for b in 0..active.len() {
+        let idx = active[b]
+        let tok = argmax_greedy(w.logits[b * vocab..(b + 1) * vocab])
+        if tok == eos || tok == nospeech {
+            continue
+        }
+        results[idx].tokens.push(tok)
+        if results[idx].tokens.len() < limits[idx] {
+            next_active.push(idx)
+            next_toks.push(tok)
+        }
+    }
+    active = move next_active
+
+    // 2. Autoregressive decode steps over remaining active parts.
+    while !active.is_empty() {
+        m.decoder.forward_batch(cross, active, mut caches.view_of_mut(), next_toks, 1, mut w)?
+        let still: Vec<u64> = []
+        let step_toks: Vec<u32> = []
+        for b in 0..active.len() {
+            let idx = active[b]
+            let tok = argmax_greedy(w.logits[b * vocab..(b + 1) * vocab])
+            if tok == eos { continue }
+            if tok == nospeech {
+                if results[idx].tokens.is_empty() { continue }
+                continue
+            }
+            results[idx].tokens.push(tok)
+            if results[idx].tokens.len() < limits[idx] {
+                still.push(idx)
+                step_toks.push(tok)
+            } else {
+                results[idx].end_loop()
+            }
+        }
+        active = move still
+        next_toks = move step_toks
+    }
+
+    for i in 0..n {
+        results[i].text = m.tok.decode(results[i].tokens).trim()
+    }
+    results
+}

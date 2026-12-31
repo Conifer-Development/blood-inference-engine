@@ -17,7 +17,7 @@ fn put_folder() needs { std.sys.Fs } fails { std.sys.IoError } {
 /// Hands need threads of their own.
 layer Threaded = {
     std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
-    std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Random.Live
+    std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Random.Live, bie.server.Pulse.None
 }
 
 test "speak with a folder writes a WAV file, the same as to a pipe but for its head" {
@@ -53,7 +53,7 @@ test "a voice whose loudness wasn't measured stays as it is, and --own-loudness 
             assert r.code == 2 && r.err.starts_with("bie: only the Kitten voices take --own-loudness\n")
             args[args.len() - 1] = "--fast-voice"
             let r = run_with(args, "", false)?
-            assert r.code == 2 && r.err.starts_with("bie: only the Kitten voices take --fast-voice\n")
+            assert r.code == 2 && r.err.starts_with("bie: only the Kitten and Kokoro voices take --fast-voice\n")
         }
     }
 }
@@ -117,7 +117,7 @@ test "what a folder can't do is said in one line" {
         let r = run_with(["serve", "--tts", "/m/other.gguf"], "", false)?
         assert r.code == 2 && r.err.starts_with("bie: --tts and --codec go together: the model and its sound decoder\n")
         let r = run_with(["speak", "/m/other.gguf", "hi", "--codec", "/m/gone", "--speed", "2", "-o", "/m/x.wav"], "", false)?
-        assert r.code == 2 && r.err.starts_with("bie: only the Kitten voices have a --speed\n")
+        assert r.code == 2 && r.err.starts_with("bie: only the Kitten and Kokoro voices have a --speed\n")
         for command in ["chat", "generate", "bench"] { assert run_with([command.clone(), "/k"], "hi", false)?.err == "bie: /k is a directory, not a GGUF file. It is a Kitten model, for `bie speak` and `bie serve --tts`\n" }
     }
 }
@@ -170,11 +170,11 @@ test "rounds of the server: sound in order, ends, and a cancelled text" {
         put_folder()?
         let kits: Vec<Kit> = [Kit.open("/k")?]
         let desk = Desk {}
-        let read = read_beside(kits, desk, .Script { text: "Hello.", voice: "bob", language: "en-GB", directions: "", speed: 2.0 })
+        let read = read_beside_all(kits, [], desk, .Script { text: "Hello.", voice: "bob", language: "en-GB", directions: "", speed: 2.0 })
         assert read == .Ok(.Say { text: "Hello.", voice: 1, speed: 2.0 })
-        assert read_beside(kits, desk, .Script { text: "?!", voice: "", language: "", directions: "", speed: 1.0 }) is .Err(.Bad { param: "input", .. })
-        assert read_beside(kits, desk, .Script { text: "Hi", voice: "x", language: "", directions: "", speed: 1.0 }) is .Err(.Bad { param: "voice", .. })
-        assert read_beside(kits, desk, .Text("Hi")) is .Err(.Failed(_))
+        assert read_beside_all(kits, [], desk, .Script { text: "?!", voice: "", language: "", directions: "", speed: 1.0 }) is .Err(.Bad { param: "input", .. })
+        assert read_beside_all(kits, [], desk, .Script { text: "Hi", voice: "x", language: "", directions: "", speed: 1.0 }) is .Err(.Bad { param: "voice", .. })
+        assert read_beside_all(kits, [], desk, .Text("Hi")) is .Err(.Failed(_))
         let none: [u8] = []
         let shelf = Shelf { writer: none, ears: none, encoder: none, mouth: none, codec: none }
         let pools = Vec.new_linear<bie.say.Pool>()

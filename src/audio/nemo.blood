@@ -1,0 +1,111 @@
+/// NeMo 128-bin Slaney log-mel filterbank (16 kHz, 512 FFT, 400-sample Hann window, 160 hop),
+/// shared by Parakeet/Phonon and Cohere Transcribe.
+namespace bie.audio
+
+priv struct NemoBand { start: u64, weights: Vec<f32> }
+
+/// Precomputed symmetric 400-sample Hann window, 128 Slaney mel triangles, and 256-point FFT tables.
+pub struct NemoBank {
+    pub window: Vec<f32>
+    priv bands: Vec<NemoBand>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
+    priv reverse: Vec<u64>
+}
+
+priv fn nemo_hz(i: u64) -> f64 {
+    let m = (15.0 + 27.0 * (8.0f64).ln() / (6.4f64).ln()) * i.to_f64() / 129.0
+    if m < 15.0 { m * 200.0 / 3.0 } else { 1000.0 * ((m - 15.0) * (6.4f64).ln() / 27.0).exp() }
+}
+
+pub fn NemoBank.new() -> NemoBank {
+    let window: Vec<f32> = []
+    let bands: Vec<NemoBand> = []
+    let re: Vec<f32> = []
+    let im: Vec<f32> = []
+    let reverse: Vec<u64> = []
+    for i in 0..400u64 {
+        window.push((0.5 - 0.5 * (std.f64.TAU * i.to_f64() / 399.0).cos()).to_f32())
+    }
+    for k in 0..256u64 {
+        let angle = -std.f64.TAU * k.to_f64() / 512.0
+        re.push(angle.cos().to_f32())
+        im.push(angle.sin().to_f32())
+        let j: u64 = 0
+        for b in 0..8u64 { j = 2 * j + ((k >> b) & 1) }
+        reverse.push(j)
+    }
+    for i in 0..128u64 {
+        let (l, m, r) = (nemo_hz(i), nemo_hz(i + 1), nemo_hz(i + 2))
+        let weights: Vec<f32> = []
+        let start: u64 = 0
+        for k in 1..256u64 {
+            let f = k.to_f64() * 31.25
+            if f > l && f < r {
+                if weights.is_empty() { start = k }
+                weights.push((std.num.min((f - l) / (m - l), (r - f) / (r - m)) * 2.0 / (r - l)).to_f32())
+            }
+        }
+        bands.push(NemoBand { start, weights: move weights })
+    }
+    NemoBank { window: move window, bands: move bands, re: move re, im: move im, reverse: move reverse }
+}
+
+/// 512-point real FFT power spectrum via 256-point packed even/odd complex FFT.
+/// Pass a constant `fma` so LLVM folds the rounding mode away cleanly.
+@inline(always)
+@overflow(wrap)
+pub fn NemoBank.power_spectrum(b: NemoBank, x: [f32], fma: bool, mut power: [f32]) {
+    let re: [f32; 256] = [0.0; 256]
+    let im: [f32; 256] = [0.0; 256]
+    for j in 0..200u64 {
+        re[b.reverse[j]] = x[2 * j] * b.window[2 * j]
+        im[b.reverse[j]] = x[2 * j + 1] * b.window[2 * j + 1]
+    }
+    let m: u64 = 1
+    while m < 256 {
+        let stride = 256 / m
+        for group in 0..128 / m {
+            for k in 0..m {
+                let i = group * m * 2 + k
+                let (c, s) = (b.re[k * stride], b.im[k * stride])
+                let (a, d) = if fma {
+                    (c.fma(re[i + m], -s * im[i + m]), c.fma(im[i + m], s * re[i + m]))
+                } else {
+                    (c * re[i + m] - s * im[i + m], c * im[i + m] + s * re[i + m])
+                }
+                re[i + m] = re[i] - a
+                im[i + m] = im[i] - d
+                re[i] += a
+                im[i] += d
+            }
+        }
+        m *= 2
+    }
+    for k in 1..=128u64 {
+        let j = 256 - k
+        let (a, d) = (re[k] + re[j], im[k] - im[j])
+        let (u, v) = (im[k] + im[j], re[j] - re[k])
+        let (p, q) = if fma {
+            (b.re[k].fma(u, -b.im[k] * v), b.im[k].fma(u, b.re[k] * v))
+        } else {
+            (b.re[k] * u - b.im[k] * v, b.im[k] * u + b.re[k] * v)
+        }
+        power[k] = 0.25 * ((a + p) * (a + p) + (d + q) * (d + q))
+        power[j] = 0.25 * ((a - p) * (a - p) + (d - q) * (d - q))
+    }
+}
+
+/// Appends 128 log-mel energies (with 2^-24 guard) for one 400-sample frame into `out`.
+@inline(always)
+pub fn NemoBank.push_frame(b: NemoBank, frame: [f32], fma: bool, mut power: [f32], mut out: Vec<f32>) {
+    b.power_spectrum(frame, fma, mut power)
+    for band in b.bands {
+        let v: f32 = 0.000000059604644775390625
+        for j in 0..band.weights.len() {
+            if fma { v = band.weights[j].fma(power[band.start + j], v) }
+            else { v += power[band.start + j] * band.weights[j] }
+        }
+        out.push(v.ln())
+    }
+}

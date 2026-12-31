@@ -17,6 +17,8 @@ test "a point that ends no sentence cuts nothing" {
         "1. Open the box."
         "Wait... what was that?"
         "Version 2.10.3 of www.example.com is out."
+        "Dr. Braun kennt Fr. Lange, Hr. Vogt und ca. Hundert andere."
+        "La Sra. Gil vive con el Sr. Paz."
     ] { assert cuts(text) == [text.clone()] }
     assert cuts("No. That is wrong.") == ["No.", "That is wrong."]
     assert cuts("It was in 1999. We left at 3 p.m. Nobody saw us.")[0] == "It was in 1999."

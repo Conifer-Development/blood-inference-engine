@@ -53,6 +53,11 @@ priv fn german_tokens(text: str) -> Vec<str> {
         let d = std.text.decode_char(text, i)
         let c = d.c.to_u64()
         let n = letter(text, i + d.len)
+        if starts_word(text, i) {
+            let end = address_end(text, i, .German, mut out)
+            if end > i { i = end
+                continue }
+        }
         let prev = if out.is_empty() { "" } else { out[out.len() - 1].clone() }
         let prior = if out.len() < 2 { "" } else { out[out.len() - 2].clone() }
         if c == '+' || is_ascii_digit(text.byte(i)) {

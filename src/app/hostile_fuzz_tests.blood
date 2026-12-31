@@ -171,7 +171,7 @@ priv fn fate(bytes: [u8]) -> str needs { std.tasks.Tasks, std.sys.Fs, std.sys.St
     let done: u64 = 0
     let refused: u64 = 0
     for (id, content) in [(1u64, "a"), (2, "é<|im_end|>")] {
-        let input = bie.server.Input.Chat { messages: [bie.server.Message { role: "user", content: content.clone() }], thinking: true }
+        let input = bie.server.Input.Chat { messages: [bie.server.Message { role: "user", content: content.clone() }], thinking: .None }
         match move read_input(r.tok, r.ctx, input) {
             .Ok(ids) => t.jobs.push(job(id, move ids))
             .Err(_) => { refused += 1 }
@@ -212,10 +212,12 @@ test "a config that disagrees with its tensors is refused" {
     }
 }
 
-test "a vocabulary larger or smaller than the embedding never traps" {
+test "a vocabulary larger or smaller than the embedding is refused at load time" {
     provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.Stdio.Null, std.sys.Env.Empty, std.sys.Clock.Fixed } {
-        for rows in [1u64, 100] { assert fate(build(Shape { vocab: rows, bits: rows })) == "turned away" }
-        for rows in [259u64, 261, 1000] { assert fate(build(Shape { vocab: rows, bits: rows })) == "answered" }
+        assert fate(build(Shape { vocab: 260, bits: 260 })) == "answered"
+        for rows in [1u64, 100, 259, 261, 1000] {
+            assert open(build(Shape { vocab: rows, bits: rows }), setup()) is .Err("bad tokenizer.ggml.tokens")
+        }
     }
 }
 

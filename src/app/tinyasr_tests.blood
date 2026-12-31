@@ -1,0 +1,42 @@
+namespace bie.app
+
+test "TinyASR picks the exact dialect before falling back to a language" {
+    let tags = ["en","uk","es","ar","ar-EG","zh-Hans","zh-Hant","no-Bokmål","sr_latn"]
+    assert tiny_tag(tags," AR_eg ")? == "ar-EG"
+    assert tiny_tag(tags,"ar-AE")? == "ar"
+    assert tiny_tag(tags,"es-419")? == "es"
+    assert tiny_tag(tags,"zh")? == "zh-Hans"
+    assert tiny_tag(tags,"zh-TW")? == "zh-Hant"
+    assert tiny_tag(tags,"nb")? == "no-Bokmål"
+    assert tiny_tag(tags,"sr-Latn")? == "sr_latn"
+    assert tiny_tag(tags,"Ukrainian")? == "uk"
+    assert tiny_tag(tags,"Spanish")? == "es"
+    assert tiny_tag(tags,"auto")? == "" && tiny_tag(tags,"")? == ""
+    assert (try tiny_tag(tags,"fr")).is_err()
+    assert (try tiny_tag(tags,"en-")).is_err()
+}
+
+test "a TinyASR server checks the loaded packs and passes the language to the pool" {
+    provide { std.sys.Clock.Live } {
+        let desk = Desk { folder: .Some(.TinyAsr), pack_languages: ["fr","de"] }
+        assert desk.read(.Recording { file: [], language: "en", context: "" }) is .Err(.Bad { param: "language", .. })
+        assert desk.read(.Recording { file: [], language: "fr", context: "hint" }) is .Err(.Bad { param: "prompt", .. })
+        let file = bie.audio.write_wav([0.0,0.1,0.0],16000)
+        let .Ok(.Hear { hints, .. }) = desk.read(.Recording { file, language: "de-AT", context: "" }) else { assert false; return }
+        assert hints.language == "de"
+    }
+}
+
+test "TinyASR discovers both a single pack and a sorted collection before reading weights" {
+    provide { Sandbox } {
+        for name in ["fr-de","ar","en-ru-uk"] {
+            std.sys.Fs.make_dir_all("/packs/$name")?
+            for file in ["tokens.json","config.json"] { std.sys.Fs.write("/packs/$name/$file",std.bytes.of_str("{}"))? }
+        }
+        assert family_at("/packs") is .Some(.TinyAsr)
+        assert tiny_dirs("/packs")? == ["/packs/en-ru-uk","/packs/ar","/packs/fr-de"]
+        assert tiny_dirs("/packs/fr-de")? == ["/packs/fr-de"]
+        let r = run_with(["inspect","/packs"],"",false)?
+        assert r.code == 1 && r.err.starts_with("bie: can't read /packs/en-ru-uk/model.safetensors")
+    }
+}

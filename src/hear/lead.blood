@@ -1,0 +1,26 @@
+/// Silence before a recording that starts in the middle of speech.
+///
+/// The networks learned from recordings that begin with a short pause, and often mistake the first word without one. Clips from a
+/// push-to-talk button or a voice detector are like that.
+namespace bie.hear
+
+/// How much silence goes before such a recording: 300 ms.
+pub const LEAD: u64 = 4_800
+
+/// Speech that starts before this is too early, in blocks of 10 ms.
+priv const EARLY: u64 = 20
+
+/// Fills `led` with silence and then `pcm` if `pcm` is the start of a recording and speech is in it at once. Answers whether it did.
+/// [[Clock.place]] then takes the silence off again. A part that would get longer than the `most` samples a network takes stays as it is.
+pub fn Clock.lead_in(mut c: Clock, pcm: [f32], most: u64, mut led: Vec<f32>) -> bool {
+    if c.from > 0 || pcm.is_empty() || pcm.len() + LEAD > most { return false }
+    let peaks = peaks_of(pcm)
+    let least = least_sound(peaks)
+    if !peaks[..std.num.min(EARLY, peaks.len())].any({ p => p > least }) { return false }
+    led.clear()
+    led.reserve(LEAD + pcm.len())
+    for _ in 0..LEAD { led.push(0.0) }
+    for x in pcm { led.push(x) }
+    c.lead = LEAD / 16
+    true
+}

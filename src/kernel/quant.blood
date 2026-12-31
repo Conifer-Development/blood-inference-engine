@@ -147,7 +147,9 @@ pub fn dequantize(t: DType, src: [u8], mut out: [f32]) requires !t.is_tiled() &&
     let n = out.len()
     match t {
         .F32 => for i in 0..n { out[i] = std.f32.from_bits(word_at(src, i * 4)) }
+        .BF16 => for i in 0..n { out[i] = bf16_at(src, i * 2) }
         .F16 => for i in 0..n { out[i] = half_at(src, i * 2).to_f32() }
+        .Q4_1 => for b in 0..n / BLOCK { unpack_affine(src[b * 20..b * 20 + 20], mut out[b * BLOCK..(b + 1) * BLOCK]) }
         .Q4_0 => for b in 0..n / BLOCK {
             let at = b * 18
             let s = half_at(src, at).to_f32()
@@ -163,6 +165,35 @@ pub fn dequantize(t: DType, src: [u8], mut out: [f32]) requires !t.is_tiled() &&
             let s = half_at(src, at).to_f32()
             for j in 0..BLOCK { out[b * BLOCK + j] = s * src[at + 2 + j].to_i8().to_f32() }
         }
-        .Q8_0x16 | .Q8_0x16s | .Q4_0x16 | .Q4_Kx16 | .Q5_Kx16 | .Q6_Kx16 => {}
+        .Q8_0x16 | .Q8_0x16s | .Q8_0x16m | .Q4_0x16 | .Q4_Kx16 | .Q5_Kx16 | .Q6_Kx16 => {}
+    }
+}
+
+/// Q4_1 is used for a few projections in otherwise Q4_0 files.
+priv fn unpack_affine(src: [u8], mut out: [f32]) {
+    let scale = half_at(src, 0).to_f32()
+    let min = half_at(src, 2).to_f32()
+    for i in 0..16 {
+        let v = src[4 + i]
+        out[i] = scale * (v & 15).to_f32() + min
+        out[i + 16] = scale * (v >> 4).to_f32() + min
+    }
+}
+
+/// The part of each input that the 8-bit integer kernels round away.
+/// Quantizing that difference separately lets a sensitive projection
+/// recover precision without changing the weight format.
+pub fn rounding_error(x: [f32], mut out: [f32]) requires x.len() % BLOCK == 0 && out.len() == x.len() {
+    let offset = std.simd.i32x8.splat(ROUND_BITS)
+    for b in 0..x.len() / BLOCK {
+        let at = b * BLOCK
+        let (top, a, c, d, e) = rounded_block(x, at)
+        let scale = std.simd.f32x8.splat(top / 127.0)
+        let groups = [a, c, d, e]
+        for i in 0..4 {
+            let p = at + i * 8
+            let left = std.simd.f32x8.load_slice(x, p) - (groups[i] - offset).to_f32() * scale
+            std.simd.f32x8.store_slice(left, mut out, p)
+        }
     }
 }

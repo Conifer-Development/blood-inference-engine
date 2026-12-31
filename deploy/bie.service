@@ -1,0 +1,48 @@
+# Runs `bie serve` as a service of systemd. docs/production.md says how to install it.
+[Unit]
+Description=bie, a server for speech and language models
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+# BIE_OPTIONS is what comes after `bie serve`.
+EnvironmentFile=/etc/bie/bie.conf
+ExecStart=/usr/local/bin/bie serve $BIE_OPTIONS
+
+# bie starts its server again by itself when that crashes. This is for bie's own end, and for a start that failed.
+Restart=on-failure
+RestartSec=5
+OOMPolicy=continue
+# Only bie gets the signal, and passes it on. It takes up to 45 seconds to finish open requests.
+KillMode=mixed
+TimeoutStopSec=60
+LimitNOFILE=4096
+
+# It needs to read its models, and to listen. Nothing else.
+DynamicUser=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

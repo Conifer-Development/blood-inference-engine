@@ -1,0 +1,149 @@
+namespace bie.server
+
+/// Two lines as the kernel writes them, and one of a socket whose number is in the text of another field.
+priv const TCP: str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1F90 0200A8C0:C350 01 00000000:00000000 00:00000000 00000000  1000        0 77 1 0000000000000000 20 4 30 10 -1
+  12: 0100007F:1F90 0300A8C0:C351 01 00000077:00000000 02:00000077 00000000    77       77 78 2 0000000000000000 20 4 30 10 -1
+"
+priv const TCP6: str = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000000000000000000001000000:1F90 B80D01200000000000000000AB000000:C350 01 00000000:00000000 00:00000000 00000000  1000        0 81 1
+   1: 0000000000000000FFFF00000100007F:1F90 0000000000000000FFFF00000200A8C0:C350 01 00000000:00000000 00:00000000 00000000  1000        0 82 1
+"
+
+priv fn places(text: str) -> Map<i32, Place> {
+    let wanted: Map<u64, i32> = Map.new()
+    for n in [77u64, 78, 81, 82] { wanted.insert(n, n.to_i32()) }
+    let got: Map<i32, Place> = Map.new()
+    find_places(text, wanted, { fd, p => got.insert(fd, p) })
+    got
+}
+
+test "the system says how many files may be open" {
+    provide { std.sys.SystemFs } { if most_files() is .Some(n) { assert n >= 20 } }
+    provide { bie.server.LiveEars.None } {
+        let o = Options {}
+        assert max_conns(o, .None) >= 256 && max_conns(o, .Some(100_000)) == max_conns(o, .None)
+        assert max_conns(o, .Some(200)) < 200 && max_conns(o, .Some(3)) == 8
+    }
+}
+
+test "the kernel's list says where a socket's peer is" {
+    let four = places(TCP)
+    assert four.len() == 2 && four.lookup(77) == .Some(Place { six: false, net: 0x0200A8C0 }) && four.lookup(78) == .Some(Place { six: false, net: 0x0300A8C0 })
+    let six = places(TCP6)
+    // The network of an IPv6 address, and an IPv4 one in either list is the same place.
+    assert six.lookup(81) == .Some(Place { six: true, net: 0xB80D0120_00000000 }) && six.lookup(82) == four.lookup(77)
+    for text in ["", "\n\n", "  sl", "   0: 0:0 0:0", TCP[..200]] { let _ = places(text) }
+}
+
+/// Connects `n` times to a server with `o`, and counts how many of those that are open together get an answer other than 429.
+priv fn let_in(o: Options, n: u64) -> (u64, str) needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Signals.TestControl
+} fails { std.sys.IoError } {
+    let door = open_door(o.host, 0)?
+    let port = {
+        let fd = std.os.from_raw(door)
+        defer { let _ = std.os.into_raw(move fd) }
+        std.sys.Net.local_port(fd)?
+    }
+    let (server, handle) = http.BoundServer.from_listener(move std.os.from_raw(door), .Tcp { addr: 0, port }, http.ServerConfig {})
+    defer handle.release()
+    scope {
+        let client = fork {
+            defer std.sys.Signals.Test.inject(.Int)
+            let fds: Vec<i32> = []
+            for _ in 0..n { fds.push(std.os.into_raw(move std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?)) }
+            let good: u64 = 0
+            let last = ""
+            for raw in fds {
+                let fd = std.os.from_raw(raw)
+                std.sys.Net.send(fd, "GET /health/ready HTTP/1.1\r\nHost: localhost\r\n\r\n") ?? ()
+                let got = std.bytes.Bytes.new()
+                let _ = std.sys.Net.recv(fd, mut got) ?? 0
+                let text = std.text.from_utf8_lossy(got)
+                if text.starts_with("HTTP/1.1 200") { good += 1 } else { last = text }
+                let _ = std.os.into_raw(move fd)
+            }
+            for raw in fds { std.sys.Net.close_quiet(move std.os.from_raw(raw)) }
+            // The place is free again.
+            let again = false
+            for _ in 0..200 {
+                if send_raw(port, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?.starts_with("HTTP/1.1 200") {
+                    again = true
+                    break
+                }
+                std.tasks.sleep(std.time.millis(5)) ?? ()
+            }
+            (if again { good } else { 0 }, last)
+        }
+        let f = bie.server.fake.Fake { slots: 2, ctx: 100, delay_ms: 1 }
+        let served = try run(o, move server, handle, bie.server.fake.tokenize, { mut t => f.round(mut t) })
+        let got = std.tasks.Task.join(move client)?
+        served?
+        got
+    }
+}
+
+@timeout(ms: 20000)
+test "one address gets its share of the connections and no more, over IPv4 and IPv6" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.SystemFs, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.sys.Random.Live, std.sys.Signals.Test
+    } {
+        if can_tell_places() {
+            for host in ["127.0.0.1", "::"] {
+                let (good, last) = let_in(Options { host: host.clone(), model_id: "m", per_address: .Some(5) }, 12)?
+                assert good == 5
+                assert last == "" || last.starts_with("HTTP/1.1 429") && last.contains("Retry-After: 1") && last.contains("too_many_connections")
+            }
+        }
+        assert let_in(Options { model_id: "m", per_address: .Some(0) }, 40)?.0 == 40
+    }
+}
+
+test "a host is an IPv4 or IPv6 address, and a URL has brackets around the latter" {
+    assert address("localhost", 5)? == std.sys.SocketAddr.localhost(5) && address("0.0.0.0", 5)? == std.sys.SocketAddr.unspecified(5)
+    assert address("::1", 5)? == std.sys.SocketAddr.localhost_v6(5) && address("::", 5)? == std.sys.SocketAddr.unspecified_v6(5)
+    for bad in ["example.org", "", "1.2.3", "[::1]", "::1%lo"] { assert (try address(bad, 5)) is .Err(_) }
+    assert url("::1", 80) == "http://[::1]:80" && url("0.0.0.0", 80) == "http://0.0.0.0:80"
+    assert is_loopback("::1") && is_loopback("127.3.4.5") && !is_loopback("::")
+}
+
+test "a connection that the system lists twice counts once, and leaves nothing behind" {
+    let b = Book {}
+    let home = Place { six: false, net: 1 }
+    for fd in 3..5i32 { b.guests.insert(fd, Guest { asked: true }) }
+    for fd in [3i32, 3, 4, 3] { Book.settle_in(mut b, fd, home) }
+    assert b.counts.lookup(home) == .Some(2)
+    Book.forget(mut b, 3)
+    Book.forget(mut b, 4)
+    assert b.counts.lookup(home) == .None
+}
+
+/// Registers connection `slot`, as the reactor would.
+priv fn seat(p: Porter, slot: u32) -> http.ConnId {
+    p.book.with { mut b =>
+        b.guests.insert(slot.to_i32(), Guest { asked: true, place: .Some(Place { six: false, net: if slot < 5 { 1 } else { 2 } }) })
+        b.seats.insert(slot, slot.to_i32())
+    }
+    http.ConnId { slot, gen: 1 }
+}
+
+test "bodies on their way have a limit, and one address half of it, until they are there or their connection ends" {
+    provide { std.sys.SystemFs, std.sys.Net.Live } {
+        let p = Porter.new(9, 100)
+        defer p.release()
+        let c = [seat(p, i) for i in 0..8u32]
+        assert p.expect(c[0], 30) && p.expect(c[1], 20)
+        assert !p.expect(c[2], 1)
+        assert p.expect(c[5], 50) && !p.expect(c[6], 1)
+        // The same connection's next one takes the place of its last one.
+        assert p.expect(c[5], 40) && p.expect(c[6], 10)
+        p.received(c[0])
+        assert p.expect(c[2], 30)
+        p.left(1)
+        p.left(2)
+        assert p.expect(c[3], 50) && !p.expect(c[4], 1)
+        assert p.book.with { b => b.due } == 100
+    }
+}

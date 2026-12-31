@@ -1,0 +1,105 @@
+/// Dense Gemma 4 text layers with per-layer embeddings and shared K/V.
+namespace bie.model
+
+@derive(Copy, Eq, Show)
+struct GemmaShape {
+    input: u64 = 0
+    period: u64 = 1
+    shared: u64 = 0
+    local_dim: u64 = 0
+    local_base: f32 = 0.0
+    window: u64 = 0
+    cap: f32 = 0.0
+}
+
+fn Config.local(c: Config, i: u64) -> bool { (i + 1) % c.gemma.period != 0 }
+fn Config.head_width(c: Config, i: u64) -> u64 { if c.local(i) { c.gemma.local_dim } else { c.head_dim } }
+
+/// Each shared layer reads the last non-shared layer of its own kind.
+fn Config.kv_source(c: Config, i: u64) -> u64 {
+    let first = c.layers - c.gemma.shared
+    if i < first { return i }
+    if c.local(i) { first - 2 } else { first - 1 }
+}
+
+priv fn gemma_shape(f: bie.gguf.File, name: str, layers: u64, hd: u64) -> GemmaShape fails { Error } {
+    let key = "$name.attention.sliding_window_pattern"
+    let .Some(pattern) = f.get_i32s(key) else { fail .MissingKey { key: move key } }
+    let shared = dim(f, "$name.attention.shared_kv_layers", .None)?
+    let period: u64 = 1
+    for i in 0..pattern.len() {
+        let local = pattern[i]
+        if local == 0 { break }
+        period += 1
+    }
+    if layers > 256 || pattern.len() != layers || period < 2 || layers % period != 0 || shared >= layers || shared % period != 0 {
+        fail .BadValue { key: move key }
+    }
+    for i in 0..layers {
+        if pattern[i] != (if (i + 1) % period == 0 { 0 } else { 1 }) { fail .BadValue { key: move key } }
+    }
+    let input = dim(f, "$name.embedding_length_per_layer_input", .None)?
+    if input > 4096 { fail .BadValue { key: "$name.embedding_length_per_layer_input" } }
+    let local_dim = dim(f, "$name.attention.key_length_swa", .None)?
+    if local_dim > hd || local_dim % 2 != 0 || dim(f, "$name.attention.value_length_swa", .None)? != local_dim
+        || dim(f, "$name.rope.dimension_count_swa", .None)? != local_dim {
+        fail .BadValue { key: "$name.attention.key_length_swa" }
+    }
+    let local_base = f.get_f32("$name.rope.freq_base_swa") ?? 0.0
+    if !(local_base >= 1.0 && local_base <= std.f32.MAX) { fail .BadValue { key: "$name.rope.freq_base_swa" } }
+    let cap = f.get_f32("$name.final_logit_softcapping") ?? 0.0
+    if !(cap > 0.0 && cap <= std.f32.MAX) { fail .BadValue { key: "$name.final_logit_softcapping" } }
+    GemmaShape { input, period, shared, local_dim, local_base, window: dim(f, "$name.attention.sliding_window", .None)?, cap }
+}
+
+/// E2B doubles its feed-forward width in the layers that share K/V.
+priv fn gemma_ffn(f: bie.gguf.File, key: str, layers: u64, index: Option<u64>) -> u64 fails { Error } {
+    let .Some(widths) = f.get_i32s(key) else { return dim(f, key, .None)? }
+    if widths.len() != layers { fail .BadValue { key: key.clone() } }
+    if index is .Some(i) { return widths[i].to_u64() }
+    let largest: u64 = 0
+    for j in 0..widths.len() {
+        let n = widths[j]
+        if n < 1 || n.to_u64() > MAX_DIM { fail .BadValue { key: key.clone() } }
+        largest = std.num.max(largest, n.to_u64())
+    }
+    largest
+}
+
+priv struct GemmaInput {
+    token: Weight
+    project: Weight
+    norm: Weight
+    freqs: Vec<f64>
+}
+
+priv fn gemma_input(f: bie.gguf.File, c: Config, prefix: str) -> GemmaInput fails { Error } {
+    let d = c.gemma.input
+    let half = c.gemma.local_dim / 2
+    GemmaInput {
+        token: weight(f, "${prefix}per_layer_token_embd.weight", d * c.layers, c.vocab)?
+        project: weight(f, "${prefix}per_layer_model_proj.weight", c.dim, d * c.layers)?
+        norm: weight(f, "${prefix}per_layer_proj_norm.weight", d, 1)?
+        freqs: [std.f64.pow(c.gemma.local_base.to_f64(), -i.to_f64() / half.to_f64()) for i in 0..half]
+    }
+}
+
+priv struct GemmaBlock {
+    gate: Weight
+    project: Weight
+    post_attention: Weight
+    post_ffn: Weight
+    post_input: Weight
+    scale: Weight
+}
+
+priv fn gemma_block(f: bie.gguf.File, b: str, c: Config) -> GemmaBlock fails { Error } {
+    GemmaBlock {
+        gate: weight(f, "$b.inp_gate.weight", c.dim, c.gemma.input)?
+        project: weight(f, "$b.proj.weight", c.gemma.input, c.dim)?
+        post_attention: weight(f, "$b.post_attention_norm.weight", c.dim, 1)?
+        post_ffn: weight(f, "$b.post_ffw_norm.weight", c.dim, 1)?
+        post_input: weight(f, "$b.post_norm.weight", c.dim, 1)?
+        scale: weight(f, "$b.layer_output_scale.weight", 1, 1)?
+    }
+}

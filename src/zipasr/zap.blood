@@ -1,0 +1,172 @@
+namespace bie.zipasr
+
+priv fn swash(x: simd<f32,8>) -> simd<f32,8> { swoosh8(x*broadcast(4.0), false)*broadcast(0.25) }
+
+priv fn swash_all(mut x: [f32]) {
+    for i in 0..x.len()/8 { store8(mut x,i*8,swash(load8(x,i*8))) }
+}
+
+priv fn zap_rms(m: Rms, d: u64, x: [f32], mut dst: [f32]) {
+    for i in 0..dst.len()/d {
+        let row = x[i*d..i*d+d]
+        let a = broadcast(m.scale/(bie.kernel.dot(row,row)/d.to_f32()+m.eps*m.eps).sqrt())
+        for j in 0..d/8 { store8(mut dst,i*d+j*8,load8(row,j*8)*a) }
+    }
+}
+
+priv fn zap_feed(m: Pair, n: u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    project(m.up,w.x,n,mut w.a,false,.None)
+    silu_all(mut w.a.slice_mut(0,n*m.up.d))
+    project(m.down,w.a,n,mut w.x,true,.None)
+}
+
+priv fn silu_all(mut x: [f32]) {
+    for i in 0..x.len()/8 {
+        let v = load8(x,8*i)
+        store8(mut x,8*i,v*sigmoid8(v))
+    }
+}
+
+/// The weighted mean branch uses a prefix sum even for full recordings.
+priv fn means(x: [f32], weights: [f32], stride: u64, n: u64, mut out: Vec<f32>) {
+    let d = weights.len()
+    grow(mut out,n*d)
+    let sum: [f32;384] = [0.0;384]
+    for i in 0..n {
+        let inv = broadcast(1.0/(i+1).to_f32())
+        for j in 0..d/8 {
+            let p = j*8
+            let z = load8(sum,p)+load8(x,i*stride+p)
+            store8(mut sum,p,z)
+            store8(mut out.view_of_mut(),i*d+p,z*inv*load8(weights,p))
+        }
+    }
+}
+
+priv fn zap_local(m: Local,n: u64,mut w: Workspace) needs { std.tasks.Tasks } {
+    let d = m.mean.len()
+    for i in 0..n*d { w.b[i] = 3.0*w.x[i] }
+    project(m.conv.up,w.b,n,mut w.a,false,.None)
+    means(w.a,m.mean,2*d,n,mut w.b)
+    let x = w.a.view_of()
+    std.tasks.par_for_chunks_mut(mut w.b.slice_mut(0,n*d),8*d) { part,mut dst =>
+        for j in 0..dst.len()/d {
+            let i = part*8+j
+            for p in 0..d/8 {
+                let k = p*8
+                let z = load8(dst,j*d+k)
+                for t in 0..std.num.min(31u64,i+1) {
+                    z = madd(load8(x,(i-t)*2*d+k),load8(m.depth,(30-t)*d+k),z)
+                }
+                store8(mut dst,j*d+k,z*sigmoid8(load8(x,i*2*d+d+k)))
+            }
+        }
+    }
+    silu_all(mut w.b.slice_mut(0,n*d))
+    project(m.conv.down,w.b,n,mut w.x,true,.None)
+    zap_feed(m.ff,n,mut w)
+}
+
+priv fn zap_attend(m: ZapLayer, n: u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    let d = m.qkp.c
+    grow(mut w.a,n*d)
+    zap_rms(m.rms,d,w.x,mut w.a.slice_mut(0,n*d))
+    project(m.qkp,w.a,n,mut w.b,false,.None)
+    attention_scores(w.b,m.positions,n,4,48,mut w.a,mut w.scores)
+    zap_feed(m.ff,n,mut w)
+    project(m.vg,w.x,n,mut w.a,false,.None)
+    for i in 0..n {
+        for j in 0..32u64 {
+            let k = i*768+j*8
+            let v = load8(w.a,k)*sigmoid8(load8(w.a,k+256))
+            store8(mut w.a.view_of_mut(),k,v)
+        }
+    }
+    means(w.a,m.mean,768,n,mut w.b)
+    let vg = w.a.view_of()
+    let scores = w.scores.view_of()
+    std.tasks.par_for_chunks_mut(mut w.b.slice_mut(0,n*256),256) { i,mut dst =>
+        for h in 0..4u64 {
+            for j in 0..n {
+                let k = j*768+h*64
+                bie.kernel.axpy(scores[(i*4+h)*n+j],vg[k..k+64],mut dst[h*64..h*64+64])
+            }
+        }
+        for j in 0..32u64 {
+            let v = load8(dst,j*8)*sigmoid8(load8(vg,i*768+512+j*8))
+            store8(mut dst,j*8,v)
+        }
+    }
+    project(m.out,w.b,n,mut w.x,true,.None)
+}
+
+priv fn zap_block(m: ZapLayer, n:u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    let d = m.qkp.c
+    grow(mut w.original,n*d)
+    let _ = std.slice.copy_from(mut w.original.slice_mut(0,n*d),w.x.view_of()[0..n*d])
+    zap_attend(m,n,mut w)
+    for branch in m.local { zap_local(branch,n,mut w) }
+    let sum = m.frames*m.ballast*m.ballast
+    for i in 0..n {
+        let z = broadcast(0.0)
+        for j in 0..d/8 {
+            let p = i*d+j*8
+            let v = load8(w.original,p)*broadcast(0.75)+load8(w.x,p)*broadcast(0.25)
+            store8(mut w.x.view_of_mut(),p,v)
+            z = madd(v,v,z)
+        }
+        sum += z.reduce_add()/d.to_f32()
+        let mul = broadcast(m.offset+m.scale*((m.frames+(i+1).to_f32())/sum).sqrt())
+        for j in 0..d/8 {
+            let p = i*d+j*8
+            let v = load8(w.x,p)*mul
+            let y = std.simd.f32x8.select(v < broadcast(-5.0),broadcast(-5.0),v)
+            store8(mut w.x.view_of_mut(),p,std.simd.f32x8.select(y > broadcast(5.0),broadcast(5.0),y))
+        }
+    }
+}
+
+priv fn encode_zap(e: Zap, features:[f32], lang:[f32], mut w:Workspace, mut rows:Vec<f32>) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    let frames = features.len()/80
+    if frames < 100 || frames > 2000 || frames*80 != features.len() || features.any({ x => !x.is_finite() }) {
+        fail Error { message: "expected a 1–20 second TinyASR part" }
+    }
+    let u = (frames-7)/2
+    embed(e.embed,features,frames,u,mut w)
+    // All stacks see the same complete groups of four, including the
+    // repeated final frame. Drop padding only at the output projection.
+    let padded = zap_frames(w.x,u,lang,mut w.full)
+    let mix:Vec<f32> = []
+    for s in e.stacks {
+        let d = s.input.d
+        let n = padded*256/s.input.c
+        project(s.input,w.full,n,mut w.x,false,.None)
+        grow(mut mix,n*d)
+        for k in 0..n*d {
+            mix[k] = w.x[k]*s.mix[0]
+            w.x[k] *= s.scale
+        }
+        for j in 0..s.layers.len() {
+            zap_block(s.layers[j],n,mut w)
+            bie.kernel.axpy(s.mix[j+1],w.x.view_of()[0..n*d],mut mix.slice_mut(0,n*d))
+        }
+        project(s.output,mix,n,mut w.full,true,.None)
+    }
+    let n = (u+1)/2
+    grow(mut w.x,n*512)
+    zap_rms(e.norm,512,w.full,mut w.x.slice_mut(0,n*512))
+    rows.clear()
+    project(e.out,w.x,n,mut rows,false,.None)
+    if rows.any({ v => !v.is_finite() }) { fail Error { message: "non-finite Zapformer output" } }
+    n
+}
+
+priv fn zap_frames(x: [f32], n: u64, lang: [f32], mut full: Vec<f32>) -> u64 {
+    let padded = (n+3)/4*4
+    grow(mut full,padded*256)
+    for i in 0..padded {
+        let at = std.num.min(i,n-1)*256
+        for j in 0..256u64 { full[i*256+j] = x[at+j]+lang[j] }
+    }
+    padded
+}

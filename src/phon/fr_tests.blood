@@ -25,6 +25,13 @@ test "French dates, quantities and abbreviations" {
     ] { assert french_tokens(text) == words.split(" ") }
 }
 
+test "French addresses" {
+    for (text, words) in [
+        ("Écrivez à anne@exemple.fr aujourd'hui.", "écrivez à anne arobase exemple point effe erre aujourd'hui ."),
+        ("www.mon-site.com/a_7", "double vé double vé double vé point mon tiret site point com barre a tiret bas sept")
+    ] { assert french_tokens(text) == words.split(" ") }
+}
+
 test "French short dates, fractions and agreement" {
     for (text, words) in [
         ("le 1/2 à 20h", "le premier février à vingt heures"), ("21/3", "vingt et un mars"),
@@ -33,7 +40,8 @@ test "French short dates, fractions and agreement" {
         ("1/2 cuillère", "une demi cuillère"), ("1/2 citron", "un demi citron"),
         ("3/4 h", "trois quarts d'heure"), ("1/4 de litre", "un quart de litre"),
         ("21 pommes et 31 voitures", "vingt et une pommes et trente et une voitures"),
-        ("1 baguette et 1 pain", "une baguette et un pain")
+        ("1 baguette et 1 pain", "une baguette et un pain"), ("5,5 l", "cinq virgule cinq litres"),
+        ("5,5 l'an dernier", "cinq virgule cinq l'an dernier"), ("5,5 l’an dernier", "cinq virgule cinq l'an dernier")
     ] { assert french_tokens(text) == words.split(" ") }
 }
 

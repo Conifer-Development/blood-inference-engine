@@ -297,11 +297,11 @@ test "hostile parakeet: public loaders, labels JSON, features and text reject ho
         let b = bank()
         let padded: Vec<f32> = []
         let out: Vec<f32> = []
-        assert (try analyze(b, [], mut padded, mut out)).is_err()
-        assert (try analyze(b, [std.f32.NAN], mut padded, mut out)).is_err()
-        assert (try analyze(b, [std.f32.INFINITY], mut padded, mut out)).is_err()
-        assert (try analyze(b, [-std.f32.INFINITY], mut padded, mut out)).is_err()
-        assert (try analyze(b, [16.5], mut padded, mut out)).is_err()
+        assert (try analyze(b, [], EDGE, mut padded, mut out)).is_err()
+        assert (try analyze(b, [std.f32.NAN], EDGE, mut padded, mut out)).is_err()
+        assert (try analyze(b, [std.f32.INFINITY], EDGE, mut padded, mut out)).is_err()
+        assert (try analyze(b, [-std.f32.INFINITY], EDGE, mut padded, mut out)).is_err()
+        assert (try analyze(b, [16.5], EDGE, mut padded, mut out)).is_err()
 
         // render rejects out-of-range ids and >3200 labels.
         let pieces: Vec<str> = ["a", "b"]

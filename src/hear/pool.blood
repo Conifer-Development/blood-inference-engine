@@ -18,6 +18,20 @@ pub layer Gate(width: std.sync.Shared<std.sync.Atomic<u64>>): std.tasks.Tasks ne
     ..
 }
 
+/// [[Gate]] for a hand that others wait for: while there are `others`, it goes on with one thread even at a width of 0. Whoever
+/// waits holds the threads it was paused for.
+pub layer Lead(width: std.sync.Shared<std.sync.Atomic<u64>>, others: std.sync.Shared<std.sync.Atomic<u64>>): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 {
+        loop {
+            let n = width.with { w => w.load(.Relaxed) }
+            if n > 0 { return n }
+            if others.with({ o => o.load(.Relaxed) }) > 0 { return 1 }
+            std.tasks.sleep(std.time.nanos(PAUSE)) ?? ()
+        }
+    }
+    ..
+}
+
 /// How often a paused hand checks whether it may go on, in nanoseconds.
 priv const PAUSE: u64 = 200_000
 
@@ -26,6 +40,9 @@ pub const FEW: u64 = 4
 
 /// Scheduling policy for one model family.
 pub struct Config {
+    /// The decoder chooses where the next part starts, so at most one
+    /// hand at a time may take a part of each recording.
+    pub sequential: bool = false
     /// Recordings of at most this many samples are short one-part clips (tier 0).
     pub max_short: u64
     /// When true, part 0 of a long recording runs at tier 1 ahead of later parts while no short clip runs.
@@ -49,6 +66,8 @@ pub struct Hints {
 
 /// A decoded part. Only timed requests keep word boundaries and token IDs.
 pub struct Transcript {
+    /// Samples accepted from a sequential part, the last one too: the next part starts there. Zero means the whole part.
+    pub advance: u64 = 0
     pub text: str = ""
     pub tokens: u64 = 0
     pub words: Vec<Word> = []
@@ -58,6 +77,7 @@ pub struct Transcript {
 
 /// One part checked out by a worker hand.
 pub linear struct Part {
+    pub last: bool
     pub id: u64, pub place: u64, pub from: u64, pub to: u64, pub timed: bool, pub hints: Hints
     priv samples: std.sync.Shared<Vec<f32>>
 }
@@ -254,6 +274,7 @@ priv fn Board.next(b: Board, lanes: u64) -> Option<(u64, u8)> {
     let (short_first, long_first, long_rest): (Option<u64>, Option<u64>, Option<u64>) = (.None, .None, .None)
     for i in 0..recs.len() {
         if recs[i].cursor >= recs[i].total { continue }
+        if b.cfg.sequential && recs[i].taken != recs[i].sent { continue }
         if recs[i].taken == 0 {
             if recs[i].total <= b.cfg.max_short {
                 if !(short_first is .Some(j) && recs[j].arrival <= recs[i].arrival) { short_first = .Some(i) }
@@ -334,11 +355,12 @@ pub fn Pool.take(p: Pool, hand: u64, cut: ([f32], u64) -> u64 from {}) -> (Optio
         } else {
             b.first_in_row += 1
         }
-        let dropped: Option<std.sync.Shared<Vec<f32>>> = if rec.cursor >= rec.total { std.mem.replace(mut rec.samples, .None) } else { .None }
+        let last = rec.cursor >= rec.total
+        let dropped: Option<std.sync.Shared<Vec<f32>>> = if last && !b.cfg.sequential { std.mem.replace(mut rec.samples, .None) } else { .None }
         b.recs.push_linear(move rec)
         b.at[hand] = .Some(Work { arrival, place, tier, span: to - from })
         share(b, p.widths.view_linear())
-        (.Some(Part { id, place, from, to, timed, hints: move hints, samples: move handle }), move dropped, b.next(p.lanes).is_some())
+        (.Some(Part { last, id, place, from, to, timed, hints: move hints, samples: move handle }), move dropped, b.next(p.lanes).is_some())
     }
     if move to_drop is .Some(s) { s.release() }
     (move task, more)
@@ -374,13 +396,20 @@ pub fn Pool.put_back(p: Pool, hand: u64, move result: Result<Transcript, str>) {
         }
         let emitted = false
         while move rec.early.remove(rec.sent) is .Some(part) {
-            let Transcript { text, tokens, words, language } = move part
-            if rec.timed { rec.words.append_move(move words) }
+            let Transcript { text, tokens, words, language, advance } = move part
+            if b.cfg.sequential && advance > 0 && advance < w.span {
+                rec.cursor -= w.span - advance
+            }
+            let tight = joins(rec.said, text)
+            if rec.timed {
+                if tight && !words.is_empty() { words[0].tight = true }
+                rec.words.append_move(move words)
+            }
             rec.sent += 1
             rec.tokens += tokens
             if text.is_empty() { continue }
             if language != "" && !rec.languages.contains(language) { rec.languages.push(language) }
-            let piece = if rec.said.is_empty() { text.clone() } else { " $text" }
+            let piece = if rec.said.is_empty() || tight { text.clone() } else { " $text" }
             rec.said.push(piece)
             b.ready.push(.Text { id, text: move piece })
             emitted = true

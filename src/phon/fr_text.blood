@@ -74,6 +74,11 @@ priv fn french_tokens(text: str) -> Vec<str> {
         let ch = std.text.decode_char(text, i)
         let c = ch.c.to_u64()
         let next = letter(text, i + ch.len)
+        if starts_word(text, i) {
+            let end = address_end(text, i, .French, mut out)
+            if end > i { i = end
+                continue }
+        }
         if (c == 'x' || c == 'X' || c == 0xd7) && is_ascii_digit(before(text, i)) && is_ascii_digit(next) {
             out.push("par")
         } else if fr_letter(c) {

@@ -89,6 +89,13 @@ priv fn can_be_said(s: str) -> bool {
     false
 }
 
+/// Speech takes 3 to 6 frames per token, and up to 8 for a short text. A piece that goes on for longer than this is a
+/// model that lost its way.
+fn piece_frames(tokens: u64) -> u64 { 50 + 10 * tokens }
+
+/// Nobody speaks that fast: a piece that ends sooner lost its end. One of a few tokens may be all marks.
+fn fewest_frames(tokens: u64) -> u64 { if tokens < 8 { 0 } else { tokens / 2 } }
+
 /// The most frames `tokens` of text should take. A model that lost its way would talk until the context is full.
 pub fn most_frames(tokens: u64) -> u64 { 50 + 16 * tokens }
 

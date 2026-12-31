@@ -101,6 +101,8 @@ import wave
 from pathlib import Path
 from typing import Any
 
+import machine
+
 
 # ---------------------------------------------------------------------------
 # Statistics helpers (median + middle-half IQR P25..P75)
@@ -138,7 +140,7 @@ def wav_duration(path: str) -> float:
 
 def proc_vmhwm_mib(pid: int) -> float:
     try:
-        text = Path(f"/proc/{pid}/status").read_text()
+        text = Path(f"/proc/{machine.worker(pid)}/status").read_text()
         m = re.search(r"VmHWM:\s+(\d+)\s+kB", text)
         if m:
             return int(m.group(1)) / 1024.0

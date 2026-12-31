@@ -1,0 +1,53 @@
+/// A server that breaks when it is asked to, for `tests/crash.py`. It is `bie serve` but for the models: the engine is the stand-in of
+/// `bie.server.fake`, which repeats what it is told. The prompts `!trap`, `!hang` and `!spin` break it. The real program has no such words.
+///
+///     blood build --release bie.app.crash.main -o bie-crash
+///     bie-crash PORT [no-restart]
+namespace bie.app.crash
+
+/// The text of a prompt in the fake engine's tokens, which are bytes with marks.
+priv fn asks_for(job: bie.server.Job, word: str) -> bool {
+    let .Write(tokens) = job.work else { return false }
+    if tokens.len() != word.len() { return false }
+    for i in 0..tokens.len() { if (tokens[i] & 0xff).to_u8() != word.byte(i) { return false } }
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let post = match bie.app.take_role(mut args, { a => !a.any({ x => x == "no-restart" }) }) {
+            .Done(code) => return code
+            .Work(post) => post
+        }
+        let heart = std.sync.Shared.new(bie.app.Heart.new())
+        // Quicker than the real ones, so that a test doesn't take minutes.
+        let guards = bie.app.Guards.start(heart, bie.app.Watch { calm_most: 3, loop_most: 6 }, post.kept)
+        let never = std.sync.Channel.new<bool>(1)
+        let port = (std.num.parse_u64(args[0]) ?? 0).to_u16()
+        let o = bie.server.Options { port: if port == 0 { post.port } else { port }, socket: post.socket, restarts: post.restarts, model_id: "fake" }
+        let f = bie.server.fake.Fake { slots: o.slots, ctx: o.ctx, delay_ms: 5 }
+        let code: u8 = 0
+        provide { bie.app.Reports(heart, post.kept), bie.server.LiveEars.None } {
+            try {
+                bie.server.serve_live(o, bie.server.fake.tokenize, { mut t =>
+                    for job in t.jobs {
+                        if asks_for(job, "!trap") { assert false }
+                        if asks_for(job, "!hang") { let _ = (try never.recv()).ok() }
+                        while asks_for(job, "!spin") {}
+                    }
+                    f.round(mut t)
+                })?
+            } catch {
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("crash: $path: ${kind.message()}")
+                    code = 1
+                }
+            }
+        }
+        never.release()
+        guards.exit(code)
+        heart.release()
+        code
+    }
+}

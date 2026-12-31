@@ -1,0 +1,59 @@
+/// 128-bin Slaney log-mel filterbank matching CohereAsrFeatureExtractor, using [[bie.audio.NemoBank]].
+namespace bie.cohere
+
+/// Precomputed Slaney filterbank and pre-emphasis factor for Cohere Transcribe 2.
+pub struct Bank {
+    priv inner: bie.audio.NemoBank
+    priv preemphasis: f32
+}
+
+fn Bank.new(preemphasis: f32) -> Bank {
+    Bank { inner: bie.audio.NemoBank.new(), preemphasis }
+}
+
+priv fn normalize_features(mut x: [f32], frames: u64) {
+    let inv_n = 1.0 / frames.to_f64()
+    let inv_nm1 = 1.0 / (frames - 1).to_f64()
+    for k in 0..128u64 {
+        let sum: f64 = 0.0
+        for i in 0..frames { sum += x[128 * i + k].to_f64() }
+        let mean = sum * inv_n
+        let sq: f64 = 0.0
+        for i in 0..frames {
+            let d = x[128 * i + k].to_f64() - mean
+            sq += d * d
+        }
+        let scale = (1.0 / ((sq * inv_nm1).sqrt() + 0.00001)).to_f32()
+        let mf = mean.to_f32()
+        for i in 0..frames { x[128 * i + k] = (x[128 * i + k] - mf) * scale }
+    }
+}
+
+/// Computes `frames = pcm.len() / 160` normalized log-mel frames of 128 floats into `out`.
+/// Returns 0 frames when `pcm` has fewer than 320 samples (20 ms).
+fn extract_features(b: Bank, pcm: [f32], max_samples: u64, mut padded: Vec<f32>, mut out: Vec<f32>) -> u64 fails { Error } {
+    out.clear()
+    if pcm.len() > max_samples {
+        fail Error { message: "audio chunk exceeds max length (${pcm.len()} > $max_samples samples)" }
+    }
+    for v in pcm {
+        if !(v.abs() <= 16.0) { fail Error { message: "audio samples contain NaN, Inf, or values far beyond full scale" } }
+    }
+    if pcm.len() < 320 { return 0 }
+    let frames = pcm.len() / 160
+    let need = std.num.max(pcm.len() + 400, frames * 160 + 400)
+    if padded.len() < need { padded = Vec.filled<f32>(need, 0.0) }
+    for i in 0..need { padded[i] = 0.0 }
+    let pre = b.preemphasis
+    let prev: f32 = 0.0
+    for i in 0..pcm.len() {
+        padded[200 + i] = pcm[i] - pre * prev
+        prev = pcm[i]
+    }
+    out.reserve(frames * 128)
+    let power: [f32; 256] = [0.0; 256]
+    let pview = padded.view_of()
+    for t in 0..frames { b.inner.push_frame(pview[160 * t..160 * t + 400], true, mut power, mut out) }
+    normalize_features(mut out.view_of_mut(), frames)
+    frames
+}

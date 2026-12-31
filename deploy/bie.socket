@@ -1,0 +1,11 @@
+# Optional: systemd listens in place of bie, so clients wait while the server starts, crashes or is replaced, and none is refused.
+# --host and --port then change nothing: the address is here.
+[Unit]
+Description=The address of bie
+
+[Socket]
+ListenStream=127.0.0.1:8080
+Backlog=1024
+
+[Install]
+WantedBy=sockets.target

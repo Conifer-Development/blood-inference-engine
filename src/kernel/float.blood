@@ -34,43 +34,70 @@ pub fn dot(a: [f32], b: [f32]) -> f32 {
 }
 
 @inline(always)
-priv fn float_block(half: bool, w: [u8], i: u64) -> simd<f32, 8> {
-    if half { std.simd.f16x8.load(w, i * 2).to_f32() } else { std.simd.f32x8.load(w, i * 4) }
+fn bf16_at(w: [u8], at: u64) -> f32 {
+    std.f32.from_bits((w[at].to_u32() << 16) | (w[at + 1].to_u32() << 24))
 }
 
-/// [[dot]] with one side still in its file bytes, `f16` or `f32`.
 @inline(always)
-priv fn float_dot(half: bool, w: [u8], x: [f32]) -> f32 {
+priv fn float_block(t: DType, w: [u8], i: u64) -> simd<f32, 8> {
+    if t == .F16 { return std.simd.f16x8.load(w, i * 2).to_f32() }
+    if t == .F32 { return std.simd.f32x8.load(w, i * 4) }
+    let b = w[i * 2..i * 2 + 16]
+    std.simd.f32x8.from_array([
+        bf16_at(b, 0), bf16_at(b, 2), bf16_at(b, 4), bf16_at(b, 6),
+        bf16_at(b, 8), bf16_at(b, 10), bf16_at(b, 12), bf16_at(b, 14),
+    ])
+}
+
+/// [[dot]] with one side still in its file bytes, `bf16`, `f16` or `f32`.
+@inline(always)
+priv fn float_dot(t: DType, w: [u8], x: [f32]) -> f32 {
     let n = x.len()
     let z = std.simd.f32x8.splat(0.0)
     let (s0, s1, s2, s3) = (z, z, z, z)
     let i: u64 = 0
     while i + 32 <= n {
-        s0 = std.simd.f32x8.fma(float_block(half, w, i), std.simd.f32x8.load_slice(x, i), s0)
-        s1 = std.simd.f32x8.fma(float_block(half, w, i + 8), std.simd.f32x8.load_slice(x, i + 8), s1)
-        s2 = std.simd.f32x8.fma(float_block(half, w, i + 16), std.simd.f32x8.load_slice(x, i + 16), s2)
-        s3 = std.simd.f32x8.fma(float_block(half, w, i + 24), std.simd.f32x8.load_slice(x, i + 24), s3)
+        s0 = std.simd.f32x8.fma(float_block(t, w, i), std.simd.f32x8.load_slice(x, i), s0)
+        s1 = std.simd.f32x8.fma(float_block(t, w, i + 8), std.simd.f32x8.load_slice(x, i + 8), s1)
+        s2 = std.simd.f32x8.fma(float_block(t, w, i + 16), std.simd.f32x8.load_slice(x, i + 16), s2)
+        s3 = std.simd.f32x8.fma(float_block(t, w, i + 24), std.simd.f32x8.load_slice(x, i + 24), s3)
         i += 32
     }
     while i + 8 <= n {
-        s0 = std.simd.f32x8.fma(float_block(half, w, i), std.simd.f32x8.load_slice(x, i), s0)
+        s0 = std.simd.f32x8.fma(float_block(t, w, i), std.simd.f32x8.load_slice(x, i), s0)
         i += 8
     }
     let sum = sum_lanes(s0, s1, s2, s3)
     while i < n {
-        let v = if half { half_at(w, i * 2).to_f32() } else { std.f32.from_bits(word_at(w, i * 4)) }
+        let v = if t == .BF16 { bf16_at(w, i * 2) } else if t == .F16 { half_at(w, i * 2).to_f32() } else { std.f32.from_bits(word_at(w, i * 4)) }
         sum = v.fma(x[i], sum)
         i += 1
     }
     sum
 }
 
-/// `y[r] = dot(w.row(first + r), x)` for `f16` or `f32` weights.
+/// Direct float input, one Q4_1 block at a time. No packing or scratch.
+priv fn affine_dot(w: [u8], x: [f32]) -> f32 {
+    let weights: [f32; 32] = [0.0; 32]
+    let sum: f32 = 0.0
+    for i in 0..x.len() / BLOCK {
+        unpack_affine(w[i * 20..i * 20 + 20], mut weights)
+        sum += dot(weights, x[i * BLOCK..(i + 1) * BLOCK])
+    }
+    sum
+}
+
+/// `y[r] = dot(w.row(first + r), x)` for weights multiplied by floating-point inputs.
 @inline(never)
-priv fn float_rows(half: bool, w: [u8], row: u64, first: u64, x: [f32], mut y: [f32]) {
+priv fn float_rows(t: DType, w: [u8], row: u64, first: u64, x: [f32], mut y: [f32]) {
     for r in 0..y.len() {
         let at = (first + r) * row
-        y[r] = if half { float_dot(true, w[at..at + row], x) } else { float_dot(false, w[at..at + row], x) }
+        y[r] = match t {
+            .Q4_1 => affine_dot(w[at..at + row], x)
+            .BF16 => float_dot(.BF16, w[at..at + row], x)
+            .F16 => float_dot(.F16, w[at..at + row], x)
+            _ => float_dot(.F32, w[at..at + row], x)
+        }
     }
 }
 
@@ -102,6 +129,23 @@ pub fn rms_norm(x: [f32], weight: [f32], eps: f32, mut out: [f32]) requires weig
     }
     while i < n {
         out[i] = x[i] * scale * weight[i]
+        i += 1
+    }
+}
+
+/// In-place `x = x / sqrt(mean(x^2) + eps) * weight`.
+pub fn rms_norm_inplace(mut x: [f32], weight: [f32], eps: f32) requires weight.len() == x.len() {
+    let n = x.len()
+    if n == 0 { return }
+    let scale = 1.0 / (dot(x, x) / n.to_f32() + eps).sqrt()
+    let k = std.simd.f32x8.splat(scale)
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(x, i) * k * std.simd.f32x8.load_slice(weight, i), mut x, i)
+        i += 8
+    }
+    while i < n {
+        x[i] = x[i] * scale * weight[i]
         i += 1
     }
 }
@@ -207,3 +251,42 @@ pub fn silu_mul(mut gate: [f32], up: [f32]) {
         store_part(v / (one + exp8(-v)) * load_part(up[0..n], i, 0.0), mut gate[0..n], i)
     }
 }
+
+/// `2^k` from the low bits of `k + ROUND`.
+@inline(always)
+@overflow(wrap)
+priv fn power2(x: f32) -> f32 { std.f32.from_bits((x.to_bits() + 127) << 23) }
+
+/// `exp(x)` for non-positive `x` in 8 lanes; values below `EXP_MIN` become zero.
+@inline(always)
+pub fn negative_exp8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let shift = std.simd.f32x8.splat(ROUND)
+    let rounded = std.simd.f32x8.fma(x, std.simd.f32x8.splat(EXP_LOG2E), shift)
+    let bits = rounded.to_array()
+    let pow = std.simd.f32x8.from_array([
+        power2(bits[0]), power2(bits[1]), power2(bits[2]), power2(bits[3]),
+        power2(bits[4]), power2(bits[5]), power2(bits[6]), power2(bits[7]),
+    ])
+    let k = rounded - shift
+    let r = std.simd.f32x8.fma(k, std.simd.f32x8.splat(-0.0000014286068203094172), std.simd.f32x8.fma(k, std.simd.f32x8.splat(-EXP_LN2_HI), x))
+    let p = std.simd.f32x8.fma(r, std.simd.f32x8.splat(1.0 / 5040.0), std.simd.f32x8.splat(1.0 / 720.0))
+    p = std.simd.f32x8.fma(r, p, std.simd.f32x8.splat(1.0 / 120.0))
+    p = std.simd.f32x8.fma(r, p, std.simd.f32x8.splat(1.0 / 24.0))
+    p = std.simd.f32x8.fma(r, p, std.simd.f32x8.splat(1.0 / 6.0))
+    p = std.simd.f32x8.fma(r, p, std.simd.f32x8.splat(0.5))
+    p = std.simd.f32x8.fma(r, p, std.simd.f32x8.splat(1.0))
+    p = std.simd.f32x8.fma(r, p, std.simd.f32x8.splat(1.0))
+    std.simd.f32x8.select(x < std.simd.f32x8.splat(EXP_MIN), std.simd.f32x8.splat(0.0), p * pow)
+}
+
+/// `1 / (1 + exp(-x))` in 8 lanes, matching `negative_exp8`.
+@inline(always)
+pub fn sigmoid8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let one = std.simd.f32x8.splat(1.0)
+    let e = negative_exp8(-x.abs())
+    std.simd.f32x8.select(x < std.simd.f32x8.splat(0.0), e, one) / (one + e)
+}
+
+/// `x * sigmoid8(x)` in 8 lanes.
+@inline(always)
+pub fn silu8(x: simd<f32, 8>) -> simd<f32, 8> { x * sigmoid8(x) }

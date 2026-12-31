@@ -1,0 +1,170 @@
+/// Kokoro-82M voice packs (`voices/*.pt`) and supported languages.
+/// Each `.pt` file holds one float32 tensor of shape `[N, 1, 256]` (510 rows in v1.0).
+namespace bie.kokoro
+
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+/// Languages that `bie.kokoro` has phonemizers for.
+/// Japanese (`j`), Mandarin Chinese (`z`) and Hindi (`h`) are explicitly refused.
+@derive(Copy, Eq, Show)
+pub enum Language {
+    EnglishUS
+    EnglishGB
+    Spanish
+    French
+    Italian
+    Portuguese
+}
+
+pub fn Language.name(l: Language) -> str {
+    match l {
+        .EnglishUS => "American English"
+        .EnglishGB => "British English"
+        .Spanish => "Spanish"
+        .French => "French"
+        .Italian => "Italian"
+        .Portuguese => "Brazilian Portuguese"
+    }
+}
+
+/// Maps a Kokoro voice prefix (`af_heart`, `bm_george`, `ef_dora`, ...) to its language.
+/// Refuses voices for languages `bie` cannot phonemize (Japanese, Mandarin Chinese, Hindi).
+pub fn voice_language(name: str) -> Language fails { Error } {
+    if name.len() < 3 || name.byte(2) != '_' {
+        fail Error { message: "unknown Kokoro voice \"$name\"" }
+    }
+    let first = name.byte(0)
+    let second = name.byte(1)
+    if second != 'f' && second != 'm' {
+        fail Error { message: "unknown Kokoro voice \"$name\"" }
+    }
+    match first {
+        'a' => .EnglishUS
+        'b' => .EnglishGB
+        'e' => .Spanish
+        'f' => .French
+        'i' => .Italian
+        'p' => .Portuguese
+        'j' => fail Error { message: "voice \"$name\" is Japanese, which bie does not have phonemes for (supported: English, Spanish, French, Italian, Portuguese)" }
+        'z' => fail Error { message: "voice \"$name\" is Mandarin Chinese, which bie does not have phonemes for (supported: English, Spanish, French, Italian, Portuguese)" }
+        'h' => fail Error { message: "voice \"$name\" is Hindi, which bie does not have phonemes for (supported: English, Spanish, French, Italian, Portuguese)" }
+        _ => fail Error { message: "unknown Kokoro voice \"$name\"" }
+    }
+}
+
+/// Whether `name` is one of Kokoro's Japanese, Mandarin Chinese or Hindi voices, which [[voice_language]] refuses.
+fn is_foreign_voice(name: str) -> bool {
+    name.len() >= 3 && name.byte(2) == '_' && (name.byte(0) == 'j' || name.byte(0) == 'z' || name.byte(0) == 'h')
+}
+
+/// Parses a user language tag (`en`, `en-us`, `en-gb`, `british`, `es`, `fr`, `it`, `pt`, ...).
+pub fn parse_language(raw: str) -> Language fails { Error } {
+    let l = raw.trim().lower()
+    if l == "" || l == "auto" || l == "a" || l == "en" || l == "en-us" || l == "en_us" || l == "english" || l == "american" || l == "american english" {
+        return .EnglishUS
+    }
+    if l == "b" || l == "en-gb" || l == "en_gb" || l == "en-uk" || l == "british" || l == "british english" {
+        return .EnglishGB
+    }
+    if l == "e" || l == "es" || l == "spanish" || l == "español" || l.starts_with("es-") { return .Spanish }
+    if l == "f" || l == "fr" || l == "french" || l == "français" || l == "francais" || l.starts_with("fr-") { return .French }
+    if l == "i" || l == "it" || l == "italian" || l == "italiano" || l.starts_with("it-") { return .Italian }
+    if l == "p" || l == "pt" || l == "pt-br" || l == "pt_br" || l == "portuguese" || l == "português" || l == "brazilian portuguese" { return .Portuguese }
+    if l == "j" || l == "ja" || l == "jp" || l == "japanese" || l.starts_with("ja-") {
+        fail Error { message: "Japanese is not supported by bie's Kokoro frontend (supported: English, Spanish, French, Italian, Portuguese)" }
+    }
+    if l == "z" || l == "zh" || l == "cn" || l == "chinese" || l == "mandarin" || l.starts_with("zh-") {
+        fail Error { message: "Mandarin Chinese is not supported by bie's Kokoro frontend (supported: English, Spanish, French, Italian, Portuguese)" }
+    }
+    if l == "h" || l == "hi" || l == "hindi" || l.starts_with("hi-") {
+        fail Error { message: "Hindi is not supported by bie's Kokoro frontend (supported: English, Spanish, French, Italian, Portuguese)" }
+    }
+    fail Error { message: "unsupported Kokoro language \"$raw\" (expected en-us, en-gb, es, fr, it or pt-br)" }
+}
+
+/// One loaded Kokoro voice style pack (`rows` rows of 256 floats).
+pub struct Voice {
+    pub name: str
+    pub language: Language
+    pub rows: u64
+    pub pack: Vec<f32>
+}
+
+/// Loads one `.pt` voice file (a single F32 tensor of shape `[rows, 1, 256]` or `[rows, 256]`).
+pub fn Voice.load(name: str, data: [u8]) -> Voice fails { Error } {
+    let lang = voice_language(name)?
+    let f = bie.safe.parse_torch(data) catch { bie.safe.Error { message } => fail Error { message: move message } }
+    let ts = f.tensors()
+    if ts.len() != 1 { fail Error { message: "expected one tensor in Kokoro voice $name" } }
+    let t = ts[0]
+    if t.dtype != "F32" { fail Error { message: "expected F32 tensor in Kokoro voice $name" } }
+    let rows: u64 = if t.shape.len() == 3 && t.shape[1] == 1 && t.shape[2] == 256 {
+        t.shape[0]
+    } else if t.shape.len() == 2 && t.shape[1] == 256 {
+        t.shape[0]
+    } else {
+        fail Error { message: "expected shape [rows, 1, 256] in Kokoro voice $name" }
+    }
+    if rows == 0 || rows > 512 { fail Error { message: "bad row count ($rows) in Kokoro voice $name" } }
+    if t.offset > data.len() || t.len > data.len() - t.offset || t.len != rows * 256 * 4 {
+        fail Error { message: "truncated Kokoro voice $name" }
+    }
+    let pack = bie.safe.floats(data[t.offset..t.offset + t.len]) catch {
+        _ => fail Error { message: "nonfinite values in Kokoro voice $name" }
+    }
+    Voice { name: name.clone(), language: lang, rows, pack: move pack }
+}
+
+/// Style vector (`256` floats) for an utterance of `phoneme_count` inner phonemes.
+pub fn Voice.style_for(v: Voice, phoneme_count: u64) -> [f32] {
+    let row = if phoneme_count == 0 { 0u64 } else { std.num.min(phoneme_count - 1, v.rows - 1) }
+    v.pack.view_of()[row * 256..(row + 1) * 256]
+}
+
+/// Default voice name when the caller does not specify one.
+pub const DEFAULT_VOICE: str = "af_heart"
+
+/// Collection of loaded voices indexed by name.
+pub struct Voices {
+    priv list: Vec<Voice>
+}
+
+pub fn Voices.new(move list: Vec<Voice>) -> Voices fails { Error } {
+    if list.is_empty() { fail Error { message: "no supported Kokoro voices found" } }
+    Voices { list }
+}
+
+pub fn Voices.len(v: Voices) -> u64 { v.list.len() }
+
+pub fn Voices.get(v: Voices, idx: u64) -> view Voice { v.list[idx] }
+
+pub fn Voices.names(v: Voices) -> Vec<str> {
+    [x.name.clone() for x in v.list]
+}
+
+pub fn Voices.find(v: Voices, name: str) -> Option<u64> {
+    let low = name.trim().lower()
+    for i in 0..v.list.len() {
+        if v.list[i].name == low { return .Some(i) }
+    }
+    .None
+}
+
+/// The index of the voice `name`. The complaint about a wrong name lists the right ones.
+fn Voices.named(v: Voices, name: str) -> u64 fails { Error } {
+    if v.find(name) is .Some(i) { return i }
+    if is_foreign_voice(name) { let _ = voice_language(name)? }
+    fail Error { message: "there is no voice \"$name\" here, only ${std.text.join(v.names(), ", ")}" }
+}
+
+/// Picks the default voice index for `language` (`af_heart` for US English, or first voice of that language).
+pub fn Voices.default_for(v: Voices, language: Language) -> Option<u64> {
+    if language == .EnglishUS {
+        if v.find(DEFAULT_VOICE) is .Some(i) { return .Some(i) }
+    }
+    for i in 0..v.list.len() {
+        if v.list[i].language == language { return .Some(i) }
+    }
+    .None
+}

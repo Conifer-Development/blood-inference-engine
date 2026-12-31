@@ -1,0 +1,60 @@
+namespace bie.cohere
+
+test "cut_part splits long audio at quietest 400 ms pause and voiced gates silence" {
+    // 40 s recording with an explicit silent gap around 20 s
+    let pcm = Vec.filled<f32>(640_000, 0.25)
+    for i in 310_000..330_000u64 { pcm[i] = 0.0 }
+    let c = cut_part(pcm, 560_000)
+    assert c >= 310_000 && c <= 330_000
+
+    // Short clip stays whole
+    let short = Vec.filled<f32>(160_000, 0.1)
+    assert cut_part(short, 560_000) == 160_000
+
+    // Silence and ultra-short (< 150 ms) clips return false; NaN fails cleanly
+    assert !voiced(Vec.filled<f32>(16_000, 0.0))?
+    assert !voiced(Vec.filled<f32>(3200, 0.0001))?
+    assert !voiced(Vec.filled<f32>(1600, 0.05))?
+    assert !voiced([0.5, 0.5, 0.5])?
+    assert voiced(Vec.filled<f32>(3200, 0.05))?
+    assert (try voiced([std.f32.NAN])).is_err()
+}
+
+test "pool runs multi-part recording and silence through bie.hear.Pool cleanly" {
+    provide { std.sys.MemFs } {
+        provide { std.tasks.PoolTasks } {
+            let (cfg, tok, atok, bytes) = tiny_checkpoint(true)
+            std.sys.Fs.write("/pool.safetensors", bytes)?
+            let fd = std.sys.Fs.open("/pool.safetensors", .ReadNonBlock)?
+            defer std.sys.Fs.close(move fd) ?? ()
+            let m = load_model(std.bytes.of_str(cfg), [], [], std.bytes.of_str(tok), std.bytes.of_str(atok), fd)?
+            let pool = new_pool(m, 2)
+
+            // Submit silence clip (id 1) and voiced 0.2s clip (id 2)
+            pool.submit(bie.zipfront.Request { id: 1, samples: Vec.filled<f32>(1600, 0.0), timed: false })
+            let tone = Vec.filled<f32>(3200, 0.0)
+            for i in 0..tone.len() { tone[i] = ((i * 29) % 100).to_f32() * 0.004 - 0.2 }
+            pool.submit(bie.zipfront.Request { id: 2, samples: tone, timed: true, hints: bie.hear.Hints { language: "en" } })
+
+            let done1 = false
+            let done2 = false
+            scope {
+                let runner = fork { run_pool(pool, m, Options { mode: .Verbatim }) }
+                while !done1 || !done2 {
+                    for e in move pool.events(50_000_000) {
+                        match e {
+                            .Done { id: 1, text, .. } => { assert text == ""; done1 = true }
+                            .Done { id: 2, .. } => { done2 = true }
+                            .Failed { message, .. } => { assert false }
+                            _ => {}
+                        }
+                    }
+                }
+                pool.close()
+                std.tasks.Task.join(move runner)
+            }
+            pool.release()
+            assert done1 && done2
+        }
+    }
+}

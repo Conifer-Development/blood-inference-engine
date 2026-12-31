@@ -91,8 +91,8 @@ priv fn mix(mut work: [f32], at: u64, scores: u64, vals: [f32], hd: u64) {
 }
 
 /// Replaces the query at `work[at..at + hd]` with its attention over `keys` and `vals`.
-priv fn attend_one(mut work: [f32], at: u64, scores: u64, keys: [f32], vals: [f32], hd: u64) {
-    score(mut work, at, scores, keys, hd, 1.0 / std.f32.sqrt(hd.to_f32()))
+priv fn attend_one(mut work: [f32], at: u64, scores: u64, keys: [f32], vals: [f32], hd: u64, unit_scale: bool = false) {
+    score(mut work, at, scores, keys, hd, if unit_scale { 1.0 } else { 1.0 / std.f32.sqrt(hd.to_f32()) })
     bie.kernel.softmax(mut work[scores..scores + keys.len() / hd])
     mix(mut work, at, scores, vals, hd)
 }
@@ -261,8 +261,10 @@ const PAR_MIN: u64 = 1 << 17
 fn attend(c: Cache, layer: u64, batch: [Step], q: [f32], cos: [f32], sin: [f32], mut work: Vec<f32>, mut mixed: Vec<f32>)
     needs { std.tasks.Tasks }
 {
-    let hd = c.shape.head_dim
-    let half = hd / 2
+    let hd = c.shape.head_width(layer)
+    let half = if c.shape.local(layer) { hd / 2 } else { c.shape.rotary() / 2 }
+    let gemma = c.shape.arch == .Gemma4
+    let window = if c.shape.local(layer) { c.shape.gemma.window } else { c.ctx }
     let heads = c.shape.heads
     let units = batch.len() * heads
     let longest: u64 = 0
@@ -274,7 +276,7 @@ fn attend(c: Cache, layer: u64, batch: [Step], q: [f32], cos: [f32], sin: [f32],
     // A chunk is `group` heads, stored as their vectors and then reusable score rows.
     let parts = if total * heads * hd * 2 < PAR_MIN { 1 } else { std.num.min(units, std.tasks.Tasks.width() * 4) }
     let group = (units + parts - 1) / parts
-    let blocked = (hd == 64 || hd == 128) && group >= 4 * heads
+    let blocked = !gemma && (hd == 64 || hd == 128) && group >= 4 * heads
     if blocked { group = group / (4 * heads) * (4 * heads) }
     let chunks = (units + group - 1) / group
     let size = group * hd + longest * (if blocked { 4 } else { 1 })
@@ -309,7 +311,8 @@ fn attend(c: Cache, layer: u64, batch: [Step], q: [f32], cos: [f32], sin: [f32],
             }
             let base = c.head_at(layer, s.slot.to_u64(), u % heads * c.shape.kv_heads / heads)
             let end = base + (s.pos.to_u64() + 1) * hd
-            attend_one(mut chunk, at, group * hd, c.keys[base..end], c.vals[base..end], hd)
+            let start = end - std.num.min(window, s.pos.to_u64() + 1) * hd
+            attend_one(mut chunk, at, group * hd, c.keys[start..end], c.vals[start..end], hd, gemma)
             u += 1
         }
     }

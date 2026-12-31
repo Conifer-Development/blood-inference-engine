@@ -183,7 +183,7 @@ pub fn File.get_strs(f: File, key: str) -> Option<view Vec<Vec<u8>>> {
     }
 }
 
-/// The value of an integer array whose elements all fit `i32`.
+/// The value of an integer array whose elements all fit `i32`, or a boolean array as zeros and ones.
 pub fn File.get_i32s(f: File, key: str) -> Option<view Vec<i32>> {
     let .Some(i) = find_key(f, key) else { return .None }
     match f.values[i] {
@@ -331,7 +331,7 @@ priv fn take_array(bytes: [u8], mut at: u64) -> Value fails { Error } {
     check_count(bytes, at, len, width, "array elements")?
     let from = at
     at += len * width
-    if elem == T_F64 || elem == T_BOOL { return .Skipped { elem, len } }
+    if elem == T_F64 { return .Skipped { elem, len } }
     if elem == T_F32 {
         let floats: Vec<f32> = Vec.with_capacity(len)
         let q = from
@@ -344,6 +344,7 @@ priv fn take_array(bytes: [u8], mut at: u64) -> Value fails { Error } {
     let p = from
     for _i in 0..len {
         let raw = take(bytes, mut p, width, "an array")?
+        if elem == T_BOOL && raw > 1 { fail Error { message: "a bool must be 0 or 1", at: p - 1 } }
         let fits = if signed {
             let v = sign_extend(raw, width)
             v >= -2147483648 && v <= 2147483647

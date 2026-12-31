@@ -1,0 +1,305 @@
+/// Unit and hostile tests for `bie.kokoro` (config, vocab, voice `.pt` loading,
+/// language validation, and optional release-model determinism when `BIE_KOKORO_DIR` is set).
+namespace bie.kokoro
+
+priv const TINY_CONFIG: str = r#"{
+  "istftnet": {
+    "upsample_kernel_sizes": [20, 12],
+    "upsample_rates": [10, 6],
+    "gen_istft_hop_size": 5,
+    "gen_istft_n_fft": 20,
+    "resblock_dilation_sizes": [[1, 3, 5], [1, 3, 5], [1, 3, 5]],
+    "resblock_kernel_sizes": [3, 7, 11],
+    "upsample_initial_channel": 512
+  },
+  "dim_in": 64,
+  "hidden_dim": 512,
+  "max_dur": 50,
+  "n_layer": 3,
+  "n_token": 178,
+  "style_dim": 128,
+  "plbert": {
+    "hidden_size": 768,
+    "num_attention_heads": 12,
+    "intermediate_size": 2048,
+    "max_position_embeddings": 512,
+    "num_hidden_layers": 12
+  },
+  "vocab": {" ": 16, ".": 4, "h": 50, "ə": 83, "l": 54, "ˈ": 156, "O": 31}
+}"#
+
+priv fn push_pickled(mut p: std.bytes.Bytes, text: str) {
+    p.push_byte('X')
+    p.push_u32_le(text.len().to_u32())
+    p.push_str(text)
+}
+
+/// Builds a minimal PyTorch zip archive containing a single `[rows, 1, 256]` F32 tensor.
+priv fn make_voice_pt(rows: u64, value: f32) -> Vec<u8> {
+    let p = std.bytes.Bytes.new()
+    p.push_bytes([0x80, 2])
+    p.push_str("ctorch._utils\n_rebuild_tensor_v2\n((")
+    push_pickled(mut p, "storage")
+    p.push_str("ctorch\nFloatStorage\n")
+    push_pickled(mut p, "0")
+    push_pickled(mut p, "cpu")
+    let count = (rows * 256).to_u32()
+    p.push_byte('J')
+    p.push_u32_le(count)
+    p.push_bytes(['t', 'Q', 'K', 0, '('])
+    p.push_byte('J')
+    p.push_u32_le(rows.to_u32())
+    p.push_bytes(['K', 1, 'M', 0, 1, 't', '('])
+    p.push_bytes(['M', 0, 1, 'M', 0, 1, 'K', 1, 't', 0x89])
+    p.push_str("ccollections\nOrderedDict\n)RtR.")
+
+    let data = std.bytes.Bytes.with_capacity(rows * 256 * 4)
+    let bits = value.to_bits()
+    for _ in 0..rows * 256 { data.push_u32_le(bits) }
+
+    let out = std.bytes.Bytes.new()
+    let dir = std.bytes.Bytes.new()
+    let files: [(str, std.bytes.Bytes); 2] = [("v/data.pkl", move p), ("v/data/0", move data)]
+    for (name, body) in files {
+        let at = out.len().to_u32()
+        out.push_u32_le(0x04034b50)
+        for _ in 0..11u64 { out.push_u16_le(0) }
+        out.push_u16_le(name.len().to_u16())
+        out.push_u16_le(0)
+        out.push_str(name)
+        out.push_bytes(body)
+        dir.push_u32_le(0x02014b50)
+        for _ in 0..8u64 { dir.push_u16_le(0) }
+        dir.push_u32_le(body.len().to_u32())
+        dir.push_u32_le(body.len().to_u32())
+        dir.push_u16_le(name.len().to_u16())
+        for _ in 0..6u64 { dir.push_u16_le(0) }
+        dir.push_u32_le(at)
+        dir.push_str(name)
+    }
+    let dir_at = out.len().to_u32()
+    let dir_len = dir.len().to_u32()
+    out.push_bytes(dir)
+    out.push_u32_le(0x06054b50)
+    out.push_u32_le(0)
+    out.push_u16_le(2)
+    out.push_u16_le(2)
+    out.push_u32_le(dir_len)
+    out.push_u32_le(dir_at)
+    out.push_u16_le(0)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "Kokoro config.json validation and vocab encoding" {
+    let cfg = parse_config(TINY_CONFIG)?
+    assert cfg.vocab.len() == 7
+    assert cfg.vocab.encode("həlˈO.") == [0u32, 50, 83, 54, 156, 31, 4, 0]
+    // Unknown characters are dropped, and inner tokens are capped at 510.
+    let long = "h".repeat(600)
+    let ids = cfg.vocab.encode(long)
+    assert ids.len() == 512 && ids[0] == 0 && ids[511] == 0 && ids[1] == 50
+
+    // Hostile and malformed configs fail cleanly.
+    for bad in [
+        "", "{}", "[]",
+        "${TINY_CONFIG} trailing",
+        TINY_CONFIG.replace("\"hidden_dim\": 512", "\"hidden_dim\": 256"),
+        TINY_CONFIG.replace("\"n_token\": 178", "\"n_token\": 200"),
+        TINY_CONFIG.replace("\"upsample_rates\": [10, 6]", "\"upsample_rates\": [8, 8]"),
+        TINY_CONFIG.replace("\"h\": 50", "\"hi\": 50"),
+        TINY_CONFIG.replace("\"h\": 50", "\"h\": 0"),
+        TINY_CONFIG.replace("\"h\": 50", "\"h\": 178"),
+    ] {
+        assert (try parse_config(bad)).is_err()
+    }
+    let huge = Vec.filled<u8>(1_048_577, ' ')
+    assert (try parse_config(huge)).is_err()
+}
+
+test "Kokoro voice language routing refuses Japanese, Chinese and Hindi clearly" {
+    assert voice_language("af_heart")? == .EnglishUS
+    assert voice_language("am_michael")? == .EnglishUS
+    assert voice_language("bf_emma")? == .EnglishGB
+    assert voice_language("bm_george")? == .EnglishGB
+    assert voice_language("ef_dora")? == .Spanish
+    assert voice_language("ff_siwis")? == .French
+    assert voice_language("if_sara")? == .Italian
+    assert voice_language("pf_dora")? == .Portuguese
+
+    for (name, lang) in [("jf_alpha", "Japanese"), ("jm_kumo", "Japanese"),
+        ("zf_xiaoxiao", "Mandarin Chinese"), ("zm_yunxi", "Mandarin Chinese"),
+        ("hf_alpha", "Hindi"), ("hm_omega", "Hindi")] {
+        match try voice_language(name) {
+            .Err(Error { message }) => assert message.contains(lang)
+            .Ok(_) => assert false
+        }
+    }
+    for bad in ["", "af", "ax_heart", "heart", "afheart"] {
+        assert (try voice_language(bad)).is_err()
+    }
+}
+
+test "Kokoro voice .pt loading, style indexing and hostile mutations" {
+    let pt = make_voice_pt(4, 0.25)
+    let v = Voice.load("af_heart", pt)?
+    assert v.name == "af_heart" && v.language == .EnglishUS && v.rows == 4
+    assert v.style_for(1).len() == 256 && v.style_for(1)[0] == 0.25
+    assert v.style_for(0).len() == 256 && v.style_for(999).len() == 256
+
+    // Refused language voice fails even with valid tensor bytes.
+    assert (try Voice.load("jf_alpha", pt)).is_err()
+
+    // Non-finite float inside voice tensor is rejected.
+    let nan_pt = make_voice_pt(1, std.f32.NAN)
+    assert (try Voice.load("af_heart", nan_pt)).is_err()
+
+    // Truncations never trap.
+    for cut in [0u64, 1, 10, 50, pt.len() / 2, pt.len() - 1] {
+        assert (try Voice.load("af_heart", pt.view_of()[0..cut])).is_err()
+    }
+}
+
+test "Kokoro embedded BSD CMUdict unpacks and phonemizes US, GB and Romance cleanly" {
+    let (keys, vals, syms) = unpack_cmudict()?
+    assert keys.len() > 400_000 && vals.len() > 800_000 && syms.len() == 45
+
+    // Minimal vocab covering English US/GB + Romance + punctuation.
+    let cps: Vec<u32> = []
+    for c in " ;:,.!?—…\"()“”'AIOWYQSTabdefghijklmnoprstuvwzæçðŋɑɐɒɔəɛɜɡɪɲɹɾʁʃʊʌʒʤʧˈˌːθβɣʎᵊᵻ\u{0303}".chars() {
+        cps.push(c.to_u64().to_u32())
+    }
+    let en = bie.phon.Phonemizer.load_packed(cps.view_of(), keys.view_of(), vals.view_of(), syms.view_of()) catch {
+        bie.phon.Error { message } => fail Error { message }
+    }
+    // Silent-e -ing fix: staring -> stˈɛɹɪŋ (not stˈɑɹɪŋ from star).
+    let st = en.phonemes("staring")
+    assert st.len() == 1 && st[0] == "stˈɛɹɪŋ"
+    // Single-quote dialogue marks.
+    let dq = en.phonemes("'Hear!'")
+    assert dq.len() == 1 && dq[0].starts_with("“") && dq[0].ends_with("”")
+    // OOV proper names, Greek clusters, soft-c before silent-e, -ation, and abbreviations.
+    for word in ["Hareton", "Tarun", "Brinkley", "godlike", "nanobots", "pleasantest", "womanly"] {
+        let out = en.phonemes(word)
+        assert out.len() == 1 && out[0].len() >= 3
+    }
+    assert en.phonemes("chronometers")[0].starts_with("kɹ")
+    assert en.phonemes("adduce")[0].ends_with("s")
+    assert en.phonemes("personation")[0].contains("ˈAʃən")
+    assert en.phonemes("Kahlo")[0].contains("ɑ")
+    assert en.phonemes("Vol. 2, Ch. 5.")[0].contains("ʧˈæptəɹ")
+    assert !en.phonemes("at 8 p.m. EST.")[0].contains("ˈɛstəm")
+
+    // trim_kokoro preserves natural lead-in at start and keeps 100 ms before soft -54 dB onsets on follow-up chunks.
+    let synth = Vec.filled<f32>(24000, 0.0)
+    for i in 6000..6600 { synth[i] = 0.002 } // -54 dB faint fricative onset at 250 ms
+    for i in 6600..18000 { synth[i] = 0.3 }  // loud vowel body
+    let first: Vec<f32> = []
+    trim_kokoro(synth.view_of(), .End, 1.0, mut first)
+    assert first.len() == 24000 && first[6000] == 0.002
+    let cont: Vec<f32> = [0.0]
+    trim_kokoro(synth.view_of(), .End, 1.0, mut cont)
+    // Follow-up chunk trims to onset (250 ms) minus 100 ms = 150 ms (3600 samples).
+    assert cont.len() == 1 + (24000 - 3600) && cont[1 + 6000 - 3600] == 0.002
+    // British RP phonological layer.
+    let gb = en.phonemes_gb("Water was after new class.")
+    assert gb.len() == 1 && gb[0].contains("wˈɔːtə") && gb[0].contains("wɒz") && gb[0].contains("ˈɑːftə") && gb[0].contains("njˈuː") && gb[0].contains("klˈɑːs")
+
+    // Romance phonemizers emit Kokoro phonemes without dictionaries.
+    for (lang, sample) in [
+        (bie.phon.Language.Spanish, "Buenos días, veinticinco."),
+        (bie.phon.Language.French, "Bonjour, vingt-cinq."),
+        (bie.phon.Language.Italian, "Buongiorno, venticinque."),
+        (bie.phon.Language.Portuguese, "Bom dia, vinte e cinco."),
+    ] {
+        let ph = bie.phon.Phonemizer.load_rules(lang, cps.view_of())
+        let out = ph.phonemes(sample)
+        assert out.len() == 1 && out[0].len() > 8
+    }
+}
+
+test "Kokoro encode_split and halves_kokoro preserve all sounds beyond 510 tokens" {
+    let cfg = parse_config(TINY_CONFIG)?
+    // Build a 650-phoneme string separated by spaces: must split into 2 sequences <= 512 ids with zero lost tokens.
+    let phrase = "həlˈO ".repeat(108)
+    let parts = encode_split(cfg.vocab, phrase)
+    assert parts.len() == 2
+    let total_inner: u64 = 0
+    for p in parts {
+        assert p.len() >= 3 && p.len() <= 512 && p[0] == 0 && p[p.len() - 1] == 0
+        total_inner += p.len() - 2
+    }
+    // Every word "həlˈO" has 5 symbols; 108 words = 540 word symbols + 106 internal spaces = 646.
+    assert total_inner == 646
+    assert parts[0][1] == 50 && parts[1][parts[1].len() - 2] == 31
+
+    // Punctuation-only produces zero spoken chunks.
+    assert encode_split(cfg.vocab, "...   ...").is_empty()
+
+    // Halving preserves `[0, ..., 0]` framing on both halves.
+    let framed = cfg.vocab.encode("həlˈO həlˈO həlˈO həlˈO")
+    let .Some((a, b)) = halves_kokoro(framed.view_of()) else { assert false; return }
+    assert a[0] == 0 && a[a.len() - 1] == 0 && b[0] == 0 && b[b.len() - 1] == 0
+    assert a.len() + b.len() == framed.len() + 1
+}
+
+/// Set BIE_KOKORO_DIR to a downloaded hexgrad/Kokoro-82M folder to check determinism
+/// across thread counts and zero caller heap allocations after warm-up.
+test "Kokoro release: identical float samples across thread counts and zero allocs after warmup" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        check_kokoro_release()?
+    }
+}
+
+priv fn check_kokoro_release() needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    let .Some(dir) = std.sys.Env.var("BIE_KOKORO_DIR") else { return }
+    let cfg = std.sys.Fs.read("$dir/config.json")?
+    let voice = Voice.load("af_heart", std.sys.Fs.read("$dir/voices/af_heart.pt")?)?
+    let k = scope {
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$dir/kokoro-v1_0.pth"))?
+        defer std.ReadMap.close(move map) ?? ()
+        Kokoro.load(cfg, map.view_of())?
+    }
+    let ids = k.config.vocab.encode("həlˈO wˈɜɹld.")
+    let w = Workspace.new()
+    let baseline: Vec<f32> = []
+    provide { Workers(1) } { k.speak(mut w, ids, voice, 1.0, mut baseline)? }
+    assert baseline.len() > 24000
+    let out: Vec<f32> = []
+    out.reserve(baseline.len())
+    for width in [8u64, 4u64, 1u64] {
+        provide { Workers(width) } {
+            out.clear()
+            k.speak(mut w, ids, voice, 1.0, mut out)?
+            out.clear()
+            let before = std.perf.heap_allocs()
+            k.speak(mut w, ids, voice, 1.0, mut out)?
+            assert std.perf.heap_allocs() == before
+            assert out.len() == baseline.len()
+            for i in 0..out.len() { assert out[i].to_bits() == baseline[i].to_bits() }
+        }
+    }
+    // Quantized path is also deterministic across thread counts.
+    k.quantize()
+    baseline.clear()
+    provide { Workers(1) } { k.speak(mut w, ids, voice, 1.0, mut baseline)? }
+    assert baseline.len() > 24000
+    for width in [8u64, 4u64, 1u64] {
+        provide { Workers(width) } {
+            out.clear()
+            k.speak(mut w, ids, voice, 1.0, mut out)?
+            assert out.len() == baseline.len()
+            for i in 0..out.len() { assert out[i].to_bits() == baseline[i].to_bits() }
+        }
+    }
+}
+
+priv fn made_voice(name: str, language: Language) -> Voice {
+    Voice { name: name.clone(), language, rows: 1, pack: Vec.filled<f32>(256, 0.0) }
+}
+
+test "a wrong voice name lists the voices, and a foreign one names its language" {
+    let v = Voices.new([made_voice("af_heart", .EnglishUS), made_voice("bm_george", .EnglishGB)])?
+    assert v.named("BM_George")? == 1
+    assert (try v.named("nope")) is .Err(Error { message }) && message == "there is no voice \"nope\" here, only af_heart, bm_george"
+    assert (try v.named("jf_alpha")) is .Err(Error { message }) && message.contains("Japanese")
+}

@@ -1,0 +1,35 @@
+/// What surrounds the sound of a part.
+///
+/// The model learned from recordings that begin and end in a quiet room. One that begins in the middle of a word it
+/// may pass over as a whole. Around a single word, though, it writes words into the room.
+namespace bie.parakeet
+
+/// Samples of an encoder row: 80 ms.
+priv const ROW: u64 = 1280
+
+/// 0.32 s of hush on either side.
+priv const EDGE: u64 = 4*ROW
+
+/// 10 ms each. A shorter part gets silence after it.
+priv const LEAST_FRAMES: u64 = 10
+
+/// How much hush `pcm` needs on either side: some if it lasts a second and begins or ends loudly.
+priv fn edge_of(pcm: [f32]) -> u64 {
+    if pcm.len() < 16000 || pcm.len()+2*EDGE > 409600 { return 0 }
+    let whole = mean_square(pcm)
+    if mean_square(pcm[0..ROW]) > 0.05*whole || mean_square(pcm[pcm.len()-ROW..]) > 0.05*whole { EDGE } else { 0 }
+}
+
+priv fn mean_square(x: [f32]) -> f64 {
+    let sum: f64 = 0.0
+    for v in x { sum += v.to_f64()*v.to_f64() }
+    sum/x.len().to_f64()
+}
+
+/// Noise as faint as that of a quiet room, the same every time.
+@overflow(wrap)
+priv fn hush(i: u64) -> f32 {
+    let x = i*0x9e3779b97f4a7c15
+    x = (x ^ (x >> 29))*0xbf58476d1ce4e5b9
+    ((x >> 40).to_f32()/16777216.0-0.5)*0.0003
+}

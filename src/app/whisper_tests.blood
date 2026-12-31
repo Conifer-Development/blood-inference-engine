@@ -1,0 +1,33 @@
+namespace bie.app
+
+test "Whisper folder takes precedence over Kitten and Parakeet filenames" {
+    provide { Sandbox } {
+        std.sys.Fs.make_dir_all("/wh")?
+        std.sys.Fs.write("/wh/model.safetensors",std.bytes.of_str("bad weights"))?
+        for (size,count) in [(51864u64,1u64),(51865,99),(51866,100)] {
+            std.sys.Fs.write("/wh/config.json",std.bytes.of_str("{\"model_type\":\"whisper\",\"vocab_size\":$size}"))?
+            assert family_at("/wh") == .Some(.Whisper(count))
+            assert !is_kitten("/wh")
+            std.sys.Fs.write("/wh/vocab.json",std.bytes.of_str("{}"))?
+            assert !is_kitten("/wh")
+            assert family_at("/wh") == .Some(.Whisper(count))
+        }
+        let r = run_with(["transcribe","/wh","/unknown","--mmproj","m"],"",false)?
+        assert r.code == 2 && r.err.contains("its own encoder")
+        assert parse_args(["transcribe","/wh","/sound","--translate"])?.translate
+    }
+}
+
+test "Whisper checks the requested language and prompt before queuing" {
+    let f = Family.Whisper(99)
+    assert f.hints("FR-ca","Bonjour")? == bie.hear.Hints { language: "fr", context: "Bonjour" }
+    assert f.hints("German","")?.language == "de"
+    assert f.hints("auto","")?.language == ""
+    assert (try f.hints("unknown","")).is_err()
+    assert (try f.hints("yue","")).is_err()
+    assert Family.Whisper(100).hints("Cantonese","")?.language == "yue"
+    assert (try Family.Whisper(1).hints("de","")).is_err()
+    assert Family.Whisper(1).hints("en-US","")?.language == "en"
+    let long = std.text.join(["words" for _ in 0..2000u64],"")
+    assert (try f.hints("en",long)).is_err()
+}

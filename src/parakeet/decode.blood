@@ -5,7 +5,7 @@ priv struct Table { unit: bie.kernel.Unit, q: Vec<u8>, scale: Vec<f32>, offset: 
 priv struct Cell { input: Table, recurrent: Table }
 
 pub struct Front {
-    priv filter: Bank, priv pieces: Vec<str>, priv embedding: Table
+    priv filter: bie.audio.NemoBank, priv pieces: Vec<str>, priv embedding: Table
     priv cells: Vec<Cell>, priv projection: Table, priv joint: Table
 }
 
@@ -13,6 +13,8 @@ pub struct Scratch {
     priv scoring: bool = false
     priv scores: Vec<f64> = []
     priv padded: Vec<f32> = []
+    /// Rows of hush before the sound.
+    priv lead: u64 = 0
 }
 pub fn Scratch.new() -> Scratch { Scratch {} }
 
@@ -68,7 +70,9 @@ priv fn front(f: Index, config: [u8], weights: [u8]) -> Front fails { Error } {
 }
 
 pub fn Front.features(f: Front, pcm: [f32], mut s: Scratch, mut features: Vec<f32>) fails { Error } {
-    analyze(f.filter, pcm, mut s.padded, mut features)?
+    let edge = edge_of(pcm)
+    s.lead = edge/ROW
+    analyze(f.filter, pcm, edge, mut s.padded, mut features)?
 }
 
 @inline(always)
@@ -107,10 +111,62 @@ priv fn decoder_sum(unit: bie.kernel.Unit, q: [u8], w: [u8], offset: i32) -> i32
     (a+b).reduce_add()+offset
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn decoder_sum4_wide(q16: [u8], w0: [u8], w1: [u8], w2: [u8], w3: [u8]) -> (i32, i32, i32, i32) {
+    let z = std.simd.i32x8.splat(0)
+    let (a0, b0, a1, b1) = (z, z, z, z)
+    let (a2, b2, a3, b3) = (z, z, z, z)
+    for i in 0..20u64 {
+        let x0 = std.simd.i16x16.load(q16, i * 64)
+        let x1 = std.simd.i16x16.load(q16, i * 64 + 32)
+        a0 += std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load(w0, i * 32)), x0)
+        b0 += std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load(w0, i * 32 + 16)), x1)
+        a1 += std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load(w1, i * 32)), x0)
+        b1 += std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load(w1, i * 32 + 16)), x1)
+        a2 += std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load(w2, i * 32)), x0)
+        b2 += std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load(w2, i * 32 + 16)), x1)
+        a3 += std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load(w3, i * 32)), x0)
+        b3 += std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load(w3, i * 32 + 16)), x1)
+    }
+    ((a0 + b0).reduce_add(), (a1 + b1).reduce_add(), (a2 + b2).reduce_add(), (a3 + b3).reduce_add())
+}
+
 @overflow(wrap)
 priv fn matvec(m: Table, x: [f32], mut y: [f32], add: bool, start: u64) {
     let q: [u8; 640] = [0; 640]
     let scale = encode_row(x, mut q, m.unit is .Sdot)
+    if m.unit is .Madd || m.unit is .Pairs {
+        let q16: [u8; 1280] = [0; 1280]
+        for i in 0..40u64 {
+            std.simd.i16x16.store(std.simd.i16x16.widen_u8(std.simd.u8x16.load(q, i * 16)), mut q16, i * 32)
+        }
+        let wv = m.q.view_of()
+        let j: u64 = 0
+        while j + 4 <= y.len() {
+            let r = start + j
+            let (s0, s1, s2, s3) = decoder_sum4_wide(
+                q16,
+                wv[r * 640..r * 640 + 640],
+                wv[(r + 1) * 640..(r + 1) * 640 + 640],
+                wv[(r + 2) * 640..(r + 2) * 640 + 640],
+                wv[(r + 3) * 640..(r + 3) * 640 + 640],
+            )
+            y[j] = (s0 + m.offset[r]).to_f32() * (m.scale[r] * scale) + m.bias[r] + (if add { y[j] } else { 0.0 })
+            y[j + 1] = (s1 + m.offset[r + 1]).to_f32() * (m.scale[r + 1] * scale) + m.bias[r + 1] + (if add { y[j + 1] } else { 0.0 })
+            y[j + 2] = (s2 + m.offset[r + 2]).to_f32() * (m.scale[r + 2] * scale) + m.bias[r + 2] + (if add { y[j + 2] } else { 0.0 })
+            y[j + 3] = (s3 + m.offset[r + 3]).to_f32() * (m.scale[r + 3] * scale) + m.bias[r + 3] + (if add { y[j + 3] } else { 0.0 })
+            j += 4
+        }
+        while j < y.len() {
+            let r = start + j
+            let w = wv[r * 640..r * 640 + 640]
+            let sum = decoder_sum(m.unit, q, w, m.offset[r])
+            y[j] = sum.to_f32() * (m.scale[r] * scale) + m.bias[r] + (if add { y[j] } else { 0.0 })
+            j += 1
+        }
+        return
+    }
     for j in 0..y.len() {
         let r = start+j
         let w = m.q.view_of()[r*640..r*640+640]
@@ -166,7 +222,7 @@ priv fn advance(token: u64, duration: u64, mut count: u64) -> u64 {
 }
 
 /// Cache the prediction across blanks. Only a label changes either LSTM.
-/// Emission times index 80 ms encoder rows, including duration-zero repeats.
+/// Emission times index 80 ms encoder rows of the sound, including duration-zero repeats.
 pub fn Front.decode(f: Front, rows: [f32], mut s: Scratch, mut ids: Vec<u32>, mut frames: Vec<u32>)
     needs { std.tasks.Tasks } fails { Error }
 {
@@ -185,6 +241,7 @@ pub fn Front.decode(f: Front, rows: [f32], mut s: Scratch, mut ids: Vec<u32>, mu
     let count: u64 = 0
     let token: u64 = 8192
     let update = true
+    let gap = Gap { from: 0 }
     while t < n {
         if update { predict(f, token, mut hidden, mut state, mut prediction) }
         for j in 0..640u64 { x[j] = std.num.max(0.0, rows[t*640+j]+prediction[j]) }
@@ -195,12 +252,25 @@ pub fn Front.decode(f: Front, rows: [f32], mut s: Scratch, mut ids: Vec<u32>, mu
         }
         token = best(logits[0..8193])
         update = token != 8192
-        if update {
+        let duration = best(logits[8193..8198])
+        if !update {
+            gap.watch(logits[0..8193], t, duration)
+            t += advance(token, duration, mut count)
+            let .Some(lost) = gap.lost(t, n, ids.is_empty()) else { continue }
+            token = lost.label
+            update = true
             ids.push(token.to_u32())
-            frames.push(t.to_u32())
-            if s.scoring { s.scores.push(bie.hear.logprob(logits[0..8193], token)) }
+            frames.push(std.u64.saturating_sub(lost.row, s.lead).to_u32())
+            if s.scoring { s.scores.push(lost.score) }
+            t = lost.row+std.num.max(1u64, lost.duration)
+            gap = Gap { from: t }
+            continue
         }
-        t += advance(token, best(logits[8193..8198]), mut count)
+        ids.push(token.to_u32())
+        frames.push(std.u64.saturating_sub(t, s.lead).to_u32())
+        if s.scoring { s.scores.push(bie.hear.logprob(logits[0..8193], token)) }
+        t += advance(token, duration, mut count)
+        gap = Gap { from: t }
     }
 }
 

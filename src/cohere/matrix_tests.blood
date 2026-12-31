@@ -1,0 +1,114 @@
+namespace bie.cohere
+
+/// Scalar reference implementation of the exact quantized matrix product for cross-unit verification.
+priv fn matmul_scalar_ref(m: Matrix, x: [f32], n: u64, mut y: [f32], add: bool) {
+    let c = m.c
+    let d = m.d
+    let tile = panel_width(m.unit)
+    let step = tile * 4
+    let q: [u8; 4096] = [0; 4096]
+    for t in 0..n {
+        let zero: i32 = 0
+        let sc = encode_input_row(x[t * c..(t + 1) * c], mut q, false, mut zero)
+        for r in 0..d {
+            let base = (r / tile) * tile * c + (r % tile) * 4
+            let acc: i32 = 0
+            for j in 0..c / 4 {
+                let wb = base + j * step
+                for k in 0..4u64 {
+                    acc += q[j * 4 + k].to_i32() * m.bytes[wb + k].to_i8().to_i32()
+                }
+            }
+            let sum = acc + m.offset[r] * zero
+            let val = sum.to_f32().fma(m.scale[r] * sc, m.bias[r])
+            let at = t * d + r
+            y[at] = if add { y[at] + val } else { val }
+        }
+    }
+}
+
+test "quantized matrix gives exact same bits across Dot, Madd, Sdot, scalar, batch sizes, and threads" {
+    let c: u64 = 64
+    let d: u64 = 37 // non-multiple of 32 and 8 to test tail handling!
+    let w = Vec.filled<f32>(d * c, 0.0)
+    let bias = Vec.filled<f32>(d, 0.0)
+    for r in 0..d {
+        bias[r] = ((r * 13 + 5) % 19).to_f32() * 0.03 - 0.25
+        for j in 0..c {
+            w[r * c + j] = (((r * 31 + j * 17 + 7) % 97).to_f32() - 48.0) * 0.002
+        }
+    }
+    let n: u64 = 11
+    let x = Vec.filled<f32>(n * c, 0.0)
+    for t in 0..n {
+        for j in 0..c {
+            x[t * c + j] = (((t * 23 + j * 11 + 3) % 83).to_f32() - 41.0) * 0.05
+        }
+    }
+    let m_dot = Matrix.alloc(.Dot, c, d, bias.clone())
+    m_dot.quantize_rows(0, w, 0.5)?
+    let m_madd = Matrix.alloc(.Madd, c, d, bias.clone())
+    m_madd.quantize_rows(0, w, 0.5)?
+    let m_sdot = Matrix.alloc(.Sdot, c, d, bias.clone())
+    m_sdot.quantize_rows(0, w, 0.5)?
+
+    let ref_y = Vec.filled<f32>(n * d, 0.0)
+    matmul_scalar_ref(m_dot, x, n, mut ref_y, false)
+
+    for m in [m_dot.clone(), m_madd, m_sdot] {
+        // Batched local
+        let y_bat = Vec.filled<f32>(n * d, 0.0)
+        matmul_local(m, x, mut y_bat, false)
+        assert y_bat == ref_y
+        // Row-by-row n=1 GEMV must match batched bit-for-bit
+        for t in 0..n {
+            let y1 = Vec.filled<f32>(d, 0.0)
+            matmul_local(m, x[t * c..(t + 1) * c], mut y1, false)
+            assert y1.view_of() == ref_y[t * d..(t + 1) * d]
+        }
+        // Threaded small batch and wide batch
+        provide { std.tasks.PoolTasks } {
+            let y_par = Vec.filled<f32>(n * d, 0.0)
+            matmul(m, x, n, mut y_par, false)
+            assert y_par == ref_y
+            let y_one = Vec.filled<f32>(d, 0.0)
+            matmul(m, x[..c], 1, mut y_one, false)
+            assert y_one.view_of() == ref_y[..d]
+        }
+    }
+    // Packed dot path must match scalar ref bit-for-bit
+    let stride = pitch8(c)
+    let q = Vec.filled<u8>((n + 7) / 8 * stride, 0)
+    for a in 0..(n + 7) / 8 {
+        let t = a * 8
+        pack_eight(c, x[t * c..std.num.min(n, t + 8) * c], mut q[a * stride..(a + 1) * stride])
+    }
+    provide { std.tasks.PoolTasks } {
+        let y_pk = Vec.filled<f32>(n * d, 0.0)
+        let scratch: Vec<f32> = []
+        matmul_packed_dot_scratch(m_dot, q, n, mut y_pk, false, mut scratch)
+        assert y_pk == ref_y
+    }
+}
+
+test "quantized matrix accuracy is close to exact float32 matmul" {
+    let c: u64 = 128
+    let d: u64 = 64
+    let w = Vec.filled<f32>(d * c, 0.0)
+    let b = Vec.filled<f32>(d, 0.0)
+    let x = Vec.filled<f32>(c, 0.0)
+    for j in 0..c { x[j] = ((j * 19 + 3) % 53).to_f32() / 26.0 - 1.0 }
+    for r in 0..d {
+        b[r] = 0.01 * r.to_f32()
+        for j in 0..c { w[r * c + j] = (((r * 13 + j * 7) % 41).to_f32() / 20.0 - 1.0) * 0.002 }
+    }
+    let m = Matrix.alloc(.Dot, c, d, b.clone())
+    m.quantize_rows(0, w, 1.0)?
+    let y = Vec.filled<f32>(d, 0.0)
+    matmul_local(m, x, mut y, false)
+    for r in 0..d {
+        let exact = b[r]
+        for j in 0..c { exact = w[r * c + j].fma(x[j], exact) }
+        assert (y[r] - exact).abs() < 0.005
+    }
+}

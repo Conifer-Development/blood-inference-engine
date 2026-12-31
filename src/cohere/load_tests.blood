@@ -1,0 +1,182 @@
+namespace bie.cohere
+
+/// Builds a tiny valid F32 safetensors byte buffer for testing the loader and full forward pass.
+priv fn build_safetensors(tensors: [(str, Vec<u64>, Vec<f32>)]) -> Vec<u8> {
+    let hdr = std.bytes.Bytes.new()
+    hdr.push_str("{")
+    let off: u64 = 0
+    for i in 0..tensors.len() {
+        let (name, shape, data) = tensors[i]
+        let bytes = data.len() * 4
+        if i > 0 { hdr.push_str(",") }
+        std.json.push_str(mut hdr, name)
+        hdr.push_str(r#":{"dtype":"F32","shape":["#)
+        for j in 0..shape.len() {
+            if j > 0 { hdr.push_str(",") }
+            hdr.push_u64(shape[j])
+        }
+        hdr.push_str(r#"],"data_offsets":["#)
+        hdr.push_u64(off)
+        hdr.push_str(",")
+        hdr.push_u64(off + bytes)
+        hdr.push_str("]}")
+        off += bytes
+    }
+    hdr.push_str("}")
+    let out = std.bytes.Bytes.with_capacity(8 + hdr.len() + off)
+    out.push_u64_le(hdr.len())
+    out.push_bytes(hdr.view_of())
+    for (_, _, data) in tensors {
+        for v in data { out.push_u32_le(v.to_bits()) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn tiny_fill(n: u64, seed: u64, scale: f32) -> Vec<f32> {
+    let v = Vec.filled<f32>(n, 0.0)
+    for i in 0..n { v[i] = (((i * 29 + seed * 17 + 7) % 31).to_f32() - 15.0) * scale }
+    v
+}
+priv fn tiny_ones(n: u64) -> Vec<f32> { Vec.filled<f32>(n, 1.0) }
+priv fn tiny_zeros(n: u64) -> Vec<f32> { Vec.filled<f32>(n, 0.0) }
+
+/// Generates a complete tiny Cohere Transcribe 2 safetensors checkpoint (D_enc=32, I_enc=32, L_enc=1,
+/// D_dec=32, I_dec=32, L_dec=1, H_enc=2, H_dec=2, KV_dec=1, V=32, sub_ch=32, K=5) with small deterministic weights.
+fn tiny_checkpoint(with_align: bool) -> (str, str, str, Vec<u8>) {
+    let cfg = if with_align {
+        r#"{"model_type":"cohere_asr_v2","encoder_config":{"hidden_size":32,"num_hidden_layers":1,"num_attention_heads":2,"intermediate_size":32,"rms_norm_eps":1e-6,"rope_parameters":{"rope_theta":10000.0},"conv_kernel_size":5,"subsampling_conv_channels":32},"decoder_config":{"vocab_size":32,"hidden_size":32,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":16,"intermediate_size":32,"rms_norm_eps":1e-6,"rope_parameters":{"rope_theta":10000.0},"max_position_embeddings":64,"pad_token_id":2,"bos_token_id":4,"eos_token_id":3,"encoder_hidden_size":32},"tie_word_embeddings":true,"decoder_start_token_id":12,"alignment_head_config":{"word_timestamp_layer":0,"vocab_size":16,"word_boundary_layer":0,"hidden_size":32,"kernel_size":5,"word_boundary_dilations":[1,2]}}"#
+    } else {
+        r#"{"model_type":"cohere_asr_v2","encoder_config":{"hidden_size":32,"num_hidden_layers":1,"num_attention_heads":2,"intermediate_size":32,"rms_norm_eps":1e-6,"rope_parameters":{"rope_theta":10000.0},"conv_kernel_size":5,"subsampling_conv_channels":32},"decoder_config":{"vocab_size":32,"hidden_size":32,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":16,"intermediate_size":32,"rms_norm_eps":1e-6,"rope_parameters":{"rope_theta":10000.0},"max_position_embeddings":64,"pad_token_id":2,"bos_token_id":4,"eos_token_id":3,"encoder_hidden_size":32},"tie_word_embeddings":true,"decoder_start_token_id":12}"#
+    }
+    let tok = r#"{"added_tokens":[{"id":0,"content":"<unk>","special":true},{"id":1,"content":"<|nospeech|>","special":true},{"id":2,"content":"<pad>","special":true},{"id":3,"content":"<|endoftext|>","special":true},{"id":4,"content":"<|startoftranscript|>","special":true},{"id":5,"content":"<|pnc|>","special":true},{"id":6,"content":"<|startofcontext|>","special":true},{"id":7,"content":"<|verbatim|>","special":true},{"id":8,"content":"<|clean|>","special":true},{"id":9,"content":"<|unklang|>","special":true},{"id":10,"content":"<|en|>","special":true}],"model":{"type":"BPE","vocab":{"<unk>":0,"<|nospeech|>":1,"<pad>":2,"<|endoftext|>":3,"<|startoftranscript|>":4,"<|pnc|>":5,"<|startofcontext|>":6,"<|verbatim|>":7,"<|clean|>":8,"<|unklang|>":9,"<|en|>":10,"▁":12,"▁hi":13,"▁there":14}}}"#
+    let atok = r#"{"model":{"type":"BPE","vocab":{"<unk>":0,"▁":1,"h":2,"i":3,"▁h":4,"▁hi":5,"t":6,"e":7,"r":8,"▁t":9,"▁th":10,"▁the":11,"▁ther":12,"▁there":13},"merges":[["▁","h"],["▁h","i"],["▁","t"],["▁t","h"],["▁th","e"],["▁the","r"],["▁ther","e"]]}}"#
+
+    let ts: Vec<(str, Vec<u64>, Vec<f32>)> = [
+        ("encoder.pre_encode.conv.0.weight", [32, 1, 3, 3], tiny_fill(288, 1, 0.02)),
+        ("encoder.pre_encode.conv.0.bias", [32], tiny_zeros(32)),
+        ("encoder.pre_encode.conv.2.weight", [32, 1, 3, 3], tiny_fill(288, 2, 0.02)),
+        ("encoder.pre_encode.conv.2.bias", [32], tiny_zeros(32)),
+        ("encoder.pre_encode.conv.3.weight", [32, 32, 1, 1], tiny_fill(1024, 3, 0.02)),
+        ("encoder.pre_encode.conv.3.bias", [32], tiny_zeros(32)),
+        ("encoder.pre_encode.conv.5.weight", [32, 1, 3, 3], tiny_fill(288, 4, 0.02)),
+        ("encoder.pre_encode.conv.5.bias", [32], tiny_zeros(32)),
+        ("encoder.pre_encode.conv.6.weight", [32, 32, 1, 1], tiny_fill(1024, 5, 0.02)),
+        ("encoder.pre_encode.conv.6.bias", [32], tiny_zeros(32)),
+        ("encoder.pre_encode.out.weight", [32, 512], tiny_fill(32 * 512, 6, 0.01)),
+        ("encoder.pre_encode.out.bias", [32], tiny_zeros(32)),
+        ("encoder.final_norm.weight", [32], tiny_ones(32)),
+        ("encoder.layers.0.norm_feed_forward1.weight", [32], tiny_ones(32)),
+        ("encoder.layers.0.feed_forward1.gate_proj.weight", [32, 32], tiny_fill(1024, 7, 0.02)),
+        ("encoder.layers.0.feed_forward1.gate_proj.bias", [32], tiny_zeros(32)),
+        ("encoder.layers.0.feed_forward1.up_proj.weight", [32, 32], tiny_fill(1024, 8, 0.02)),
+        ("encoder.layers.0.feed_forward1.up_proj.bias", [32], tiny_zeros(32)),
+        ("encoder.layers.0.feed_forward1.down_proj.weight", [32, 32], tiny_fill(1024, 9, 0.02)),
+        ("encoder.layers.0.feed_forward1.down_proj.bias", [32], tiny_zeros(32)),
+        ("encoder.layers.0.norm_self_att.weight", [32], tiny_ones(32)),
+        ("encoder.layers.0.self_attn.linear_q.weight", [32, 32], tiny_fill(1024, 10, 0.02)),
+        ("encoder.layers.0.self_attn.linear_k.weight", [32, 32], tiny_fill(1024, 11, 0.02)),
+        ("encoder.layers.0.self_attn.linear_v.weight", [32, 32], tiny_fill(1024, 12, 0.02)),
+        ("encoder.layers.0.self_attn.q_norm.weight", [16], tiny_ones(16)),
+        ("encoder.layers.0.self_attn.k_norm.weight", [16], tiny_ones(16)),
+        ("encoder.layers.0.self_attn.linear_out.weight", [32, 32], tiny_fill(1024, 13, 0.02)),
+        ("encoder.layers.0.self_attn.linear_out.bias", [32], tiny_zeros(32)),
+        ("encoder.layers.0.norm_conv.weight", [32], tiny_ones(32)),
+        ("encoder.layers.0.conv.pointwise_conv1.weight", [64, 32, 1], tiny_fill(2048, 14, 0.02)),
+        ("encoder.layers.0.conv.pointwise_conv1.bias", [64], tiny_zeros(64)),
+        ("encoder.layers.0.conv.depthwise_conv.weight", [32, 1, 5], tiny_fill(160, 15, 0.02)),
+        ("encoder.layers.0.conv.depthwise_conv.bias", [32], tiny_zeros(32)),
+        ("encoder.layers.0.conv.batch_norm.weight", [32], tiny_ones(32)),
+        ("encoder.layers.0.conv.batch_norm.bias", [32], tiny_zeros(32)),
+        ("encoder.layers.0.conv.batch_norm.running_mean", [32], tiny_zeros(32)),
+        ("encoder.layers.0.conv.batch_norm.running_var", [32], tiny_ones(32)),
+        ("encoder.layers.0.conv.pointwise_conv2.weight", [32, 32, 1], tiny_fill(1024, 16, 0.02)),
+        ("encoder.layers.0.conv.pointwise_conv2.bias", [32], tiny_zeros(32)),
+        ("encoder.layers.0.norm_feed_forward2.weight", [32], tiny_ones(32)),
+        ("encoder.layers.0.feed_forward2.gate_proj.weight", [32, 32], tiny_fill(1024, 17, 0.02)),
+        ("encoder.layers.0.feed_forward2.gate_proj.bias", [32], tiny_zeros(32)),
+        ("encoder.layers.0.feed_forward2.up_proj.weight", [32, 32], tiny_fill(1024, 18, 0.02)),
+        ("encoder.layers.0.feed_forward2.up_proj.bias", [32], tiny_zeros(32)),
+        ("encoder.layers.0.feed_forward2.down_proj.weight", [32, 32], tiny_fill(1024, 19, 0.02)),
+        ("encoder.layers.0.feed_forward2.down_proj.bias", [32], tiny_zeros(32)),
+        ("transf_decoder._decoder.encoder_bridge.weight", [32, 32], tiny_fill(1024, 20, 0.02)),
+        ("transf_decoder._decoder.embedding.token_embedding.weight", [32, 32], tiny_fill(1024, 21, 0.02)),
+        ("transf_decoder._decoder.final_norm.weight", [32], tiny_ones(32)),
+        ("transf_decoder._decoder.layers.0.self_norm.weight", [32], tiny_ones(32)),
+        ("transf_decoder._decoder.layers.0.self_attention.q_proj.weight", [32, 32], tiny_fill(1024, 22, 0.02)),
+        ("transf_decoder._decoder.layers.0.self_attention.k_proj.weight", [16, 32], tiny_fill(512, 23, 0.02)),
+        ("transf_decoder._decoder.layers.0.self_attention.v_proj.weight", [16, 32], tiny_fill(512, 24, 0.02)),
+        ("transf_decoder._decoder.layers.0.self_attention.q_norm.weight", [16], tiny_ones(16)),
+        ("transf_decoder._decoder.layers.0.self_attention.k_norm.weight", [16], tiny_ones(16)),
+        ("transf_decoder._decoder.layers.0.self_attention.o_proj.weight", [32, 32], tiny_fill(1024, 25, 0.02)),
+        ("transf_decoder._decoder.layers.0.cross_norm.weight", [32], tiny_ones(32)),
+        ("transf_decoder._decoder.layers.0.cross_attention.q_proj.weight", [32, 32], tiny_fill(1024, 26, 0.02)),
+        ("transf_decoder._decoder.layers.0.cross_attention.k_proj.weight", [32, 32], tiny_fill(1024, 27, 0.02)),
+        ("transf_decoder._decoder.layers.0.cross_attention.v_proj.weight", [32, 32], tiny_fill(1024, 28, 0.02)),
+        ("transf_decoder._decoder.layers.0.cross_attention.q_norm.weight", [16], tiny_ones(16)),
+        ("transf_decoder._decoder.layers.0.cross_attention.k_norm.weight", [16], tiny_ones(16)),
+        ("transf_decoder._decoder.layers.0.cross_attention.o_proj.weight", [32, 32], tiny_fill(1024, 29, 0.02)),
+        ("transf_decoder._decoder.layers.0.ffn_norm.weight", [32], tiny_ones(32)),
+        ("transf_decoder._decoder.layers.0.ffn.gate_proj.weight", [32, 32], tiny_fill(1024, 30, 0.02)),
+        ("transf_decoder._decoder.layers.0.ffn.up_proj.weight", [32, 32], tiny_fill(1024, 31, 0.02)),
+        ("transf_decoder._decoder.layers.0.ffn.down_proj.weight", [32, 32], tiny_fill(1024, 32, 0.02)),
+    ]
+    if with_align {
+        ts.push(("aux_ctc.heads.0.net.1.weight", [16, 32, 1], tiny_fill(16 * 32, 33, 0.02)))
+        ts.push(("aux_ctc.heads.0.net.1.bias", [16], tiny_zeros(16)))
+        ts.push(("aux_ctc.boundary_head.enc_proj.weight", [32, 32], tiny_fill(1024, 34, 0.02)))
+        ts.push(("aux_ctc.boundary_head.enc_proj.bias", [32], tiny_zeros(32)))
+        ts.push(("aux_ctc.boundary_head.sub", [8, 32], tiny_fill(256, 35, 0.02)))
+        ts.push(("aux_ctc.boundary_head.mel_proj.weight", [32, 128, 5], tiny_fill(32 * 128 * 5, 36, 0.01)))
+        ts.push(("aux_ctc.boundary_head.mel_proj.bias", [32], tiny_zeros(32)))
+        for b in 0..2u64 {
+            ts.push(("aux_ctc.boundary_head.blocks.$b.norm.weight", [32], tiny_ones(32)))
+            ts.push(("aux_ctc.boundary_head.blocks.$b.norm.bias", [32], tiny_zeros(32)))
+            ts.push(("aux_ctc.boundary_head.blocks.$b.conv.weight", [32, 32, 5], tiny_fill(32 * 32 * 5, 40 + b, 0.01)))
+            ts.push(("aux_ctc.boundary_head.blocks.$b.conv.bias", [32], tiny_zeros(32)))
+            ts.push(("aux_ctc.boundary_head.blocks.$b.pw.weight", [32, 32, 1], tiny_fill(1024, 50 + b, 0.02)))
+            ts.push(("aux_ctc.boundary_head.blocks.$b.pw.bias", [32], tiny_zeros(32)))
+        }
+        ts.push(("aux_ctc.boundary_head.out.weight", [2, 32, 1], tiny_fill(64, 60, 0.02)))
+        ts.push(("aux_ctc.boundary_head.out.bias", [2], tiny_zeros(2)))
+    }
+    (cfg, tok, atok, build_safetensors(ts))
+}
+
+test "loads tiny checkpoint via streaming pread and rejects truncated files" {
+    provide { std.sys.MemFs } {
+        provide { std.tasks.PoolTasks } {
+            let (cfg, tok, atok, bytes) = tiny_checkpoint(true)
+            std.sys.Fs.write("/tiny.safetensors", bytes)?
+            let fd = std.sys.Fs.open("/tiny.safetensors", .ReadNonBlock)?
+            defer std.sys.Fs.close(move fd) ?? ()
+            let m = load_model(std.bytes.of_str(cfg), [], [], std.bytes.of_str(tok), std.bytes.of_str(atok), fd)?
+            assert m.encoder.layers.len() == 1 && m.decoder.layers.len() == 1
+            assert m.align.is_some() && m.align_tok.is_some()
+            assert contents(fd)?.len() > 60
+
+            // Truncated safetensors must fail cleanly
+            std.sys.Fs.write("/bad.safetensors", bytes[..bytes.len() / 2].to_vec())?
+            let bad_fd = std.sys.Fs.open("/bad.safetensors", .ReadNonBlock)?
+            defer std.sys.Fs.close(move bad_fd) ?? ()
+            assert (try load_model(std.bytes.of_str(cfg), [], [], std.bytes.of_str(tok), std.bytes.of_str(atok), bad_fd)).is_err()
+
+            // Non-finite weight in safetensors must fail cleanly
+            let nan_bytes = bytes.clone()
+            let hdr_len = std.bytes.load_u64_le(nan_bytes, 0)
+            let p = 8 + hdr_len
+            nan_bytes[p] = 0x00; nan_bytes[p + 1] = 0x00; nan_bytes[p + 2] = 0xC0; nan_bytes[p + 3] = 0x7F
+            std.sys.Fs.write("/nan.safetensors", nan_bytes)?
+            let nan_fd = std.sys.Fs.open("/nan.safetensors", .ReadNonBlock)?
+            defer std.sys.Fs.close(move nan_fd) ?? ()
+            assert (try load_model(std.bytes.of_str(cfg), [], [], std.bytes.of_str(tok), std.bytes.of_str(atok), nan_fd)).is_err()
+
+            // Wrong tensor shape (decoder hidden_size mismatch with weights) must fail cleanly
+            let wrong_cfg = cfg.replace(r#""hidden_size":32,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":16"#, r#""hidden_size":64,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":32"#)
+            assert (try load_model(std.bytes.of_str(wrong_cfg), [], [], std.bytes.of_str(tok), std.bytes.of_str(atok), fd)).is_err()
+
+            // Oversized intermediate_size (> 4096) rejected cleanly at config parse
+            let huge_cfg = cfg.replace(r#""intermediate_size":32"#, r#""intermediate_size":8192"#)
+            assert (try load_model(std.bytes.of_str(huge_cfg), [], [], std.bytes.of_str(tok), std.bytes.of_str(atok), fd)).is_err()
+        }
+    }
+}

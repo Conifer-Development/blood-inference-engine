@@ -10,9 +10,12 @@ fn tiles_of(t: DType, w: [u8], cols: u64) -> Vec<u8> {
 }
 
 /// `matmul` and `ready_rows` over tiles of `w`, for several thread counts.
-fn stored_matches(t: DType, u: Unit, w: [u8], rows: u64, cols: u64, x: [f32], n: u64) -> bool needs { std.tasks.Tasks } {
+fn stored_matches(t: DType, u: Unit, w: [u8], rows: u64, cols: u64, x: [f32], n: u64) -> bool needs { std.tasks.Tasks } { stored_matches_on(t, u, u, w, rows, cols, x, n) }
+
+/// The same with tiles for `made`, on a machine that prefers `u`.
+fn stored_matches_on(t: DType, made: Unit, u: Unit, w: [u8], rows: u64, cols: u64, x: [f32], n: u64) -> bool needs { std.tasks.Tasks } {
     let want = twin_matmul(t, w, rows, cols, x, n)
-    let .Some(form) = t.tiled(u) else { return false }
+    let .Some(form) = t.tiled(made) else { return false }
     let tiles = tiles_of(form, w, cols)
     let s = scratch_for(u)
     for threads in [1u64, 2, 7] {
@@ -66,16 +69,27 @@ test "extreme weights and inputs don't overflow in stored tiles" {
                     }
                     let x: Vec<f32> = Vec.filled(n * cols, sign * 3.0)
                     assert stored_matches(t, u, w, rows, cols, x, n)
+                    // Alternating signed extremes: +127/-127 inputs against -128/+127 or 0xF0/0x0F weights.
+                    let alt: Vec<f32> = Vec.filled(n * cols, 0.0)
+                    for i in 0..alt.len() { alt[i] = if i % 2 == 0 { sign * 3.0 } else { -sign * 3.0 } }
+                    assert stored_matches(t, u, w, rows, cols, alt, n)
+                    for b in 0..rows * cols / 32 {
+                        let base = b * t.block_bytes() + 2
+                        for j in 0..t.block_bytes() - 2 {
+                            w[base + j] = if j % 2 == 0 { fill } else { fill ^ 0xFF }
+                        }
+                    }
+                    assert stored_matches(t, u, w, rows, cols, alt, n)
                 }
             }
         }
     }
 }
 
-const STORED_K: [(DType, Unit); 9] = [
-    (.Q4_K, .Dot), (.Q4_K, .Madd), (.Q4_K, .Sdot),
-    (.Q5_K, .Dot), (.Q5_K, .Madd), (.Q5_K, .Sdot),
-    (.Q6_K, .Dot), (.Q6_K, .Madd), (.Q6_K, .Sdot),
+const STORED_K: [(DType, Unit); 12] = [
+    (.Q4_K, .Dot), (.Q4_K, .Madd), (.Q4_K, .Pairs), (.Q4_K, .Sdot),
+    (.Q5_K, .Dot), (.Q5_K, .Madd), (.Q5_K, .Pairs), (.Q5_K, .Sdot),
+    (.Q6_K, .Dot), (.Q6_K, .Madd), (.Q6_K, .Pairs), (.Q6_K, .Sdot),
 ]
 
 fn random_k_weights(mut r: std.rand.Rng, t: DType, rows: u64, cols: u64) -> Vec<u8> {
@@ -168,6 +182,21 @@ test "extreme K-quant weights and inputs don't overflow in stored tiles" {
                     }
                     let x: Vec<f32> = Vec.filled(n * cols, sign * 3.0)
                     assert stored_k_matches(t, u, w, rows, cols, x, n)
+                }
+            }
+        }
+    }
+}
+
+test "tiles made for one unit are read right where another one is faster by now" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let r = std.rand.seeded(seed)
+        for t in [DType.Q8_0, .Q4_0] {
+            let w = random_weights(mut r, t, 32, 96)
+            let x = random_floats(mut r, 5 * 96)
+            for made in [Unit.Dot, .Madd, .Pairs, .Sdot] {
+                for u in [Unit.Dot, .Madd, .Pairs, .Sdot] {
+                    for n in [1u64, 2, 5] { assert stored_matches_on(t, made, u, w, 32, 96, x[0..n * 96], n) }
                 }
             }
         }

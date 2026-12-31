@@ -1,0 +1,143 @@
+/// Optional spoken-language classifier. A Whisper-tiny encoder, followed
+/// by attention pooling and a linear classifier including an "other" row.
+namespace bie.zipasr
+
+pub struct Lid {
+    priv languages: Vec<str>
+    priv bank: bie.audio.MelBank
+    priv first: Matrix, priv second: Matrix, priv positions: Vec<f32>
+    priv layers: Vec<LidLayer>, priv norm: LidNorm, priv pool: Vec<f32>
+    priv final_norm: LidNorm, priv head: Vec<f32>, priv bias: Vec<f32>
+}
+priv struct LidNorm { scale: Vec<f32>, bias: Vec<f32> }
+priv struct LidLayer {
+    attn: LidNorm, q: Matrix, k: Matrix, v: Matrix, out: Matrix
+    ff: LidNorm, up: Matrix, down: Matrix
+}
+
+priv fn lid_tags(config: [u8]) -> Vec<str> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(config)
+    if root.field("base")?.as_str()? != "openai/whisper-tiny" { return [] }
+    let langs = root.field("langs")?
+    let tags: Vec<str> = []
+    while langs.next_elem()? is .Some(elem) {
+        let tag = elem.as_str()?
+        if tag.is_empty() || tag.len() > 5 || tags.len() >= 79 || tags.contains(tag) { return [] }
+        for ch in tag.chars() { if ch < 'a' || ch > 'z' { return [] } }
+        tags.push(tag)
+    }
+    if tags.len() != 79 || !unique(mut root)? || !root.at_end() { return [] }
+    move tags
+}
+
+priv fn lid_weights(f: bie.safe.File, data: [u8], name: str, shape: [u64]) -> Vec<f32> fails { Error } {
+    let t = checked_tensor(f,name,shape)?
+    bie.safe.floats(data[t.offset..t.offset+t.len]) catch { _ => fail Error { message: "non-finite weight in $name" } }
+}
+
+priv fn lid_matrix(f: bie.safe.File, data: [u8], name: str, shape: [u64], unit: bie.kernel.Unit) -> Matrix fails { Error } {
+    let w = lid_weights(f,data,"$name.weight",shape)?
+    let bias = if name.ends_with("k_proj") { Vec.filled<f32>(384,0.0) } else { lid_weights(f,data,"$name.bias",[shape[0]])? }
+    let mat = int_matrix(w.len()/shape[0],move bias,unit)
+    pack_rows(mut mat,0,w,if shape.len() == 3 { 3 } else { 1 })
+    move mat
+}
+
+priv fn lid_norm(f: bie.safe.File, data: [u8], name: str) -> LidNorm fails { Error } {
+    LidNorm { scale: lid_weights(f,data,"$name.weight",[384])?, bias: lid_weights(f,data,"$name.bias",[384])? }
+}
+
+pub fn Lid.load(config: [u8], weights: [u8]) -> Lid fails { Error } {
+    if config.len() > 65536 || (try std.bytes.validate_utf8(config)).is_err() || weights.len() < 8 ||
+        std.bytes.load_u64_le(weights,0) > 65536 { fail Error { message: "invalid TinyLID metadata" } }
+    let langs = lid_tags(config) ?? []
+    if langs.is_empty() { fail Error { message: "invalid TinyLID language table" } }
+    let f = bie.safe.parse(weights) catch { bie.safe.Error { message } => fail Error { message } }
+    let unit = bie.kernel.Scratch.new().unit()
+    let layers: Vec<LidLayer> = []
+    for i in 0..4u64 {
+        let p = "encoder.layers.$i"
+        layers.push(LidLayer {
+            attn: lid_norm(f,weights,"$p.self_attn_layer_norm")?,
+            q: lid_matrix(f,weights,"$p.self_attn.q_proj",[384,384],unit)?,
+            k: lid_matrix(f,weights,"$p.self_attn.k_proj",[384,384],unit)?,
+            v: lid_matrix(f,weights,"$p.self_attn.v_proj",[384,384],unit)?,
+            out: lid_matrix(f,weights,"$p.self_attn.out_proj",[384,384],unit)?,
+            ff: lid_norm(f,weights,"$p.final_layer_norm")?,
+            up: lid_matrix(f,weights,"$p.fc1",[1536,384],unit)?,
+            down: lid_matrix(f,weights,"$p.fc2",[384,1536],unit)?,
+        })
+    }
+    // The scalar attention bias is shared by every frame and cancels in softmax.
+    let _ = lid_weights(f,weights,"attn.bias",[1])?
+    Lid {
+        languages: move langs, bank: bie.audio.MelBank.new(80), layers: move layers,
+        first: lid_matrix(f,weights,"encoder.conv1",[384,80,3],unit)?,
+        second: lid_matrix(f,weights,"encoder.conv2",[384,384,3],unit)?,
+        positions: lid_weights(f,weights,"encoder.embed_positions.weight",[1500,384])?,
+        norm: lid_norm(f,weights,"encoder.layer_norm")?, pool: lid_weights(f,weights,"attn.weight",[1,384])?,
+        final_norm: lid_norm(f,weights,"norm")?, head: lid_weights(f,weights,"head.weight",[79,384])?,
+        bias: lid_weights(f,weights,"head.bias",[79])?,
+    }
+}
+
+priv fn lid_conv(m: Matrix, x: [f32], stride: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let c = m.c/3
+    let n = (x.len()/c+stride-1)/stride
+    let patches = Vec.filled<f32>(n*m.c,0.0)
+    for i in 0..n {
+        for t in 0..3u64 {
+            let k = i*stride+t
+            if k == 0 || k > x.len()/c { continue }
+            let start = i*m.c+t*c
+            let _ = std.slice.copy_from(mut patches.slice_mut(start,start+c),x[k*c-c..k*c])
+        }
+    }
+    let y: Vec<f32> = []
+    project(m,patches,n,mut y,false,.None)
+    bie.audio.gelu_inplace(mut y.view_of_mut())
+    move y
+}
+
+/// Score the language tags in the first eight seconds of a part.
+pub fn Lid.scores(m: Lid, samples: [f32]) -> Vec<(str,f32)> needs { std.tasks.Tasks } fails { Error } {
+    if samples.len() < 160 { return [] }
+    let mel: Vec<f32> = []
+    let mel_scratch = bie.audio.MelScratch.new()
+    m.bank.compute(samples[0..std.num.min(samples.len(),128000)], mut mel_scratch, mut mel)
+    let x = lid_conv(m.second,lid_conv(m.first,mel,1),2)
+    let n = x.len()/384
+    bie.kernel.axpy(1.0,m.positions.view_of()[0..x.len()],mut x.view_of_mut())
+    let y = Vec.filled<f32>(x.len(),0.0)
+    let q: Vec<f32> = []
+    let k: Vec<f32> = []
+    let v: Vec<f32> = []
+    let hidden: Vec<f32> = []
+    let attn_scratch: Vec<f32> = []
+    for l in m.layers {
+        bie.audio.layer_norm_rows(x,l.attn.scale,l.attn.bias,1e-5,n,384,mut y.view_of_mut())
+        project(l.q,y,n,mut q,false,.None)
+        project(l.k,y,n,mut k,false,.None)
+        project(l.v,y,n,mut v,false,.None)
+        bie.audio.attend_windowed(q,k,v,n,6,64,n,mut attn_scratch,mut y.view_of_mut())
+        project(l.out,y,n,mut x,true,.None)
+        bie.audio.layer_norm_rows(x,l.ff.scale,l.ff.bias,1e-5,n,384,mut y.view_of_mut())
+        project(l.up,y,n,mut hidden,false,.None)
+        bie.audio.gelu_inplace(mut hidden.view_of_mut())
+        project(l.down,hidden,n,mut x,true,.None)
+    }
+    bie.audio.layer_norm_rows(x,m.norm.scale,m.norm.bias,1e-5,n,384,mut y.view_of_mut())
+    let scores: Vec<f32> = [bie.kernel.dot(m.pool,y.view_of()[i*384..i*384+384]) for i in 0..n]
+    bie.kernel.softmax(mut scores.view_of_mut())
+    let pooled: [f32;384] = [0.0;384]
+    for i in 0..n { bie.kernel.axpy(scores[i],y.view_of()[i*384..i*384+384],mut pooled) }
+    let z: [f32;384] = [0.0;384]
+    bie.audio.layer_norm_rows(pooled,m.final_norm.scale,m.final_norm.bias,1e-5,1,384,mut z)
+    let out: Vec<(str,f32)> = []
+    for i in 0..m.languages.len() {
+        let score = m.bias[i]+bie.kernel.dot(z,m.head.view_of()[i*384..i*384+384])
+        if !score.is_finite() { fail Error { message: "non-finite TinyLID score" } }
+        out.push((m.languages[i].clone(),score))
+    }
+    move out
+}

@@ -39,6 +39,7 @@ priv struct Fake {
     kv: Vec<Vec<u32>>
     ctx: u64
     max_batch: u64
+    recurrent: bool = false
     fault: str = ""
     /// Every batch so far.
     batches: Vec<Vec<bie.model.Step>> = []
@@ -51,6 +52,7 @@ priv fn fake(slots: u64, ctx: u64, max_batch: u64) -> Fake {
 priv fn fake_forward(mut f: Fake, copies: [CacheCopy], batch: [bie.model.Step], mut out: Vec<f32>) {
     out.clear()
     for c in copies {
+        if f.recurrent && c.end != f.kv[c.src].len() { f.fault = "copied a stale recurrent state" }
         let tokens = f.kv[c.src].slice(c.start, c.end)
         f.kv[c.dst].truncate(c.start)
         f.kv[c.dst].append_copy(tokens)
@@ -67,7 +69,7 @@ priv fn fake_forward(mut f: Fake, copies: [CacheCopy], batch: [bie.model.Step], 
         }
         let have = f.kv[s.slot].len()
         // A slot may rewind to reuse a prefix, but never skip ahead, and never rewind inside a batch.
-        if s.pos > have || (ran[s.slot] && s.pos != have) {
+        if s.pos > have || ((ran[s.slot] || (f.recurrent && s.pos > 0)) && s.pos != have) {
             f.fault = "slot ${s.slot} jumps from ${have} to ${s.pos}"
             return
         }

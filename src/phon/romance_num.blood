@@ -138,6 +138,9 @@ priv fn currency(text: str, i: u64, l: Language) -> str {
     ""
 }
 
+/// Whether an apostrophe follows: `30 l'anno` has an article after the number, no liters.
+priv fn elided(text: str, end: u64) -> bool { letter(text, end) == 39 || text[end..].starts_with("’") }
+
 /// Regular plurals only need a stem. The units with their own forms are separate.
 priv fn quantity_unit(word: str, l: Language, one: bool) -> str {
     let es = l == .Spanish
@@ -370,7 +373,7 @@ priv fn read_quantity(text: str, i: u64, l: Language, prev: str, mut out: Vec<st
                 while right < at + 4 && is_ascii_alpha(letter(text, right)) { right += 1 }
             }
             let suffix = text[at..right].lower()
-            if quantity_unit(suffix, l, false) != "" { unit = move suffix }
+            if quantity_unit(suffix, l, false) != "" && !elided(text, right) { unit = move suffix }
         }
         if unit != "" { end = at + unit.len() }
     }

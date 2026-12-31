@@ -55,13 +55,15 @@ pub fn length(text: str) -> u64 {
 priv fn weight(c: std.text.Char) -> u64 { if c >= '0' && c <= '9' { DIGIT } else { 1 } }
 
 /// Titles and the like, whose point never ends a sentence.
-priv const BEFORE_NAME: [str; 24] = [
+priv const BEFORE_NAME: [str; 51] = [
     "dr", "mr", "mrs", "ms", "prof", "st", "gen", "col", "lt", "sgt", "capt", "cmdr", "rev", "hon", "sen", "rep", "gov", "pres", "mt", "ft", "vs", "messrs", "mme", "approx"
+    "mm", "mlle", "ste", "pr", "bd", "av", "hr", "fr", "frl", "dipl", "ing", "ca", "bzw", "inkl", "zzgl", "ggf", "evtl", "vgl"
+    "sr", "sra", "srta", "dra", "avda", "sig", "dott", "avv", "exmo"
 ]
 
 /// Words whose point ends no sentence if a number follows.
-priv const BEFORE_NUMBER: [str; 22] = [
-    "no", "nos", "fig", "figs", "vol", "ch", "sec", "eq", "pp", "p", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec"
+priv const BEFORE_NUMBER: [str; 28] = [
+    "nr", "art", "núm", "pág", "tel", "tél", "no", "nos", "fig", "figs", "vol", "ch", "sec", "eq", "pp", "p", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec"
 ]
 
 /// Whether the point that ends `word` also ends a sentence, with `next` as the first byte after the space. `alone` is for a word that has

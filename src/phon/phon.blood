@@ -9,9 +9,10 @@ namespace bie.phon
 /// Maximum phoneme characters per spoken chunk (matches KittenTTS 2 training p90).
 priv const MAX_PHON: u64 = 350
 
-/// Text-to-phoneme-id frontend for KittenTTS 2.
+/// Text-to-phoneme-id frontend for KittenTTS 2 and Kokoro-82M.
 pub struct Phonemizer {
     priv language: Language = .English
+    priv kokoro_en: bool = false
     priv vocab: Vocab
     priv dict: Dict
     priv bart: Option<BartG2P>
@@ -29,6 +30,19 @@ pub fn Phonemizer.load(vocab: [u8], words: [u8], unknown: Option<([u8], [u8])>) 
     Phonemizer { vocab: move v, dict: move d, bart: move b }
 }
 
+/// Builds a Kokoro English `Phonemizer` from valid vocab codepoints and a packed dictionary.
+/// Supports both American English (`phonemes`) and British English (`phonemes_gb`) from one lexicon.
+pub fn Phonemizer.load_packed(vocab_cps: [u32], keys: [u8], vals: [u8], syms: [str]) -> Phonemizer fails { Error } {
+    let v = vocab_from_codepoints(vocab_cps)
+    let d = parse_packed_dict(keys, vals, syms)?
+    Phonemizer { language: .English, kokoro_en: true, vocab: move v, dict: move d, bart: .None }
+}
+
+/// Builds a Romance/German rule-based `Phonemizer` from valid vocab codepoints (no dictionary needed).
+pub fn Phonemizer.load_rules(l: Language, vocab_cps: [u32]) -> Phonemizer {
+    Phonemizer { language: l, kokoro_en: false, vocab: vocab_from_codepoints(vocab_cps), dict: empty_dict(), bart: .None }
+}
+
 /// Converts `text` into phoneme ID sequences, one per spoken chunk (about a sentence, up to
 /// `MAX_PHON` phonemes), each framed with `[0] + phoneme_ids + [10, 0]`.
 pub fn Phonemizer.read(p: Phonemizer, text: str) -> Vec<Vec<u32>> {
@@ -40,14 +54,30 @@ pub fn Phonemizer.read(p: Phonemizer, text: str) -> Vec<Vec<u32>> {
     out
 }
 
-/// Converts `text` into phoneme strings, one per spoken chunk.
+/// Converts `text` into phoneme strings, one per spoken chunk, without token framing.
+pub fn Phonemizer.phonemes(p: Phonemizer, text: str) -> Vec<str> {
+    phonemize_chunks(p, text)
+}
+
+/// Converts English `text` into British English (RP) phoneme strings, one per spoken chunk.
+pub fn Phonemizer.phonemes_gb(p: Phonemizer, text: str) -> Vec<str> {
+    phonemize_chunks_ex(p, text, true)
+}
+
 priv fn phonemize_chunks(p: Phonemizer, text: str) -> Vec<str> {
+    phonemize_chunks_ex(p, text, false)
+}
+
+/// Converts `text` into phoneme strings, one per spoken chunk.
+priv fn phonemize_chunks_ex(p: Phonemizer, text: str, british: bool) -> Vec<str> {
     if text.len() == 0 { return [] }
     if p.language != .English { return romance_chunks(text, p.language) }
-    let norm = normalize(text)
+    let prepared = if p.kokoro_en { kokoro_pre_norm(text) } else { text.clone() }
+    let norm = normalize(prepared)
     if norm.len() == 0 { return [] }
+    let mode: G2pMode = if !p.kokoro_en { .Kitten } else if british { .KokoroGB } else { .KokoroUS }
 
-    let whole = phonemize_normalized(p.vocab, p.dict, p.bart, norm)
+    let whole = phonemize_normalized_mode(p.vocab, p.dict, p.bart, norm, mode)
     if whole.len() == 0 { return [] }
     if char_count(whole) <= MAX_PHON {
         return [whole]
@@ -64,7 +94,7 @@ priv fn phonemize_chunks(p: Phonemizer, text: str) -> Vec<str> {
     let cur_chars: u64 = 0
 
     for sent in sents {
-        let ps = phonemize_normalized(p.vocab, p.dict, p.bart, sent)
+        let ps = phonemize_normalized_mode(p.vocab, p.dict, p.bart, sent, mode)
         if ps.len() == 0 { continue }
         let pieces = wrap_phonemes(ps, MAX_PHON)
         for piece in pieces {

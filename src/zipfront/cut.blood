@@ -13,8 +13,8 @@ pub const MIN_CUT: u64 = 192_000
 /// Quiet pause search window: 400 ms.
 pub const QUIET_WINDOW: u64 = 6_400
 
-/// Minimum non-silent part length before right zero-padding: 1 second.
-pub const MIN_PART: u64 = 16_000
+/// Minimum part length before right zero-padding: 0.1 seconds. The model writes words into any more padding.
+pub const MIN_PART: u64 = 1_600
 
 /// Returns the end sample offset `to` for the next part starting at `from`.
 ///
@@ -23,7 +23,7 @@ pub const MIN_PART: u64 = 16_000
 pub fn next_cut(x: [f32], from: u64) -> u64 {
     if from >= x.len() { return x.len() }
     if x.len() - from <= MAX_PART { return x.len() }
-    quietest(x, from + MIN_CUT, from + MAX_PART)
+    bie.hear.quietest(x, from + MIN_CUT, from + MAX_PART).1
 }
 
 /// Splits `x` into non-overlapping `[from, to)` parts of at most 20 seconds.
@@ -49,21 +49,4 @@ pub fn silent(x: [f32]) -> bool {
         if !(std.f32.abs(s) <= 0.0005) { return false }
     }
     true
-}
-
-priv fn quietest(x: [f32], from: u64, to: u64) -> u64 {
-    let sum: f64 = 0.0
-    for i in from..from + QUIET_WINDOW {
-        sum += std.f32.abs(x[i]).to_f64()
-    }
-    let least = sum
-    let best = from
-    for i in from + QUIET_WINDOW..to {
-        sum += std.f32.abs(x[i]).to_f64() - std.f32.abs(x[i - QUIET_WINDOW]).to_f64()
-        if sum < least {
-            least = sum
-            best = i + 1 - QUIET_WINDOW
-        }
-    }
-    best + QUIET_WINDOW / 2
 }

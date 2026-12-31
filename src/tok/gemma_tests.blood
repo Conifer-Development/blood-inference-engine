@@ -1,0 +1,31 @@
+namespace bie.tok
+
+test "Gemma 4 strips previous thought channels" {
+    assert without_channels(" start <|channel>thought\nsecret<channel|>end ") == "start end"
+}
+
+// google/gemma-4-E2B-it tokenizer.json, with the file's chat template.
+test "Gemma 4 text turns with and without thinking match the tokenizer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(t) = load("gemma-4-E2B-it-Q4_K_M.gguf")? else { return }
+        let turns = [
+            ChatMessage { role: "system", content: " Help. " },
+            ChatMessage { role: "user", content: " Hi! " },
+            ChatMessage { role: "assistant", content: "<|channel>thought\nhmm<channel|> Yes!" },
+            ChatMessage { role: "user", content: " Why? " },
+        ]
+        assert t.bos() == .Some(2) && t.is_eog(1) && t.is_eog(106)
+        for thinking in [true, false] {
+            let want: Vec<u32> = [2, 105, 9731, 107]
+            if thinking { want.append_copy([98, 107]) }
+            want.append_copy([28368, 236761, 106, 107, 105, 2364, 107, 10979, 236888, 106, 107, 105, 4368, 107,
+                10784, 236888, 106, 107, 105, 2364, 107, 11355, 236881, 106, 107, 105, 4368, 107])
+            assert same(t.encode_chat(turns, ChatOptions { thinking: .Some(thinking) })?, want)
+        }
+        assert same(t.encode_chat(turns)?, t.encode_chat(turns, ChatOptions { thinking: .Some(false) })?)
+        let tag = t.encode("<|channel>", true)
+        assert tag.len() == 1 && std.bytes.eq(t.piece(tag[0]), "<|channel>") && t.encode("<|channel>", false).len() > 1
+        assert same(t.encode("The capital of France is", false), [818, 5279, 529, 7001, 563])
+        assert !t.encode("<turn|>", false).contains(106)
+    }
+}

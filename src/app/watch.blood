@@ -1,0 +1,122 @@
+/// Notices when the server has work and none of it gets done.
+///
+/// Whatever is slow still uses the CPU, waits in line for it, or reads from the disk. So a server that does none of these for a minute
+/// while somebody waits is stuck, however large the model and however busy the machine. Seconds are counted by sleeping through them,
+/// so a machine that was suspended, or a process that was stopped, doesn't seem to have hung.
+namespace bie.app
+
+/// What the server's threads tell the watchdog.
+struct Heart {
+    /// Goes up whenever work gets done.
+    beats: std.sync.Atomic<u64>
+    /// Unfinished jobs, and live streams that wait to be heard.
+    jobs: std.sync.Atomic<u64>
+    streams: std.sync.Atomic<u64>
+    /// Whether it still loads its models, and whether it was told to end.
+    loading: std.sync.Atomic<bool>
+    leaving: std.sync.Atomic<bool>
+}
+
+fn Heart.new() -> Heart { Heart { beats: std.sync.Atomic.new(0u64), jobs: std.sync.Atomic.new(0u64), streams: std.sync.Atomic.new(0u64), loading: std.sync.Atomic.new(true), leaving: std.sync.Atomic.new(false) } }
+
+/// Counts as a beat each time the engine divides up a piece of its work, which it does many times for every token and piece of sound.
+layer Beating(h: std.sync.Shared<Heart>): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 {
+        let _ = h.with { h => h.beats.fetch_add(1, .Relaxed) }
+        std.tasks.Tasks.width()
+    }
+    ..
+}
+
+/// Nanoseconds that all threads together ran or waited for a CPU in a second, below which the server does nothing. It looks for new
+/// work many times a second while it waits for a model, which takes some.
+priv const DOZE_NS: u64 = 400_000_000
+
+/// What the process has done since it began.
+@derive(Copy)
+struct Effort {
+    /// How long its threads ran or waited for a CPU.
+    ns: u64
+    /// How often one waited for the disk.
+    reads: u64
+}
+
+@derive(Copy)
+struct Watch {
+    /// Seconds without a sign of life after which the server counts as stuck, and seconds without a beat if it is busy with something.
+    calm_most: u64 = 60
+    loop_most: u64 = 900
+    beats: u64 = 0
+    effort: Option<Effort> = .None
+    /// Seconds with work and without a beat, and those of them at the end in which nothing at all happened.
+    quiet: u64 = 0
+    calm: u64 = 0
+}
+
+/// Goes by what there is a second after the last time. `effort` is only asked for if there is no beat. Answers what is wrong, if anything.
+fn Watch.look(mut w: Watch, beats: u64, waiting: bool, effort: () -> Option<Effort>) -> Option<str> {
+    if !waiting || beats != w.beats {
+        w = Watch { beats, calm_most: w.calm_most, loop_most: w.loop_most }
+        return .None
+    }
+    w.quiet += 1
+    let now = effort()
+    let dozes = w.effort is .Some(a) && now is .Some(b) && a.reads == b.reads && std.u64.saturating_sub(b.ns, a.ns) < DOZE_NS
+    w.effort = now
+    w.calm = if dozes { w.calm + 1 } else { 0 }
+    if w.calm >= w.calm_most { return .Some("clients wait, and it has done nothing for ${w.calm_most} seconds") }
+    if w.quiet >= w.loop_most { return .Some("clients wait, and nothing has come of its work for ${w.loop_most} seconds") }
+    .None
+}
+
+/// The number at place `i` among those in `text`, from 0.
+priv fn nth_number(text: str, i: u64) -> Option<u64> {
+    let all = text.trim().split(" ")
+    if i < all.len() { (try std.num.parse_u64(all[i])).ok() } else { .None }
+ }
+
+/// `.None` if the system doesn't say.
+priv fn read_effort() -> Option<Effort> needs { std.sys.Fs } {
+    let ns: u64 = 0
+    for task in (try std.sys.Fs.list("/proc/self/task")).ok()? {
+        // A thread that has just ended counts as nothing.
+        let text = read_or_nothing("/proc/self/task/${task.name}/schedstat")
+        ns = std.u64.saturating_add(ns, (nth_number(text, 0) ?? 0) + (nth_number(text, 1) ?? 0))
+    }
+    // The program's name comes before the numbers and may have spaces.
+    let stat = read_or_nothing("/proc/self/stat")
+    let reads = nth_number(stat[(std.bytes.rfind_byte(stat, ')')?) + 1..], 9)?
+    if ns == 0 { .None } else { .Some(Effort { ns, reads }) }
+}
+
+/// Which of the signals that end a server waits for this process, by the text of `/proc/self/status`. The server takes only the first.
+priv fn read_signal(status: str) -> Option<u8> {
+    for line in status.split("\n") {
+        if !line.starts_with("ShdPnd:") { continue }
+        let bits = (try std.num.parse_u64_radix(line["ShdPnd:".len()..].trim(), 16)).ok()?
+        return if bits & 0x2 != 0 { .Some(2) } else if bits & 0x4000 != 0 { .Some(15) } else { .None }
+    }
+    .None
+}
+
+/// The exit status of a server that ends itself because it hangs. Blood's own for a trap is 101.
+const HUNG: u8 = 102
+
+/// Looks after `h` once a second by the rules of `w`, and ends the process if it hangs. Never returns. Needs a thread that isn't one of the pool's, since those
+/// may be what hangs. It also ends the process at a signal while the models load, when there is nothing to finish, and without a keeper that would,
+/// at the second one.
+fn watch(h: std.sync.Shared<Heart>, w: Watch, kept: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let state = w
+    while true {
+        std.time.sleep(std.time.seconds(1))
+        let (beats, waiting) = h.with { h => (h.beats.load(.Relaxed), h.jobs.load(.Relaxed) + h.streams.load(.Relaxed) > 0) }
+        if state.look(beats, waiting, { => read_effort() }) is .Some(why) {
+            std.sys.Stdio.eprintln("bie: the server hangs: $why")
+            std.sys.Process.exit(HUNG)
+        }
+        let (loading, leaving) = h.with { h => (h.loading.load(.Relaxed), h.leaving.load(.Relaxed)) }
+        if (loading || (leaving && !kept)) && read_signal(read_or_nothing("/proc/self/status")) is .Some(n) {
+            std.sys.Process.exit(if loading { 0 } else { 128 + n })
+        }
+    }
+}

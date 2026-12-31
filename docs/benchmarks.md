@@ -64,6 +64,54 @@ server-class CPU, which has more memory bandwidth, an earlier run found hardly a
 
 If you quantize, start from the F32 file. Starting from Q8_0 rounds twice.
 
+### All listeners side by side
+
+[`bench/listeners.py`](../bench/listeners.py) gives every model that listens the same 400 recordings of
+[LibriSpeech](https://www.openslr.org/12) `dev-clean` (CC BY 4.0), and tells the language where a model takes it:
+
+```bash
+bench/listeners.py ./bie LibriSpeech/dev-clean Parakeet Phonon-2.5 SpeedASR-v1-65M cohere-nano tiny/en-ru-uk whisper-base \
+  Qwen3-ASR-0.6B-Q8_0.gguf:mmproj-Qwen3-ASR-0.6B-Q8_0.gguf
+```
+
+| Model | Wrong words, of 8,073 | Sound written down in one second | 5 seconds take | Peak memory |
+|---|---|---|---|---|
+| Parakeet | 139 (1.7 %) | 113 s | 71 ms | 890 MiB |
+| Phonon 2.5 | 161 (2.0 %) | 140 s | 80 ms | 574 MiB |
+| SpeedASR v1 65M | 216 (2.7 %) | 594 s | 18 ms | 311 MiB |
+| Cohere Transcribe 2 Nano | 152 (1.9 %) | 87 s | 76 ms | 807 MiB |
+| TinyASR `en-ru-uk` | 366 (4.5 %) | 529 s | 26 ms | 512 MiB |
+| Whisper Base | 464 (5.7 %) | 44 s | 234 ms | 472 MiB |
+| Qwen3-ASR 0.6B Q8_0 | 163 (2.0 %) | 11 s | 707 ms | 1,564 MiB |
+
+This was a shared virtual machine with 8 vCPUs (AMD EPYC, family 26, model 68, native build), and its speed swings a lot. In
+five more rounds of the two minutes, Parakeet wrote down 71 to 160 seconds in one second, with a median of 148.
+
+These are clean recordings of people who read English books, so meetings and phone calls go worse with all of them. The books are
+public, and the makers of these models may have trained on them.
+
+### Cohere Transcribe and Whisper
+
+[`scripts/quality.py`](../scripts/quality.py) gives the models the same recordings and counts the wrong words: 100 sentences of
+[LibriSpeech](https://www.openslr.org/12) `test-clean`, and 60 each in German, French and Spanish of
+[FLEURS](https://huggingface.co/datasets/google/fleurs) (both CC BY 4.0). `TELL=1` names the language, except to Parakeet, which finds it.
+
+```bash
+export MOST=100 TELL=1
+scripts/quality.py hear DATA cohere ./bie "--asr cohere-nano" clean fleurs-de fleurs-fr fleurs-es
+scripts/quality.py table DATA parakeet cohere whisper-base whisper-turbo
+```
+
+| Words wrong | Parakeet | Cohere Transcribe 2 Nano | Whisper Base | Whisper Large v3 Turbo |
+|---|---|---|---|---|
+| English (2,058 words) | 1.8 % | 1.3 % | 5.3 % | 1.8 % |
+| German (1,378) | 4.4 % | 3.0 % | 17.5 % | 3.6 % |
+| French (1,645) | 4.4 % | 3.9 % | 25.3 % | 5.0 % |
+| Spanish (1,541) | 3.2 % | 2.6 % | 10.5 % | 2.6 % |
+
+With so few sentences, only some differences are sure: Cohere is better than Parakeet in English and German, and Whisper Base is worse
+than all others everywhere (bootstrap over the sentences, 95 %).
+
 ### Kitten voices
 
 ```bash
@@ -381,3 +429,86 @@ The Q8_0 generation runs overlap, so that difference is not established.
 
 LTO speeds up generation. The prompt differences are within the noise. With 4 threads this machine was too noisy to
 show an effect either way.
+
+## Release builds and other CPUs
+
+Static Linux release builds (`scripts/build-release.sh`) measured on an 8-vCPU AMD EPYC VM (family 26, 32 MiB L3,
+shared host) against v0.4.0 (`bie-base-v3`, `x86-64-v3`) and `llama.cpp` `v1.2.0` (`7b923e6`) compiled for the same
+instruction set (`-march=x86-64-v3 -mno-avx512f -mno-avxvnni` for AVX2; `-march=x86-64-v3 -mavxvnni -mno-avx512f` for
+AVX-VNNI; verified via `objdump`). All runs took turns across 5 rounds.
+
+### AVX2 (`x86-64-v3`) vs v0.4.0 and `llama.cpp`
+
+Qwen2.5-0.5B-Instruct, `bie bench MODEL --prompt 512 -n 64 --ctx 576 --threads T --repeat 1` vs
+`llama-bench -m MODEL -p 512 -n 64 -t T -r 1`. Median tokens/s (min to max of 5 interleaved rounds):
+
+| Model and threads | Metric | v0.4.0 AVX2 | `bie-x64-avx2` | `llama.cpp` AVX2 |
+|---|---|---|---|---|
+| Q4_0, 1 thread | prompt 512 | 235.2 (227.5 to 239.3) | **261.5** (228.6 to 295.0) | 165.1 (161.3 to 182.2) |
+| Q4_0, 1 thread | gen 64 | 37.7 (31.8 to 43.0) | 37.1 (31.9 to 48.6) | 40.3 (32.8 to 50.9) |
+| Q4_0, 8 threads | prompt 512 | 919.5 (797.3 to 966.9) | **1018.2** (753.3 to 1125.7) | 724.0 (672.5 to 992.3) |
+| Q4_0, 8 threads | gen 64 | 52.8 (48.8 to 63.2) | 48.1 (34.8 to 63.9) | 50.5 (44.1 to 58.5) |
+| Q8_0, 1 thread | prompt 512 | 168.5 (155.9 to 175.3) | **215.9** (197.2 to 236.1) | 146.8 (136.0 to 165.3) |
+| Q8_0, 1 thread | gen 64 | 21.8 (19.4 to 26.8) | 24.3 (20.0 to 27.2) | 24.5 (20.9 to 31.9) |
+| Q8_0, 8 threads | prompt 512 | 502.5 (274.7 to 949.2) | **633.1** (269.6 to 998.4) | 386.8 (291.1 to 634.6) |
+| Q8_0, 8 threads | gen 64 | 22.9 (16.6 to 42.5) | **30.3** (19.0 to 35.1) | 25.7 (15.7 to 28.7) |
+
+The `Q8_0x16m` layout and single-pass `stored1/4_madd` and `stored4_pairs` kernels lift Q8_0 prompt by 26% to 28%
+and Q4_0 prompt by 11%, putting `bie-x64-avx2` 1.41x to 1.64x ahead of same-ISA `llama.cpp` on every prompt row.
+Q4_0 single-reply generation ranges overlap on this shared host.
+
+### AVX-VNNI (`alderlake`, optional `x64-avxvnni` build)
+
+On CPUs with 256-bit `avx_vnni` and no AVX-512 (Intel Alder Lake and later), `BLOOD_CPU=alderlake` emits VEX
+`vpdpwssd` (161 instructions, 0 `vpdpbusd`, 0 AVX-512, 0 unchecked instructions). Same machine and commands as above,
+5 interleaved rounds:
+
+| Model and threads | Metric | `bie-x64-avx2` | `bie-x64-avxvnni` | `llama.cpp` AVX-VNNI |
+|---|---|---|---|---|
+| Q4_0, 1 thread | prompt 512 | 242.7 (234.9 to 280.7) | 257.4 (230.4 to 271.0) | 187.9 (178.9 to 196.7) |
+| Q4_0, 1 thread | gen 64 | 31.7 (29.0 to 35.0) | 33.8 (29.9 to 38.4) | 28.1 (23.9 to 35.6) |
+| Q4_0, 8 threads | prompt 512 | 523.1 (303.3 to 784.0) | 401.0 (292.9 to 568.9) | 468.5 (379.9 to 686.0) |
+| Q4_0, 8 threads | gen 64 | 29.2 (22.2 to 39.5) | 29.9 (19.0 to 32.4) | 6.2 (2.8 to 35.3) |
+| Q8_0, 1 thread | prompt 512 | 187.2 (184.3 to 202.5) | **215.2** (213.3 to 224.4) | 132.3 (131.0 to 137.1) |
+| Q8_0, 1 thread | gen 64 | 18.6 (16.8 to 20.4) | 17.3 (17.0 to 20.9) | 17.5 (13.6 to 19.0) |
+| Q8_0, 8 threads | prompt 512 | 620.4 (347.5 to 1019.9) | **798.4** (498.3 to 1118.4) | 374.4 (324.6 to 639.3) |
+| Q8_0, 8 threads | gen 64 | 26.1 (18.3 to 38.2) | 30.6 (18.9 to 40.4) | 32.4 (8.9 to 35.9) |
+
+Speech models on the same machine (`transcribe` on 20 s clip for SpeedASR and 5 s clip for Phonon/Parakeet;
+`speak --fast-voice` on one Harvard sentence for Kitten Nano), medians in ms (min to max of 5 interleaved rounds):
+
+| Workload | v0.4.0 AVX2 | `bie-x64-avx2` | `bie-x64-avxvnni` | `bie-x64-avx512vnni` |
+|---|---|---|---|---|
+| SpeedASR 20 s, 1 thread | 374.4 (347.8 to 379.3) | 385.0 (352.9 to 393.7) | **337.0** (318.5 to 384.5) | 219.1 (199.0 to 231.5) |
+| SpeedASR 20 s, 8 threads | 115.4 (103.7 to 121.5) | 119.1 (101.1 to 138.8) | **98.3** (89.4 to 132.1) | 79.9 (72.9 to 95.8) |
+| Phonon 5 s, 1 thread | 593.6 (554.5 to 641.6) | 596.9 (566.6 to 679.8) | **493.9** (481.8 to 587.6) | — |
+| Phonon 5 s, 8 threads | 148.2 (140.1 to 164.5) | 149.5 (123.0 to 165.1) | **125.3** (120.8 to 158.9) | — |
+| Parakeet 5 s, 1 thread | 530.0 (449.4 to 625.0) | 512.8 (459.5 to 785.4) | 507.4 (399.6 to 673.7) | — |
+| Parakeet 5 s, 8 threads | 252.4 (222.1 to 268.6) | 242.4 (212.9 to 266.5) | **230.0** (183.9 to 305.6) | — |
+| Kitten Nano `--fast-voice`, 1 thread | 187.5 (169.8 to 194.4) | 188.1 (173.7 to 214.9) | **174.4** (159.6 to 190.7) | 92.8 (86.2 to 105.1) |
+| Kitten Nano `--fast-voice`, 8 threads | 72.0 (48.3 to 98.7) | 78.9 (59.0 to 105.2) | 79.8 (50.0 to 92.1) | 50.2 (39.6 to 61.7) |
+
+Blood 0.0.23 does not expose per-function `@target_feature` or an `avx_vnni` runtime probe, so AVX-VNNI cannot be
+dispatched at run time inside `bie-x64-avx2`. Because `bie-x64-avxvnni` adds 6.8 MiB raw (~2.1 MiB gzipped, +23% to
+the 9.2 MiB Linux archive) and does not help Q4_0, `scripts/package.sh` keeps the three default builds (`x64-avx2`,
+`x64-avx512vnni`, `arm64`), while `scripts/build-release.sh` supports `x64-avxvnni` as an optional fourth binary that
+the launcher (`scripts/release/bie`) picks automatically when installed alongside it.
+
+### Arm64 (`llvm-mca` only; not timed on real arm64 hardware)
+
+Real arm64 hardware was not available during this run. Correctness was verified bit-for-bit against x86 v0.4.0 under
+`qemu-aarch64-static` (`-cpu neoverse-n1` and `-cpu max` for `bie-arm64` with 948 `sdot` instructions; `-cpu cortex-a53`
+for a `BLOOD_CPU=generic` build with 0 `sdot` instructions, which now selects `Unit.Madd` instead of emulated `Unit.Sdot`).
+Blood 0.0.23 has no `smmla`/`usmmla` (`i8mm`) intrinsic and Clang 18 does not auto-vectorize to `smmla` under
+`-march=armv8.2-a+dotprod+i8mm+lse`, so `i8mm` kernels cannot yet be emitted without compiler support.
+
+LLVM's `llvm-mca`, which estimates cycles without running anything, expects the main loops to take 25 to 28 % fewer cycles for Q4_0 and 15 to 30 % fewer for
+K-quants on Neoverse N2 and V2, and from 5 % fewer to 10 % more for Q8_0. If you have such a machine, `scripts/bench-arm64.sh` times them against v0.4.0 and `llama-bench`.
+
+### Oldest-CPU checks
+
+User-mode QEMU 8.2.2 verified startup and bit-exact Q4_0/Q8_0 generation against x86 v0.4.0 for `bie-x64-avx2`
+(`qemu-x86_64-static -cpu Haswell-noTSX`), `bie-arm64` (`qemu-aarch64-static -cpu neoverse-n1` and `-cpu max`), and a
+`generic` arm64 build (`-cpu cortex-a53`). QEMU 8.2.2 TCG does not emulate AVX-512 or AVX-VNNI, so `bie-x64-avx512vnni`
+and `bie-x64-avxvnni` were verified natively on AMD EPYC Zen 5 and statically checked with `objdump` (0 unchecked
+instructions).

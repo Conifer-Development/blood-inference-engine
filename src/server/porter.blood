@@ -1,0 +1,274 @@
+/// Knows who is connected, from where, and what their unfinished uploads may still take. It keeps one address from taking every
+/// connection or all the memory for recordings.
+///
+/// Blood has no call for a peer's address, but Linux lists every socket with its addresses in `/proc/net/tcp`. That takes a
+/// millisecond to read, so it is done only when an address could be over its share.
+namespace bie.server
+
+/// The network somebody comes from: an IPv4 address, or the first 64 bits of an IPv6 one, which is what one customer gets.
+@derive(Copy, Eq, Hash)
+struct Place { six: bool, net: u64 }
+
+/// A connection.
+@derive(Copy)
+priv struct Guest {
+    place: Option<Place> = .None
+    /// The system was asked for the place, whether it knew or not.
+    asked: bool = false
+    /// Bytes of a body that is still on its way.
+    due: u64 = 0
+}
+
+priv struct Book {
+    guests: Map<i32, Guest> = Map.new()
+    /// The connection in each place of the reactor.
+    seats: Map<u32, i32> = Map.new()
+    /// Connections by place, as far as it is known, and those whose place nobody asked for yet.
+    counts: Map<Place, u64> = Map.new()
+    strangers: u64 = 0
+    /// Accepted, but not handed to the reactor yet.
+    hall: Vec<i32> = []
+    /// The last ones that were turned away. Closing at once could cost them the answer.
+    leaving: Vec<i32> = []
+    due: u64 = 0
+    refused: u64 = 0
+}
+
+struct Porter {
+    /// The most connections of one place. 0 is any number.
+    most: u64
+    /// Bytes of bodies that may be on their way at once.
+    room: u64
+    book: std.sync.Mutex<Book>
+}
+
+fn Porter.new(most: u64, room: u64) -> Porter { Porter { most, room, book: std.sync.Mutex.new(Book {}) } }
+
+fn Porter.release(move p: Porter) needs { std.sys.Net } {
+    let Porter { book, .. } = move p
+    let b = std.sync.Mutex.into_inner(move book)
+    for fd in b.hall { close_raw(fd) }
+    for fd in b.leaving { close_raw(fd) }
+}
+
+/// Whether the system tells who is connected.
+fn can_tell_places() -> bool needs { std.sys.Fs } { (try std.sys.Fs.read_link("/proc/self/fd/0")) is .Ok(_) && (try std.sys.Fs.read("/proc/net/tcp")) is .Ok(_) }
+
+/// How many files the system lets this process open.
+fn most_files() -> Option<u64> needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text("/proc/self/limits")).ok()?
+    let at = (try text.find("Max open files")).ok()? + "Max open files".len()
+    let n = number_at(std.text.trim_start_view(text[at..]), 0, 10)
+    if n > 0 { .Some(n) } else { .None }
+}
+
+/// The number in `text` from `from` to the next space, in base 16 or 10.
+priv fn number_at(text: [u8], from: u64, base: u64) -> u64 {
+    let x: u64 = 0
+    for i in from..text.len() {
+        let c = text[i]
+        let digit = if c >= '0' && c <= '9' { c - '0' } else if base == 16 && c >= 'A' && c <= 'F' { c - 'A' + 10 } else { break }
+        x = std.u64.wrapping_add(std.u64.wrapping_mul(x, base), digit.to_u64())
+    }
+    x
+}
+
+/// The place in the address `hex` of `/proc/net/tcp` or `tcp6`: words of 32 bits in the machine's order.
+priv fn place_of(hex: [u8]) -> Place {
+    if hex.len() < 32 { return Place { six: false, net: number_at(hex, 0, 16) } }
+    // An IPv4 client of a socket that takes both.
+    if std.bytes.starts_with(hex, b"0000000000000000FFFF0000") { return Place { six: false, net: number_at(hex, 24, 16) } }
+    Place { six: true, net: number_at(hex[..16], 0, 16) }
+}
+
+/// Finds the sockets numbered in `wanted` in the text of `/proc/net/tcp`, and tells `found` each one's place.
+priv fn find_places(text: [u8], wanted: Map<u64, i32>, found: (i32, Place) -> ()) {
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        // Which field, and where the third and the tenth begin: the peer's address and the socket's number.
+        let field: u64 = 0
+        let peer: u64 = 0
+        let inode: u64 = 0
+        for i in at..end {
+            if text[i] == ' ' || (i > at && text[i - 1] != ' ') { continue }
+            field += 1
+            if field == 3 { peer = i }
+            if field == 10 {
+                inode = i
+                break
+            }
+        }
+        if inode > 0 && wanted.lookup(number_at(text[inode..end], 0, 10)) is .Some(fd) {
+            found(fd, place_of(text[peer..std.bytes.find_byte(text, peer, end, ':')]))
+        }
+        at = end + 1
+    }
+}
+
+/// Finds out where every stranger is from.
+priv fn Book.ask(mut b: Book) needs { std.sys.Fs } {
+    let wanted: Map<u64, i32> = Map.new()
+    for fd in b.guests.keys() {
+        let _ = b.guests.modify(fd) { mut g =>
+            if !g.asked {
+                g.asked = true
+                let link = std.sys.Fs.read_link("/proc/self/fd/$fd") ?? ""
+                if link.starts_with("socket:[") { wanted.insert(number_at(link[8..], 0, 10), fd) }
+            }
+        }
+    }
+    b.strangers = 0
+    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        find_places(std.sys.Fs.read(path) ?? [], wanted) { fd, place => b.settle_in(fd, place) }
+    }
+}
+
+/// `fd` is from `place`. The system may say so twice, if others come and go while it writes its list.
+fn Book.settle_in(mut b: Book, fd: i32, place: Place) {
+    let first = false
+    let _ = b.guests.modify(fd) { mut g =>
+        first = g.place.is_none()
+        if first { g.place = .Some(place) }
+    }
+    if first { b.counts.insert(place, (b.counts.lookup(place) ?? 0) + 1) }
+}
+
+priv fn Book.place(b: Book, fd: i32) -> Option<Place> { b.guests.get_view(fd)?.place }
+
+/// Nothing more of a body is expected from `fd`.
+priv fn Book.settle(mut b: Book, fd: i32) {
+    let was: u64 = 0
+    let _ = b.guests.modify(fd) { mut g =>
+        was = g.due
+        g.due = 0
+    }
+    b.due -= was
+}
+
+fn Book.forget(mut b: Book, fd: i32) {
+    let .Some(g) = b.guests.remove(fd) else { return }
+    b.due -= g.due
+    if !g.asked { b.strangers -= 1 }
+    let .Some(place) = g.place else { return }
+    let left = (b.counts.lookup(place) ?? 1) - 1
+    if left == 0 { let _ = b.counts.remove(place) } else { b.counts.insert(place, left) }
+}
+
+/// Takes in new connections. Answers those that are over the share of their place.
+priv fn Book.admit(mut b: Book, fresh: [i32], most: u64) -> Vec<i32> needs { std.sys.Fs } {
+    for fd in fresh { b.guests.insert(fd, Guest {}) }
+    b.strangers += fresh.len()
+    let over: Vec<i32> = []
+    // Even if every stranger is from the same place.
+    let largest: u64 = 0
+    for n in b.counts.values_view() { largest = std.num.max(largest, n) }
+    if most > 0 && largest + b.strangers > most { b.ask() }
+    for fd in fresh {
+        if most > 0 && b.place(fd) is .Some(p) && (b.counts.lookup(p) ?? 0) > most {
+            b.forget(fd)
+            b.refused += 1
+            over.push(fd)
+        } else { b.hall.push(fd) }
+    }
+    b.hall.reverse()
+    over
+}
+
+/// New connections looked at together, so that a flood of them costs few looks.
+priv const TOGETHER: u64 = 32
+
+/// The next connection that may come in.
+fn Porter.next(p: Porter, listener: std.os.Fd) -> i32 needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    loop {
+        if p.book.with({ mut b => (try b.hall.pop()).ok() }) is .Some(fd) { return fd }
+        let fresh: Vec<i32> = []
+        let end: Option<std.sys.IoError> = .None
+        while fresh.len() < TOGETHER && end is .None {
+            match try std.sys.Net.accept_nonblocking(listener) {
+                .Ok(fd) => fresh.push(std.os.into_raw(move fd))
+                .Err(e) => end = .Some(e)
+            }
+        }
+        if fresh.is_empty() { fail end ?? std.sys.io(.WouldBlock, "") }
+        for fd in p.book.with({ mut b => b.admit(fresh, p.most) }) {
+            turn_away(fd)
+            let oldest = p.book.with { mut b =>
+                b.leaving.push(fd)
+                if b.leaving.len() > LEAVING { b.leaving.try_remove(0) } else { Option<i32>.None }
+            }
+            if oldest is .Some(x) { close_raw(x) }
+        }
+    }
+}
+
+/// How many of those who were turned away may still read why.
+priv const LEAVING: u64 = 32
+
+/// Tells a client that it has too many connections, and that nothing more will come.
+priv fn turn_away(fd: i32) needs { std.sys.Net } {
+    let body = std.bytes.Bytes.new()
+    ApiError.too_many_connections().push(mut body)
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 1\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n")
+    out.push_bytes(body)
+    let f = std.os.from_raw(fd)
+    // It fits in any new socket's buffer.
+    let _ = std.sys.Net.send_from(f, out, 0) ?? 0
+    let _ = std.os.into_raw(move f)
+    shut_writes(fd)
+}
+
+/// The connection is about to be closed. Its number may soon be another's.
+fn Porter.left(p: Porter, fd: i32) { p.book.with { mut b => b.forget(fd) } }
+
+/// Whether there is room for a body of `bytes` that `conn` wants to send. One place gets at most half of it.
+fn Porter.expect(p: Porter, conn: http.ConnId, bytes: u64) -> bool needs { std.sys.Fs } {
+    p.book.with { mut b =>
+        let .Some(fd) = b.seats.lookup(conn.slot) else { return true }
+        // It may have sent another one before.
+        b.settle(fd)
+        if b.due + bytes > p.room { return false }
+        if p.most > 0 && b.due + bytes > p.room / 2 {
+            if b.strangers > 0 { b.ask() }
+            let place = b.place(fd)
+            let same: u64 = 0
+            for g in b.guests.values_view() { if place.is_some() && g.place == place { same += g.due } }
+            if same + bytes > p.room / 2 { return false }
+        }
+        let _ = b.guests.modify(fd, { mut g => g.due = bytes })
+        b.due += bytes
+        true
+    }
+}
+
+/// The body of `conn` is all there.
+fn Porter.received(p: Porter, conn: http.ConnId) {
+    p.book.with { mut b =>
+        let .Some(fd) = b.seats.lookup(conn.slot) else { return }
+        b.settle(fd)
+    }
+}
+
+/// How many connections are open, and how many were turned away.
+fn Porter.counts(p: Porter) -> (u64, u64) { p.book.with { b => (b.guests.len(), b.refused) } }
+
+/// Has every connection of the reactor go past `p`.
+priv layer AtTheDoor(p: Porter): std.sys.Net needs { std.sys.Net, std.sys.Fs } {
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(p.next(listener)?) }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        p.left(fd.borrow().raw_fd())
+        std.sys.Net.close(move fd)?
+    }
+    ..
+}
+
+/// Learns which connection the reactor means by a number of its own.
+priv layer Seats(p: Porter): std.sys.Poll needs { std.sys.Poll } {
+    fn register(mut q: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sys.Poll.register(mut q, fd, token, interest)?
+        // `http` keeps its place in the lower half. Its own sockets aren't in the book.
+        p.book.with { mut b => if b.guests.contains(fd) { b.seats.insert(token.raw.to_u32(), fd) } }
+    }
+    ..
+}

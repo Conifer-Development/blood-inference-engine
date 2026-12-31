@@ -19,6 +19,7 @@ for variant in x64-avx2 x64-avx512vnni arm64; do
 done
 install -m 755 scripts/release/bie scripts/release/install.sh "$work/$name/"
 install -m 644 LICENSE "$work/$name/"
+cp -R deploy "$work/$name/"
 cp -R "$bin/licenses" "$work/$name/"
 (cd "$work/$name" && find . -type f -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum) > "$work/sums"
 mv "$work/sums" "$work/$name/SHA256SUMS"

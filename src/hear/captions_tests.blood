@@ -30,9 +30,47 @@ test "wrap by letters and time, keeping long words whole" {
 
 test "verbose JSON selects each array independently, including when empty" {
     let ws = [Word { text: "Hi!", start: 15, end: 200, tokens: [1, 3], logprob: -0.5 }]
-    let both = Format.Verbose { words: true, segments: true }.render("Hi!", "English", 0.2, ws).to_str()?
+    let both = Format.Verbose { words: true, segments: true, translated: false }.render("Hi!", "English", 0.2, ws).to_str()?
     assert both.contains(r#""tokens":[1,3]"#) && both.contains(r#""avg_logprob":-0.25"#)
     assert both.contains(r#""words":[{"word":"Hi!","start":0.015,"end":0.200}]"#)
-    let empty = Format.Verbose { words: true, segments: false }.render("", "", 1.0, []).to_str()?
+    let empty = Format.Verbose { words: true, segments: false, translated: false }.render("", "", 1.0, []).to_str()?
     assert empty.contains(r#""words":[]"#) && !empty.contains("segments")
+}
+
+test "segment timestamps are neither clipped nor reported as words" {
+    let s = Segment { temperature: 0.0, silence: 0.5 }
+    let ws = [Word { text: "Several words", start: 0, end: 9120, segment: .Some(s) }]
+    let json = Format.Verbose { words: true, segments: true, translated: true }.render("Several words","es",10.0,ws).to_str()?
+    assert std.json.Cursor.new(json).field("task")?.as_str()? == "translate"
+    assert json.contains(r#""tokens":[],"temperature""#)
+    assert json.contains(r#""end":9.120"#)
+    assert json.contains(r#""no_speech_prob":0.5"#)
+    assert !json.contains(r#""words":["#)
+}
+
+test "captions of segments keep to the size of others" {
+    let s = Segment { temperature: 0.0, silence: 0.0 }
+    let long = "He was not an ill man, and she knew that he would come back to the house by the river before the winter, when the boats could not go any more, and that he would bring the letters"
+    let ws = [Word { text: long.clone(), start: 1000, end: 17000, segment: .Some(s) }, Word { text: "短い文字列", start: 17000, end: 26000, segment: .Some(s) }]
+    let srt = Format.Srt.render("", "", 30.0, ws).to_str()?
+    let said = ""
+    for line in srt.split("\n") {
+        assert std.text.char_count(line) <= 42
+        if line != "" && !line.contains("-->") && line.len() > 2 { said.push(if said == "" { "" } else { " " }); said.push(line) }
+    }
+    assert said == "$long 短い文字列"
+    assert srt.starts_with("1\n00:00:01,000 --> ") && srt.contains("00:00:17,000 --> 00:00:26,000")
+}
+
+test "Japanese stays without spaces, and its letters count twice" {
+    let ws: Vec<Word> = [Word { text: "こんにちは。", start: 0, end: 900 }]
+    for i in 0..30u64 { ws.push(Word { text: "天", start: 1000 + i * 100, end: 1100 + i * 100, tight: true }) }
+    ws.push(Word { text: "AB", start: 4000, end: 4100, tight: true })
+    ws.push(Word { text: "C.", start: 4100, end: 4200 })
+    let json = Format.Verbose { words: false, segments: true, translated: false }.render("", "", 5.0, ws).to_str()?
+    let row = "天".repeat(30)
+    assert json.contains("\"text\":\"こんにちは。\"") && json.contains("\"text\":\"${row}AB C.\"")
+    let srt = Format.Srt.render("", "", 5.0, ws).to_str()?
+    for line in srt.split("\n") { assert std.text.char_count(line) <= 21 || line.contains("-->") }
+    assert joins("天気。", "今日") && !joins("天気", "today") && !joins("today", "天気") && !joins("", "天")
 }

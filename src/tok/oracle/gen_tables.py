@@ -1,6 +1,6 @@
 """Writes ../unicode_tables.blood. Run: python3 -I gen_tables.py  (needs `pip install tokenizers`)
 
-The \\p{L} and \\p{N} ranges are read out of the regex engine Hugging Face `tokenizers` uses, so the
+The \\p{L}, \\p{M} and \\p{N} ranges are read out of the regex engine Hugging Face `tokenizers` uses, so the
 pre-tokenizers agree with it on every code point. The NFC data comes from Python's `unicodedata`, less the
 marks and characters that are newer than the tables of the `tokenizers` NFC normalizer.
 """
@@ -88,6 +88,7 @@ namespace bie.tok
 """
 out += "\n".join([
     array("LETTERS", "u32", flat(ranges(members(r"\p{L}")), 2), "`\\p{L}`, as inclusive `lo, hi` pairs in rising order."),
+    array("MARKS", "u32", flat(ranges(members(r"\p{M}")), 2), "`\\p{M}`, as inclusive `lo, hi` pairs in rising order."),
     array("NUMBERS", "u32", flat(ranges(members(r"\p{N}")), 2), "`\\p{N}`, as inclusive `lo, hi` pairs in rising order."),
     array("NFC_MAYBE", "u32", flat(ranges(maybe), 2),
           "Scalars that can change under NFC, as `lo, hi` pairs. Text without any of them is already NFC."),

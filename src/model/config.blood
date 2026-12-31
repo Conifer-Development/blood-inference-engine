@@ -9,6 +9,10 @@ pub enum Arch {
     Qwen2
     /// Rotates as Qwen2 does. Normalizes each query and key head first, and has no biases.
     Qwen3
+    /// Gated DeltaNet layers interleaved with gated, partially rotated attention.
+    Qwen35
+    /// Sliding and global attention with shared K/V and per-layer embeddings.
+    Gemma4
     /// Rotates element `2i` with `2i + 1`: GGUF conversion permutes the Q and K weights to suit.
     Llama
 }
@@ -32,6 +36,10 @@ priv fn main_part(f: bie.gguf.File) -> Part fails { Error } {
     } else if name == "qwen3" || name == "qwen3vl" {
         // Qwen3-VL and Qwen3-ASR split rotary positions into three axes, which text and sound move along together.
         .Qwen3
+    } else if name == "qwen35" {
+        .Qwen35
+    } else if name == "gemma4" {
+        .Gemma4
     } else if name == "llama" {
         .Llama
     } else {
@@ -56,6 +64,8 @@ pub struct Config {
     pub ctx_train: u64
     pub rope_base: f32
     pub rms_eps: f32
+    priv gemma: GemmaShape = GemmaShape {}
+    priv hybrid: Hybrid = Hybrid {}
 }
 
 @derive(Eq, Show)
@@ -75,23 +85,30 @@ pub enum Error {
 @derive(Copy)
 priv struct Weight { t: bie.kernel.DType, at: u64, bytes: u64, rows: u64, cols: u64 }
 
-priv struct Layer {
-    attn_norm: Weight
+priv struct Full {
     q: Weight
     k: Weight
     v: Weight
-    o: Weight
     q_bias: Option<Weight>
     k_bias: Option<Weight>
     v_bias: Option<Weight>
-    o_bias: Option<Weight>
     /// RMS norm weights shared by every query head and every key head, applied before rotation.
     q_norm: Option<Weight>
     k_norm: Option<Weight>
+}
+
+priv enum Mixer { Full(Full), Delta(Delta) }
+
+priv struct Layer {
+    attn_norm: Weight
+    mixer: Mixer
+    o: Weight
+    o_bias: Option<Weight>
     ffn_norm: Weight
     gate: Weight
     up: Weight
     down: Weight
+    gemma: Option<GemmaBlock> = .None
 }
 
 /// A loaded model: where its tensors lie in the file, and the weights [[Model.arrange]] took out of it.
@@ -101,6 +118,7 @@ pub struct Model {
     priv norm: Weight
     /// The embedding matrix again when the file ties the two.
     priv output: Weight
+    priv gemma: Option<GemmaInput> = .None
     priv layers: Vec<Layer>
     /// Radians per position for each of the `head_dim / 2` rotated pairs.
     priv freqs: Vec<f64>
@@ -151,7 +169,8 @@ priv fn read_config(f: bie.gguf.File, part: Part) -> Config fails { Error } {
     if dim(f, "$name.attention.value_length", .Some(head_dim))? != head_dim {
         fail .Unsupported { what: "value_length different from key_length" }
     }
-    if head_dim % 2 != 0 || dim(f, "$name.rope.dimension_count", .Some(head_dim))? != head_dim {
+    let rotary = dim(f, "$name.rope.dimension_count", .Some(head_dim))?
+    if rotary % 2 != 0 || rotary > head_dim || (part.arch != .Qwen35 && rotary != head_dim) {
         fail .Unsupported { what: "rotating part of a head" }
     }
     if heads * head_dim > MAX_DIM { fail .BadValue { key: "$name.attention.key_length" } }
@@ -165,6 +184,8 @@ priv fn read_config(f: bie.gguf.File, part: Part) -> Config fails { Error } {
         fail .BadTensor { name: part.embd.clone() }
     }
     Config {
+        gemma: if part.arch == .Gemma4 { gemma_shape(f, name, layers, head_dim)? } else { GemmaShape {} }
+        hybrid: if part.arch == .Qwen35 { hybrid_config(f, name, layers, rotary)? } else { Hybrid {} }
         arch: part.arch
         vocab: embd.dims[1]
         dim: width
@@ -172,7 +193,7 @@ priv fn read_config(f: bie.gguf.File, part: Part) -> Config fails { Error } {
         heads
         kv_heads
         head_dim
-        ffn_dim: dim(f, "$name.feed_forward_length", .None)?
+        ffn_dim: if part.arch == .Gemma4 { gemma_ffn(f, "$name.feed_forward_length", layers, .None)? } else { dim(f, "$name.feed_forward_length", .None)? }
         ctx_train: dim(f, "$name.context_length", .None)?
         rope_base
         rms_eps
@@ -192,48 +213,71 @@ priv fn rope_stretch(f: bie.gguf.File, arch: str) -> f64 fails { Error } {
 }
 
 /// Reads the configuration and finds every tensor, checking its shape.
-pub fn Model.load(f: bie.gguf.File) -> Model fails { Error } { Model.load_part(f, main_part(f)?)? }
+pub fn Model.load(f: bie.gguf.File) -> Model fails { Error } {
+    let m = Model.load_part(f, main_part(f)?)?
+    // Every token needs an input row and every possible output needs a token.
+    // A weights-only file used for forward passes has no tokenizer.
+    if f.get_strs("tokenizer.ggml.tokens") is .Some(tokens) && tokens.len() != m.config.vocab {
+        fail .BadValue { key: "tokenizer.ggml.tokens" }
+    }
+    m
+}
 
 /// [[Model.load]] for one of several networks in a file.
 pub fn Model.load_part(f: bie.gguf.File, part: Part) -> Model fails { Error } {
     let c = read_config(f, part)?
     let stretch = rope_stretch(f, part.keys)?
-    let qdim = c.heads * c.head_dim
-    let kvdim = c.kv_heads * c.head_dim
     let layers: Vec<Layer> = []
     // Every layer must exist in the file, so a huge `block_count` fails before it can fill memory.
     for i in 0..c.layers {
         let b = "${part.tensors}blk.$i"
+        let hd = c.head_width(i)
+        let qdim = c.heads * hd
+        let kvdim = c.kv_heads * hd
+        let ffn = if c.arch == .Gemma4 { gemma_ffn(f, "${part.keys}.feed_forward_length", c.layers, .Some(i))? } else { c.ffn_dim }
+        let linear = (i + 1) % c.hybrid.interval != 0
+        let mixer: Mixer = if linear {
+            .Delta(delta_weights(f, b, c)?)
+        } else {
+            let query = if c.arch == .Qwen35 { 2 * qdim } else { qdim }
+            let a = Full {
+                q: weight(f, "$b.attn_q.weight", c.dim, query)?
+                k: weight(f, "$b.attn_k.weight", c.dim, kvdim)?
+                v: weight(f, "$b.attn_v.weight", c.dim, kvdim)?
+                q_bias: find(f, "$b.attn_q.bias", query, 1)?
+                k_bias: find(f, "$b.attn_k.bias", kvdim, 1)?
+                v_bias: find(f, "$b.attn_v.bias", kvdim, 1)?
+                q_norm: find(f, "$b.attn_q_norm.weight", hd, 1)?
+                k_norm: find(f, "$b.attn_k_norm.weight", hd, 1)?
+            }
+            if c.arch == .Qwen2 && (a.q_bias.is_none() || a.k_bias.is_none() || a.v_bias.is_none()) {
+                fail .MissingTensor { name: "$b.attn_{q,k,v}.bias" }
+            }
+            if (c.arch == .Qwen3 || c.arch == .Qwen35 || c.arch == .Gemma4) && (a.q_norm.is_none() || a.k_norm.is_none()) {
+                fail .MissingTensor { name: "$b.attn_{q,k}_norm.weight" }
+            }
+            .Full(a)
+        }
+        let ffn_norm = if c.arch == .Qwen35 { "$b.post_attention_norm.weight" } else { "$b.ffn_norm.weight" }
         let layer = Layer {
+            gemma: if c.arch == .Gemma4 { .Some(gemma_block(f, b, c)?) } else { .None }
             attn_norm: weight(f, "$b.attn_norm.weight", c.dim, 1)?
-            q: weight(f, "$b.attn_q.weight", c.dim, qdim)?
-            k: weight(f, "$b.attn_k.weight", c.dim, kvdim)?
-            v: weight(f, "$b.attn_v.weight", c.dim, kvdim)?
-            o: weight(f, "$b.attn_output.weight", qdim, c.dim)?
-            q_bias: find(f, "$b.attn_q.bias", qdim, 1)?
-            k_bias: find(f, "$b.attn_k.bias", kvdim, 1)?
-            v_bias: find(f, "$b.attn_v.bias", kvdim, 1)?
+            mixer
+            o: if linear { weight(f, "$b.ssm_out.weight", c.hybrid.inner(), c.dim)? } else { weight(f, "$b.attn_output.weight", qdim, c.dim)? }
             o_bias: find(f, "$b.attn_output.bias", c.dim, 1)?
-            q_norm: find(f, "$b.attn_q_norm.weight", c.head_dim, 1)?
-            k_norm: find(f, "$b.attn_k_norm.weight", c.head_dim, 1)?
-            ffn_norm: weight(f, "$b.ffn_norm.weight", c.dim, 1)?
-            gate: weight(f, "$b.ffn_gate.weight", c.dim, c.ffn_dim)?
-            up: weight(f, "$b.ffn_up.weight", c.dim, c.ffn_dim)?
-            down: weight(f, "$b.ffn_down.weight", c.ffn_dim, c.dim)?
-        }
-        if c.arch == .Qwen2 && (layer.q_bias.is_none() || layer.k_bias.is_none() || layer.v_bias.is_none()) {
-            fail .MissingTensor { name: "$b.attn_{q,k,v}.bias" }
-        }
-        if c.arch == .Qwen3 && (layer.q_norm.is_none() || layer.k_norm.is_none()) {
-            fail .MissingTensor { name: "$b.attn_{q,k}_norm.weight" }
+            ffn_norm: weight(f, ffn_norm, c.dim, 1)?
+            gate: weight(f, "$b.ffn_gate.weight", c.dim, ffn)?
+            up: weight(f, "$b.ffn_up.weight", c.dim, ffn)?
+            down: weight(f, "$b.ffn_down.weight", ffn, c.dim)?
         }
         layers.push(move layer)
     }
     let embd = weight(f, part.embd, c.dim, c.vocab)?
-    let half = c.head_dim / 2
-    let step = -2.0 / c.head_dim.to_f64()
+    let half = c.rotary() / 2
+    let step = -2.0 / c.rotary().to_f64()
     let freqs = [std.f64.pow(c.rope_base.to_f64(), step * i.to_f64()) / stretch for i in 0..half]
     Model {
+        gemma: if c.arch == .Gemma4 { .Some(gemma_input(f, c, part.tensors)?) } else { .None }
         config: move c
         embd
         norm: weight(f, "${part.tensors}output_norm.weight", c.dim, 1)?

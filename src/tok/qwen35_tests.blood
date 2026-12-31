@@ -1,0 +1,32 @@
+namespace bie.tok
+
+test "Qwen3.5 keeps combining marks in words" {
+    let table = class_table(false, true)
+    let word = " नमस्ते"
+    assert piece_end(.Qwen35, table, word, 0, word.len()) == word.len()
+}
+
+// Qwen/Qwen3.5-0.8B tokenizer.json and the GGUF template, rendered with enable_thinking set both ways.
+test "Qwen3.5 trims messages, drops previous thoughts and opens or closes the next thought" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(t) = load("Qwen3.5-0.8B-Q4_K_M.gguf")? else { return }
+        let turns = [
+            ChatMessage { role: "system", content: " Help. " },
+            ChatMessage { role: "user", content: "  12 नमस्ते é !" },
+            ChatMessage { role: "assistant", content: "<think>\nold\n</think>\n\nHi!  " },
+            ChatMessage { role: "user", content: "Why?\n" },
+        ]
+        let prefix: Vec<u32> = [
+            248045, 8678, 198, 12325, 13, 248046, 198, 248045, 846, 198, 16, 17, 149518, 84237, 150104,
+            153348, 3825, 729, 248046, 198, 248045, 74455, 198, 12675, 0, 248046, 198, 248045, 846, 198,
+            9930, 30, 248046, 198, 248045, 74455, 198, 248068,
+        ]
+        let yes = prefix.clone()
+        yes.push(198)
+        prefix.append_copy([271, 248069, 271])
+        assert same(t.encode_chat(turns, ChatOptions { thinking: .Some(true) })?, yes)
+        assert same(t.encode_chat(turns, ChatOptions { thinking: .Some(false) })?, prefix) && same(t.encode_chat(turns)?, prefix)
+        assert (try t.encode_chat(turns[..1])).is_err()
+        assert t.is_eog(248044) && t.is_eog(248046) && !t.is_eog(248045)
+    }
+}

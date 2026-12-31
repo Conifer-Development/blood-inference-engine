@@ -604,11 +604,11 @@ priv fn Engine.start_frames(mut e: Engine) {
         let k = e.jobs.find_index({ j => j.slot == slot }) ?? 0
         let from = row
         row += 1
-        if e.jobs[k].made < LEAST_FRAMES { e.scores[from * width + bie.model.CODES] = std.f32.NEG_INFINITY }
+        let t = e.text_of(k)
+        let piece = e.jobs[k].piece
+        if e.jobs[k].made < std.num.max(LEAST_FRAMES, fewest_frames(e.texts[t].ask.pieces[piece].len())) { e.scores[from * width + bie.model.CODES] = std.f32.NEG_INFINITY }
         let code = e.jobs[k].first.pick(e.scores[from * width..(from + 1) * width])
         if code == bie.model.END {
-            let t = e.text_of(k)
-            let piece = e.jobs[k].piece
             e.texts[t].pieces[piece].stage = .Spoken
             continue
         }
@@ -643,6 +643,11 @@ priv fn Engine.take_frames(mut e: Engine, data: [u8]) {
         for c in frame { e.texts[t].pieces[piece].codes.push(c) }
         if e.jobs[k].pos >= e.ctx || e.jobs[k].made >= e.texts[t].ask.max_frames {
             e.texts[t].pieces[piece].stage = .CutOff
+            continue
+        }
+        // The next piece may well go right, so the text goes on with it.
+        if e.jobs[k].made >= piece_frames(e.texts[t].ask.pieces[piece].len()) {
+            e.texts[t].pieces[piece].stage = .Spoken
             continue
         }
         e.jobs[k].rows = Vec.filled(d, 0.0)

@@ -1,0 +1,280 @@
+/// Keeps `bie serve` running. The process that was started only looks after another one, which does all the work, and starts a new one
+/// if that dies: of a trap, a signal such as the one for a model file that got shorter, a hang, or because memory ran out.
+///
+/// The two are tied together by a pipe, the worker's standard input. It ends when the keeper does, whatever ended it, and the worker with it.
+namespace bie.app
+
+/// What a worker writes when it takes requests, before the number of its port.
+priv const READY: str = "ready "
+
+/// How long a worker may take to finish after it was told to, beyond what it gives open requests.
+priv const GRACE_NS: u64 = 15_000_000_000
+
+/// Seconds a worker has to live for its end to count as the first one again.
+priv const HEALTHY_S: u64 = 60
+
+/// The longest pause before a new start, in seconds.
+priv const LONGEST_PAUSE_S: u64 = 30
+
+/// What to do about a worker that ended.
+@derive(Eq, Show)
+enum Next { Stop(u8), Again(str) }
+
+/// Names the most common signals that end a program.
+priv fn signal_text(number: u8) -> str {
+    match number {
+        4 => "it ran an instruction this CPU doesn't have (SIGILL)"
+        6 => "it gave up (SIGABRT)"
+        7 => "a file it was reading got shorter, or its disk failed (SIGBUS). Never change a model file in place: write a new one and rename it"
+        8 => "it divided by zero (SIGFPE)"
+        11 => "it read memory that isn't its own (SIGSEGV)"
+        _ => "signal $number"
+    }
+}
+
+/// What the end of a worker means. `ready` is whether any worker has got as far as taking requests: before that, the fault is in the command
+/// line or the files, and a new start would only repeat it. `starved` is whether the kernel ended something because memory ran out.
+priv fn judge(exit: std.sys.Exit, ready: bool, starved: bool) -> Next {
+    match exit {
+        .Code { code } => {
+            if code == 0 { return .Stop(0) }
+            if !ready { return .Stop(code) }
+            .Again(match code {
+                101 => "a trap, which is a bug in bie. The lines above say where"
+                HUNG => "it hung"
+                _ => "exit status $code"
+            })
+        }
+        .Signal { number } => {
+            // Somebody ended it on purpose, before it could end by itself.
+            let asked = number == 1 || number == 2 || number == 15
+            if !ready || asked { return .Stop(128 + std.num.min(number, 127)) }
+            .Again(if number != 9 { signal_text(number) } else if starved { "the kernel ended it because memory ran out" } else { "it was killed (SIGKILL), which the kernel also does when memory runs out" })
+        }
+        .Unknown => .Again("an unknown cause")
+    }
+}
+
+/// How long to wait before a new start. The first is at once.
+@derive(Copy)
+struct Pause { next_s: u64 = 0 }
+
+fn Pause.after(mut p: Pause, lived_s: u64) -> u64 {
+    if lived_s >= HEALTHY_S { p.next_s = 0 }
+    let s = p.next_s
+    p.next_s = std.num.clamp(2 * s, 1, LONGEST_PAUSE_S)
+    s
+}
+
+/// What a server knows from whoever started it. It is the first argument of a worker, before the words that somebody typed. It isn't in
+/// the help, since nobody should type it.
+@derive(Copy, Eq, Show)
+struct Post {
+    /// Whether there is a keeper, and how many workers it had before this one.
+    kept: bool = false
+    restarts: u64 = 0
+    /// A socket that listens already.
+    socket: Option<i32> = .None
+    /// The port of the worker before. If the system chose it, clients still know the server by it.
+    port: u16 = 0
+    /// How many threads the system lets it start. Each worker finds that out for itself.
+    room: u64 = std.u64.MAX
+}
+
+priv const WORKER: str = "--worker="
+
+fn Post.word(p: Post) -> str { "$WORKER${p.restarts},${if p.socket is .Some(fd) { "$fd" } else { "" }},${p.port}" }
+
+/// `.None` if `word` isn't one.
+priv fn read_post(word: str) -> Option<Post> {
+    if !word.starts_with(WORKER) { return .None }
+    let parts = word[WORKER.len()..].clone().split(",")
+    if parts.len() != 3 { return .None }
+    let restarts = (try std.num.parse_u64(parts[0])).ok()?
+    let port = (try std.num.parse_u64(parts[2])).ok()?.to_u16()
+    .Some(Post { kept: true, restarts, port, socket: if (try std.num.parse_u64(parts[1])).ok() is .Some(n) { .Some(n.to_i32()) } else { .None } })
+}
+
+/// The socket that systemd, or a program like it, listens on for this one.
+priv fn given_socket() -> Option<i32> needs { std.sys.Env, std.sys.Process } {
+    let mine = std.sys.Env.var("LISTEN_PID") == .Some("${std.sys.Process.pid()}")
+    if mine && (std.num.parse_u64(std.sys.Env.var("LISTEN_FDS") ?? "") ?? 0) > 0 { .Some(3) } else { .None }
+}
+
+/// What a process is to do.
+@derive(Copy, Eq, Show)
+enum Role { Work(Post), Done(u8) }
+
+/// Finds out what this process is to do, and does it if it is to be a keeper: a server started without a keeper becomes one if `keeps`.
+/// Takes the word for a worker off `args`.
+fn take_role(mut args: Vec<str>, keeps: ([str]) -> bool) -> Role needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Signals, std.sys.Process } {
+    if args.len() > 0 && read_post(args[0]) is .Some(post) {
+        let _ = args.try_remove(0)
+        return .Work(post)
+    }
+    let post = Post { socket: given_socket() }
+    if !keeps(args) { return .Work(post) }
+    if (try keep(args, post.socket)) is .Ok(code) { return .Done(code) }
+    note("can't start a second process, so nothing starts the server again if it dies")
+    .Work(post)
+}
+
+/// Threads outside the pool that end the process when the server hangs or the keeper is gone. They never end by themselves.
+linear struct Guards { priv threads: Vec<std.sys.Thread<()>>, priv mask: Option<std.sys.SignalWatcher> }
+
+/// `w` has the rules for what counts as a hang. Ends the process if a thread can't start: without them a server could outlive its keeper.
+fn Guards.start(heart: std.sync.Shared<Heart>, w: Watch, kept: bool) -> Guards needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Threads, std.sys.Signals
+} {
+    // A thread that doesn't block them would end the process at the first one, before open requests are done.
+    let mask = move (try std.sys.Signals.open([.Int, .Term])).ok()
+    let threads = Vec.new_linear<std.sys.Thread<()>>()
+    match move std.sys.Thread.spawn((heart.share(), w, kept), std.sys.Thread.Options { name: .Some("watch") }, { move given =>
+        let (h, rules, has_keeper) = move given
+        watch(h, rules, has_keeper)
+        h.release()
+    }) {
+        .Ok(t) => threads.push_linear(move t)
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let (h, _, _) = move arg
+            h.release()
+        }
+    }
+    if kept && std.sys.Thread.spawn((), std.sys.Thread.Options { name: .Some("keeper") }, { move _ => hold_on() }) is .Ok(t) { threads.push_linear(move t) }
+    if threads.len() < (if kept { 2 } else { 1 }) {
+        std.sys.Stdio.eprintln("bie: $TOO_FEW")
+        std.sys.Process.exit(1)
+    }
+    Guards { threads, mask }
+}
+
+/// Ends the process.
+fn Guards.exit(move g: Guards, code: u8) needs { std.sys.Process, std.sys.Signals } {
+    let Guards { threads, mask } = move g
+    std.sys.Process.exit(code)
+    // Nothing gets here.
+    threads.drain_with { move t => std.sys.Thread.join(move t) }
+    if move mask is .Some(m) { m.close() ?? () }
+}
+
+/// How many threads this process can start now, up to `most`. The limit on a user's processes tells nothing about how many there are already.
+fn spare_threads(most: u64) -> u64 needs { std.sys.Threads } {
+    let gate = std.sync.Shared.new(std.sync.Channel.new<bool>(1))
+    let threads = Vec.new_linear<std.sys.Thread<()>>()
+    while threads.len() < most {
+        match move std.sys.Thread.spawn(gate.share(), std.sys.Thread.Options {}, { move g =>
+            g.with { c => let _ = (try c.recv()).ok() }
+            g.release_with { move c => c.release() }
+        }) {
+            .Ok(t) => threads.push_linear(move t)
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                arg.release_with { move c => c.release() }
+                break
+            }
+        }
+    }
+    let n = threads.len()
+    gate.with { c => c.close() }
+    threads.drain_with { move t => std.sys.Thread.join(move t) }
+    gate.release_with { move c => c.release() }
+    n
+}
+
+priv fn is_server(args: [str]) -> bool { (try parse_args(args)) is .Ok(o) && o.command == "serve" }
+
+/// Runs the program with `args`, the words after its name, and answers its exit status. A server gets a keeper.
+pub fn start(args: [str]) -> u8 needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Process, std.sys.Threads
+} {
+    let words = args.to_vec()
+    let post = match take_role(mut words, { a => is_server(a) && !((try parse_args(a)) is .Ok(o) && o.no_restart) }) {
+        .Done(code) => return code
+        .Work(post) => post
+    }
+    let heart = std.sync.Shared.new(Heart.new())
+    if is_server(words) { post.room = spare_threads(WAITERS + 4 * std.tasks.Tasks.width()) }
+    let guards = if is_server(words) { Option.Some(Guards.start(heart, Watch {}, post.kept)) } else { Option<Guards>.None }
+    // The only call, or the compiler would make the engine twice, and the copies would be slower.
+    let code = provide { Beating(heart), Reports(heart, post.kept) } { launch(words, post) }
+    if move guards is .Some(g) { g.exit(code) }
+    heart.release()
+    code
+}
+
+/// Runs workers until one ends for good.
+priv fn keep(words: [str], socket: Option<i32>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Process } fails { std.sys.IoError } {
+    let program = std.sys.Process.self_path()?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let restarts: u64 = 0
+    // 0 until one was ready.
+    let port: u16 = 0
+    let pause = Pause {}
+    loop {
+        let command = std.sys.command(program)
+        std.sys.arg(mut command, Post { kept: true, restarts, socket, port }.word())
+        for w in words { std.sys.arg(mut command, w) }
+        let kills = group_kills()
+        let born = std.perf.now_ns()
+        let (exit, said, told) = run_worker(command, signals) catch {
+            // The first one has to start. Later there may be no memory or no process to spare for a moment.
+            e => if restarts == 0 { fail e } else { (std.sys.Exit.Unknown, "", false) }
+        }
+        if told { return if exit is .Code { code } { code } else { 0 } }
+        if said.starts_with(READY) { port = (std.num.parse_u64(said[READY.len()..].trim()) ?? 0).to_u16() }
+        let why = match judge(exit, port > 0, group_kills() > kills) {
+            .Stop(code) => return code
+            .Again(why) => why
+        }
+        restarts += 1
+        let wait = pause.after((std.perf.now_ns() - born) / 1_000_000_000)
+        std.sys.Stdio.eprintln("bie: the server ended: $why. Starting it again${if wait > 0 { " in ${many(wait, "second")}" } else { "" }}, restart $restarts.")
+        if wait > 0 && (std.sys.Signals.wait(signals, .Some(wait * 1_000_000_000)) ?? .None) is .Some(_) { return 0 }
+    }
+}
+
+/// How often the keeper looks whether its worker is still there.
+priv const LOOK_NS: u64 = 20_000_000
+
+/// Runs one worker to its end. Passes on the first signal, and ends the worker at the second or when it takes too long. Answers how it
+/// ended, what it wrote, and whether it was told to end.
+priv fn run_worker(command: std.sys.Command, signals: std.sys.SignalWatcher) -> (std.sys.Exit, str, bool) needs { std.sys.Signals, std.sys.Process } fails { std.sys.IoError } {
+    let worker = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+    let until: u64 = 0
+    let told = false
+    loop {
+        if (worker.wait_within(0) ?? .None) is .Some(_) { break }
+        // Wakes up at once when a signal comes, and soon enough when the worker ends.
+        let signal = std.sys.Signals.wait(signals, .Some(LOOK_NS)) ?? .None
+        let now = std.perf.now_ns()
+        if told && (signal is .Some(_) || now > until) { std.sys.Process.kill(worker.pid().to_u64(), 9) ?? () }
+        if !told && signal is .Some(s) {
+            told = true
+            until = now + bie.server.Options {}.drain_ms * 1_000_000 + GRACE_NS
+            std.sys.Process.kill(worker.pid().to_u64(), if s is .Int { 2 } else { 15 }) ?? ()
+        }
+    }
+    let end = worker.close()?
+    (end.status, end.stdout, told)
+}
+
+/// Ends the process when the keeper's end of the pipe is gone.
+priv fn hold_on() needs { std.sys.Stdio, std.sys.Process } {
+    let b = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut b) ?? 0) > 0 { b.clear() }
+    std.sys.Process.exit(1)
+}
+
+/// Tells the keeper, if there is one, that requests are welcome.
+layer Reports(h: std.sync.Shared<Heart>, kept: bool): bie.server.Pulse needs { std.sys.Stdio } {
+    fn beat() { let _ = h.with { h => h.beats.fetch_add(1, .Relaxed) } }
+    fn owe(jobs: u64) { h.with { h => h.jobs.store(jobs, .Relaxed) } }
+    fn owe_live(streams: u64) { h.with { h => h.streams.store(streams, .Relaxed) } }
+    fn leave() { h.with { h => h.leaving.store(true, .Relaxed) } }
+    fn ready(port: u16) {
+        h.with { h => h.loading.store(false, .Relaxed) }
+        if kept { std.sys.Stdio.write_out("$READY$port\n") ?? () }
+    }
+}

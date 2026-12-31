@@ -29,8 +29,9 @@ pub fn tensor_bytes(id: u64, dims: &[u64]) -> Option<u64>
 {
     match id {
         0 => size_in_blocks(1, 4, dims),
-        1 => size_in_blocks(1, 2, dims),
+        1 | 30 => size_in_blocks(1, 2, dims),
         2 => size_in_blocks(32, 18, dims),
+        3 => size_in_blocks(32, 20, dims),
         8 => size_in_blocks(32, 34, dims),
         _ => None,
     }

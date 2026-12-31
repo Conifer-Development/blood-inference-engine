@@ -77,7 +77,7 @@ test "hostile HTTP speech paths with a Kitten folder: speeds 0.25 & 4, odd reque
     provide {
         std.sys.MemFs, std.sys.Stdio.Null, std.sys.Env.Test, std.tasks.PoolTasks,
         std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
-        std.sys.Signals.Test, std.sys.Random.Live
+        std.sys.Signals.Test, std.sys.Random.Live, bie.server.Pulse.None
     } {
         put_folder()?
         let kit = Kit.open("/k")?
@@ -191,7 +191,7 @@ test "hostile HTTP speech paths with a Kitten folder: speeds 0.25 & 4, odd reque
                 assert head_str(r_models).starts_with("HTTP/1.1 200") && has_bytes(r_models, b"\"k\"")
             }
             let served = provide { PortCatcher(port_ch) } {
-                try h.run_beside(shelf, options, desk, [move kit], [])
+                try h.run_beside(shelf, options, desk, [move kit], [], [])
             }
             std.tasks.Task.join(move client)?
             assert served is .Ok(_)

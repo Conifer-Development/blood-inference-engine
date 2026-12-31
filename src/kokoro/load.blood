@@ -1,0 +1,513 @@
+/// Config parser, vocabulary table and weight loader for Kokoro-82M (`config.json` + `kokoro-v1_0.pth`).
+namespace bie.kokoro
+
+/// Sample rate of Kokoro-82M output audio.
+pub const RATE: u32 = 24000
+
+/// Maximum inner phoneme tokens (excluding the two outer `0` pad tokens).
+pub const MAX_PHONEMES: u64 = 510
+
+priv const NO_ID: u32 = 0xffffffff
+priv const MAX_CONFIG_BYTES: u64 = 1048576
+
+/// Phoneme Unicode scalar -> Kokoro token id (`1..177`).
+pub struct Vocab {
+    priv ascii: [u32; 128]
+    priv wide: Vec<u64>
+    priv count: u64
+}
+
+pub fn Vocab.len(v: Vocab) -> u64 { v.count }
+
+/// Returns all Unicode scalar codepoints present in this Kokoro vocabulary.
+pub fn Vocab.codepoints(v: Vocab) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(v.count)
+    for c in 0u64..128 {
+        if v.ascii[c] != NO_ID { out.push(c.to_u32()) }
+    }
+    for item in v.wide {
+        out.push((item >> 32).to_u32())
+    }
+    out
+}
+
+pub fn Vocab.lookup(v: Vocab, cp: u32) -> Option<u32> {
+    if cp < 128 {
+        let id = v.ascii[cp.to_u64()]
+        return if id == NO_ID { .None } else { .Some(id) }
+    }
+    let lo: u64 = 0
+    let hi = v.wide.len()
+    let target = cp.to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let cur = v.wide[mid] >> 32
+        if cur < target { lo = mid + 1 }
+        else if cur > target { hi = mid }
+        else { return .Some((v.wide[mid] & 0xffffffff).to_u32()) }
+    }
+    .None
+}
+
+/// Encodes a phoneme string into `[0, id_0, ..., id_{k-1}, 0]`, dropping unknown symbols
+/// and capping inner phonemes at `MAX_PHONEMES` (510).
+pub fn Vocab.encode(v: Vocab, phonemes: str) -> Vec<u32> {
+    let ids: Vec<u32> = Vec.with_capacity(std.num.min(phonemes.len(), MAX_PHONEMES) + 2)
+    ids.push(0)
+    for ch in phonemes.chars() {
+        if ids.len() > MAX_PHONEMES { break }
+        if v.lookup(ch.to_u64().to_u32()) is .Some(id) {
+            ids.push(id)
+        }
+    }
+    ids.push(0)
+    ids
+}
+
+/// Parsed and validated Kokoro-82M `config.json`.
+pub struct Config {
+    pub vocab: Vocab
+}
+
+priv fn parse_vocab_cursor(c: std.json.Cursor, n_token: u64) -> Vocab fails { Error, std.json.Bad } {
+    let cur = c
+    let ascii: [u32; 128] = [NO_ID; 128]
+    let wide: Vec<u64> = []
+    let count: u64 = 0
+    while cur.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        let id_u64 = field.value.as_u64()?
+        if id_u64 == 0 || id_u64 >= n_token {
+            fail Error { message: "Kokoro vocab id $id_u64 out of range" }
+        }
+        let ch: u32 = 0
+        let n_chars: u64 = 0
+        for s in key.chars() {
+            ch = s.to_u64().to_u32()
+            n_chars += 1
+        }
+        if n_chars != 1 { fail Error { message: "Kokoro vocab symbol must be a single character" } }
+        let id = id_u64.to_u32()
+        if ch < 128 { ascii[ch.to_u64()] = id }
+        else { wide.push((ch.to_u64() << 32) | id.to_u64()) }
+        count += 1
+    }
+    if count == 0 { fail Error { message: "empty Kokoro vocab" } }
+    wide.sort()
+    let dedup: Vec<u64> = Vec.with_capacity(wide.len())
+    for item in wide {
+        let cp = item >> 32
+        if dedup.len() > 0 && (dedup[dedup.len() - 1] >> 32) == cp {
+            dedup[dedup.len() - 1] = item
+        } else {
+            dedup.push(item)
+        }
+    }
+    Vocab { ascii, wide: move dedup, count }
+}
+
+priv fn expect_u64_array(c: std.json.Cursor, want: [u64], what: str) fails { Error, std.json.Bad } {
+    let cur = c
+    let idx: u64 = 0
+    while cur.next_elem()? is .Some(el) {
+        let v = el.as_u64()?
+        if idx >= want.len() || v != want[idx] {
+            fail Error { message: "unsupported Kokoro $what" }
+        }
+        idx += 1
+    }
+    if idx != want.len() { fail Error { message: "unsupported Kokoro $what" } }
+}
+
+priv fn parse_plbert(c: std.json.Cursor) fails { Error, std.json.Bad } {
+    let cur = c
+    let seen: u32 = 0
+    while cur.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        match key {
+            "hidden_size" => {
+                if (seen & 1) != 0 || field.value.as_u64()? != 768 { fail Error { message: "unsupported Kokoro plbert.hidden_size" } }
+                seen |= 1
+            }
+            "num_attention_heads" => {
+                if (seen & 2) != 0 || field.value.as_u64()? != 12 { fail Error { message: "unsupported Kokoro plbert.num_attention_heads" } }
+                seen |= 2
+            }
+            "intermediate_size" => {
+                if (seen & 4) != 0 || field.value.as_u64()? != 2048 { fail Error { message: "unsupported Kokoro plbert.intermediate_size" } }
+                seen |= 4
+            }
+            "max_position_embeddings" => {
+                if (seen & 8) != 0 || field.value.as_u64()? != 512 { fail Error { message: "unsupported Kokoro plbert.max_position_embeddings" } }
+                seen |= 8
+            }
+            "num_hidden_layers" => {
+                if (seen & 16) != 0 || field.value.as_u64()? != 12 { fail Error { message: "unsupported Kokoro plbert.num_hidden_layers" } }
+                seen |= 16
+            }
+            _ => {
+                let v = field.value
+                v.skip_value()?
+            }
+        }
+    }
+    if seen != 31 { fail Error { message: "incomplete Kokoro plbert config" } }
+}
+
+priv fn parse_istftnet(c: std.json.Cursor) fails { Error, std.json.Bad } {
+    let cur = c
+    let seen: u32 = 0
+    while cur.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        match key {
+            "upsample_rates" => {
+                if (seen & 1) != 0 { fail Error { message: "duplicate istftnet.upsample_rates" } }
+                expect_u64_array(field.value, [10, 6], "istftnet.upsample_rates")?
+                seen |= 1
+            }
+            "upsample_kernel_sizes" => {
+                if (seen & 2) != 0 { fail Error { message: "duplicate istftnet.upsample_kernel_sizes" } }
+                expect_u64_array(field.value, [20, 12], "istftnet.upsample_kernel_sizes")?
+                seen |= 2
+            }
+            "gen_istft_n_fft" => {
+                if (seen & 4) != 0 || field.value.as_u64()? != 20 { fail Error { message: "unsupported Kokoro gen_istft_n_fft" } }
+                seen |= 4
+            }
+            "gen_istft_hop_size" => {
+                if (seen & 8) != 0 || field.value.as_u64()? != 5 { fail Error { message: "unsupported Kokoro gen_istft_hop_size" } }
+                seen |= 8
+            }
+            "upsample_initial_channel" => {
+                if (seen & 16) != 0 || field.value.as_u64()? != 512 { fail Error { message: "unsupported Kokoro upsample_initial_channel" } }
+                seen |= 16
+            }
+            "resblock_kernel_sizes" => {
+                if (seen & 32) != 0 { fail Error { message: "duplicate istftnet.resblock_kernel_sizes" } }
+                expect_u64_array(field.value, [3, 7, 11], "istftnet.resblock_kernel_sizes")?
+                seen |= 32
+            }
+            "resblock_dilation_sizes" => {
+                if (seen & 64) != 0 { fail Error { message: "duplicate istftnet.resblock_dilation_sizes" } }
+                let rows: u64 = 0
+                let outer = field.value
+                while outer.next_elem()? is .Some(row) {
+                    if rows >= 3 { fail Error { message: "unsupported Kokoro resblock_dilation_sizes" } }
+                    expect_u64_array(row, [1, 3, 5], "istftnet.resblock_dilation_sizes")?
+                    rows += 1
+                }
+                if rows != 3 { fail Error { message: "unsupported Kokoro resblock_dilation_sizes" } }
+                seen |= 64
+            }
+            _ => {
+                let v = field.value
+                v.skip_value()?
+            }
+        }
+    }
+    if seen != 127 { fail Error { message: "incomplete Kokoro istftnet config" } }
+}
+
+/// Parses and validates a Kokoro-82M `config.json`.
+pub fn parse_config(config: [u8]) -> Config fails { Error } {
+    if config.len() == 0 || config.len() > MAX_CONFIG_BYTES {
+        fail Error { message: "bad Kokoro config size" }
+    }
+    parse_config_inner(config) catch {
+        std.json.Bad { at, .. } => fail Error { message: "invalid Kokoro config.json at byte $at" }
+        _ => ?
+    }
+}
+
+priv fn parse_config_inner(config: [u8]) -> Config fails { Error, std.json.Bad } {
+    let root = std.json.Cursor.new(config)
+    let seen: u32 = 0
+    let vocab_slot: Option<Vocab> = .None
+    while root.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        match key {
+            "hidden_dim" => {
+                if (seen & 1) != 0 || field.value.as_u64()? != 512 { fail Error { message: "unsupported Kokoro hidden_dim" } }
+                seen |= 1
+            }
+            "n_layer" => {
+                if (seen & 2) != 0 || field.value.as_u64()? != 3 { fail Error { message: "unsupported Kokoro n_layer" } }
+                seen |= 2
+            }
+            "n_token" => {
+                if (seen & 4) != 0 || field.value.as_u64()? != 178 { fail Error { message: "unsupported Kokoro n_token" } }
+                seen |= 4
+            }
+            "style_dim" => {
+                if (seen & 8) != 0 || field.value.as_u64()? != 128 { fail Error { message: "unsupported Kokoro style_dim" } }
+                seen |= 8
+            }
+            "max_dur" => {
+                if (seen & 16) != 0 || field.value.as_u64()? != 50 { fail Error { message: "unsupported Kokoro max_dur" } }
+                seen |= 16
+            }
+            "dim_in" => {
+                if (seen & 32) != 0 || field.value.as_u64()? != 64 { fail Error { message: "unsupported Kokoro dim_in" } }
+                seen |= 32
+            }
+            "plbert" => {
+                if (seen & 64) != 0 { fail Error { message: "duplicate Kokoro plbert section" } }
+                parse_plbert(field.value)?
+                seen |= 64
+            }
+            "istftnet" => {
+                if (seen & 128) != 0 { fail Error { message: "duplicate Kokoro istftnet section" } }
+                parse_istftnet(field.value)?
+                seen |= 128
+            }
+            "vocab" => {
+                if (seen & 256) != 0 { fail Error { message: "duplicate Kokoro vocab section" } }
+                vocab_slot = .Some(parse_vocab_cursor(field.value, 178)?)
+                seen |= 256
+            }
+            _ => {
+                let v = field.value
+                v.skip_value()?
+            }
+        }
+    }
+    if !root.at_end() { fail Error { message: "trailing data in Kokoro config.json" } }
+    if seen != 511 { fail Error { message: "incomplete Kokoro config.json" } }
+    let .Some(vocab) = move vocab_slot else { fail Error { message: "missing Kokoro vocab" } }
+    Config { vocab: move vocab }
+}
+
+/// One upsampling stage of Kokoro's ISTFTNet generator (3 multi-receptive-field resblocks: k=3, 7, 11).
+priv struct Stage {
+    early: bie.styletts.Filter
+    late: bie.styletts.Filter
+    bias: Vec<f32>
+    stride: u64
+    noise: bie.styletts.Filter
+    shape: Vec<bie.styletts.Step>
+    r0: Vec<bie.styletts.Step>
+    r1: Vec<bie.styletts.Step>
+    r2: Vec<bie.styletts.Step>
+}
+
+/// Loaded Kokoro-82M v1.0 network. Safe to share across concurrent utterances with separate [[Workspace]]s.
+pub struct Kokoro {
+    pub config: Config
+    priv text: Vec<f32>
+    priv cnn: Vec<bie.styletts.Layer>
+    priv phonemes: bie.styletts.Lstm
+    priv bert: bie.styletts.Bert
+    priv context: Vec<bie.styletts.Lstm>
+    priv conditioning: Vec<bie.styletts.Affine>
+    priv timing: bie.styletts.Lstm
+    priv duration: bie.styletts.Filter
+    priv shared: bie.styletts.Lstm
+    priv pitch: bie.styletts.Branch
+    priv energy: bie.styletts.Branch
+    priv asr: bie.styletts.Filter
+    priv encode: bie.styletts.Block
+    priv decode: Vec<bie.styletts.Block>
+    priv source: bie.styletts.Affine
+    priv fourier: bie.styletts.Fourier
+    priv generator: Vec<Stage>
+    priv post: bie.styletts.Filter
+}
+
+priv enum Part {
+    TextPhon { text: Vec<f32>, phonemes: bie.styletts.Lstm }
+    BertH(bie.styletts.BertHead)
+    BertExp(bie.styletts.Filter)
+    BertT(bie.styletts.BertTail)
+    CnnCtx { layer: bie.styletts.Layer, ctx: bie.styletts.Lstm, cond: bie.styletts.Affine }
+    TimingShared { timing: bie.styletts.Lstm, duration: bie.styletts.Filter, shared: bie.styletts.Lstm }
+    Pitch(bie.styletts.Branch)
+    Energy(bie.styletts.Branch)
+    EncBlock(bie.styletts.Block)
+    DecBlock(bie.styletts.Block)
+    GenStage(Stage)
+    Tail { asr: bie.styletts.Filter, source: bie.styletts.Affine, post: bie.styletts.Filter }
+}
+
+/// Loads Kokoro-82M from the raw bytes of `config.json` and `kokoro-v1_0.pth`.
+pub fn Kokoro.load(config_bytes: [u8], weights: [u8]) -> Kokoro needs { std.tasks.Tasks } fails { Error } {
+    let cfg = parse_config(config_bytes)?
+    let f = bie.safe.open(weights) catch { bie.safe.Error { message } => fail Error { message: move message } }
+    if f.tensors().is_empty() { fail Error { message: "empty Kokoro weights" } }
+    let mod_prefix = f.find("bert.module.embeddings.word_embeddings.weight").is_some()
+
+    // 18 parallel weight-packing jobs covering all 5 sections of kokoro-v1_0.pth.
+    let jobs: Vec<u64> = [i for i in 0..18u64]
+    let loaded = std.tasks.par_map_dynamic(jobs, 1) { ord =>
+        try load_part(f, weights, mod_prefix, ord)
+    }
+
+    let cnn: Vec<bie.styletts.Layer> = Vec.with_capacity(3)
+    let context: Vec<bie.styletts.Lstm> = Vec.with_capacity(3)
+    let conditioning: Vec<bie.styletts.Affine> = Vec.with_capacity(3)
+    let decode: Vec<bie.styletts.Block> = Vec.with_capacity(4)
+    let generator: Vec<Stage> = Vec.with_capacity(2)
+    let text_phon: Option<(Vec<f32>, bie.styletts.Lstm)> = .None
+    let bh_slot: Option<bie.styletts.BertHead> = .None
+    let bexp_slot: Option<bie.styletts.Filter> = .None
+    let bt_slot: Option<bie.styletts.BertTail> = .None
+    let ts_slot: Option<(bie.styletts.Lstm, bie.styletts.Filter, bie.styletts.Lstm)> = .None
+    let pitch_slot: Option<bie.styletts.Branch> = .None
+    let energy_slot: Option<bie.styletts.Branch> = .None
+    let enc_slot: Option<bie.styletts.Block> = .None
+    let tail_slot: Option<(bie.styletts.Filter, bie.styletts.Affine, bie.styletts.Filter)> = .None
+
+    for r in move loaded {
+        let part = r? catch { bie.styletts.Error { message } => fail Error { message: move message } }
+        match part {
+            .TextPhon { text, phonemes } => { text_phon = .Some((move text, move phonemes)) }
+            .BertH(bh) => { bh_slot = .Some(move bh) }
+            .BertExp(exp) => { bexp_slot = .Some(move exp) }
+            .BertT(bt) => { bt_slot = .Some(move bt) }
+            .CnnCtx { layer, ctx, cond } => {
+                cnn.push(move layer)
+                context.push(move ctx)
+                conditioning.push(move cond)
+            }
+            .TimingShared { timing, duration, shared } => { ts_slot = .Some((move timing, move duration, move shared)) }
+            .Pitch(p) => { pitch_slot = .Some(move p) }
+            .Energy(e) => { energy_slot = .Some(move e) }
+            .EncBlock(blk) => { enc_slot = .Some(move blk) }
+            .DecBlock(blk) => { decode.push(move blk) }
+            .GenStage(stg) => { generator.push(move stg) }
+            .Tail { asr, source, post } => { tail_slot = .Some((move asr, move source, move post)) }
+        }
+    }
+
+    let .Some((text, phonemes)) = move text_phon else { fail Error { message: "missing Kokoro text encoder" } }
+    let .Some(bh) = move bh_slot else { fail Error { message: "missing Kokoro BERT head" } }
+    let .Some(expand) = move bexp_slot else { fail Error { message: "missing Kokoro BERT expansion" } }
+    let .Some(bt) = move bt_slot else { fail Error { message: "missing Kokoro BERT tail" } }
+    let .Some((timing, duration, shared)) = move ts_slot else { fail Error { message: "missing Kokoro predictor" } }
+    let .Some(pitch) = move pitch_slot else { fail Error { message: "missing Kokoro pitch predictor" } }
+    let .Some(energy) = move energy_slot else { fail Error { message: "missing Kokoro energy predictor" } }
+    let .Some(encode) = move enc_slot else { fail Error { message: "missing Kokoro decoder encode" } }
+    let .Some((asr, source, post)) = move tail_slot else { fail Error { message: "missing Kokoro generator tail" } }
+
+    let k = Kokoro {
+        config: move cfg,
+        text: move text, cnn: move cnn, phonemes: move phonemes,
+        bert: bie.styletts.Bert {
+            word: move bh.word, position: move bh.position, segment: move bh.segment, norm: move bh.norm,
+            embed: move bh.embed, qkv: move bh.qkv, project: move bh.project, attention: move bh.attention,
+            expand: move expand, contract: move bt.contract, output: move bt.output, reduce: move bt.reduce,
+        },
+        context: move context, conditioning: move conditioning,
+        timing: move timing, duration: move duration, shared: move shared,
+        pitch: move pitch, energy: move energy,
+        asr: move asr, encode: move encode, decode: move decode,
+        source: move source, fourier: bie.styletts.Fourier.new(), generator: move generator, post: move post,
+    }
+    if bie.styletts.prefer_wide_tile() { enable_wide(mut k) }
+    k
+}
+
+priv fn enable_wide(mut k: Kokoro) {
+    k.bert.qkv.wide = true
+    k.bert.project.wide = true
+    k.bert.expand.wide = true
+    k.bert.contract.wide = true
+    k.bert.reduce.wide = true
+    for layer in mut k.cnn { layer.conv.wide = true }
+    for blk in mut k.pitch.blocks { blk.first.conv.wide = true; blk.second.conv.wide = true }
+    for blk in mut k.energy.blocks { blk.first.conv.wide = true; blk.second.conv.wide = true }
+    k.encode.first.conv.wide = true
+    k.encode.second.conv.wide = true
+    for blk in mut k.decode { blk.first.conv.wide = true; blk.second.conv.wide = true }
+    for stg in mut k.generator {
+        stg.noise.wide = true
+        stg.early.wide = true
+        stg.late.wide = true
+        for step in mut stg.shape { step.conv.wide = true }
+        for step in mut stg.r0 { step.conv.wide = true }
+        for step in mut stg.r1 { step.conv.wide = true }
+        for step in mut stg.r2 { step.conv.wide = true }
+    }
+}
+
+priv fn sec(name: str, has_module: bool) -> str {
+    if has_module { "$name.module" } else { name.clone() }
+}
+
+priv fn load_part(f: bie.safe.File, weights: [u8], has_module: bool, ord: u64) -> Part fails { bie.styletts.Error } {
+    let d: u64 = 512
+    let bert_h: u64 = 768
+    let bp = sec("bert", has_module)
+    let bep = sec("bert_encoder", has_module)
+    let tp = sec("text_encoder", has_module)
+    let pp = sec("predictor", has_module)
+    let dp = sec("decoder", has_module)
+
+    if ord == 0 {
+        return .TextPhon {
+            text: bie.styletts.read(f, weights, "$tp.embedding.weight", [178, d])?,
+            phonemes: bie.styletts.lstm(f, weights, "$tp.lstm", d, d)?,
+        }
+    }
+    if ord == 1 { return .BertH(bie.styletts.bert_head(f, weights, bp, bert_h)?) }
+    if ord == 2 {
+        let p = "$bp.encoder.albert_layer_groups.0.albert_layers.0"
+        return .BertExp(bie.styletts.dense(f, weights, "$p.ffn", bert_h, 2048)?)
+    }
+    if ord == 3 { return .BertT(bie.styletts.bert_tail(f, weights, bp, bep, d, bert_h)?) }
+    if ord < 7 {
+        let i = ord - 4
+        let prefix = "$tp.cnn.$i"
+        let layer = bie.styletts.Layer {
+            conv: bie.styletts.conv(f, weights, "$prefix.0", d, d, 5, 1)?,
+            norm: bie.styletts.Affine {
+                weight: bie.styletts.read(f, weights, "$prefix.1.gamma", [d])?,
+                bias: bie.styletts.read(f, weights, "$prefix.1.beta", [d])?,
+            },
+        }
+        return .CnnCtx {
+            layer: move layer,
+            ctx: bie.styletts.lstm(f, weights, "$pp.text_encoder.lstms.${i * 2}", d + 128, d)?,
+            cond: bie.styletts.affine(f, weights, "$pp.text_encoder.lstms.${i * 2 + 1}.fc", [2 * d, 128])?,
+        }
+    }
+    if ord == 7 {
+        return .TimingShared {
+            timing: bie.styletts.lstm(f, weights, "$pp.lstm", d + 128, d)?,
+            duration: bie.styletts.dense(f, weights, "$pp.duration_proj.linear_layer", d, 50)?,
+            shared: bie.styletts.lstm(f, weights, "$pp.shared", d + 128, d)?,
+        }
+    }
+    if ord == 8 { return .Pitch(bie.styletts.branch(f, weights, pp, dp, "F0", d)?) }
+    if ord == 9 { return .Energy(bie.styletts.branch(f, weights, pp, dp, "N", d)?) }
+    if ord == 10 {
+        return .EncBlock(bie.styletts.block(f, weights, "$dp.encode", 514, 1024, bie.styletts.BlockMode { upsample: false, learned_norm: false })?)
+    }
+    if ord < 15 {
+        let di = ord - 11
+        let out_c: u64 = if di == 3 { 512 } else { 1024 }
+        return .DecBlock(bie.styletts.block(f, weights, "$dp.decode.$di", 1090, out_c, bie.styletts.BlockMode { upsample: di == 3, learned_norm: false })?)
+    }
+    if ord < 17 { return .GenStage(load_stage(f, weights, dp, ord - 15)?) }
+    .Tail {
+        asr: bie.styletts.conv(f, weights, "$dp.asr_res.0", d, 64, 1, 1)?,
+        source: bie.styletts.affine(f, weights, "$dp.generator.m_source.l_linear", [1, 9])?,
+        post: bie.styletts.conv(f, weights, "$dp.generator.conv_post", 128, 22, 7, 1)?,
+    }
+}
+
+priv fn load_stage(f: bie.safe.File, weights: [u8], dp: str, i: u64) -> Stage fails { bie.styletts.Error } {
+    let c: u64 = if i == 0 { 256 } else { 128 }
+    let s: u64 = if i == 0 { 10 } else { 6 }
+    let g = "$dp.generator"
+    let (early, late, bias) = bie.styletts.load_ups(f, weights, "$g.ups.$i", c, s)?
+    let noise: u64 = if i == 0 { 12 } else { 1 }
+    let base = i * 3
+    Stage {
+        early: move early, late: move late, bias: move bias, stride: s,
+        noise: bie.styletts.plain_conv(f, weights, "$g.noise_convs.$i", 22, c, noise)?,
+        shape: bie.styletts.residual(f, weights, "$g.noise_res.$i", c, if i == 0 { 7 } else { 11 }, false)?,
+        r0: bie.styletts.residual(f, weights, "$g.resblocks.${base + 0}", c, 3, false)?,
+        r1: bie.styletts.residual(f, weights, "$g.resblocks.${base + 1}", c, 7, false)?,
+        r2: bie.styletts.residual(f, weights, "$g.resblocks.${base + 2}", c, 11, false)?,
+    }
+}

@@ -1,0 +1,183 @@
+/// Four-stack Zapformer. Stacks fold adjacent frames into channels,
+/// project to a smaller working width, then project back with the transpose.
+namespace bie.zipasr
+
+priv struct Zap {
+    embed: Embed, stacks: Vec<ZapStack>, norm: Rms, out: Matrix
+}
+priv struct ZapStack {
+    input: Matrix, output: Matrix, scale: f32, mix: Vec<f32>, layers: Vec<ZapLayer>
+}
+@derive(Copy)
+priv struct Rms { eps: f32, scale: f32 }
+priv struct ZapLayer {
+    qkp: Matrix, vg: Matrix, out: Matrix, mean: Vec<f32>, positions: Vec<f32>, rms: Rms
+    ff: Pair, local: Vec<Local> = []
+    scale: f32, offset: f32, ballast: f32, frames: f32
+}
+priv struct Local { conv: Pair, mean: Vec<f32>, depth: Vec<f32>, ff: Pair }
+
+priv fn zap_config(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let layers: [u64; 4] = [3,4,12,4]
+    let factors: [u64; 4] = [1,2,4,2]
+    let dims: [u64; 4] = [256,384,512,384]
+    for i in 0..4u64 {
+        if c.field("num_encoder_layers.$i")?.as_u64()? != layers[i] ||
+           c.field("downsampling_factor.$i")?.as_u64()? != factors[i] ||
+           c.field("encoder_dim.$i")?.as_u64()? != dims[i] ||
+           c.field("query_head_dim.$i")?.as_u64()? != 48 ||
+           c.field("value_head_dim.$i")?.as_u64()? != 64 ||
+           c.field("pos_head_dim.$i")?.as_u64()? != 4 ||
+           c.field("num_heads.$i")?.as_u64()? != 4 ||
+           c.field("cnn_module_kernel.$i")?.as_u64()? != (if i == 2 { 0u64 } else { 31u64 }) { return false }
+    }
+    c.field("n_stacks")?.as_u64()? == 4 && c.field("context")?.as_u64()? == 6 &&
+    c.field("dec_conv2_k")?.as_u64()? == 4 && c.field("output_downsampling_factor")?.as_u64()? == 2
+}
+
+priv fn rms_weights(f: bie.safe.File, mut data: Loader, p: str, read: (u64, u64, mut std.bytes.Bytes) -> Result<(), Error>) -> Rms fails { Error } {
+    Rms {
+        eps: read_tensor(f, mut data, "$p.eps", [], read)?[0],
+        scale: read_tensor(f, mut data, "$p.scale", [], read)?[0],
+    }
+}
+
+/// Fourier transform of each unit-area triangular band. Interior bands
+/// have unequal half widths, so their transform has a phase as well as
+/// an envelope. Mirror the end bands at DC and Nyquist.
+priv fn zap_basis() -> Vec<f32> {
+    let basis = Vec.filled<f32>(1991*128, 0.0)
+    let freq: [f64;64] = [0.0;64]
+    let step = (1001.0f64).ln()/63.0
+    for j in 0..64u64 {
+        freq[j] = 3.141592653589793*((step*j.to_f64()).exp()-1.0)/1000.0
+    }
+    for j in 0..64u64 {
+        let a = if j == 0 { freq[1] } else { freq[j]-freq[j-1] }
+        let b = if j == 63 { a } else { freq[j+1]-freq[j] }
+        basis[995*128+j] = 1.0
+        for i in 1..=995u64 {
+            let r = i.to_f64()
+            let scale = 2.0/((a+b)*r*r)
+            let re = ((1.0-(a*r).cos())/a+(1.0-(b*r).cos())/b)*scale
+            let im = ((b*r).sin()/b-(a*r).sin()/a)*scale
+            let c = (freq[j]*r).cos()
+            let s = (freq[j]*r).sin()
+            let x = (c*re-s*im).to_f32()
+            let y = (s*re+c*im).to_f32()
+            basis[(995+i)*128+j] = x
+            basis[(995-i)*128+j] = x
+            basis[(995+i)*128+j+64] = y
+            basis[(995-i)*128+j+64] = -y
+        }
+    }
+    move basis
+}
+
+priv fn zap_layer(f: bie.safe.File, mut data: Loader, p: str, d: u64, basis: [f32], read: (u64, u64, mut std.bytes.Bytes) -> Result<(), Error>) -> ZapLayer fails { Error } {
+    let a = "$p.self_attn"
+    let rel = read_tensor(f, mut data, "$a.rel_pos.weight", [4,4,128], read)?
+    let pos = Vec.with_capacity<f32>(basis.len()/8)
+    for j in 0..16u64 {
+        for i in 0..basis.len()/128 {
+            pos.push(bie.kernel.dot(rel.view_of()[j*128..j*128+128],basis[i*128..i*128+128]))
+        }
+        for _ in 0..9u64 { pos.push(0.0) }
+    }
+    let m = ZapLayer {
+        qkp: matrix(f, mut data, "$a.qkp_in_proj", [400,d], read)?,
+        vg: matrix(f, mut data, "$a.vg_in_proj", [768,d], read)?,
+        out: matrix(f, mut data, "$a.out_proj", [d,256], read)?,
+        mean: read_tensor(f, mut data, "$a.weighted_mean.weights", [256], read)?,
+        positions: move pos, rms: rms_weights(f, mut data, "$a.in_norm", read)?,
+        ff: pair(f, mut data, "$p.feed_forward1", d, std.num.min(1536u64,4*d),1,read)?,
+        scale: read_tensor(f, mut data, "$p.norm.scale", [], read)?[0],
+        offset: read_tensor(f, mut data, "$p.norm.offset", [], read)?[0],
+        ballast: read_tensor(f, mut data, "$p.norm.ballast_rms", [], read)?[0],
+        frames: 100.0*read_tensor(f, mut data, "$p.norm.ballast_frames", [], read)?[0],
+    }
+    if d != 512 {
+        let c = "$p.conv_module"
+        let raw = read_tensor(f, mut data, "$c.depthwise_conv.weight", [d,1,31], read)?
+        let taps = Vec.with_capacity<f32>(31*d)
+        for i in 0..31u64 { for j in 0..d { taps.push(raw[j*31+i]) } }
+        m.local.push(Local {
+            conv: pair(f, mut data, c, d, d, 2, read)?,
+            mean: read_tensor(f, mut data, "$c.weighted_mean.weights", [d], read)?,
+            depth: move taps,
+            ff: pair(f, mut data, "$p.feed_forward2", d, 4*d, 1, read)?,
+        })
+    }
+    move m
+}
+
+priv fn zap_stack(f: bie.safe.File, mut data: Loader, j: u64, basis: [f32], read: (u64, u64, mut std.bytes.Bytes) -> Result<(), Error>) -> ZapStack fails { Error } {
+    let counts: [u64;4] = [3,4,12,4]
+    let dims: [u64;4] = [256,384,512,384]
+    let strides: [u64;4] = [1,2,4,2]
+    let d = dims[j]
+    let width = strides[j]*256
+    let name = "encoder.encoders.$j"
+    let mat = read_tensor(f, mut data, "$name.proj.weight", [d,width], read)?
+    let factor = 1.0/(0.3*width.to_f32().sqrt())
+    let trans = Vec.with_capacity<f32>(width*d)
+    for k in 0..width {
+        for i in 0..d {
+            mat[i*width+k] *= factor
+            trans.push(mat[i*width+k])
+        }
+    }
+    let layers: Vec<ZapLayer> = []
+    let n = (996+strides[j]-1)/strides[j]
+    for i in 0..counts[j] {
+        layers.push(zap_layer(f,mut data,"$name.layers.$i",d,basis[(996-n)*128..(995+n)*128],read)?)
+    }
+    ZapStack {
+        input: pack(mat,Vec.filled<f32>(d,0.0),1), output: pack(trans,Vec.filled<f32>(width,0.0),1),
+        scale: read_tensor(f,mut data,"$name.input_scale",[1],read)?[0],
+        mix: read_tensor(f,mut data,"$name.residual_scales",[counts[j]+1],read)?,
+        layers: move layers,
+    }
+}
+
+/// These layers were trained with signed four-bit weights in groups of 64.
+/// Restore that grid before packing for the shared byte dot products. The
+/// codes use the original scale, while reconstruction uses its half value.
+/// This is idempotent on checkpoints expanded from the runtime format.
+priv fn zap_groups(mut raw: [u8], name: str) fails { Error } {
+    for i in 0..raw.len()/256 {
+        let base = i*256
+        let peak = broadcast(0.0)
+        for j in 0..8u64 {
+            let v = std.simd.f32x8.load(raw,base+j*32).abs()
+            if !(v <= broadcast(std.f32.MAX)).all() { fail Error { message: "non-finite weight in $name" } }
+            peak = std.simd.f32x8.select(v > peak,v,peak)
+        }
+        let scale = peak.reduce_max()/7.0
+        let half = scale.to_f16().to_f32()
+        if !half.is_finite() { fail Error { message: "invalid group scale in $name" } }
+        let inv = broadcast(if half == 0.0 { 0.0 } else { 1.0/scale })
+        for j in 0..8u64 {
+            let at = base+j*32
+            let v = std.simd.f32x8.load(raw,at)
+            let q = (v*inv+broadcast(ROUND))-broadcast(ROUND)
+            std.simd.f32x8.store(q*broadcast(half),mut raw,at)
+        }
+    }
+}
+
+priv fn load_zap(f: bie.safe.File, mut data: Loader, weights: [u8]) -> Zap needs { std.tasks.Tasks } fails { Error } {
+    let embed = embedding(f,mut data) { at,sz,mut dst => try read_slice(weights,at,sz,mut dst) }?
+    let basis = zap_basis()
+    let unit = data.unit
+    let ids: Vec<u64> = [0,1,2,3]
+    let loaded = std.tasks.par_map_dynamic(ids,1) { j =>
+        let loader = Loader { int8: true, qat: true, unit }
+        try zap_stack(f,mut loader,j,basis) { at,sz,mut dst => try read_slice(weights,at,sz,mut dst) }
+    }
+    let stacks: Vec<ZapStack> = []
+    for result in move loaded { stacks.push(result?) }
+    let norm = rms_weights(f,mut data,"encoder.out_norm") { at,sz,mut dst => try read_slice(weights,at,sz,mut dst) }?
+    let out = read_matrix(f,mut data,"joiner.encoder_proj",[512,512],false) { at,sz,mut dst => try read_slice(weights,at,sz,mut dst) }?
+    Zap { embed, stacks, norm, out }
+}

@@ -1,0 +1,161 @@
+namespace bie.whisper
+
+priv struct Norm { weight: Vec<f32>, bias: Vec<f32> }
+priv struct Matrix { cols: u64, rows: u64, kind: bie.kernel.DType, bytes: Vec<u8>, bias: Vec<f32> }
+priv struct Attention { norm: Norm, query: Matrix, key: Matrix, value: Matrix, out: Matrix }
+priv struct Layer { attention: Attention, norm: Norm, up: Matrix, down: Matrix }
+priv struct Stack { position: Vec<f32>, layers: Vec<Layer>, norm: Norm }
+
+/// No mapped files are needed after loading. The two stacks share only their width.
+pub struct Model {
+    priv cfg: Config, priv bpe: bie.tok.Tokenizer
+    priv bank: bie.audio.MelBank, priv conv1: Matrix, priv conv2: Matrix
+    priv encoder: Stack, priv decoder: Stack, priv cross: Vec<Attention>
+    priv embedding: Vec<f32>, priv output: Matrix
+}
+
+priv fn mapped(path: str, limit: u64) -> std.ReadMap needs { std.sys.Fs } fails { Error } {
+    let os = std.path.OsPath.from_str(path)
+    let st = std.sys.Fs.stat_follow_os(os) ?? fail Error { message: "missing $path" }
+    if !(st.kind is .File) || st.len == 0 || st.len > limit {
+        fail Error { message: "expected a regular, nonempty $path of at most $limit bytes" }
+    }
+    std.sys.Fs.mmap_ro_os(os) ?? fail Error { message: "cannot map $path" }
+}
+
+priv fn settings(dir: str) -> (Config, bie.tok.Tokenizer) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, std.json.Bad } {
+    let c = mapped("$dir/config.json", 65536)?
+    defer std.ReadMap.close(move c) ?? ()
+    let p = mapped("$dir/preprocessor_config.json", 1048576)?
+    defer std.ReadMap.close(move p) ?? ()
+    let g = mapped("$dir/generation_config.json", 65536)?
+    defer std.ReadMap.close(move g) ?? ()
+    let cfg = config(std.json.Cursor.new(c.view_of()), std.json.Cursor.new(p.view_of()), std.json.Cursor.new(g.view_of()))?
+    let combined = std.sys.Fs.exists("$dir/tokenizer.json") ?? false
+    let file = if combined { "tokenizer.json" } else { "vocab.json" }
+    let v = mapped("$dir/$file", 8388608)?
+    defer std.ReadMap.close(move v) ?? ()
+    let separate: Option<str> = if combined { .None } else {
+        let m = mapped("$dir/merges.txt", 2097152)?
+        defer std.ReadMap.close(move m) ?? ()
+        .Some(std.text.from_utf8_slice(m.view_of()) ?? fail Error { message: "invalid UTF-8 in merges.txt" })
+    }
+    let bpe = tokenizer(v.view_of(), separate, cfg.eos)?
+    (move cfg, move bpe)
+}
+
+priv struct Loader { index: bie.safe.File, width: u64, kind: bie.kernel.DType }
+
+/// Keep pathological magnitudes out of dot products and the activation quantizer.
+priv fn values(l: Loader, data: [u8], name: str, shape: [u64]) -> Vec<f32> fails { Error } {
+    let .Some(t) = l.index.find("model.$name") else { fail Error { message: "missing $name" } }
+    if t.shape.view_of() != shape || (t.dtype != "F32" && t.dtype != "F16") {
+        fail Error { message: "unexpected shape or type of $name" }
+    }
+    let raw = data[t.offset..t.offset+t.len]
+    let half = t.dtype == "F16"
+    let count = raw.len() / (if half { 2 } else { 4 })
+    let result = Vec.with_capacity<f32>(count)
+    for i in 0..count {
+        let x = if half { std.f16.from_bits(std.bytes.load_u16_le(raw, 2*i)).to_f32() }
+            else { std.f32.from_bits(std.bytes.load_u32_le(raw, 4*i)) }
+        if !(x.abs() <= 4096.0) { fail Error { message: "non-finite or excessive value in $name" } }
+        result.push(x)
+    }
+    result
+}
+
+priv fn norm(l: Loader, data: [u8], name: str) -> Norm fails { Error } {
+    Norm { weight: values(l, data, "$name.weight", [l.width])?, bias: values(l, data, "$name.bias", [l.width])? }
+}
+
+priv fn matrix(x: [f32], cols: u64, kind: bie.kernel.DType, move bias: Vec<f32>) -> Matrix needs { std.tasks.Tasks } {
+    let rows = x.len()/cols
+    let stride = kind.row_bytes(cols)
+    let bytes = Vec.filled<u8>(rows*stride, 0)
+    if kind is .F32 {
+        let dst = bytes.view_of_mut()
+        for i in 0..x.len() { std.bytes.store_u32_le_slice(mut dst, 4*i, x[i].to_bits()) }
+    } else {
+        std.tasks.par_for_chunks_mut(mut bytes.view_of_mut(), 64*stride) { i, mut dst =>
+            let first = i*64*cols
+            let plain = Vec.filled<u8>(dst.len(), 0)
+            bie.quant.quantize_q8_0_blocks(x[first..first + dst.len()/stride*cols], mut plain.view_of_mut())
+            bie.kernel.store_tiles(kind, plain, cols, mut dst)
+        }
+    }
+    Matrix { cols, rows, kind, bytes: move bytes, bias: move bias }
+}
+
+priv fn linear(l: Loader, data: [u8], name: str, cols: u64, rows: u64) -> Matrix needs { std.tasks.Tasks } fails { Error } {
+    let x = values(l, data, "$name.weight", [rows, cols])?
+    let bias: Vec<f32> = if name.ends_with(".k_proj") { [] } else { values(l, data, "$name.bias", [rows])? }
+    matrix(x, cols, l.kind, move bias)
+}
+
+priv fn conv(l: Loader, data: [u8], name: str, channels: u64) -> Matrix needs { std.tasks.Tasks } fails { Error } {
+    let x = values(l, data, "$name.weight", [l.width, channels, 3])?
+    let bias = values(l, data, "$name.bias", [l.width])?
+    // A row now reads three adjacent frames without a channel shuffle.
+    let w = Vec.filled<f32>(x.len(), 0.0)
+    for i in 0..l.width {
+        for j in 0..channels {
+            for t in 0..3u64 { w[(3*i+t)*channels+j] = x[(i*channels+j)*3+t] }
+        }
+    }
+    matrix(w, channels*3, if channels < l.width { .F32 } else { l.kind }, move bias)
+}
+
+priv fn attention(l: Loader, data: [u8], name: str) -> Attention needs { std.tasks.Tasks } fails { Error } {
+    let d = l.width
+    Attention { norm: norm(l, data, "${name}_layer_norm")?,
+        query: linear(l, data, "$name.q_proj", d, d)?, key: linear(l, data, "$name.k_proj", d, d)?,
+        value: linear(l, data, "$name.v_proj", d, d)?, out: linear(l, data, "$name.out_proj", d, d)? }
+}
+
+priv fn stack(l: Loader, data: [u8], name: str, count: u64, positions: u64) -> Stack needs { std.tasks.Tasks } fails { Error } {
+    let d = l.width
+    let layers: Vec<Layer> = []
+    for i in 0..count {
+        let key = "$name.layers.$i"
+        layers.push(Layer { attention: attention(l, data, "$key.self_attn")?,
+            norm: norm(l, data, "$key.final_layer_norm")?,
+            up: linear(l, data, "$key.fc1", d, 4*d)?, down: linear(l, data, "$key.fc2", 4*d, d)? })
+    }
+    Stack { position: values(l, data, "$name.embed_positions.weight", [positions, d])?,
+        layers: move layers, norm: norm(l, data, "$name.layer_norm")? }
+}
+
+pub fn Model.load(dir: str) -> Model needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    load_model(dir, true)?
+}
+
+priv fn load_model(dir: str, quantized: bool) -> Model needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let (cfg, bpe) = settings(dir) catch {
+        std.json.Bad { at, .. } => fail Error { message: "invalid Whisper settings or tokenizer near byte $at" }
+        _ => ?
+    }
+    let map = mapped("$dir/model.safetensors", 7000000000)?
+    defer std.ReadMap.close(move map) ?? ()
+    let data = map.view_of()
+    if data.len() < 9 || std.bytes.load_u64_le(data, 0) > 2097152 {
+        fail Error { message: "invalid Whisper tensor header" }
+    }
+    let index = bie.safe.parse(data) catch { bie.safe.Error { message } => fail Error { message: move message } }
+    let unit = bie.kernel.Scratch.new().unit()
+    let kind: bie.kernel.DType = if quantized { bie.kernel.DType.Q8_0.tiled(unit) ?? .F32 } else { .F32 }
+    let l = Loader { index: move index, width: cfg.width, kind }
+    let conv1 = conv(l, data, "encoder.conv1", cfg.mels)?
+    let conv2 = conv(l, data, "encoder.conv2", cfg.width)?
+    let encoder = stack(l, data, "encoder", cfg.enc, SOURCE)?
+    let decoder = stack(l, data, "decoder", cfg.dec, TARGET)?
+    let cross: Vec<Attention> = []
+    for i in 0..cfg.dec { cross.push(attention(l, data, "decoder.layers.$i.encoder_attn")?) }
+    let embedding = values(l, data, "decoder.embed_tokens.weight", [cfg.vocab, cfg.width])?
+    // Pad only the projection, never expose the extra logits to the sampler.
+    while embedding.len() % (16*cfg.width) != 0 { embedding.push(0.0) }
+    let output = matrix(embedding, cfg.width, kind, [])
+    let bank = bie.audio.MelBank.new(cfg.mels)
+    Model { cfg: move cfg, bpe: move bpe, bank: move bank, conv1: move conv1, conv2: move conv2,
+        encoder: move encoder, decoder: move decoder, cross: move cross, embedding: move embedding, output: move output }
+}

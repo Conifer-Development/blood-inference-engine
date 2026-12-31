@@ -1,0 +1,173 @@
+namespace bie.whisper
+
+/// Language is the Whisper language code (empty for detection). Initial prompt
+/// is ordinary text, so e.g. a literal control token cannot change the task.
+pub struct Options {
+    pub language: str = ""
+    pub translate: bool = false
+    pub initial_prompt: str = ""
+}
+
+priv fn language_id(c: Config, language: str) -> u64 fails { Error } {
+    let name = language.trim().lower()
+    if name == "" || name == "auto" { return 0 }
+    let code = bie.whisper.language(name,100) ?? fail Error { message: "unknown Whisper language: $name" }
+    if c.languages.is_empty() && code == "en" { return 0 }
+    for i in 0..c.languages.len() {
+        if c.languages[i] == code { return c.eos+2+i }
+    }
+    fail Error { message: "unknown language for this Whisper model: $name" }
+}
+
+pub fn Model.validate(m: Model, o: Options) fails { Error } {
+    let _ = language_id(m.cfg, o.language)?
+    if o.translate && m.cfg.languages.is_empty() { fail Error { message: "English-only Whisper cannot translate" } }
+    if o.initial_prompt.len() > 8192 { fail Error { message: "Whisper prompt exceeds 8192 bytes" } }
+}
+
+priv fn prompt(m: Model, text: str) -> Vec<u64> {
+    let s = text.trim()
+    if s.is_empty() { return [] }
+    let ids = m.bpe.encode(" $s",false)
+    let n = std.num.min(223u64, ids.len())
+    [ids[i].to_u64() for i in ids.len()-n..ids.len()]
+}
+
+priv fn best(x: [f32]) -> u64 {
+    let id: u64 = 0
+    for i in 1..x.len() { if x[i] > x[id] { id = i } }
+    id
+}
+
+/// A timestamp opens a segment before text or closes one after text. After
+/// closing, another start (possibly at the same time) or end-of-text is legal.
+priv fn constrain(c: Config, ids: [u64], last_time: u64, times: bool, mut x: [f32]) {
+    let no = std.f32.NEG_INFINITY
+    for i in c.suppress { x[i] = no }
+    for i in c.eos+1..c.stamp { x[i] = no }
+    if ids.is_empty() { for i in c.begin { x[i] = no } }
+    if !times {
+        for i in c.stamp..x.len() { x[i] = no }
+        return
+    }
+    let n = ids.len()
+    if n == 0 {
+        for i in 0..c.stamp { x[i] = no }
+        for i in c.stamp+c.initial+1..x.len() { x[i] = no }
+        return
+    }
+    let time = ids[n-1] >= c.stamp
+    let open = time && (n == 1 || ids[n-2] >= c.stamp)
+    if open {
+        for i in c.stamp..x.len() { x[i] = no }
+        return
+    }
+    if time { for i in 0..c.eos { x[i] = no } }
+    let first = if time { last_time } else { last_time + 1 }
+    for i in c.stamp..first { x[i] = no }
+    if !time && first < x.len() {
+        // Compare the mass of all timestamps to the best individual word.
+        let peak = x[best(x[0..c.stamp])]
+        let mass: f64 = 0.0
+        for logit in x[first..] {
+            if logit >= peak { mass = 2.0; break }
+            mass += std.f64.exp((logit-peak).to_f64())
+            if mass > 1.0 { break }
+        }
+        if mass > 1.0 { for i in 0..c.stamp { x[i] = no } }
+    }
+}
+
+priv struct Attempt {
+    language: u64 = 0, temperature: f32 = 0.0, silence: f32 = 0.0, avg: f64 = 0.0
+    ids: Vec<u64> = [], last_time: u64 = 0, ended: bool = false
+}
+
+/// In an English-only timed decode the start token predicts both silence
+/// and the first timestamp. Keep its logits intact for masking and sampling.
+priv fn probability(logits: [f32], id: u64) -> f32 {
+    let probabilities = logits.to_vec()
+    bie.kernel.softmax(mut probabilities.view_of_mut())
+    probabilities[id]
+}
+
+priv fn start(m: Model, mut state: [Memory], mut w: Work, mut logits: Vec<f32>,
+    mut results: [Attempt], hint: u64, translate: bool, context: [u64], times: bool) needs { std.tasks.Tasks } {
+    let ids = Vec.filled(state.len(),m.cfg.eos+1)
+    for item in mut state { item.pos = 0 }
+    if !context.is_empty() {
+        for x in mut ids { x = m.cfg.stamp-3 }
+        step(m,mut state,ids,false,mut w,mut logits)
+        for id in context {
+            for x in mut ids { x = id }
+            step(m,mut state,ids,false,mut w,mut logits)
+        }
+        for x in mut ids { x = m.cfg.eos+1 }
+    }
+    step(m,mut state,ids,true,mut w,mut logits)
+    let first = m.cfg.eos + 2
+    for b in 0..state.len() {
+        let at = b*m.output.rows
+        if !m.cfg.languages.is_empty() {
+            ids[b] = if hint != 0 { hint } else { first + best(logits[at+first..at+first+m.cfg.languages.len()]) }
+            results[b].language = ids[b]
+        }
+        results[b].silence = probability(logits[at..at+m.cfg.vocab],m.cfg.stamp-2)
+    }
+    if !m.cfg.languages.is_empty() {
+        step(m,mut state,ids,false,mut w,mut logits)
+        for x in mut ids { x = m.cfg.stamp - (if translate { 6 } else { 5 }) }
+        step(m,mut state,ids,times,mut w,mut logits)
+    }
+    if !times {
+        for x in mut ids { x = m.cfg.stamp-1 }
+        step(m,mut state,ids,true,mut w,mut logits)
+    }
+}
+
+priv fn generate(m: Model, mut state: [Memory], mut w: Work, hint: u64, translate: bool,
+    context: [u64], times: bool, temperature: f32) -> Vec<Attempt> needs { std.tasks.Tasks } fails { Error } {
+    let logits: Vec<f32> = []
+    let count = state.len()
+    let attempts = [Attempt { temperature } for _ in 0..count]
+    let samplers = [bie.sample.Sampler.new(bie.sample.Params { temperature, seed: 1207 }, [], []) for _ in 0..count]
+    let ids = Vec.filled(count, m.cfg.eos)
+    start(m,mut state,mut w,mut logits,mut attempts.view_of_mut(),hint,translate,context,times)
+    loop {
+        let done = true
+        for b in 0..count {
+            if attempts[b].ended { continue }
+            let at = b*m.output.rows
+            let end = at+m.cfg.vocab
+            constrain(m.cfg, attempts[b].ids, attempts[b].last_time, times, mut logits.slice_mut(at,end))
+            let id = samplers[b].pick(logits[at..end]).to_u64()
+            if !logits[at+id].is_finite() { fail Error { message: "no finite Whisper prediction" } }
+            bie.kernel.softmax(mut logits.slice_mut(at,end))
+            attempts[b].avg += std.f64.ln(std.num.max(1e-30,logits[at+id].to_f64()))
+            if id == m.cfg.eos {
+                attempts[b].ended = true
+            } else {
+                done = false
+                ids[b] = id
+                attempts[b].ids.push(id)
+                if id >= m.cfg.stamp { attempts[b].last_time = id }
+            }
+        }
+        if done || state[0].pos >= TARGET { break }
+        step(m,mut state,ids,true,mut w,mut logits)
+    }
+    for a in mut attempts { a.avg /= (a.ids.len()+1).to_f64() }
+    attempts
+}
+
+priv fn repeated(text: str) -> bool {
+    text.len() >= 32 && text.len()*10 > std.compress.deflate.deflate_zlib(text).len()*24
+}
+
+priv fn text_of(m: Model, ids: [u64]) -> str {
+    let bytes: Vec<u8> = []
+    for id in ids {
+        if id < m.cfg.eos { for x in m.bpe.piece(id.to_u32()) { bytes.push(x) } }
+    }
+    std.text.from_utf8_lossy(bytes).trim()
+}

@@ -18,13 +18,15 @@ abbrev pub blocks_size : (len bytes : ℕ) → List ℕ → ℕ
 blocks_size _ _ [] = 0
 blocks_size len bytes (cols ∷ rest) = cond (eqb (cols % len) 0) (cols / len * bytes * product rest) 0
 
--- The bytes of a tensor of a GGUF type, or 0 if it has none: F32, F16, Q4_0 and Q8_0.
+-- The bytes of a tensor of a GGUF type, or 0 if it has none: F32, F16, BF16, Q4_0, Q4_1 and Q8_0.
 abbrev pub size : (id : ℕ) → List ℕ → ℕ
 size id dims =
     cond (eqb id 0) (blocks_size 1 4 dims)
       (cond (eqb id 1) (blocks_size 1 2 dims)
-        (cond (eqb id 2) (blocks_size 32 18 dims)
-          (cond (eqb id 8) (blocks_size 32 34 dims) 0)))
+        (cond (eqb id 30) (blocks_size 1 2 dims)
+          (cond (eqb id 2) (blocks_size 32 18 dims)
+            (cond (eqb id 3) (blocks_size 32 20 dims)
+              (cond (eqb id 8) (blocks_size 32 34 dims) 0)))))
 
 abbrev pub if_so : Bool → ℕ → Option ℕ
 if_so holds n = cond holds (some n) none

@@ -1,0 +1,680 @@
+/// Bit-identical 8-bit quantized matrix kernels across AVX-512 VNNI (.Dot), AVX2 (.Madd),
+/// arm64 dotprod (.Sdot), and scalar paths, supporting both batched GEMM and fast GEMV.
+namespace bie.cohere
+
+/// Per-row signed int8 matrix with dynamic asymmetric per-row input quantization.
+/// Output rows are padded to `panel_width(unit)` (32 for `.Dot`, 8 for `.Madd`/`.Sdot`) so
+/// arbitrary output widths (including CTC vocab 14965) use the exact same tiled inner loop.
+pub struct Matrix {
+    pub unit: bie.kernel.Unit = .Dot
+    pub c: u64
+    pub d: u64
+    pub d_pad: u64
+    pub bytes: Vec<u8>
+    pub scale: Vec<f32>
+    pub offset: Vec<i32>
+    pub bias: Vec<f32>
+}
+
+fn panel_width(unit: bie.kernel.Unit) -> u64 { if unit is .Dot { 32 } else { 8 } }
+
+fn Matrix.alloc(unit: bie.kernel.Unit, c: u64, d: u64, move bias: Vec<f32>) -> Matrix {
+    let tile = panel_width(unit)
+    let d_pad = (d + tile - 1) / tile * tile
+    let b = Vec.filled<f32>(d_pad, 0.0)
+    for i in 0..std.num.min(d, bias.len()) { b[i] = bias[i] }
+    Matrix {
+        unit, c, d, d_pad
+        bytes: Vec.filled<u8>(c * d_pad, 0)
+        scale: Vec.filled<f32>(d_pad, 0.0)
+        offset: Vec.filled<i32>(d_pad, 0)
+        bias: move b
+    }
+}
+
+/// Round-to-nearest-even magic constant (`1.5 * 2^23`).
+priv const ROUND: f32 = 12582912.0
+
+@inline(always)
+fn load8(x: [f32], i: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(x, i) }
+@inline(always)
+fn store8(mut x: [f32], i: u64, v: simd<f32, 8>) { std.simd.f32x8.store_slice(v, mut x, i) }
+@inline(always)
+fn broadcast(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always)
+fn madd(x: simd<f32, 8>, y: simd<f32, 8>, z: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.fma(x, y, z) }
+
+@inline(always)
+@overflow(wrap)
+priv fn pack_row16(mut out: [u8], j: u64, a: [f32; 8], b: [f32; 8]) {
+    std.simd.u8x16.store(std.simd.u8x16.from_array([
+        a[0].to_bits().to_u8(), a[1].to_bits().to_u8(), a[2].to_bits().to_u8(), a[3].to_bits().to_u8(),
+        a[4].to_bits().to_u8(), a[5].to_bits().to_u8(), a[6].to_bits().to_u8(), a[7].to_bits().to_u8(),
+        b[0].to_bits().to_u8(), b[1].to_bits().to_u8(), b[2].to_bits().to_u8(), b[3].to_bits().to_u8(),
+        b[4].to_bits().to_u8(), b[5].to_bits().to_u8(), b[6].to_bits().to_u8(), b[7].to_bits().to_u8(),
+    ]), mut out, j * 16)
+}
+
+/// Symmetric int8 quantization for one weight row of length `c` (multiple of 16).
+@overflow(wrap)
+priv fn encode_weight_row(x: [f32], mut out: [u8]) -> f32 {
+    let peak = broadcast(0.0)
+    for j in 0..x.len() / 8 {
+        let v = load8(x, j * 8).abs()
+        if !(v <= broadcast(std.f32.MAX)).all() { return std.f32.NAN }
+        peak = std.simd.f32x8.max(peak, v)
+    }
+    let top = peak.reduce_max()
+    let mul = broadcast(if top > 1e-35 { 127.0 / top } else { 0.0 })
+    let shift = broadcast(ROUND)
+    for j in 0..x.len() / 16 {
+        let a = (load8(x, 16 * j) * mul + shift).to_array()
+        let b = (load8(x, 16 * j + 8) * mul + shift).to_array()
+        pack_row16(mut out, j, a, b)
+    }
+    top / 127.0
+}
+
+/// Quantizes `n_rows` float32 rows of length `m.c` starting at output row `r0` into `m`,
+/// multiplying each row scale by `factor`.
+@overflow(wrap)
+fn Matrix.quantize_rows(mut m: Matrix, r0: u64, rows_f32: [f32], factor: f32) fails { Error } {
+    let c = m.c
+    let tile = panel_width(m.unit)
+    if c == 0 || c > 4096 || c % 16 != 0 || rows_f32.len() % c != 0 {
+        fail Error { message: "invalid matrix quantization shape (c=$c)" }
+    }
+    let n = rows_f32.len() / c
+    if r0 + n > m.d { fail Error { message: "matrix row range out of bounds" } }
+    let q: [u8; 4096] = [0; 4096]
+    let ones = std.simd.i16x16.splat(1)
+    let step = tile * 4
+    let dst = m.bytes.view_of_mut()
+    for i in 0..n {
+        let r = r0 + i
+        let scale = encode_weight_row(rows_f32[i * c..(i + 1) * c], mut q)
+        if !scale.is_finite() { fail Error { message: "non-finite model weights" } }
+        let base = (r / tile) * tile * c + (r % tile) * 4
+        for j in 0..c / 4 {
+            std.bytes.store_u32_le_slice(mut dst, base + j * step, std.bytes.load_u32_le(q, j * 4))
+        }
+        let acc = std.simd.i32x8.splat(0)
+        for j in 0..c / 16 {
+            acc += std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load(q, j * 16)), ones)
+        }
+        m.scale[r] = scale * factor
+        m.offset[r] = -acc.reduce_add()
+    }
+}
+
+/// Dynamic asymmetric per-row input quantization including zero.
+/// Produces identical quantized integers (modulo 128 sign offset on `.Sdot`) on every platform.
+@overflow(wrap)
+fn encode_input_row(x: [f32], mut out: [u8], signed: bool, mut zero: i32) -> f32 {
+    let hi = broadcast(0.0)
+    let lo = broadcast(0.0)
+    for j in 0..x.len() / 8 {
+        let v = load8(x, 8 * j)
+        if !(v.abs() <= broadcast(std.f32.MAX)).all() { return std.f32.NAN }
+        hi = std.simd.f32x8.max(hi, v)
+        lo = std.simd.f32x8.min(lo, v)
+    }
+    let minval = lo.reduce_min()
+    let range = hi.reduce_max() - minval
+    let mul = if range > 1e-35 { 255.0 / range } else { 0.0 }
+    let z = ((ROUND - minval * mul) - ROUND).to_i32()
+    zero = if signed { z - 128 } else { z }
+    let shift = broadcast(ROUND + zero.to_f32())
+    let low = broadcast(if signed { ROUND - 128.0 } else { ROUND })
+    let high = low + broadcast(255.0)
+    for j in 0..x.len() / 16 {
+        let a = std.simd.f32x8.max(low, std.simd.f32x8.min(high, load8(x, 16 * j) * broadcast(mul) + shift))
+        let b = std.simd.f32x8.max(low, std.simd.f32x8.min(high, load8(x, 16 * j + 8) * broadcast(mul) + shift))
+        pack_row16(mut out, j, a.to_array(), b.to_array())
+    }
+    range / 255.0
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn write_block(mut y: [f32], at: u64, n_valid: u64, v: simd<f32, 8>, add: bool) {
+    if n_valid >= 8 {
+        store8(mut y, at, if add { load8(y, at) + v } else { v })
+    } else {
+        let a = v.to_array()
+        for k in 0..n_valid {
+            y[at + k] = if add { y[at + k] + a[k] } else { a[k] }
+        }
+    }
+}
+
+@inline(always)
+priv fn finish16(m: Matrix, o: u64, sum: simd<i32, 16>, scale: f32, zero: i32, mut y: [f32], at: u64, limit: u64, add: bool) {
+    let s = sum + std.simd.i32x16.load_slice(m.offset, o) * std.simd.i32x16.splat(zero)
+    let a = s.to_array()
+    let lo = std.simd.i32x8.from_array([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]).to_f32()
+    let hi = std.simd.i32x8.from_array([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]]).to_f32()
+    let sc = broadcast(scale)
+    if o < limit {
+        write_block(mut y, at, std.num.min(8u64, limit - o), madd(lo, load8(m.scale, o) * sc, load8(m.bias, o)), add)
+    }
+    if o + 8 < limit {
+        write_block(mut y, at + 8, std.num.min(8u64, limit - (o + 8)), madd(hi, load8(m.scale, o + 8) * sc, load8(m.bias, o + 8)), add)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn word64(x: [u8], i: u64) -> simd<u8, 64> {
+    let n = x[i].to_u32() | (x[i + 1].to_u32() << 8) | (x[i + 2].to_u32() << 16) | (x[i + 3].to_u32() << 24)
+    let tmp: [u8; 64] = [0; 64]
+    std.simd.i32x16.store(std.simd.i32x16.splat(n.to_i32()), mut tmp, 0)
+    std.simd.u8x64.load(tmp, 0)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn repeat4_i8(x: [u8], i: u64) -> simd<i8, 16> {
+    let (a, b, c, d) = (x[i].to_i8(), x[i + 1].to_i8(), x[i + 2].to_i8(), x[i + 3].to_i8())
+    std.simd.i8x16.from_array([a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn wide4_i16(x: [u8], i: u64) -> simd<i16, 16> {
+    let (a, b, c, d) = (x[i].to_i16(), x[i + 1].to_i16(), x[i + 2].to_i16(), x[i + 3].to_i16())
+    std.simd.i16x16.from_array([a, b, c, d, a, b, c, d, a, b, c, d, a, b, c, d])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn combine_i32(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> {
+    let l = a.to_array()
+    let r = b.to_array()
+    std.simd.i32x8.from_array([l[0], l[2], l[4], l[6], r[0], r[2], r[4], r[6]])
+        + std.simd.i32x8.from_array([l[1], l[3], l[5], l[7], r[1], r[3], r[5], r[7]])
+}
+
+@inline(always)
+priv fn join4_i32(a: simd<i32, 4>, b: simd<i32, 4>) -> simd<i32, 8> {
+    let l = a.to_array()
+    let r = b.to_array()
+    std.simd.i32x8.from_array([l[0], l[1], l[2], l[3], r[0], r[1], r[2], r[3]])
+}
+
+/// Packed input stripe pitch for 8 frames on `.Dot`.
+@inline(always)
+@overflow(trap)
+fn pitch8(c: u64) -> u64 { 8 * c + 64 }
+
+/// Packs up to 8 input rows for `.Dot` panel multiplication.
+@inline(always)
+@overflow(wrap)
+fn pack_eight(c: u64, x: [f32], mut q: [u8]) {
+    let row: [u8; 4096] = [0; 4096]
+    let scales: [f32; 8] = [0.0; 8]
+    let zeros: [i32; 8] = [0; 8]
+    let count = x.len() / c
+    for t in 0..count {
+        scales[t] = encode_input_row(x[t * c..(t + 1) * c], mut row, false, mut zeros[t])
+        for j in 0..c / 4 {
+            for k in 0..4u64 { q[64 + j * 32 + t * 4 + k] = row[j * 4 + k] }
+        }
+    }
+    std.simd.f32x8.store(std.simd.f32x8.from_array(scales), mut q, 0)
+    std.simd.i32x8.store(std.simd.i32x8.from_array(zeros), mut q, 32)
+}
+
+/// `.Dot` kernel for `n` rows against output panels `[p_start..p_end)` of `m`.
+/// `y` is laid out `[t * out_stride + (o - first_out)]`.
+@inline(never)
+@overflow(wrap)
+fn panels_dot(m: Matrix, p_start: u64, p_end: u64, n: u64, q: [u8], mut y: [f32], out_stride: u64, add: bool) {
+    let c = m.c
+    let first_out = p_start * 32
+    let p_step = pitch8(c)
+    let limit = m.d
+    let zero_vec = std.simd.i32x16.splat(0)
+    for p in p_start..p_end {
+        let o = p * 32
+        let other = o + 16
+        let w = m.bytes.view_of()[o * c..(o + 32) * c]
+        for a in 0..(n + 7) / 8 {
+            let t = a * 8
+            let at_q = a * p_step
+            let scales = std.simd.f32x8.load(q, at_q).to_array()
+            let zeros = std.simd.i32x8.load(q, at_q + 32).to_array()
+            let panel = q[at_q + 64..at_q + 64 + 8 * c]
+            let (s0, v0) = (zero_vec, zero_vec)
+            let (s1, v1) = (zero_vec, zero_vec)
+            let (s2, v2) = (zero_vec, zero_vec)
+            let (s3, v3) = (zero_vec, zero_vec)
+            let (s4, v4) = (zero_vec, zero_vec)
+            let (s5, v5) = (zero_vec, zero_vec)
+            let (s6, v6) = (zero_vec, zero_vec)
+            let (s7, v7) = (zero_vec, zero_vec)
+            for block in 0..c / 16 {
+                let inputs = panel[block * 128..block * 128 + 128]
+                let weights = w[block * 512..block * 512 + 512]
+                for j in 0..4u64 {
+                    let wl = std.simd.i8x64.load(weights, j * 128)
+                    let wr = std.simd.i8x64.load(weights, j * 128 + 64)
+                    let a0 = word64(inputs, j * 32)
+                    s0 = std.simd.u8x64.usdot(s0, a0, wl)
+                    v0 = std.simd.u8x64.usdot(v0, a0, wr)
+                    let a1 = word64(inputs, j * 32 + 4)
+                    s1 = std.simd.u8x64.usdot(s1, a1, wl)
+                    v1 = std.simd.u8x64.usdot(v1, a1, wr)
+                    let a2 = word64(inputs, j * 32 + 8)
+                    s2 = std.simd.u8x64.usdot(s2, a2, wl)
+                    v2 = std.simd.u8x64.usdot(v2, a2, wr)
+                    let a3 = word64(inputs, j * 32 + 12)
+                    s3 = std.simd.u8x64.usdot(s3, a3, wl)
+                    v3 = std.simd.u8x64.usdot(v3, a3, wr)
+                    let a4 = word64(inputs, j * 32 + 16)
+                    s4 = std.simd.u8x64.usdot(s4, a4, wl)
+                    v4 = std.simd.u8x64.usdot(v4, a4, wr)
+                    let a5 = word64(inputs, j * 32 + 20)
+                    s5 = std.simd.u8x64.usdot(s5, a5, wl)
+                    v5 = std.simd.u8x64.usdot(v5, a5, wr)
+                    let a6 = word64(inputs, j * 32 + 24)
+                    s6 = std.simd.u8x64.usdot(s6, a6, wl)
+                    v6 = std.simd.u8x64.usdot(v6, a6, wr)
+                    let a7 = word64(inputs, j * 32 + 28)
+                    s7 = std.simd.u8x64.usdot(s7, a7, wl)
+                    v7 = std.simd.u8x64.usdot(v7, a7, wr)
+                }
+            }
+            let rel = o - first_out
+            let at = t * out_stride + rel
+            if t + 0 < n { finish16(m, o, s0, scales[0], zeros[0], mut y, at + 0 * out_stride, limit, add) }
+            if t + 1 < n { finish16(m, o, s1, scales[1], zeros[1], mut y, at + 1 * out_stride, limit, add) }
+            if t + 2 < n { finish16(m, o, s2, scales[2], zeros[2], mut y, at + 2 * out_stride, limit, add) }
+            if t + 3 < n { finish16(m, o, s3, scales[3], zeros[3], mut y, at + 3 * out_stride, limit, add) }
+            if t + 4 < n { finish16(m, o, s4, scales[4], zeros[4], mut y, at + 4 * out_stride, limit, add) }
+            if t + 5 < n { finish16(m, o, s5, scales[5], zeros[5], mut y, at + 5 * out_stride, limit, add) }
+            if t + 6 < n { finish16(m, o, s6, scales[6], zeros[6], mut y, at + 6 * out_stride, limit, add) }
+            if t + 7 < n { finish16(m, o, s7, scales[7], zeros[7], mut y, at + 7 * out_stride, limit, add) }
+            if t + 0 < n { finish16(m, other, v0, scales[0], zeros[0], mut y, at + 0 * out_stride + 16, limit, add) }
+            if t + 1 < n { finish16(m, other, v1, scales[1], zeros[1], mut y, at + 1 * out_stride + 16, limit, add) }
+            if t + 2 < n { finish16(m, other, v2, scales[2], zeros[2], mut y, at + 2 * out_stride + 16, limit, add) }
+            if t + 3 < n { finish16(m, other, v3, scales[3], zeros[3], mut y, at + 3 * out_stride + 16, limit, add) }
+            if t + 4 < n { finish16(m, other, v4, scales[4], zeros[4], mut y, at + 4 * out_stride + 16, limit, add) }
+            if t + 5 < n { finish16(m, other, v5, scales[5], zeros[5], mut y, at + 5 * out_stride + 16, limit, add) }
+            if t + 6 < n { finish16(m, other, v6, scales[6], zeros[6], mut y, at + 6 * out_stride + 16, limit, add) }
+            if t + 7 < n { finish16(m, other, v7, scales[7], zeros[7], mut y, at + 7 * out_stride + 16, limit, add) }
+        }
+    }
+}
+
+/// Fast single-vector `.Dot` kernel for panels `[p_start..p_end)`.
+@inline(never)
+@overflow(wrap)
+fn matvec_dot(m: Matrix, p_start: u64, p_end: u64, q: [u8], scale: f32, zero: i32, mut y: [f32], add: bool) {
+    let c = m.c
+    let first_out = p_start * 32
+    let limit = m.d
+    let z = std.simd.i32x16.splat(0)
+    for p in p_start..p_end {
+        let o = p * 32
+        let w = m.bytes.view_of()[o * c..(o + 32) * c]
+        let (s0, v0) = (z, z)
+        for j in 0..c / 4 {
+            let a = word64(q, j * 4)
+            s0 = std.simd.u8x64.usdot(s0, a, std.simd.i8x64.load(w, j * 128))
+            v0 = std.simd.u8x64.usdot(v0, a, std.simd.i8x64.load(w, j * 128 + 64))
+        }
+        let rel = o - first_out
+        finish16(m, o, s0, scale, zero, mut y, rel, limit, add)
+        finish16(m, o + 16, v0, scale, zero, mut y, rel + 16, limit, add)
+    }
+}
+
+/// Fast single-vector `.Madd` / `.Sdot` kernel for panels `[p_start..p_end)` (panel width 8).
+@inline(never)
+@overflow(wrap)
+priv fn matvec_narrow(signed: bool, m: Matrix, p_start: u64, p_end: u64, q: [u8], scale: f32, zero: i32, mut y: [f32], add: bool) {
+    let groups = std.num.min(m.c, 4096u64) / 4
+    let first_out = p_start * 8
+    let limit = m.d
+    let z8 = std.simd.i32x8.splat(0)
+    let z4 = std.simd.i32x4.splat(0)
+    let zv = std.simd.i32x8.splat(zero)
+    let sc = broadcast(scale)
+    for p in p_start..p_end {
+        let o = p * 8
+        let w = m.bytes.view_of()[p * groups * 32..(p + 1) * groups * 32]
+        let sum = if signed {
+            let (l, r) = (z4, z4)
+            for j in 0..groups {
+                let x = repeat4_i8(q, j * 4)
+                l = std.simd.i8x16.sdot(l, std.simd.i8x16.load(w, j * 32), x)
+                r = std.simd.i8x16.sdot(r, std.simd.i8x16.load(w, j * 32 + 16), x)
+            }
+            join4_i32(l, r)
+        } else {
+            let (a, b) = (z8, z8)
+            for j in 0..groups {
+                let x = wide4_i16(q, j * 4)
+                a += std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load(w, j * 32)), x)
+                b += std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load(w, j * 32 + 16)), x)
+            }
+            combine_i32(a, b)
+        }
+        let corr = sum + std.simd.i32x8.load_slice(m.offset, o) * zv
+        let res = madd(corr.to_f32(), load8(m.scale, o) * sc, load8(m.bias, o))
+        if o < limit {
+            write_block(mut y, o - first_out, std.num.min(8u64, limit - o), res, add)
+        }
+    }
+}
+
+/// Batched `.Madd` / `.Sdot` kernel for up to 4 inputs against panels `[p_start..p_end)`.
+@inline(never)
+@overflow(wrap)
+priv fn tile4_narrow(signed: bool, m: Matrix, p_start: u64, p_end: u64, q: [u8], scales: [f32], zeros: [i32], mut y: [f32], out_stride: u64, add: bool) {
+    let groups = std.num.min(m.c, 4096u64) / 4
+    let first_out = p_start * 8
+    let limit = m.d
+    let z8 = std.simd.i32x8.splat(0)
+    let z4 = std.simd.i32x4.splat(0)
+    for p in p_start..p_end {
+        let o = p * 8
+        let w = m.bytes.view_of()[p * groups * 32..(p + 1) * groups * 32]
+        let a = [z8; 4]
+        let b = [z8; 4]
+        let l = [z4; 4]
+        let r = [z4; 4]
+        for j in 0..groups {
+            let wl = std.simd.i8x16.load(w, j * 32)
+            let wr = std.simd.i8x16.load(w, j * 32 + 16)
+            if signed {
+                for t in 0..4u64 {
+                    let x = repeat4_i8(q, j * 16 + t * 4)
+                    l[t] = std.simd.i8x16.sdot(l[t], wl, x)
+                    r[t] = std.simd.i8x16.sdot(r[t], wr, x)
+                }
+            } else {
+                let lo = std.simd.i16x16.widen_i8(wl)
+                let hi = std.simd.i16x16.widen_i8(wr)
+                for t in 0..4u64 {
+                    let x = wide4_i16(q, j * 16 + t * 4)
+                    a[t] += std.simd.i16x16.madd(lo, x)
+                    b[t] += std.simd.i16x16.madd(hi, x)
+                }
+            }
+        }
+        let offset = std.simd.i32x8.load_slice(m.offset, o)
+        let scale = load8(m.scale, o)
+        let bias = load8(m.bias, o)
+        let rel = o - first_out
+        for t in 0..scales.len() {
+            let sum = (if signed { join4_i32(l[t], r[t]) } else { combine_i32(a[t], b[t]) }) + offset * std.simd.i32x8.splat(zeros[t])
+            if o < limit {
+                write_block(mut y, t * out_stride + rel, std.num.min(8u64, limit - o), madd(sum.to_f32(), scale * broadcast(scales[t]), bias), add)
+            }
+        }
+    }
+}
+
+/// Runs `y = x @ m^T + bias` (or `y += ...` if `add`) on the calling thread for `n = y.len() / m.d` rows.
+fn matmul_local(m: Matrix, x: [f32], mut y: [f32], add: bool) {
+    let n = y.len() / m.d
+    if n == 0 { return }
+    if n == 1 {
+        let q: [u8; 4096] = [0; 4096]
+        let zero: i32 = 0
+        let signed = m.unit is .Sdot
+        let sc = encode_input_row(x[..m.c], mut q, signed, mut zero)
+        if m.unit is .Dot {
+            matvec_dot(m, 0, m.d_pad / 32, q, sc, zero, mut y, add)
+        } else {
+            matvec_narrow(signed, m, 0, m.d_pad / 8, q, sc, zero, mut y, add)
+        }
+        return
+    }
+    if m.unit is .Dot {
+        let stride = pitch8(m.c)
+        let q = Vec.filled<u8>((n + 7) / 8 * stride, 0)
+        for a in 0..(n + 7) / 8 {
+            let t = a * 8
+            pack_eight(m.c, x[t * m.c..std.num.min(n, t + 8) * m.c], mut q[a * stride..(a + 1) * stride])
+        }
+        panels_dot(m, 0, m.d_pad / 32, n, q, mut y, m.d, add)
+    } else {
+        let signed = m.unit is .Sdot
+        let q = Vec.filled<u8>(m.c * 4, 0)
+        let row: [u8; 4096] = [0; 4096]
+        let scales: [f32; 4] = [0.0; 4]
+        let zeros: [i32; 4] = [0; 4]
+        let panels = m.d_pad / 8
+        for b in 0..(n + 3) / 4 {
+            let start = b * 4
+            let count = std.num.min(n - start, 4u64)
+            for t in 0..count {
+                scales[t] = encode_input_row(x[(start + t) * m.c..(start + t + 1) * m.c], mut row, signed, mut zeros[t])
+                for j in 0..m.c / 4 {
+                    for k in 0..4u64 { q[j * 16 + t * 4 + k] = row[j * 4 + k] }
+                }
+            }
+            tile4_narrow(signed, m, 0, panels, q, scales[..count], zeros, mut y[start * m.d..(start + count) * m.d], m.d, add)
+        }
+    }
+}
+
+/// Multi-threaded `y = x @ m^T + bias` (or `y += ...` if `add`) for `n` input rows.
+/// Uses output-panel parallelism for `n == 1` (decoder GEMV) and small `n` (batched decoder),
+/// and time-chunk parallelism for wide batches (encoder), keeping exact bit-identical outputs.
+fn matmul(m: Matrix, x: [f32], n: u64, mut y: [f32], add: bool) needs { std.tasks.Tasks } {
+    if n == 0 || m.d == 0 { return }
+    let width = std.tasks.Tasks.width()
+    if width <= 1 || n * m.c * m.d < 131_072 {
+        matmul_local(m, x[..n * m.c], mut y[..n * m.d], add)
+        return
+    }
+    if n == 1 {
+        let q: [u8; 4096] = [0; 4096]
+        let zero: i32 = 0
+        let signed = m.unit is .Sdot
+        let sc = encode_input_row(x[..m.c], mut q, signed, mut zero)
+        let tile = panel_width(m.unit)
+        let total_panels = m.d_pad / tile
+        let per_chunk = std.num.max(1u64, (total_panels + width * 2 - 1) / (width * 2))
+        let chunk_elems = per_chunk * tile
+        std.tasks.par_for_chunks_mut(mut y[..m.d], chunk_elems) { idx, mut part =>
+            let p0 = idx * per_chunk
+            let p1 = std.num.min(total_panels, p0 + per_chunk)
+            if m.unit is .Dot {
+                matvec_dot(m, p0, p1, q, sc, zero, mut part, add)
+            } else {
+                matvec_narrow(signed, m, p0, p1, q, sc, zero, mut part, add)
+            }
+        }
+        return
+    }
+    // Small batch (e.g. decoder batch 2..8): split across output panels when `n < width * 2` so every thread works!
+    if n < width * 2 && m.d_pad / panel_width(m.unit) >= width {
+        let tile = panel_width(m.unit)
+        let total_panels = m.d_pad / tile
+        let per_chunk = std.num.max(1u64, (total_panels + width - 1) / width)
+        let chunks = (total_panels + per_chunk - 1) / per_chunk
+        let signed = m.unit is .Sdot
+        if m.unit is .Dot {
+            let stride = pitch8(m.c)
+            let q = Vec.filled<u8>((n + 7) / 8 * stride, 0)
+            for a in 0..(n + 7) / 8 {
+                let t = a * 8
+                pack_eight(m.c, x[t * m.c..std.num.min(n, t + 8) * m.c], mut q[a * stride..(a + 1) * stride])
+            }
+            let tmp = Vec.filled<f32>(chunks * n * per_chunk * tile, 0.0)
+            let block_f = n * per_chunk * tile
+            std.tasks.par_for_chunks_mut(mut tmp.slice_mut(0, chunks * block_f), block_f) { k, mut part =>
+                let p0 = k * per_chunk
+                let p1 = std.num.min(total_panels, p0 + per_chunk)
+                let cols = (p1 - p0) * tile
+                panels_dot(m, p0, p1, n, q, mut part[..n * cols], cols, false)
+            }
+            for k in 0..chunks {
+                let o0 = k * per_chunk * tile
+                let o1 = std.num.min(m.d, o0 + per_chunk * tile)
+                let cols = (std.num.min(total_panels, (k + 1) * per_chunk) - k * per_chunk) * tile
+                let base = k * block_f
+                for t in 0..n {
+                    for j in 0..o1 - o0 {
+                        let v = tmp[base + t * cols + j]
+                        y[t * m.d + o0 + j] = if add { y[t * m.d + o0 + j] + v } else { v }
+                    }
+                }
+            }
+        } else {
+            // Narrow small-batch path: split rows per batch group of 4.
+            let q_all = Vec.filled<u8>(((n + 3) / 4) * m.c * 4, 0)
+            let scales_all = Vec.filled<f32>(n, 0.0)
+            let zeros_all = Vec.filled<i32>(n, 0)
+            let row: [u8; 4096] = [0; 4096]
+            for b in 0..(n + 3) / 4 {
+                let start = b * 4
+                let count = std.num.min(n - start, 4u64)
+                let q_off = b * m.c * 4
+                for t in 0..count {
+                    scales_all[start + t] = encode_input_row(x[(start + t) * m.c..(start + t + 1) * m.c], mut row, signed, mut zeros_all[start + t])
+                    for j in 0..m.c / 4 {
+                        for kk in 0..4u64 { q_all[q_off + j * 16 + t * 4 + kk] = row[j * 4 + kk] }
+                    }
+                }
+            }
+            let block_f = n * per_chunk * tile
+            let tmp = Vec.filled<f32>(chunks * block_f, 0.0)
+            std.tasks.par_for_chunks_mut(mut tmp.slice_mut(0, chunks * block_f), block_f) { k, mut part =>
+                let p0 = k * per_chunk
+                let p1 = std.num.min(total_panels, p0 + per_chunk)
+                let cols = (p1 - p0) * tile
+                for b in 0..(n + 3) / 4 {
+                    let start = b * 4
+                    let count = std.num.min(n - start, 4u64)
+                    let q_off = b * m.c * 4
+                    let zs: [i32; 4] = [0; 4]
+                    for t in 0..count { zs[t] = zeros_all[start + t] }
+                    tile4_narrow(signed, m, p0, p1, q_all[q_off..q_off + m.c * 4], scales_all[start..start + count], zs, mut part[start * cols..(start + count) * cols], cols, false)
+                }
+            }
+            for k in 0..chunks {
+                let o0 = k * per_chunk * tile
+                let o1 = std.num.min(m.d, o0 + per_chunk * tile)
+                let cols = (std.num.min(total_panels, (k + 1) * per_chunk) - k * per_chunk) * tile
+                let base = k * block_f
+                for t in 0..n {
+                    for j in 0..o1 - o0 {
+                        let v = tmp[base + t * cols + j]
+                        y[t * m.d + o0 + j] = if add { y[t * m.d + o0 + j] + v } else { v }
+                    }
+                }
+            }
+        }
+        return
+    }
+    // Wide batch (encoder): pack inputs in parallel then split by time tiles.
+    let step = if m.unit is .Dot { 8u64 } else { 4u64 }
+    let tile_t = ((n + width * step - 1) / (width * step)) * step
+    std.tasks.par_for_chunks_mut(mut y[..n * m.d], tile_t * m.d) { b, mut part =>
+        let rows_here = part.len() / m.d
+        matmul_local(m, x[b * tile_t * m.c..(b * tile_t + rows_here) * m.c], mut part, add)
+    }
+}
+
+/// Single-vector `y = q @ m^T + bias` using an already-quantized input vector `(q, scale, zero)`.
+fn matvec_prequant(m: Matrix, q: [u8], scale: f32, zero: i32, mut y: [f32], add: bool) needs { std.tasks.Tasks } {
+    if m.d == 0 { return }
+    let width = std.tasks.Tasks.width()
+    let signed = m.unit is .Sdot
+    let tile = panel_width(m.unit)
+    let total_panels = m.d_pad / tile
+    if width <= 1 || m.c * m.d < 131_072 {
+        if m.unit is .Dot { matvec_dot(m, 0, total_panels, q, scale, zero, mut y, add) }
+        else { matvec_narrow(signed, m, 0, total_panels, q, scale, zero, mut y, add) }
+        return
+    }
+    let per_chunk = std.num.max(1u64, (total_panels + width * 2 - 1) / (width * 2))
+    let chunk_elems = per_chunk * tile
+    std.tasks.par_for_chunks_mut(mut y[..m.d], chunk_elems) { idx, mut part =>
+        let p0 = idx * per_chunk
+        let p1 = std.num.min(total_panels, p0 + per_chunk)
+        if m.unit is .Dot { matvec_dot(m, p0, p1, q, scale, zero, mut part, add) }
+        else { matvec_narrow(signed, m, p0, p1, q, scale, zero, mut part, add) }
+    }
+}
+
+/// Fused single-vector `out = silu(q @ gate^T) * (q @ up^T)` in one parallel pass over output panels.
+fn matvec_pair_silu(gate: Matrix, up: Matrix, q: [u8], scale: f32, zero: i32, mut out: [f32]) needs { std.tasks.Tasks } {
+    let d = gate.d
+    if d == 0 { return }
+    let width = std.tasks.Tasks.width()
+    let signed = gate.unit is .Sdot
+    let tile = panel_width(gate.unit)
+    let total_panels = gate.d_pad / tile
+    let per_chunk = if width <= 1 { total_panels } else { std.num.max(1u64, (total_panels + width * 2 - 1) / (width * 2)) }
+    let chunk_elems = per_chunk * tile
+    std.tasks.par_for_chunks_mut(mut out[..d], chunk_elems) { idx, mut part =>
+        let p0 = idx * per_chunk
+        let p1 = std.num.min(total_panels, p0 + per_chunk)
+        let u_buf = Vec.filled<f32>(part.len(), 0.0)
+        if gate.unit is .Dot {
+            matvec_dot(gate, p0, p1, q, scale, zero, mut part, false)
+            matvec_dot(up, p0, p1, q, scale, zero, mut u_buf.slice_mut(0, part.len()), false)
+        } else {
+            matvec_narrow(signed, gate, p0, p1, q, scale, zero, mut part, false)
+            matvec_narrow(signed, up, p0, p1, q, scale, zero, mut u_buf.slice_mut(0, part.len()), false)
+        }
+        bie.kernel.silu_mul(mut part, u_buf[..part.len()])
+    }
+}
+
+/// Output-striped `.Dot` projection using pre-packed inputs `q` and a reusable `tmp` buffer (zero per-call alloc).
+fn matmul_packed_dot_scratch(m: Matrix, q: [u8], n: u64, mut y: [f32], add: bool, mut tmp: Vec<f32>) needs { std.tasks.Tasks } {
+    if n == 0 || m.d == 0 { return }
+    let width = std.tasks.Tasks.width()
+    let total_panels = m.d_pad / 32
+    if width <= 1 || total_panels < 2 {
+        panels_dot(m, 0, total_panels, n, q, mut y[..n * m.d], m.d, add)
+        return
+    }
+    let per_chunk = std.num.max(1u64, (total_panels + width * 2 - 1) / (width * 2))
+    let chunks = (total_panels + per_chunk - 1) / per_chunk
+    let block_f = n * per_chunk * 32
+    let need = chunks * block_f
+    if tmp.len() < need { tmp = Vec.filled<f32>(need, 0.0) }
+    std.tasks.par_for_chunks_mut(mut tmp.slice_mut(0, need), block_f) { k, mut part =>
+        let p0 = k * per_chunk
+        let p1 = std.num.min(total_panels, p0 + per_chunk)
+        let cols = (p1 - p0) * 32
+        panels_dot(m, p0, p1, n, q, mut part[..n * cols], cols, false)
+    }
+    let tmp_v = tmp.view_of()
+    let rows_per_w = std.num.max(1u64, (n + width - 1) / width)
+    std.tasks.par_for_chunks_mut(mut y[..n * m.d], rows_per_w * m.d) { w, mut out =>
+        let t0 = w * rows_per_w
+        let rows_here = out.len() / m.d
+        for k in 0..chunks {
+            let o0 = k * per_chunk * 32
+            let o1 = std.num.min(m.d, o0 + per_chunk * 32)
+            let cols = (std.num.min(total_panels, (k + 1) * per_chunk) - k * per_chunk) * 32
+            let base = k * block_f
+            for dt in 0..rows_here {
+                let src = base + (t0 + dt) * cols
+                let dst = dt * m.d + o0
+                let len = o1 - o0
+                let j: u64 = 0
+                while j + 8 <= len {
+                    let v = load8(tmp_v, src + j)
+                    store8(mut out, dst + j, if add { load8(out, dst + j) + v } else { v })
+                    j += 8
+                }
+                while j < len {
+                    let v = tmp_v[src + j]
+                    out[dst + j] = if add { out[dst + j] + v } else { v }
+                    j += 1
+                }
+            }
+        }
+    }
+}

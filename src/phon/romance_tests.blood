@@ -93,7 +93,7 @@ test "ranges, signs, clocks, temperatures and compound units" {
         ("dalle 8.00-14.30", "dalle otto in punto a quattordici e trenta"),
         ("alle 14.30", "alle quattordici e trenta"), ("ore 09.05", "ore nove e cinque"),
         ("14.30", "quattordici virgola tre zero"), ("20°C", "venti gradi celsius"),
-        ("1,5 l", "uno virgola cinque litri"), ("90 km/h", "novanta chilometri orari"),
+        ("1,5 l", "uno virgola cinque litri"), ("1,5 l'anno", "uno virgola cinque l'anno"), ("90 km/h", "novanta chilometri orari"),
         ("$1,200.50", "mille duecento dollari e cinquanta centesimi")
     ] { assert romance_tokens(text, .Italian) == words.split(" ") }
 }

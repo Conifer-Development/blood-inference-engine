@@ -141,6 +141,9 @@ pub fn Engine.new(move model: bie.model.Model, move tok: bie.tok.Tokenizer, move
     }
 }
 
+/// Whether every recording is computed from scratch, so how long one takes tells nothing about the prompts of others.
+pub fn Engine.set_isolated(mut e: Engine, on: bool) { e.sched.isolate = on }
+
 /// Queues `r`. Every request ends in one `Done`, unless it is cancelled. Cuts its context to [[MAX_CONTEXT]].
 pub fn Engine.submit(mut e: Engine, move r: Request) {
     r.context.truncate(MAX_CONTEXT)
@@ -152,8 +155,8 @@ pub fn Engine.submit(mut e: Engine, move r: Request) {
     }
     let parts: Vec<Part> = []
     for (from, to) in cuts(r.samples) {
-        // Told which language to write, the model makes up words for silence. So it never gets to see any.
-        if silent(r.samples[from..to]) { parts.push(Part { from, to, key: .Some(NO_KEY), done: true }) } else { parts.push(Part { from, to }) }
+        // The model makes up words for silence and steady noise. So it never gets to see any.
+        if silent(r.samples[from..to]) || bie.hear.wordless(r.samples[from..to]) { parts.push(Part { from, to, key: .Some(NO_KEY), done: true }) } else { parts.push(Part { from, to }) }
     }
     e.recordings.push(Recording { ask: r, parts })
 }

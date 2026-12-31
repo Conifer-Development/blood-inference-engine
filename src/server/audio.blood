@@ -65,13 +65,14 @@ priv fn read_recording(media: str, body: [u8], o: Options) -> Ask fails { ApiErr
     let file = file ?? fail ApiError { message: "'file' is missing.", param: "file", code: "missing_required_parameter" }
     if !o.timestamps && (words || segments || shape is .Timed(_)) {
         let param = if words || segments { "timestamp_granularities[]" } else { "response_format" }
-        fail bad(param, "Qwen3-ASR has no timestamps. Use SpeedASR or Phonon for timed transcripts.")
+        fail bad(param, "Qwen3-ASR has no timestamps. A model in a folder, such as Parakeet or SpeedASR, has them.")
     }
+    if words && !o.word_times { fail bad("timestamp_granularities[]", "Whisper has times for segments, not for words. Other models in a folder, such as Parakeet or SpeedASR, have both.") }
     if (words || segments) && !(shape is .Verbose) {
         fail bad("timestamp_granularities[]", "'timestamp_granularities[]' requires 'response_format' set to verbose_json.")
     }
     if o.timestamps && shape is .Verbose {
-        shape = .Timed(.Verbose { words, segments: segments || !words })
+        shape = .Timed(.Verbose { words, segments: segments || !words, translated: false })
     }
     let job = job_for(0)
     job.timed = shape is .Timed(_)

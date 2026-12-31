@@ -68,6 +68,10 @@ priv fn spell_out(word: str, l: Language, mut out: Vec<str>) {
     }
 }
 
+priv fn starts_word(text: str, i: u64) -> bool {
+    (i == 0 || is_space_byte(text.byte(i - 1)) || text.byte(i - 1) == '(') && is_ascii_alnum(text.byte(i))
+}
+
 /// A web or mail address is one run. Only announce separators inside it.
 priv fn address_end(text: str, start: u64, l: Language, mut out: Vec<str>) -> u64 {
     let i = start
@@ -97,13 +101,24 @@ priv fn address_end(text: str, start: u64, l: Language, mut out: Vec<str>) -> u6
             let a = i
             while i < end && is_ascii_alpha(text.byte(i)) && i - a < 96 { i += 1 }
             let label = text[a..i].lower()
-            if label == "www" {
+            // "point fr", with the names of the letters.
+            let last = i == end && label.len() == 2
+            if l == .French && (last || label == "www") { fr_letters(label.upper(), mut out) }
+            else if l == .German && (last || label == "www") { de_letters(label.upper(), mut out) }
+            else if label == "www" {
                 if es || pt { spell_out(label, l, mut out) } else { out.append_move(["vu", "vu", "vu"]) }
             } else { out.push(move label) }
             continue
         }
-        if is_ascii_digit(c) { out.push(cardinal((c - '0').to_u64(), l, false)) }
-        else {
+        if is_ascii_digit(c) {
+            match l {
+                .French => fr_digits(text[i..i + 1], mut out)
+                .German => de_digits(text[i..i + 1], mut out)
+                _ => out.push(cardinal((c - '0').to_u64(), l, false))
+            }
+        } else if l == .French || l == .German {
+            out.append_move(address_mark(c, l == .French).split(" "))
+        } else {
             let separator = match c {
                 '@' => if es || pt { "arroba" } else { "chiocciola" }
                 '.' => if pt { "ponto" } else { "punto" }
@@ -117,6 +132,17 @@ priv fn address_end(text: str, start: u64, l: Language, mut out: Vec<str>) -> u6
         i += 1
     }
     end
+}
+
+priv fn address_mark(c: u8, french: bool) -> str {
+    match c {
+        '@' => if french { "arobase" } else { "ät" }
+        '.' => if french { "point" } else { "punkt" }
+        '-' => if french { "tiret" } else { "minus" }
+        '_' => if french { "tiret bas" } else { "unterstrich" }
+        '+' => "plus"
+        _ => if french { "barre" } else { "schrägstrich" }
+    }
 }
 
 priv fn phone_end(text: str, start: u64, l: Language, mut out: Vec<str>) -> u64 {
@@ -157,7 +183,7 @@ priv fn romance_tokens(text: str, l: Language) -> Vec<str> {
         let d = std.text.decode_char(text, i)
         let c = d.c.to_u64()
         if !latin_letter(c) && !is_space_byte(text.byte(i)) && c != '-' { title_left = 0 }
-        if (i == 0 || is_space_byte(text.byte(i - 1)) || text.byte(i - 1) == '(') && is_ascii_alnum(text.byte(i)) {
+        if starts_word(text, i) {
             let end = address_end(text, i, l, mut out)
             if end > i { i = end
                 continue }

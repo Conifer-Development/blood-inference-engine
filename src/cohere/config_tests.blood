@@ -1,0 +1,87 @@
+namespace bie.cohere
+
+priv const NANO_CONFIG: str = r#"{
+  "model_type": "cohere_asr_v2",
+  "encoder_config": {
+    "hidden_size": 768, "num_hidden_layers": 24, "num_attention_heads": 8,
+    "intermediate_size": 2304, "hidden_act": "silu", "attention_bias": false,
+    "mlp_bias": true, "rms_norm_eps": 2.44140625e-10,
+    "rope_parameters": { "rope_type": "default", "rope_theta": 10000.0 },
+    "convolution_bias": true, "conv_kernel_size": 9, "subsampling_factor": 8,
+    "subsampling_conv_channels": 256, "num_mel_bins": 128,
+    "attention_output_bias": true, "feed_forward_residual_scale": 0.5,
+    "qk_norm": true, "subsampling_act": "silu"
+  },
+  "decoder_config": {
+    "vocab_size": 16384, "hidden_size": 1024, "num_hidden_layers": 4,
+    "num_attention_heads": 8, "num_key_value_heads": 4, "head_dim": 128,
+    "intermediate_size": 3072, "hidden_act": "silu",
+    "rms_norm_eps": 2.44140625e-10, "rope_parameters": { "rope_theta": 10000.0 },
+    "attention_bias": false, "mlp_bias": false, "max_position_embeddings": 4096,
+    "pad_token_id": 2, "bos_token_id": 4, "eos_token_id": 3, "encoder_hidden_size": 768
+  },
+  "tie_word_embeddings": true, "decoder_start_token_id": 13764,
+  "alignment_head_config": {
+    "word_timestamp_layer": 8, "vocab_size": 14965, "word_boundary_layer": 18,
+    "hidden_size": 256, "kernel_size": 5, "word_boundary_dilations": [1, 2, 4, 8]
+  }
+}"#
+
+priv const BIG_CONFIG: str = r#"{
+  "model_type": "cohere_asr_v2",
+  "encoder_config": {
+    "hidden_size": 1280, "num_hidden_layers": 48, "num_attention_heads": 8,
+    "intermediate_size": 3840, "rms_norm_eps": 2.44140625e-10,
+    "rope_parameters": { "rope_theta": 10000.0 }
+  },
+  "decoder_config": {
+    "vocab_size": 16384, "hidden_size": 1024, "num_hidden_layers": 8,
+    "num_attention_heads": 8, "num_key_value_heads": 4, "head_dim": 128,
+    "intermediate_size": 3072, "rms_norm_eps": 2.44140625e-10,
+    "encoder_hidden_size": 1280
+  },
+  "tie_word_embeddings": true, "decoder_start_token_id": 13764,
+  "alignment_head_config": {
+    "word_timestamp_layer": 8, "vocab_size": 14965, "word_boundary_layer": 24,
+    "hidden_size": 256, "kernel_size": 5, "word_boundary_dilations": [1, 2, 4, 8]
+  }
+}"#
+
+test "parses both Nano and 2B configs from config.json alone" {
+    let proc = r#"{"feature_extractor":{"max_audio_clip_s":35,"preemphasis":0.97},"word_boundary_window_frames":48,"word_boundary_penalty":0.05,"word_boundary_min_duration_frames":6,"prompt_slots":{"transcript_mode":{"default":"clean"}}}"#
+    let gen = r#"{"max_length":512}"#
+    let nano = parse_config(std.bytes.of_str(NANO_CONFIG), std.bytes.of_str(proc), std.bytes.of_str(gen))?
+    assert nano.encoder.hidden_size == 768 && nano.encoder.num_layers == 24 && nano.encoder.head_dim == 96
+    assert nano.decoder.num_layers == 4 && nano.decoder.num_kv_heads == 4 && nano.decoder.eos_token_id == 3
+    assert nano.processor.default_mode == .Clean && nano.processor.max_length == 512
+    let .Some(al) = nano.align else { assert false; return }
+    assert al.word_timestamp_layer == 8 && al.word_boundary_layer == 18 && al.dilations == [1u64, 2, 4, 8]
+
+    let big = parse_config(std.bytes.of_str(BIG_CONFIG), [], [])?
+    assert big.encoder.hidden_size == 1280 && big.encoder.num_layers == 48 && big.encoder.head_dim == 160
+    assert big.decoder.num_layers == 8 && big.decoder.eos_token_id == 3
+    assert big.processor.default_mode == .Verbatim
+    let .Some(al2) = big.align else { assert false; return }
+    assert al2.word_boundary_layer == 24
+}
+
+test "rejects malformed and hostile configs" {
+    assert (try parse_config(std.bytes.of_str(r#"{"model_type":"whisper"}"#), [], [])).is_err()
+    assert (try parse_config(std.bytes.of_str("not json"), [], [])).is_err()
+    // encoder_hidden_size mismatch
+    let bad = r#"{"model_type":"cohere_asr_v2","encoder_config":{"hidden_size":768,"num_hidden_layers":2,"num_attention_heads":8,"intermediate_size":2304},"decoder_config":{"vocab_size":64,"hidden_size":128,"num_hidden_layers":1,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"intermediate_size":256,"encoder_hidden_size":512}}"#
+    assert (try parse_config(std.bytes.of_str(bad), [], [])).is_err()
+}
+
+test "language parsing accepts names, codes, locales, and auto" {
+    assert parse_language("")? == .None
+    assert parse_language("  auto ")? == .None
+    assert parse_language("en")? == .Some("en")
+    assert parse_language("English")? == .Some("en")
+    assert parse_language("fr-CA")? == .Some("fr")
+    assert parse_language("Japanese")? == .Some("ja")
+    assert parse_language("Mandarin")? == .Some("zh")
+    assert parse_language("zh_CN")? == .Some("zh")
+    assert (try parse_language("klingon")).is_err()
+    assert (try parse_language("ru")).is_err()
+}

@@ -17,6 +17,8 @@ import subprocess
 import threading
 import time
 
+import machine
+
 EDGE = "5b1e6e0c"
 STAGES = ["heard", "sentence", "sound"]
 
@@ -120,7 +122,7 @@ def main():
                     line += f"; {servers[0].name} is {statistics.median(ratio):.1f} times as fast ({min(ratio):.1f} to {max(ratio):.1f})"
                 print(line, flush=True)
         for s in servers:
-            with open(f"/proc/{s.process.pid}/status") as f:
+            with open(f"/proc/{machine.worker(s.process.pid)}/status") as f:
                 peak = next(int(line.split()[1]) // 1024 for line in f if line.startswith("VmHWM"))
             print(f"{s.name}: peak {peak} MiB; {sorted(s.said)[0]}")
     finally:

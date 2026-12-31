@@ -19,12 +19,14 @@ fn Runner.begin(mut r: Runner, move prompt: Vec<u32>, o: Options) -> Answer fail
     if prompt.len() >= r.ctx {
         fail Failure { message: "the prompt has ${many(prompt.len(), "token")}, and the context holds ${r.ctx}. A larger --ctx may help." }
     }
+    let opening = if o.raw { "" } else { r.tok.left_open(prompt) }
     let request = bie.sched.Request {
         id: 0
         prompt
         max_tokens: o.max_tokens
         params: bie.sample.Params { temperature: o.temperature, top_k: o.top_k, top_p: o.top_p, seed: o.seed }
         stops: o.stops.clone()
+        opening
     }
     try { r.engine.submit(move request)? } catch { e => fail Failure { message: "${e.text()} (${many(r.ctx, "position")})" } }
     Answer { start: std.perf.now_ns() }

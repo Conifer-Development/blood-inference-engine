@@ -110,18 +110,19 @@ priv fn is_loud(x: [f32], faint: f32) -> bool {
     sum > faint * x.len().to_f32()
 }
 
-/// Appends `x` without most of the silence around it, about 0.3 s before and 0.15 s after, and with the pause for `then`. Sound has
-/// more power than `faint`.
-priv fn trim(x: [f32], then: Stop, speed: f32, mut out: Vec<f32>, faint: f32 = FAINT) {
+/// Appends `x` without most of the silence around it and with the pause for `then`. Sound has
+/// more power than `faint`. Keeps `before` 5 ms steps before the first sound (or the whole lead-in
+/// when `keep_start` is true and `out` is empty) and `after` steps after the last one.
+pub fn trim(x: [f32], then: Stop, speed: f32, mut out: Vec<f32>, faint: f32 = FAINT, before: u64 = BEFORE, after: u64 = AFTER, keep_start: bool = false) {
     let steps = x.len() / STEP
     let from: u64 = 0
     while from < steps && !is_loud(x[from * STEP..(from + 1) * STEP], faint) { from += 1 }
     if from == steps { return }
     let to = steps
     while !is_loud(x[(to - 1) * STEP..to * STEP], faint) { to -= 1 }
-    let lo = std.u64.saturating_sub(from, BEFORE) * STEP
+    let lo = if keep_start && out.is_empty() { 0u64 } else { std.u64.saturating_sub(from, before) * STEP }
     // The very end fades by itself.
-    let hi = if then is .End { x.len() } else { std.num.min((to + AFTER) * STEP, x.len()) }
+    let hi = if then is .End { x.len() } else { std.num.min((to + after) * STEP, x.len()) }
     let at = out.len()
     out.reserve(hi - lo)
     for v in x[lo..hi] { out.push(v) }
@@ -132,7 +133,7 @@ priv fn trim(x: [f32], then: Stop, speed: f32, mut out: Vec<f32>, faint: f32 = F
         let last = out.len() - 1 - i
         out[last] *= level
     }
-    let kept = (BEFORE + AFTER) * 5
+    let kept = (before + after) * 5
     let want = pause(then)
     let rate = if speed.is_finite() && speed >= 0.25 { speed } else { 0.25 }
     let quiet = if want > kept { ((want - kept).to_f32() * 24.0 / rate).to_u64() } else { 0 }

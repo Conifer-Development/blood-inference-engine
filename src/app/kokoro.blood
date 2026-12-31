@@ -1,0 +1,146 @@
+/// Kokoro-82M from its published folder (`config.json`, `kokoro-v1_0.pth`, `voices/*.pt`).
+namespace bie.app
+
+/// A loaded Kokoro-82M folder ready for `bie speak` and `bie serve --tts`.
+pub struct Koko {
+    priv dir: str
+    priv id: str
+    priv say: bie.kokoro.Speaker
+}
+
+/// Whether `path` is a folder containing a Kokoro-82M checkpoint (or part of one).
+fn is_kokoro(path: str) -> bool needs { std.sys.Fs } {
+    is_dir(path) && !is_kitten(path) && family_at(path).is_none()
+        && ((std.sys.Fs.exists("$path/kokoro-v1_0.pth") ?? false)
+            || ((std.sys.Fs.exists("$path/config.json") ?? false) && is_dir("$path/voices")))
+}
+
+priv fn open_kokoro_part(dir: str, name: str) -> std.ReadMap needs { std.sys.Fs } fails { Failure } {
+    open_model("$dir/$name") catch {
+        Failure { message } => fail Failure { message: "$message. A Kokoro folder needs config.json, kokoro-v1_0.pth and voices/*.pt" }
+    }
+}
+
+/// Opens a Kokoro-82M folder, loads weights and all supported `.pt` voices (English, Spanish, French,
+/// Italian and Brazilian Portuguese), and unpacks the embedded BSD CMUdict lexicon.
+fn Koko.open(dir: str) -> Koko needs { std.tasks.Tasks, std.sys.Fs } fails { Failure } {
+    let config_bytes = {
+        let map = open_kokoro_part(dir, "config.json")?
+        defer close_part(move map)
+        if map.view_of().len() > 1_048_576 {
+            fail Failure { message: "can't use $dir: config.json is too large" }
+        }
+        map.view_of().to_vec()
+    }
+    let net = {
+        let map = open_kokoro_part(dir, "kokoro-v1_0.pth")?
+        defer close_part(move map)
+        bie.kokoro.Kokoro.load(config_bytes.view_of(), map.view_of()) catch {
+            bie.kokoro.Error { message } => fail Failure { message: "can't use $dir: $message" }
+        }
+    }
+    let entries = std.sys.Fs.list("$dir/voices") catch {
+        std.sys.IoError { kind, .. } => fail Failure { message: "can't read $dir/voices: ${kind.message()}" }
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".pt") && e.name.len() > 3 {
+            let stem = e.name[0..e.name.len() - 3].clone()
+            // Skip voices for languages bie does not phonemize (Japanese, Chinese, Hindi);
+            // requesting them by name still produces a clear refusal.
+            if (try bie.kokoro.voice_language(stem)).is_ok() {
+                names.push(move stem)
+            }
+        }
+    }
+    std.slice.sort(mut names.view_of_mut())
+    let loaded: Vec<bie.kokoro.Voice> = []
+    for name in names {
+        let v = {
+            let map = open_kokoro_part(dir, "voices/$name.pt")?
+            defer close_part(move map)
+            if map.view_of().len() > 8_388_608 {
+                fail Failure { message: "can't use $dir/voices/$name.pt: voice file is too large" }
+            }
+            bie.kokoro.Voice.load(name, map.view_of()) catch {
+                bie.kokoro.Error { message } => fail Failure { message: "can't use $dir/voices/$name.pt: $message" }
+            }
+        }
+        loaded.push(move v)
+    }
+    let voices = bie.kokoro.Voices.new(move loaded) catch {
+        bie.kokoro.Error { message } => fail Failure { message: "can't use $dir: $message" }
+    }
+    let speaker = bie.kokoro.Speaker.from_parts(move net, move voices) catch {
+        bie.kokoro.Error { message } => fail Failure { message: "can't use $dir: $message" }
+    }
+    Koko { dir: dir.clone(), id: folder_id(dir, "kokoro-82m"), say: move speaker }
+}
+
+fn Koko.quantize(mut k: Koko) needs { std.tasks.Tasks } { k.say.quantize() }
+
+/// Validates one speech request and returns the Kokoro voice index (`< VOICES`).
+fn Koko.read(k: Koko, part: Part) -> u64 fails { Misread } {
+    if part.directions != "" {
+        fail Misread { param: "instructions", message: "this model can't be told how to speak" }
+    }
+    let voice = k.say.resolve_voice(part.voice, part.language) catch {
+        bie.kokoro.Error { message } => {
+            let param = if part.voice.trim() != "" { "voice" } else { "language" }
+            fail Misread { param, message }
+        }
+    }
+    if voice >= VOICES {
+        fail Misread { param: "voice", message: "too many voices in Kokoro folder" }
+    }
+    if bie.say.is_foreign(part.text) {
+        fail Misread { param: "input", message: "most of this text is in a script the Kokoro voices here cannot read" }
+    }
+    if !k.say.can_say(part.text, voice) { fail silent() }
+    voice
+}
+
+/// `bie speak` with a Kokoro-82M folder.
+fn speak_kokoro(o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Usage, Failure } {
+    let to_file = check_folder_speak(o, "Kokoro")?
+    if o.own_loudness { fail Usage { message: "only the Kitten voices take --own-loudness" } }
+    if to_file {
+        let inputs: Vec<str> = [o.file.clone()]
+        for e in std.sys.Fs.list(o.model) ?? [] { inputs.push("${o.model}/${e.name}") }
+        for e in std.sys.Fs.list("${o.model}/voices") ?? [] { inputs.push("${o.model}/voices/${e.name}") }
+        keep_inputs(o.output, inputs)?
+    }
+    let text = read_prompt(o)?
+    let k = Koko.open(o.model)?
+    let voice = k.read(Part { text: text.clone(), voice: o.voice.clone(), language: o.language.clone(), directions: o.directions.clone() }) catch {
+        Misread { message, .. } => fail Failure { message }
+    }
+    if o.fast_voice { k.quantize() }
+    speak_folder(o, to_file, text, voice) { pool => k.say.run_pool(pool) }?
+}
+
+/// `bie inspect` with a Kokoro-82M folder.
+fn inspect_kokoro(o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Failure } {
+    let (f, weights_len) = {
+        let map = open_kokoro_part(o.model, "kokoro-v1_0.pth")?
+        defer close_part(move map)
+        let bytes = map.view_of()
+        let parsed = bie.safe.open(bytes) catch {
+            bie.safe.Error { message } => fail Failure { message: "can't use ${o.model}/kokoro-v1_0.pth: $message" }
+        }
+        (move parsed, bytes.len())
+    }
+    let out = "${o.model}: a Kokoro-82M model in a folder\n\n"
+    line(mut out, "name", "Kokoro-82M")
+    line(mut out, "weights", "${tensor_count(f)}, ${size_text(weights_len)}")
+    let verdict = match try Koko.open(o.model) {
+        .Ok(k) => {
+            let names = k.say.voices()
+            "yes, to speak English (US/GB), Spanish, French, Italian and Portuguese (${names.len()} voices, default ${bie.kokoro.DEFAULT_VOICE})"
+        }
+        .Err(Failure { message }) => "no: $message"
+    }
+    line(mut out, "runs here", verdict)
+    std.sys.Stdio.write_out(out)?
+    if o.all { std.sys.Stdio.write_out("\n${tensor_table(f)}")? }
+}

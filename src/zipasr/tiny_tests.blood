@@ -1,0 +1,98 @@
+namespace bie.zipasr
+
+test "TinyASR rejects unbounded packs, invalid tokens and missing weights" {
+    provide { std.tasks.PoolTasks } {
+        assert (try Tiny.load("{}", "[]", [])).is_err()
+        assert (try Tiny.load([255], "[]", [])).is_err()
+        assert (try Tiny.load(Vec.filled<u8>(65537,32), "[]", [])).is_err()
+    }
+    assert pieces(r#"["<blk>","▁Кіт","!"]"#,3)? == ["<blk>","▁Кіт","!"]
+    assert pieces(r#"["<blk>","oops"]"#,1)?.is_empty()
+    assert pieces(r#"["<blk>","\u0000"]"#,2)?.is_empty()
+    assert pieces(r#"["foo"]"#,1)?.is_empty()
+    assert pieces("[]",0)?.is_empty()
+    let fields = std.json.Cursor.new(r#"{"lang.0":"en","lang.0":"ru"}"#)
+    assert !unique(mut fields)?
+    assert (try best([std.f32.NAN,1.0])).is_err()
+}
+
+test "causal plus centered convolution scales both edges of a short chunk" {
+    let f = Depth {
+        taps: Vec.filled<f32>(24,1.0), bias: Vec.filled<f32>(8,0.25),
+        causal: Vec.filled<f32>(16,2.0), causal_bias: Vec.filled<f32>(8,0.5),
+        edges: Vec.filled<f32>(48,0.0),
+    }
+    f.edges[0] = 0.1
+    f.edges[32] = 0.2
+    f.edges[40] = -0.1
+    let x = Vec.filled<f32>(32,0.0)
+    x[0] = 1.0
+    x[16] = 2.0
+    let dst: [f32;16] = [0.0;16]
+    dual_rows(f,x,16,2,0,mut dst)
+    assert (dst[0]-swoosh(2.5+3.25*1.3,false)).abs() < 0.00001
+    assert (dst[8]-swoosh(6.5+3.25*0.9,false)).abs() < 0.00001
+}
+
+test "Zapformer asymmetric frequency bands preserve phase at long offsets" {
+    let b = zap_basis()
+    assert b[995*128+62] == 1.0 && b[995*128+126] == 0.0
+    assert (b[(995+22)*128+62]-0.01478798).abs() < 0.00001
+    assert (b[(995+22)*128+126]-0.00142080).abs() < 0.00001
+    assert (b[(995-100)*128+109]-0.04119274).abs() < 0.00001
+    assert (b[65]+0.3371695).abs() < 0.00001
+}
+
+test "Zapformer folds only whole groups with the last embedding repeated" {
+    let x = Vec.filled<f32>(5*256,2.0)
+    x[4*256+17] = 7.0
+    let lang = Vec.filled<f32>(256,0.25)
+    let y: Vec<f32> = []
+    assert zap_frames(x,5,lang,mut y) == 8
+    assert y[3*256+17] == 2.25
+    for i in 4..8u64 { assert y[i*256+17] == 7.25 }
+    assert zap_frames(x,4,lang,mut y) == 4
+}
+
+test "Zapformer training grid uses separate scales and survives a second load" {
+    let bytes = std.bytes.Bytes.new()
+    for v in [0.35f32,7.0] {
+        bytes.push_u32_le(v.to_bits())
+        bytes.push_u32_le((-0.133f32).to_bits())
+        for _ in 2..64u64 { bytes.push_u32_le(0) }
+    }
+    for _ in 0..64u64 { bytes.push_u32_le(0) }
+    let raw = std.bytes.Bytes.into_vec(move bytes)
+    zap_groups(mut raw.view_of_mut(),"m")?
+    assert std.f32.from_bits(std.bytes.load_u32_le(raw,4)) == -3.0*0.05f32.to_f16().to_f32()
+    assert std.f32.from_bits(std.bytes.load_u32_le(raw,260)) == 0.0
+    let once = raw.clone()
+    zap_groups(mut raw.view_of_mut(),"m")?
+    assert raw == once
+    for j in 0..4u64 { raw[4+j] = 255 }
+    assert (try zap_groups(mut raw.view_of_mut(),"m")).is_err()
+}
+
+test "Zapformer prefix means use the value half alone" {
+    let y: Vec<f32> = []
+    let x = Vec.filled<f32>(48,10.0)
+    for i in 0..3u64 { x[16*i] = (2*i+1).to_f32() }
+    means(x,Vec.filled<f32>(8,2.0),16,3,mut y)
+    assert y[0] == 2.0 && y[8] == 4.0 && y[16] == 6.0
+    assert y[23] == 20.0
+}
+
+test "TinyASR preserves case, punctuation and word frames across pieces" {
+    let words:Vec<bie.hear.Word> = []
+    let boundary = true
+    let pieces = ["▁Як","ість",",","▁","слово","!","\""]
+    for i in 0..pieces.len() { accept(mut words,pieces[i],i+1,i,-0.5,mut boundary) }
+    close_quotes(mut words)
+    assert words.len() == 2 && words[0].text == "Якість," && words[1].text == "слово!"
+    assert words[0].start == 0 && words[0].end == 80 && words[1].start == 160
+    assert words[0].logprob == -1.5
+    let quoted: Vec<bie.hear.Word> = []
+    accept(mut quoted,"\"Hola\"",1,0,0.0,mut boundary)
+    close_quotes(mut quoted)
+    assert quoted[0].text == "\"Hola\""
+}

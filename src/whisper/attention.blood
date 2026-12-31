@@ -1,0 +1,90 @@
+/// Full encoder attention. Pack one head at a time into panels of 32 keys
+/// (transposed), then 32 value channels. The same product handles both passes.
+namespace bie.whisper
+
+@inline(always)
+priv fn broadcast(x: f32) -> simd<f32,8> { std.simd.f32x8.splat(x) }
+
+@inline(always)
+priv fn madd(x: simd<f32,8>, y: simd<f32,8>, z: simd<f32,8>) -> simd<f32,8> {
+    std.simd.f32x8.fma(x,y,z)
+}
+
+@overflow(wrap)
+priv fn four(x: [f32], xs: u64, panel: [f32], n: u64, mut y: [f32], ys: u64) {
+    let z = broadcast(0.0)
+    let (a,b,c,d) = (z,z,z,z)
+    let (e,f,g,h) = (z,z,z,z)
+    let (i,j,k,l) = (z,z,z,z)
+    let (m,o,p,q) = (z,z,z,z)
+    for t in 0..n {
+        let row = panel[32*t..32*t+32]
+        let w = std.simd.f32x8.load_slice(row,0)
+        let r = std.simd.f32x8.load_slice(row,8)
+        let s = std.simd.f32x8.load_slice(row,16)
+        let v = std.simd.f32x8.load_slice(row,24)
+        let x0 = broadcast(x[t])
+        let x1 = broadcast(x[xs+t])
+        let x2 = broadcast(x[2*xs+t])
+        let x3 = broadcast(x[3*xs+t])
+        a = madd(x0,w,a); b = madd(x0,r,b); c = madd(x0,s,c); d = madd(x0,v,d)
+        e = madd(x1,w,e); f = madd(x1,r,f); g = madd(x1,s,g); h = madd(x1,v,h)
+        i = madd(x2,w,i); j = madd(x2,r,j); k = madd(x2,s,k); l = madd(x2,v,l)
+        m = madd(x3,w,m); o = madd(x3,r,o); p = madd(x3,s,p); q = madd(x3,v,q)
+    }
+    store_row(mut y,0,a,b,c,d)
+    store_row(mut y,ys,e,f,g,h)
+    store_row(mut y,2*ys,i,j,k,l)
+    store_row(mut y,3*ys,m,o,p,q)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn store_row(mut y: [f32], at: u64, a: simd<f32,8>, b: simd<f32,8>, c: simd<f32,8>, d: simd<f32,8>) {
+    std.simd.f32x8.store_slice(a,mut y,at)
+    std.simd.f32x8.store_slice(b,mut y,at+8)
+    std.simd.f32x8.store_slice(c,mut y,at+16)
+    std.simd.f32x8.store_slice(d,mut y,at+24)
+}
+
+priv fn full_attention(q: [f32], k: [f32], v: [f32], n: u64, d: u64, mut scratch: Vec<f32>, mut y: [f32])
+    needs { std.tasks.Tasks }
+{
+    let padded = (n+31)/32*32
+    let width = (padded+n)*64
+    resize(mut scratch,width*(d/64))
+    std.tasks.par_for_chunks_mut(mut scratch.view_of_mut(),width) { head, mut buf =>
+        let base = head*64
+        for t in 0..n {
+            let row = t*d+base
+            for j in 0..64u64 { buf[t/32*2048+j*32+t%32] = k[row+j] }
+            for u in 0..2u64 {
+                let at = padded*64+(u*n+t)*32
+                let src = row+32*u
+                let _ = std.slice.copy_from(mut buf[at..at+32],v[src..src+32])
+            }
+        }
+    }
+    let threads = std.tasks.Tasks.width()
+    let chunk = (n+threads*4-1)/(threads*4)*4
+    std.tasks.par_for_chunks_mut(mut y,chunk*d) { ci, mut part =>
+        let scores: [f32; 6144] = [0.0; 6144]
+        for head in 0..d/64 {
+            let panel = scratch[head*width..head*width+width]
+            for group in 0..part.len()/d/4 {
+                let dst = group*4*d+head*64
+                let first = ci*chunk*d+dst
+                for u in 0..padded/32 {
+                    four(q[first..],d,panel[u*2048..],64,mut scores[u*32..],padded)
+                }
+                for i in 0..4u64 {
+                    for j in i*padded..i*padded+n { scores[j] *= 0.125 }
+                    bie.kernel.softmax(mut scores[i*padded..i*padded+n])
+                }
+                for u in 0..2u64 {
+                    four(scores,padded,panel[padded*64+u*n*32..],n,mut part[dst+u*32..],d)
+                }
+            }
+        }
+    }
+}

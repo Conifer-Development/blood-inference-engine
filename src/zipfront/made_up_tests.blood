@@ -60,3 +60,9 @@ fn run_made_up(p: bie.hear.Pool, front: Front, weights: [u8]) needs { std.tasks.
     }
     outer.release_atomic()
 }
+
+test "only unsure words at the very start of a long part are taken for invented ones" {
+    assert invented([0, 1, 2, 4], 250, -1.4) && invented([0, 1, 247], 250, -1.4)
+    assert !invented([0, 1, 2, 4], 250, -0.2) && !invented([0, 1, 30], 250, -1.4)
+    assert !invented([0, 1, 2], 25, -1.4) && !invented([], 250, 0.0)
+}

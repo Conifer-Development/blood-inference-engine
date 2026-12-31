@@ -47,7 +47,7 @@ test "Qwen only infers English from supporting words" {
               "The End est un film de 1998.", "The price is 5 元.", "今日は5日です", "В 7 часов.", "3개"] {
         assert spell_numbers(s, "") == s
     }
-    for l in ["german", "french", "chinese", "japanese", "korean", "russian"] {
+    for l in ["chinese", "japanese", "korean", "russian"] {
         assert spell_numbers("You have 12 messages.", l) == "You have 12 messages."
     }
 }
@@ -63,13 +63,28 @@ test "Qwen reuses the other number readers without tokenizing the rest" {
     assert spell_numbers("Llama al +34 666 123 456 hoy.", "es") == "Llama al más tres cuatro seis seis seis uno dos tres cuatro cinco seis hoy."
 }
 
+test "Qwen reads French and German quantities" {
+    for (text, words) in [
+        ("Le colis pèse 141 kg.", "Le colis pèse cent quarante et un kilogrammes."),
+        ("Il coûte 25,51 €, L'AN dernier.", "Il coûte vingt cinq euros cinquante et un centimes, L'AN dernier."),
+        ("Le 1er mai à 9h45, de 3 à 5 ou 3-5 fois.", "Le premier mai à neuf heures quarante cinq, de trois à cinq ou trois à cinq fois."),
+        ("Il fait -3 °C. Un film en 3D, voir www.a.fr/7.", "Il fait moins trois degrés celsius. Un film en 3D, voir www.a.fr/7.")
+    ] { assert spell_numbers(text, "fr") == words }
+    for (text, words) in [
+        ("Es waren 888.687 Leute im Saal.", "Es waren achthundertachtundachtzigtausendsechshundertsiebenundachtzig Leute im Saal."),
+        ("Er stieg auf 12,20.", "Er stieg auf zwölf komma zwei null."),
+        ("Um 18:50 Uhr kostet es 6,50 €.", "Um achtzehn uhr fünfzig kostet es sechs euro fünfzig cent."),
+        ("3-5 Tage bei -2 °C, A1 und 5G.", "drei bis fünf Tage bei minus zwei grad celsius, A1 und 5G.")
+    ] { assert spell_numbers(text, "de") == words }
+}
+
 test "Qwen can infer the language of a quantity and abstains on conflicting clues" {
     for (s, l) in [("Hay 3 niños y 2 niñas.", "es"), ("Ci sono 15 libri.", "it"),
-                   ("Eu tenho 2 filhos.", "pt")] {
+                   ("Eu tenho 2 filhos.", "pt"), ("Wir haben 3 Tage.", "de"), ("Nous avons 2 chats et une souris.", "fr")] {
         assert spell_numbers(s, "") != s
         assert spell_numbers(s, "") == spell_numbers(s, l)
     }
-    for s in ["Wir haben 3 Tage.", "Was will Paul um 4?", "La casa de 5 pisos.", "Je regarde The Lord of the Rings 3.",
+    for s in ["Was will Paul um 4?", "La casa de 5 pisos.", "Je regarde The Lord of the Rings 3.",
               "The bill is for 9 euros. Ich habe Geld.", "Le prix est de 12 euros."] {
         assert spell_numbers(s, "") == s
     }

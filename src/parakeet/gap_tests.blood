@@ -1,0 +1,34 @@
+namespace bie.parakeet
+
+/// Three labels and a blank that is `ahead` of the first label.
+priv fn seen(ahead: f32) -> [f32; 4] { [10.0, 2.0, 1.0, 10.0+ahead] }
+
+test "a label is lost once nothing came for a long time" {
+    let g = Gap { from: 5 }
+    g.watch(seen(2.0), 10, 3)
+    g.watch(seen(1.0), 13, 1)
+    assert g.lost(5+LONG_GAP-1, 100, true) is .None
+    let .Some(it) = g.lost(5+LONG_GAP, 100, false) else { assert false; return }
+    assert (it.row, it.label, it.duration) == (10, 0, 3) && it.score < -2.0
+}
+
+test "one that was just suggested may still come, unless the part is over" {
+    let g = Gap { from: 0 }
+    g.watch(seen(1.0), 40, 1)
+    assert g.lost(41, 100, false) is .None
+    assert g.lost(40+LATE, 100, false) is .Some(_)
+    assert g.lost(41, 41, false) is .Some(_)
+}
+
+test "a short part without any label takes the lost one, but not a short gap at the end" {
+    let g = Gap { from: 0 }
+    g.watch(seen(1.0), 3, 1)
+    assert g.lost(8, 8, true) is .Some(_) && g.lost(8, 8, false) is .None
+}
+
+test "a label that the model isn't sure of is not lost" {
+    let g = Gap { from: 0 }
+    g.watch(seen(4.5), 3, 1)
+    g.watch([10.0, 9.9, 9.8, 11.0], 4, 1)
+    assert g.lost(50, 50, true) is .None
+}

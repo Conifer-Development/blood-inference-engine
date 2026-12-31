@@ -1,0 +1,66 @@
+namespace bie.cohere
+
+priv const MINI_TOK: str = r#"{
+  "added_tokens": [
+    {"id": 0, "content": "<unk>", "special": true},
+    {"id": 1, "content": "<|nospeech|>", "special": true},
+    {"id": 2, "content": "<pad>", "special": true},
+    {"id": 3, "content": "<|endoftext|>", "special": true},
+    {"id": 4, "content": "<|startoftranscript|>", "special": true},
+    {"id": 5, "content": "<|pnc|>", "special": true},
+    {"id": 6, "content": "<|startofcontext|>", "special": true},
+    {"id": 7, "content": "<|verbatim|>", "special": true},
+    {"id": 8, "content": "<|clean|>", "special": true},
+    {"id": 9, "content": "<|unklang|>", "special": true},
+    {"id": 10, "content": "<|en|>", "special": true},
+    {"id": 11, "content": "<|ja|>", "special": true}
+  ],
+  "model": {
+    "type": "BPE",
+    "vocab": {
+      "<unk>": 0, "<|nospeech|>": 1, "<pad>": 2, "<|endoftext|>": 3,
+      "<|startoftranscript|>": 4, "<|pnc|>": 5, "<|startofcontext|>": 6,
+      "<|verbatim|>": 7, "<|clean|>": 8, "<|unklang|>": 9,
+      "<|en|>": 10, "<|ja|>": 11,
+      "▁": 12, "▁Hello": 13, ",": 14, "▁world": 15, "<0xC3>": 16, "<0xA9>": 17, "▁caf": 18
+    }
+  }
+}"#
+
+test "main tokenizer prompts and decodes SentencePiece + byte fallback" {
+    let tok = Tokenizer.parse(std.bytes.of_str(MINI_TOK), 19)?
+    assert tok.prompt(.Some("en"), .Verbatim)? == [12u32, 6, 4, 5, 7, 10]
+    assert tok.prompt(.None, .Clean)? == [12u32, 6, 4, 5, 8, 9]
+    assert tok.decode([6u32, 4, 5, 7, 10, 13, 14, 15, 3]) == "Hello, world"
+    // Leading space stripped, byte fallback <0xC3><0xA9> decodes to é
+    assert tok.decode([18u32, 16, 17]) == "café"
+    // Empty/silence sequence decodes to empty string
+    assert tok.decode([12u32, 3]) == ""
+    assert (try tok.prompt(.Some("fr"), .Verbatim)).is_err()
+}
+
+test "alignment tokenizer normalizes, lowercases, and runs BPE merges with byte fallback" {
+    let j = r#"{
+      "model": {
+        "type": "BPE",
+        "vocab": {
+          "<unk>": 0, "<0x78>": 1, "▁": 2, "o": 3, "n": 4, "g": 5, "on": 6, "▁c": 7, "c": 8, "3": 9, ".": 10, "1": 11, "4": 12, "▁3": 13
+        },
+        "merges": [["o", "n"], ["▁", "c"], ["▁", "3"]]
+      }
+    }"#
+    let at = AlignTokenizer.parse(std.bytes.of_str(j), 15)?
+    assert at.blank_id == 14
+    // Capital 'C' lowercases to 'c' -> merges with '▁' to '▁c'=7; 'o'+'n' -> 'on'=6
+    assert at.encode("Cong!") == [7u32, 6, 5]
+    // Unknown lowercase 'x' falls back to byte token <0x78>=1
+    assert at.encode("x") == [2u32, 1]
+    // Unicode case folding for German, Polish, Greek, Vietnamese
+    assert normalize_for_alignment("Erklärung") == "▁erklärung"
+    assert normalize_for_alignment("Łódź") == "▁łódź"
+    assert normalize_for_alignment("Ελλάδα") == "▁ελλάδα"
+    // Decimal dot preserved between digits, trailing period stripped
+    assert normalize_for_alignment("3.14.") == "▁3.14"
+    assert at.encode("3.14.") == [13u32, 10, 11, 12]
+    assert at.encode("...") == []
+}

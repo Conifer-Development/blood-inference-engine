@@ -1,13 +1,46 @@
 /// Word boundaries in milliseconds on the original recording.
 namespace bie.hear
 
+/// Some listeners predict whole segments and cannot locate individual words.
+@derive(Copy, Eq, Show)
+pub struct Segment {
+    pub temperature: f32, pub silence: f32
+}
+
 @derive(Eq, Show)
 pub struct Word {
+    pub segment: Option<Segment> = .None
     pub text: str
     pub start: u64
     pub end: u64
     pub tokens: Vec<u32> = []
     pub logprob: f64 = 0.0
+    /// It follows the word before without a space, as in Japanese.
+    pub tight: bool = false
+}
+
+/// The text of `ws`.
+fn text_of(ws: [Word]) -> str {
+    let s = ""
+    for i in 0..ws.len() {
+        if i > 0 && !ws[i].tight { s.push(" ") }
+        s.push(ws[i].text)
+    }
+    s
+}
+
+/// Whether `c` takes the room of two letters and stands without spaces around it: Chinese, Japanese, and their marks.
+fn is_wide(u: u64) -> bool {
+    (u >= 0x3000 && u <= 0x30FF) || (u >= 0x3400 && u <= 0x4DBF) || (u >= 0x4E00 && u <= 0x9FFF) || (u >= 0xF900 && u <= 0xFAFF) || (u >= 0xFF01 && u <= 0xFF60)
+}
+
+/// Whether `b` continues `a` without a space.
+fn joins(a: str, b: str) -> bool {
+    let end = false
+    for c in a.chars() { end = is_wide(c.to_u64()) }
+    if !end { return false }
+    for c in b.chars() { return is_wide(c.to_u64()) }
+    false
 }
 
 /// A hand gives back its samples before decoding. Keep only the spans of sound,
@@ -17,6 +50,8 @@ pub struct Clock {
     pub from: u64
     pub to: u64
     priv sound: Vec<(u64, u64)> = []
+    /// Milliseconds of silence that [[Clock.lead_in]] put before the part.
+    priv lead: u64 = 0
 }
 
 pub fn Clock.new(timed: bool, from: u64, to: u64) -> Clock { Clock { timed, from, to } }
@@ -25,22 +60,87 @@ pub fn Clock.new(timed: bool, from: u64, to: u64) -> Clock { Clock { timed, from
 /// inside the source, even when its exclusive end falls just past the file.
 pub fn Part.clock(p: Part) -> Clock { Clock.new(p.timed, p.from / 16, (p.to - 1) / 16) }
 
-/// Peak level in 10 ms blocks. Sound is what stands out from the loudest block and from steady
-/// noise, which the quietest tenth shows. Bridge the quiet between syllables, up to 320 ms.
-pub fn Clock.listen(mut c: Clock, pcm: [f32]) {
-    if !c.timed { return }
+/// Peak level of each 10 ms.
+fn peaks_of(pcm: [f32]) -> Vec<f32> {
     let peaks: Vec<f32> = []
-    let loud: f32 = 0.0
     for i in 0..(pcm.len() + 159) / 160 {
         let peak: f32 = 0.0
         for x in pcm[i * 160..std.num.min(pcm.len(), (i + 1) * 160)] { peak = std.num.max(peak, x.abs()) }
         peaks.push(peak)
-        loud = std.num.max(loud, peak)
     }
-    if peaks.is_empty() { return }
-    let sorted = peaks.clone()
+    peaks
+}
+
+/// The level above which one of `peaks`, which aren't empty, is sound: it stands out from the loudest one and from steady noise,
+/// which the quietest tenth shows.
+fn least_sound(peaks: [f32]) -> f32 {
+    let sorted = peaks.to_vec()
     std.slice.sort_f32(mut sorted.view_of_mut())
-    let least = std.num.max(loud * 0.015, std.num.min(sorted[sorted.len() / 10] * 2.0, loud * 0.15))
+    let loud = sorted[sorted.len() - 1]
+    std.num.max(loud * 0.015, std.num.min(sorted[sorted.len() / 10] * 2.0, loud * 0.15))
+}
+
+/// Where the first sound in `pcm` (mono, 16 kHz) begins, less 100 ms, or its length if there is none. What is louder than `most`
+/// always counts, so that speech before something much louder isn't missed.
+pub fn first_sound(pcm: [f32], most: f32) -> u64 {
+    if pcm.is_empty() { return 0 }
+    let peaks = peaks_of(pcm)
+    let least = std.num.min(least_sound(peaks), most)
+    for i in 0..peaks.len() {
+        if peaks[i] > least { return std.u64.saturating_sub(i * 160, 1600) }
+    }
+    pcm.len()
+}
+
+/// How many of the 50 peaks from `i` on, half a second, are above `least`.
+fn busy(peaks: [f32], i: u64, least: f32) -> u64 {
+    let n: u64 = 0
+    for x in peaks[i..std.num.min(peaks.len(), i + 50)] { if x > least { n += 1 } }
+    n
+}
+
+/// Where somebody first speaks in `pcm`, less 100 ms, or `.None` if nobody does. A click isn't enough: there has to be sound for 100 ms within
+/// half a second.
+pub fn first_speech(pcm: [f32]) -> Option<u64> {
+    if pcm.is_empty() { return .None }
+    let peaks = peaks_of(pcm)
+    let least = least_sound(peaks)
+    for i in 0..peaks.len() {
+        if peaks[i] > least && busy(peaks, i, least) >= 10 { return .Some(std.u64.saturating_sub(i * 160, 1600)) }
+    }
+    .None
+}
+
+/// For how many milliseconds between `from` and `to` there is sound in `pcm`.
+pub fn sound_between(pcm: [f32], from: u64, to: u64) -> u64 {
+    if pcm.is_empty() { return 0 }
+    let peaks = peaks_of(pcm)
+    let least = least_sound(peaks)
+    let n: u64 = 0
+    for i in from / 160..std.num.min(to / 160, peaks.len()) { if peaks[i] > least { n += 10 } }
+    n
+}
+
+/// Where somebody speaks again in `pcm` after `from`, less 100 ms: after a second or more of quiet there is sound for 300 ms within half a second.
+pub fn speech_after_pause(pcm: [f32], from: u64) -> Option<u64> {
+    if from >= pcm.len() { return .None }
+    let peaks = peaks_of(pcm)
+    let least = least_sound(peaks)
+    let quiet: u64 = 0
+    for i in from / 160..peaks.len() {
+        if peaks[i] <= least { quiet += 1; continue }
+        if quiet >= 100 && busy(peaks, i, least) >= 30 { return .Some(i * 160 - 1600) }
+        // A click doesn't end a pause.
+        if busy(peaks, i, least) >= 10 { quiet = 0 }
+    }
+    .None
+}
+
+/// Finds the sound in `pcm`. Bridges the quiet between syllables, up to 320 ms.
+pub fn Clock.listen(mut c: Clock, pcm: [f32]) {
+    if !c.timed || pcm.is_empty() { return }
+    let peaks = peaks_of(pcm)
+    let least = least_sound(peaks)
     for i in 0..peaks.len() {
         if peaks[i] <= least { continue }
         let at = c.from + i * 10
@@ -54,19 +154,20 @@ pub fn Clock.listen(mut c: Clock, pcm: [f32]) {
     }
 }
 
-priv fn ends_sentence(text: str) -> bool { text.ends_with(".") || text.ends_with("?") || text.ends_with("!") || text.ends_with("…") }
+priv fn ends_sentence(text: str) -> bool { text.ends_with(".") || text.ends_with("?") || text.ends_with("!") || text.ends_with("…") || text.ends_with("。") || text.ends_with("？") || text.ends_with("！") }
 
-priv fn marked(text: str) -> bool { ends_sentence(text) || text.ends_with(",") || text.ends_with(":") || text.ends_with(";") }
+priv fn marked(text: str) -> bool { ends_sentence(text) || text.ends_with(",") || text.ends_with(":") || text.ends_with(";") || text.ends_with("、") || text.ends_with("，") }
 
 /// The first and last spoken tokens give the anchors, with one signed correction
 /// per model. End at the next word, or allow up to 320 ms for the final token.
 /// Leave room even for several labels on one frame and a padded last frame.
 pub fn Clock.place(c: Clock, mut words: Vec<Word>, shift: i64) {
+    let by = shift - c.lead.to_i64()
     let span: u64 = 0
     let limit = if c.sound.is_empty() { c.to } else { c.sound[c.sound.len() - 1].1 }
     let earliest = c.from
     for i in 0..words.len() {
-        let start = std.num.max(earliest, c.from + std.num.max(0i64, words[i].start.to_i64() + shift).to_u64())
+        let start = std.num.max(earliest, c.from + std.num.max(0i64, words[i].start.to_i64() + by).to_u64())
         // Around the end of a sound, a word that closes a clause was said before the pause, though its
         // label may come up to 200 ms late. Any other is early and belongs to the next sound.
         let closes = marked(words[i].text) && i > 0 && !ends_sentence(words[i - 1].text)
@@ -77,7 +178,7 @@ pub fn Clock.place(c: Clock, mut words: Vec<Word>, shift: i64) {
         start = std.num.min(std.num.max(lo, start), limit - room)
         // Leave the last word before a pause some time to be read.
         if start + 60 > hi { start = std.num.min(start, std.num.max(std.num.max(earliest, lo), std.u64.saturating_sub(hi, 60))) }
-        let end = std.num.max(start, c.from + std.num.max(0i64, words[i].end.to_i64() + shift).to_u64()) + 320
+        let end = std.num.max(start, c.from + std.num.max(0i64, words[i].end.to_i64() + by).to_u64()) + 320
         if i > 0 { words[i - 1].end = std.num.min(words[i - 1].end, start) }
         words[i].start = start
         words[i].end = std.num.min(limit, std.num.max(start + 1, std.num.min(hi, end)))

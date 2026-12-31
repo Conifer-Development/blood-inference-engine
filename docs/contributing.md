@@ -62,10 +62,13 @@ blood build --release --lto full -o /tmp/bie
 /tmp/venv/bin/python tests/serve_real.py /tmp/bie ~/models/SmolLM2-135M-Instruct-Q8_0.gguf
 blood build --release bie.server.fake.main -o /tmp/bie-fake
 /tmp/venv/bin/python src/server/e2e.py /tmp/bie-fake
+blood build --release bie.app.crash.main -o /tmp/bie-crash
+python3 tests/crash.py /tmp/bie-crash
+python3 tests/survive_real.py /tmp/bie ~/models/SmolLM2-135M-Instruct-Q8_0.gguf
 ```
 
 The first script uses a real model. The second uses a stand-in engine, and sends bad requests, overload and
-clients that disconnect. Only one `blood build` can run in a source tree at a time.
+clients that disconnect. The third has a stand-in engine that crashes and hangs when asked to, and the last kills and starves the real server. Only one `blood build` can run in a source tree at a time.
 
 ## Tests
 

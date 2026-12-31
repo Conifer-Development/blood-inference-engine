@@ -21,10 +21,11 @@ priv fn refusal_at(out: [u8]) -> Option<u64> {
     .Some(from + at)
 }
 
-priv fn refusal_error(status: u16, max_body: u64) -> ApiError {
+/// `max_body` is the limit for a body, if it is the same for every route.
+priv fn refusal_error(status: u16, max_body: Option<u64>) -> ApiError {
     let (message, code) = match status {
         408 => ("The request took too long to arrive.", "request_timeout")
-        413 => return ApiError.body_too_large(max_body)
+        413 => return if max_body is .Some(n) { ApiError.body_too_large(n) } else { ApiError.body_too_large_somehow() }
         414 => ("The URL is too long.", "uri_too_long")
         431 => ("The request's headers are too large.", "headers_too_large")
         501 => ("The server doesn't implement what this request asks for.", "not_implemented")
@@ -34,7 +35,7 @@ priv fn refusal_error(status: u16, max_body: u64) -> ApiError {
 }
 
 /// `text`, a refusal of the package, with a JSON body. Keeps its status line.
-priv fn refusal_as_json(text: [u8], cors: str, max_body: u64) -> std.bytes.Bytes {
+priv fn refusal_as_json(text: [u8], cors: str, max_body: Option<u64>) -> std.bytes.Bytes {
     let status = (text[9] - '0').to_u16() * 100 + (text[10] - '0').to_u16() * 10 + (text[11] - '0').to_u16()
     let body = std.bytes.Bytes.new()
     refusal_error(status, max_body).push(mut body)
@@ -49,7 +50,7 @@ priv fn refusal_as_json(text: [u8], cors: str, max_body: u64) -> std.bytes.Bytes
 }
 
 /// Sends the package's refusals as JSON and everything else as it is.
-priv layer JsonRefusals(cors: str, max_body: u64): std.sys.Net needs { std.sys.Net } {
+priv layer JsonRefusals(cors: str, max_body: Option<u64>): std.sys.Net needs { std.sys.Net } {
     fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
         if from > tx.len() { return std.sys.Net.send_from(fd, tx, from)? }
         let rest = tx.view_of()[from..]

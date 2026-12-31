@@ -1,0 +1,27 @@
+namespace bie.zipfront
+
+test "a revised spelling with more labels does not repeat a settled TinyASR word" {
+    let tail = tiny_timed([bie.hear.Word { text: "color", start: 320, end: 480 }], 16000)
+    let now = tiny_timed([
+        bie.hear.Word { text: "colour", start: 360, end: 600 },
+        bie.hear.Word { text: "blue", start: 680, end: 800 },
+    ], 16000)
+    assert align_after_tail(now,tail) == 1 && now[0].end_ms == 1600
+}
+
+test "TinyLID chooses from loaded packs only, resolving script and dialect aliases" {
+    let scores: Vec<(str,f32)> = [("other", 100.0), ("ru", 8.0), ("en", 2.0), ("zh", 4.0), ("ckb", 6.0)]
+    assert top_loaded(scores,["en","uk","ru"]) == "ru"
+    assert top_loaded(scores,["en","zh-Hans","zh-Hant"]) == "zh-Hans"
+    assert top_loaded(scores,["ku-Kurmanji","ku-Sorani"]) == "ku-Sorani"
+    assert top_loaded(scores,["uk"]) == ""
+}
+
+test "a sound shorter than a second is padded to the least the TinyASR encoder takes" {
+    let p = Packs.new([])
+    let s = LiveScratch.new()
+    for n in [2_400u64, 15_999, 16_000, 24_000] {
+        prepare_tiny(p, Vec.filled<f32>(n, 0.1), mut s)?
+        assert s.features.len() == std.num.max(100u64, n / 160) * 80
+    }
+}

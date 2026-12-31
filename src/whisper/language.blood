@@ -1,0 +1,47 @@
+namespace bie.whisper
+
+/// Codes as spelled in the published generation configs. v3 adds Cantonese.
+priv const LANGUAGES: [(str,str); 100] = [
+    ("en", "English"), ("zh", "Chinese"), ("de", "German"), ("es", "Spanish"), ("ru", "Russian")
+    ("ko", "Korean"), ("fr", "French"), ("ja", "Japanese"), ("pt", "Portuguese"), ("tr", "Turkish")
+    ("pl", "Polish"), ("ca", "Catalan"), ("nl", "Dutch"), ("ar", "Arabic"), ("sv", "Swedish")
+    ("it", "Italian"), ("id", "Indonesian"), ("hi", "Hindi"), ("fi", "Finnish"), ("vi", "Vietnamese")
+    ("he", "Hebrew"), ("uk", "Ukrainian"), ("el", "Greek"), ("ms", "Malay"), ("cs", "Czech")
+    ("ro", "Romanian"), ("da", "Danish"), ("hu", "Hungarian"), ("ta", "Tamil"), ("no", "Norwegian")
+    ("th", "Thai"), ("ur", "Urdu"), ("hr", "Croatian"), ("bg", "Bulgarian"), ("lt", "Lithuanian")
+    ("la", "Latin"), ("mi", "Maori"), ("ml", "Malayalam"), ("cy", "Welsh"), ("sk", "Slovak")
+    ("te", "Telugu"), ("fa", "Persian"), ("lv", "Latvian"), ("bn", "Bengali"), ("sr", "Serbian")
+    ("az", "Azerbaijani"), ("sl", "Slovenian"), ("kn", "Kannada"), ("et", "Estonian"), ("mk", "Macedonian")
+    ("br", "Breton"), ("eu", "Basque"), ("is", "Icelandic"), ("hy", "Armenian"), ("ne", "Nepali")
+    ("mn", "Mongolian"), ("bs", "Bosnian"), ("kk", "Kazakh"), ("sq", "Albanian"), ("sw", "Swahili")
+    ("gl", "Galician"), ("mr", "Marathi"), ("pa", "Punjabi"), ("si", "Sinhala"), ("km", "Khmer")
+    ("sn", "Shona"), ("yo", "Yoruba"), ("so", "Somali"), ("af", "Afrikaans"), ("oc", "Occitan")
+    ("ka", "Georgian"), ("be", "Belarusian"), ("tg", "Tajik"), ("sd", "Sindhi"), ("gu", "Gujarati")
+    ("am", "Amharic"), ("yi", "Yiddish"), ("lo", "Lao"), ("uz", "Uzbek"), ("fo", "Faroese")
+    ("ht", "Haitian"), ("ps", "Pashto"), ("tk", "Turkmen"), ("nn", "Nynorsk"), ("mt", "Maltese")
+    ("sa", "Sanskrit"), ("lb", "Luxembourgish"), ("my", "Burmese"), ("bo", "Tibetan"), ("tl", "Tagalog")
+    ("mg", "Malagasy"), ("as", "Assamese"), ("tt", "Tatar"), ("haw", "Hawaiian"), ("ln", "Lingala")
+    ("ha", "Hausa"), ("ba", "Bashkir"), ("jw", "Javanese"), ("su", "Sundanese"), ("yue", "Cantonese")
+]
+
+/// Validate an API hint before enqueuing a recording. The actual token ID
+/// comes from the loaded generation config.
+pub fn language(asked: str, count: u64) -> Option<str> {
+    let name = asked.trim().lower()
+    if name == "" || name == "auto" { return .Some("") }
+    let code = name.split("-")[0].clone()
+    for i in 0..std.num.min(count, LANGUAGES.len()) {
+        let (id, full) = LANGUAGES[i]
+        if code == id || name == full.lower() { return .Some(id.clone()) }
+    }
+    .None
+}
+
+/// The first `count` languages, as a message lists them.
+pub fn language_list(count: u64) -> str { std.text.join([full.clone() for (_, full) in LANGUAGES[0..std.num.min(count, LANGUAGES.len())]], ", ") }
+
+pub fn Model.description(m: Model) -> str {
+    let c = m.cfg
+    let codes = if c.languages.is_empty() { "en" } else { std.text.join(c.languages,", ") }
+    "Whisper, ${c.enc} encoder and ${c.dec} decoder layers, ${c.mels} mel bins, 8-bit projections\nlanguages: $codes"
+}

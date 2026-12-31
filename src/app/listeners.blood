@@ -1,79 +1,123 @@
 /// The models that write down recordings through a [[bie.hear.Pool]]. Each comes as a folder. A new one needs a case in every function
-/// here, and nothing in the commands or the server.
+/// here.
 namespace bie.app
 
 @derive(Copy, Eq, Show)
-pub enum Family { SpeedAsr, Phonon, Parakeet }
+pub enum Family { SpeedAsr, Phonon, Parakeet, Whisper(u64), Cohere, TinyAsr }
 
 /// Which of them the folder `path` holds, or some of.
 fn family_at(path: str) -> Option<Family> needs { std.sys.Fs } {
     if is_speedasr(path) { return .Some(.SpeedAsr) }
+    if whisper_languages(path) is .Some(n) { return .Some(.Whisper(n)) }
+    if is_cohere(path) { return .Some(.Cohere) }
+    if is_tinyasr(path) { return .Some(.TinyAsr) }
     if !is_phonon(path) { return .None }
     .Some(if is_original(path) { .Parakeet } else { .Phonon })
 }
 
-fn Family.name(f: Family) -> str { match f { .SpeedAsr => "SpeedASR", .Phonon => "Phonon", .Parakeet => "Parakeet" } }
+fn Family.name(f: Family) -> str {
+    match f { .SpeedAsr => "SpeedASR", .Phonon => "Phonon", .Parakeet => "Parakeet", .Whisper(_) => "Whisper", .Cohere => "Cohere Transcribe", .TinyAsr => "TinyASR" }
+}
 
 /// The hints for a recording, if the model can do what a client wants. `language` is a name or a code, and may be empty.
 fn Family.hints(f: Family, language: str, context: str) -> bie.hear.Hints fails { Misread } {
     match f {
+        .TinyAsr => return tiny_hints(language,context)?
+        .Whisper(n) => {
+            let code = bie.whisper.language(language,n) ?? fail Misread { param: "language", message: "there is no language '$language', only ${bie.whisper.language_list(n)}" }
+            if context.len() > 8192 { fail Misread { param: "prompt", message: "Whisper prompt exceeds 8192 bytes" } }
+            return bie.hear.Hints { language: move code, context: context.clone() }
+        }
         .SpeedAsr => check_heard(language, context)?
         .Phonon | .Parakeet => check_spoken(f.name(), language, context)?
+        .Cohere => return check_cohere(language, context)?
     }
-    // None of them has a use for one.
     bie.hear.Hints {}
 }
 
 /// What is wrong with `samples` for this model, if anything.
 fn Family.complaint(f: Family, samples: [f32]) -> Option<str> {
     match f {
-        .SpeedAsr => .None
-        .Phonon | .Parakeet => if samples.any({ v => v.abs() > 16.0 }) { .Some("The recording's samples go far beyond full scale.") } else { .None }
+        .SpeedAsr | .TinyAsr => .None
+        .Phonon | .Parakeet | .Whisper(_) | .Cohere => if samples.any({ v => !(v.abs() <= 16.0) }) { .Some("The recording's samples go far beyond full scale.") } else { .None }
     }
 }
 
 /// Whether it finds the language itself, whatever the hint.
-priv fn Family.ignores_language(f: Family) -> bool { match f { .SpeedAsr => false, .Phonon | .Parakeet => true } }
+priv fn Family.ignores_language(f: Family) -> bool { match f { .SpeedAsr | .TinyAsr | .Whisper(_) | .Cohere => false, .Phonon | .Parakeet => true } }
 
 fn Family.inspect(f: Family, o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Failure } {
-    match f { .SpeedAsr => inspect_speedasr(o)?, .Phonon | .Parakeet => inspect_phonon(o)? }
+    match f { .TinyAsr => inspect_tiny(o)?, .SpeedAsr => inspect_speedasr(o)?, .Phonon | .Parakeet => inspect_phonon(o)?, .Whisper(_) => inspect_whisper(o)?, .Cohere => inspect_cohere(o)? }
 }
 
-/// A loaded one.
-pub enum Listener { Quick(Ear), Broad(Phonon) }
+/// Whether it can listen to somebody who still talks, which [[Listener.run_live]] does.
+fn Family.hears_live(f: Family) -> bool { f is .SpeedAsr | .TinyAsr }
 
-fn Family.load(f: Family, dir: str) -> Listener needs { std.tasks.Tasks, std.sys.Fs } fails { Failure } {
-    match f { .SpeedAsr => .Quick(Ear.load(dir)?), .Phonon | .Parakeet => .Broad(Phonon.load(dir)?) }
+/// A loaded one.
+pub enum Listener { Quick(Ear), Broad(Phonon), Whisper { id: str, model: bie.whisper.Model }, Cohere(Cohere), Tiny(TinyEar) }
+
+fn Family.load(f: Family, dir: str, clean: bool) -> Listener needs { std.tasks.Tasks, std.sys.Fs } fails { Failure } {
+    match f {
+        .TinyAsr => .Tiny(TinyEar.load(dir, .None)?)
+        .SpeedAsr => .Quick(Ear.load(dir)?)
+        .Phonon | .Parakeet => .Broad(Phonon.load(dir)?)
+        .Whisper(_) => .Whisper { id: folder_id(dir,"Whisper"), model: load_whisper(dir)? }
+        .Cohere => .Cohere(Cohere.load(dir, clean)?)
+    }
 }
 
 /// The name that clients see.
-fn Listener.id(l: Listener) -> str { match l { .Quick(e) => e.id.clone(), .Broad(p) => p.id.clone() } }
+fn Listener.id(l: Listener) -> str {
+    match l { .Tiny(e) => e.id.clone(), .Quick(e) => e.id.clone(), .Broad(p) => p.id.clone(), .Whisper { id, .. } => id.clone(), .Cohere(c) => c.id.clone() }
+}
 
 fn Listener.new_pool(l: Listener, width: u64) -> bie.hear.Pool {
-    match l { .Quick(_) => bie.zipfront.new_pool(width), .Broad(_) => bie.parakeet.new_pool(width) }
+    match l {
+        .Tiny(_) => bie.zipfront.tiny_pool(width)
+        .Quick(_) => bie.zipfront.new_pool(width)
+        .Broad(_) => bie.parakeet.new_pool(width)
+        .Whisper { model, .. } => model.new_pool(width)
+        .Cohere(c) => bie.cohere.new_pool(c.model, width)
+    }
 }
 
 /// Does the work of `p` until [[bie.hear.Pool.close]].
 fn Listener.run(l: Listener, p: bie.hear.Pool) needs { std.tasks.Tasks } {
     match l {
+        .Tiny(e) => e.packs.run(p)
         .Quick(e) => bie.zipfront.run_pool(p, e.front, e.encoder, [])
         .Broad(x) => bie.parakeet.run_pool(p, x.front, x.encoder)
+        .Whisper { model, .. } => model.run(p,false)
+        .Cohere(c) => bie.cohere.run_pool(p, c.model, bie.cohere.Options { mode: c.mode })
     }
 }
 
-/// Whether it can listen to somebody who still talks, which [[Listener.run_live]] does.
-fn Listener.hears_live(l: Listener) -> bool { match l { .Quick(_) => true, .Broad(_) => false } }
+fn Listener.hears_live(l: Listener) -> bool { match l { .Quick(_) | .Tiny(_) => true, .Broad(_) | .Whisper { .. } | .Cohere(_) => false } }
 
-fn Listener.run_live(l: Listener, p: LivePool) needs { std.tasks.Tasks } { match l { .Quick(e) => p.run(e), .Broad(_) => {} } }
+fn Listener.run_live(l: Listener, p: LivePool) needs { std.tasks.Tasks } {
+    match l {
+        .Quick(e) => p.run(e)
+        .Tiny(e) => provide { TinyHears(e.packs) } { p.run_all() }
+        .Broad(_) | .Whisper { .. } | .Cohere(_) => {}
+    }
+}
 
 /// `transcribe` with a folder.
 fn transcribe_folder(f: Family, o: Options) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Usage, Failure } {
+    if o.clean && !(f is .Cohere) { fail Usage { message: "only Cohere Transcribe has --clean" } }
     let hints = f.hints(o.language, o.context) catch {
         Misread { param: "prompt", message } => fail Usage { message: "$message: leave out --context" }
         Misread { message, .. } => fail Failure { message }
     }
     let samples = sound_at(o.text[0])?
-    let l = f.load(o.model)?
+    let l = if f is .TinyAsr { Listener.Tiny(TinyEar.load(o.model,.Some(o.language.clone()))?) } else { f.load(o.model, o.clean)? }
+    if l is .Tiny(e) {
+        hints.language = tiny_tag(e.packs.languages(),o.language) catch { Misread { message, .. } => fail Failure { message } }
+    }
     if o.language != "" && f.ignores_language() { note("${f.name()} finds the language itself: --language changes nothing") }
-    write_down(l.new_pool(std.tasks.Tasks.width()), move samples, move hints, o.format) { pool => l.run(pool) }?
+    let format = o.format
+    if f is .Whisper(_) && format is .Some(.Verbose { .. }) { format = .Some(.Verbose { words: false, segments: true, translated: o.translate }) }
+    write_down(l.new_pool(std.tasks.Tasks.width()), move samples, move hints, format) { pool =>
+        if o.translate && l is .Whisper { model, .. } { model.run(pool,true) } else { l.run(pool) }
+    }?
 }

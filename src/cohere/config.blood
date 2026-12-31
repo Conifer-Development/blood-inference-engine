@@ -1,0 +1,263 @@
+/// Configuration parsing and validation for Cohere Transcribe 2 (Nano and 2B).
+namespace bie.cohere
+
+/// FastConformer encoder architecture parameters from `config.json`.
+pub struct EncoderConfig {
+    pub hidden_size: u64
+    pub num_layers: u64
+    pub num_heads: u64
+    pub head_dim: u64
+    pub intermediate_size: u64
+    pub rms_norm_eps: f32
+    pub rope_theta: f64
+    pub conv_kernel_size: u64
+    pub subsampling_channels: u64
+    pub ff_scale: f32
+    pub qk_norm: bool
+    pub attention_output_bias: bool
+    pub mlp_bias: bool
+    pub conv_bias: bool
+}
+
+/// Grouped-query Transformer decoder parameters from `config.json`.
+pub struct DecoderConfig {
+    pub vocab_size: u64
+    pub hidden_size: u64
+    pub num_layers: u64
+    pub num_heads: u64
+    pub num_kv_heads: u64
+    pub head_dim: u64
+    pub intermediate_size: u64
+    pub rms_norm_eps: f32
+    pub rope_theta: f64
+    pub max_position_embeddings: u64
+    pub eos_token_id: u32
+}
+
+/// Dual alignment head (coarse 80 ms CTC + fine 10 ms dilated boundary head) parameters.
+pub struct AlignConfig {
+    pub word_timestamp_layer: u64
+    pub vocab_size: u64
+    pub word_boundary_layer: u64
+    pub hidden_size: u64
+    pub kernel_size: u64
+    pub dilations: Vec<u64>
+}
+
+/// Feature extraction and alignment decoding parameters from `processor_config.json` and `generation_config.json`.
+@derive(Copy)
+pub struct ProcessorConfig {
+    pub preemphasis: f32 = 0.97
+    pub max_audio_clip_s: u64 = 35
+    pub word_boundary_window_frames: u64 = 48
+    pub word_boundary_penalty: f32 = 0.05
+    pub word_boundary_min_duration_frames: u64 = 6
+    pub default_mode: Mode = .Verbatim
+    pub max_length: u64 = 512
+}
+
+/// Complete validated model configuration (covers both 450M Nano and 2B models).
+pub struct Config {
+    pub encoder: EncoderConfig
+    pub decoder: DecoderConfig
+    pub align: Option<AlignConfig>
+    pub processor: ProcessorConfig
+}
+
+priv fn req_u64(c: std.json.Cursor, key: str, lo: u64, hi: u64) -> u64 fails { Error, std.json.Bad } {
+    let v = c.field(key)?.as_u64()?
+    if v < lo || v > hi { fail Error { message: "config $key out of range ($v not in $lo..=$hi)" } }
+    v
+}
+
+priv fn opt_u64_range(c: std.json.Cursor, key: str, fallback: u64, lo: u64, hi: u64) -> u64 fails { Error, std.json.Bad } {
+    let v = c.u64_or(key, fallback)?
+    if v < lo || v > hi { fail Error { message: "config $key out of range ($v not in $lo..=$hi)" } }
+    v
+}
+
+priv fn read_rope_theta(c: std.json.Cursor) -> f64 fails { Error, std.json.Bad } {
+    let theta = if c.opt_field("rope_parameters")? is .Some(rp) {
+        rp.f64_or("rope_theta", 10000.0)?
+    } else {
+        c.f64_or("rope_theta", 10000.0)?
+    }
+    if !theta.is_finite() || theta <= 0.0 || theta > 1e12 {
+        fail Error { message: "invalid rope_theta in config" }
+    }
+    theta
+}
+
+priv fn read_eps(c: std.json.Cursor) -> f32 fails { Error, std.json.Bad } {
+    let eps = c.f64_or("rms_norm_eps", 1e-6)?
+    if !eps.is_finite() || eps <= 0.0 || eps > 1.0 {
+        fail Error { message: "invalid rms_norm_eps in config" }
+    }
+    eps.to_f32()
+}
+
+priv fn parse_encoder(c: std.json.Cursor) -> EncoderConfig fails { Error, std.json.Bad } {
+    let hidden_size = req_u64(c, "hidden_size", 32, 4096)?
+    let num_layers = req_u64(c, "num_hidden_layers", 1, 96)?
+    let num_heads = req_u64(c, "num_attention_heads", 1, 64)?
+    if hidden_size % num_heads != 0 { fail Error { message: "encoder hidden_size not divisible by num_attention_heads" } }
+    let head_dim = hidden_size / num_heads
+    if head_dim < 4 || head_dim % 2 != 0 || head_dim > 256 {
+        fail Error { message: "unsupported encoder head_dim $head_dim" }
+    }
+    if hidden_size % 32 != 0 { fail Error { message: "encoder hidden_size must be a multiple of 32" } }
+    let intermediate_size = req_u64(c, "intermediate_size", 32, 4096)?
+    if intermediate_size % 32 != 0 { fail Error { message: "encoder intermediate_size must be a multiple of 32" } }
+    let conv_kernel_size = opt_u64_range(c, "conv_kernel_size", 9, 3, 31)?
+    if conv_kernel_size % 2 == 0 { fail Error { message: "encoder conv_kernel_size must be odd" } }
+    let _ = opt_u64_range(c, "subsampling_factor", 8, 8, 8)?
+    let subsampling_channels = opt_u64_range(c, "subsampling_conv_channels", 256, 32, 256)?
+    if subsampling_channels % 32 != 0 { fail Error { message: "subsampling_conv_channels must be a multiple of 32" } }
+    let _ = opt_u64_range(c, "num_mel_bins", 128, 128, 128)?
+    let ff_scale = c.f64_or("feed_forward_residual_scale", 0.5)?
+    if !ff_scale.is_finite() || ff_scale <= 0.0 || ff_scale > 4.0 {
+        fail Error { message: "invalid feed_forward_residual_scale" }
+    }
+    let act = c.str_or("hidden_act", "silu")?
+    if act != "silu" { fail Error { message: "unsupported encoder hidden_act \"$act\"" } }
+    let sub_act = c.str_or("subsampling_act", "silu")?
+    if sub_act != "silu" { fail Error { message: "unsupported encoder subsampling_act \"$sub_act\"" } }
+    if c.bool_or("attention_bias", false)? { fail Error { message: "encoder attention_bias=true is not supported" } }
+    EncoderConfig {
+        hidden_size, num_layers, num_heads, head_dim, intermediate_size
+        rms_norm_eps: read_eps(c)?
+        rope_theta: read_rope_theta(c)?
+        conv_kernel_size, subsampling_channels
+        ff_scale: ff_scale.to_f32()
+        qk_norm: c.bool_or("qk_norm", true)?
+        attention_output_bias: c.bool_or("attention_output_bias", true)?
+        mlp_bias: c.bool_or("mlp_bias", true)?
+        conv_bias: c.bool_or("convolution_bias", true)?
+    }
+}
+
+priv fn parse_decoder(root: std.json.Cursor, c: std.json.Cursor, enc_dim: u64) -> DecoderConfig fails { Error, std.json.Bad } {
+    let vocab_size = req_u64(c, "vocab_size", 16, 262144)?
+    let hidden_size = req_u64(c, "hidden_size", 32, 4096)?
+    if hidden_size % 32 != 0 { fail Error { message: "decoder hidden_size must be a multiple of 32" } }
+    let num_layers = req_u64(c, "num_hidden_layers", 1, 32)?
+    let num_heads = req_u64(c, "num_attention_heads", 1, 64)?
+    let num_kv_heads = opt_u64_range(c, "num_key_value_heads", num_heads, 1, num_heads)?
+    if num_heads % num_kv_heads != 0 { fail Error { message: "decoder num_attention_heads not divisible by num_key_value_heads" } }
+    let head_dim = opt_u64_range(c, "head_dim", hidden_size / num_heads, 4, 256)?
+    if head_dim % 2 != 0 || num_heads * head_dim != hidden_size {
+        fail Error { message: "decoder head_dim ($head_dim) incompatible with hidden_size ($hidden_size) and heads ($num_heads)" }
+    }
+    let intermediate_size = req_u64(c, "intermediate_size", 32, 4096)?
+    if intermediate_size % 32 != 0 { fail Error { message: "decoder intermediate_size must be a multiple of 32" } }
+    let encoder_hidden_size = opt_u64_range(c, "encoder_hidden_size", enc_dim, 32, 4096)?
+    if encoder_hidden_size != enc_dim {
+        fail Error { message: "decoder encoder_hidden_size ($encoder_hidden_size) != encoder hidden_size ($enc_dim)" }
+    }
+    let max_position_embeddings = opt_u64_range(c, "max_position_embeddings", 4096, 32, 8192)?
+    let act = c.str_or("hidden_act", "silu")?
+    if act != "silu" { fail Error { message: "unsupported decoder hidden_act \"$act\"" } }
+    if c.bool_or("attention_bias", false)? || c.bool_or("mlp_bias", false)? {
+        fail Error { message: "decoder biases are not supported" }
+    }
+    let _ = opt_u64_range(c, "pad_token_id", root.u64_or("pad_token_id", 2)?, 0, vocab_size - 1)?
+    let bos = opt_u64_range(c, "bos_token_id", root.u64_or("bos_token_id", 4)?, 0, vocab_size - 1)?
+    let eos = opt_u64_range(c, "eos_token_id", root.u64_or("eos_token_id", 3)?, 0, vocab_size - 1)?
+    let _ = opt_u64_range(root, "decoder_start_token_id", bos, 0, vocab_size - 1)?
+    if !root.bool_or("tie_word_embeddings", true)? { fail Error { message: "untied decoder embeddings are not supported" } }
+    DecoderConfig {
+        vocab_size, hidden_size, num_layers, num_heads, num_kv_heads, head_dim, intermediate_size
+        rms_norm_eps: read_eps(c)?
+        rope_theta: read_rope_theta(c)?
+        max_position_embeddings
+        eos_token_id: eos.to_u32()
+    }
+}
+
+priv fn parse_align(c: std.json.Cursor, enc_layers: u64) -> AlignConfig fails { Error, std.json.Bad } {
+    let word_timestamp_layer = req_u64(c, "word_timestamp_layer", 0, enc_layers - 1)?
+    let vocab_size = req_u64(c, "vocab_size", 2, 262144)?
+    let word_boundary_layer = req_u64(c, "word_boundary_layer", 0, enc_layers - 1)?
+    let hidden_size = opt_u64_range(c, "hidden_size", 256, 32, 1024)?
+    if hidden_size % 32 != 0 { fail Error { message: "alignment hidden_size must be a multiple of 32" } }
+    let kernel_size = opt_u64_range(c, "kernel_size", 5, 3, 15)?
+    if kernel_size % 2 == 0 { fail Error { message: "alignment kernel_size must be odd" } }
+    if hidden_size * kernel_size > 4096 {
+        fail Error { message: "alignment hidden_size * kernel_size exceeds 4096" }
+    }
+    let dilations: Vec<u64> = []
+    if c.opt_field("word_boundary_dilations")? is .Some(arr) {
+        let it = arr
+        while it.next_elem()? is .Some(el) {
+            let d = el.as_u64()?
+            if d == 0 || d > 64 || dilations.len() >= 16 {
+                fail Error { message: "invalid word_boundary_dilations" }
+            }
+            dilations.push(d)
+        }
+    } else {
+        dilations = [1, 2, 4, 8]
+    }
+    if dilations.is_empty() { fail Error { message: "empty word_boundary_dilations" } }
+    AlignConfig { word_timestamp_layer, vocab_size, word_boundary_layer, hidden_size, kernel_size, dilations: move dilations }
+}
+
+priv fn parse_processor(proc_json: [u8], gen_json: [u8]) -> ProcessorConfig fails { Error, std.json.Bad } {
+    let p = ProcessorConfig {}
+    if !proc_json.is_empty() {
+        let root = std.json.Cursor.new(proc_json)
+        if root.opt_field("feature_extractor")? is .Some(fe) {
+            let _ = opt_u64_range(fe, "feature_size", 128, 128, 128)?
+            let _ = opt_u64_range(fe, "sampling_rate", 16000, 16000, 16000)?
+            let _ = opt_u64_range(fe, "n_fft", 512, 512, 512)?
+            let _ = opt_u64_range(fe, "win_length", 400, 400, 400)?
+            let _ = opt_u64_range(fe, "hop_length", 160, 160, 160)?
+            let pre = fe.f64_or("preemphasis", 0.97)?
+            if !pre.is_finite() || pre < 0.0 || pre >= 1.0 { fail Error { message: "invalid preemphasis in processor_config.json" } }
+            p.preemphasis = pre.to_f32()
+            p.max_audio_clip_s = opt_u64_range(fe, "max_audio_clip_s", 35, 1, 60)?
+        }
+        p.word_boundary_window_frames = opt_u64_range(root, "word_boundary_window_frames", 48, 1, 500)?
+        let pen = root.f64_or("word_boundary_penalty", 0.05)?
+        if !pen.is_finite() || pen < 0.0 || pen > 10.0 { fail Error { message: "invalid word_boundary_penalty" } }
+        p.word_boundary_penalty = pen.to_f32()
+        p.word_boundary_min_duration_frames = opt_u64_range(root, "word_boundary_min_duration_frames", 6, 1, 100)?
+        if root.opt_field("prompt_slots")? is .Some(slots) {
+            if slots.opt_field("transcript_mode")? is .Some(tm) {
+                let def = tm.str_or("default", "verbatim")?
+                if def == "clean" { p.default_mode = .Clean }
+                else if def == "verbatim" { p.default_mode = .Verbatim }
+                else { fail Error { message: "unsupported default transcript_mode \"$def\"" } }
+            }
+        }
+    }
+    if !gen_json.is_empty() {
+        let g = std.json.Cursor.new(gen_json)
+        p.max_length = opt_u64_range(g, "max_length", 512, 16, 4096)?
+    }
+    p
+}
+
+/// Parses `config.json`, optional `processor_config.json`, and optional `generation_config.json`.
+fn parse_config(config_json: [u8], proc_json: [u8], gen_json: [u8]) -> Config fails { Error } {
+    try {
+        let root = std.json.Cursor.new(config_json)
+        let mt = root.str_or("model_type", "")?
+        if mt != "cohere_asr_v2" {
+            fail Error { message: "unsupported model_type \"$mt\" (expected \"cohere_asr_v2\")" }
+        }
+        let enc = parse_encoder(root.field("encoder_config")?)?
+        let dec = parse_decoder(root, root.field("decoder_config")?, enc.hidden_size)?
+        let align: Option<AlignConfig> = if root.opt_field("alignment_head_config")? is .Some(ac) {
+            .Some(parse_align(ac, enc.num_layers)?)
+        } else { .None }
+        let processor = parse_processor(proc_json, gen_json)?
+        if processor.max_length > dec.max_position_embeddings {
+            processor.max_length = dec.max_position_embeddings
+        }
+        Config { encoder: move enc, decoder: move dec, align: move align, processor: move processor }
+    } catch {
+        std.json.Bad { at, .. } => fail Error { message: "invalid Cohere JSON config at byte $at" }
+        _ => ?
+    }
+}

@@ -4,7 +4,7 @@ namespace bie.zipfront
 
 priv fn fake_encode(features: [f32], mut rows: Vec<f32>) -> Result<u64, Error> {
     let frames = features.len() / FBANK_BINS
-    if frames < 100 { return .Err(Error { message: "part too short: $frames" }) }
+    if frames < 10 { return .Err(Error { message: "part too short: $frames" }) }
     // Deterministic token derived from frame count so distinct parts produce distinct tokens.
     let tok: u64 = if frames <= 150 { 17 } else if frames <= 1500 { 14 } else { 15 }
     rows.clear()
@@ -56,7 +56,7 @@ test "Pool handles empty, silent, short padding, multi-part ordering, and lane-c
             p.submit(Request { id: 1, samples: [] })
             // 2: pure silence
             p.submit(Request { id: 2, samples: Vec.filled<f32>(32_000, 0.0001) })
-            // 3: short non-silent (< 1 s -> right-padded to 1 s -> 100 frames -> "hi")
+            // 3: short non-silent (< 0.1 s -> right-padded to 0.1 s -> 10 frames -> "hi")
             p.submit(Request { id: 3, samples: Vec.filled<f32>(400, 0.25) })
             // 4: 25 s non-silent (2 parts: 14.2 s -> "olaf", 10.8 s -> "olaf")
             let long_clip = Vec.filled<f32>(400_000, 0.3)

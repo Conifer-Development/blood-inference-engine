@@ -1,0 +1,61 @@
+/// Shared types, constants, and language definitions for Cohere Transcribe 2.
+namespace bie.cohere
+
+/// Audio sample rate expected by Cohere Transcribe 2 (16 kHz mono).
+pub const RATE: u32 = 16_000
+
+/// Error returned when loading or running a Cohere Transcribe 2 model.
+@derive(Show, Eq)
+pub struct Error { pub message: str }
+
+/// Transcription formatting style.
+/// `Verbatim` (the model's default) keeps fillers and disfluencies; `Clean` omits them.
+@derive(Copy, Eq, Show)
+pub enum Mode { Verbatim, Clean }
+
+/// Per-run decoding options.
+@derive(Copy)
+pub struct Options {
+    /// Verbatim or clean transcript mode.
+    pub mode: Mode = .Verbatim
+}
+
+/// The 14 languages trained in Cohere Transcribe 2 and 2 Nano, `(English name, ISO 639-1 code)`.
+pub const LANGUAGES: [(str, str); 14] = [
+    ("Arabic", "ar"), ("Chinese", "zh"), ("Dutch", "nl"), ("English", "en")
+    ("French", "fr"), ("German", "de"), ("Greek", "el"), ("Italian", "it")
+    ("Japanese", "ja"), ("Korean", "ko"), ("Polish", "pl"), ("Portuguese", "pt")
+    ("Spanish", "es"), ("Vietnamese", "vi")
+]
+
+/// Comma-separated list of supported language names.
+pub fn language_list() -> str { std.text.join([name.clone() for (name, _) in LANGUAGES], ", ") }
+
+/// English name for a two-letter language code from [[LANGUAGES]], or `""` if unknown.
+fn language_name(code: str) -> str {
+    for (name, c) in LANGUAGES {
+        if c == code { return name.clone() }
+    }
+    ""
+}
+
+/// Resolves a user-supplied language name or code (e.g. `"English"`, `"en"`, `"en-US"`, `"auto"`, `""`)
+/// to `.None` (automatic detection) or `.Some(code)` (two-letter ISO code).
+pub fn parse_language(input: str) -> Option<str> fails { Error } {
+    let want = input.trim().lower()
+    if want == "" || want == "auto" { return .None }
+    if want == "mandarin" || want == "cmn" || want.starts_with("cmn-") || want.starts_with("cmn_") {
+        return .Some("zh")
+    }
+    let sep = want.replace("_", "-")
+    let base = sep.split("-")[0].clone()
+    for (name, code) in LANGUAGES {
+        if name.lower() == want || code == want || code == base {
+            return .Some(code.clone())
+        }
+    }
+    fail Error { message: "Cohere Transcribe doesn't know \"$input\", only ${language_list()}. Leave it empty to detect automatically" }
+}
+
+/// Whether `code` uses token-level CTC timing (Chinese and Japanese) rather than space-delimited word timing.
+fn is_cjk_token_timed(code: str) -> bool { code == "ja" || code == "zh" }

@@ -1,0 +1,117 @@
+namespace bie.model
+
+// A partial rotation, an unequal number of key and value heads, two full
+// layers, and a linear width different from the residual and attention widths.
+priv fn tiny_hybrid(omit: str, move swap: (str, u64)) -> Vec<u8> {
+    let f = TinyFile {
+        meta: std.bytes.Bytes.new(), keys: 0, table: std.bytes.Bytes.new(), tensors: 0, data: std.bytes.Bytes.new()
+        seed: 35, omit: omit.clone(), swap: move swap
+    }
+    put_text(mut f.meta, "general.architecture")
+    f.meta.push_u32_le(8)
+    put_text(mut f.meta, "qwen35")
+    f.keys += 1
+    f.int("qwen35.block_count", 4)
+    f.int("qwen35.embedding_length", 24)
+    f.int("qwen35.attention.head_count", 2)
+    f.int("qwen35.attention.head_count_kv", 1)
+    f.int("qwen35.attention.key_length", 8)
+    f.int("qwen35.feed_forward_length", 32)
+    f.int("qwen35.context_length", 64)
+    f.int("qwen35.rope.dimension_count", 4)
+    f.int("qwen35.full_attention_interval", 2)
+    f.int("qwen35.ssm.group_count", 2)
+    f.int("qwen35.ssm.time_step_rank", 4)
+    f.int("qwen35.ssm.state_size", 8)
+    f.int("qwen35.ssm.inner_size", 32)
+    f.int("qwen35.ssm.conv_kernel", 4)
+    f.real("qwen35.attention.layer_norm_rms_epsilon", 0.000001)
+    f.tensor("token_embd.weight", [24, 64], -0.5, 0.5, true)
+    f.tensor("output_norm.weight", [24], 0.5, 1.5, false)
+    for i in 0..4 {
+        let b = "blk.$i"
+        f.tensor("$b.attn_norm.weight", [24], 0.5, 1.5, false)
+        if i % 2 == 0 {
+            f.tensor("$b.attn_qkv.weight", [24, 64], -0.5, 0.5, true)
+            f.tensor("$b.attn_gate.weight", [24, 32], -0.5, 0.5, true)
+            f.tensor("$b.ssm_alpha.weight", [24, 4], -0.5, 0.5, true)
+            f.tensor("$b.ssm_beta.weight", [24, 4], -0.5, 0.5, false)
+            f.tensor("$b.ssm_conv1d.weight", [4, 64], -0.5, 0.5, false)
+            f.tensor("$b.ssm_dt.bias", [4], -0.5, 0.5, false)
+            f.tensor("$b.ssm_a", [4], -1.0, 0.0, false)
+            f.tensor("$b.ssm_norm.weight", [8], 0.5, 1.5, false)
+            f.tensor("$b.ssm_out.weight", [32, 24], -0.5, 0.5, true)
+        } else {
+            f.tensor("$b.attn_q.weight", [24, 32], -0.5, 0.5, true)
+            f.tensor("$b.attn_k.weight", [24, 8], -0.5, 0.5, true)
+            f.tensor("$b.attn_v.weight", [24, 8], -0.5, 0.5, true)
+            f.tensor("$b.attn_output.weight", [16, 24], -0.5, 0.5, true)
+            f.tensor("$b.attn_q_norm.weight", [8], 0.5, 1.5, false)
+            f.tensor("$b.attn_k_norm.weight", [8], 0.5, 1.5, false)
+        }
+        f.tensor("$b.post_attention_norm.weight", [24], 0.5, 1.5, false)
+        f.tensor("$b.ffn_gate.weight", [24, 32], -0.5, 0.5, true)
+        f.tensor("$b.ffn_up.weight", [24, 32], -0.5, 0.5, true)
+        f.tensor("$b.ffn_down.weight", [32, 24], -0.5, 0.5, true)
+    }
+    f.finish()
+}
+
+test "a bad recurrent shape or missing tensor fails at load" {
+    for (key, value) in [("ssm.group_count", 3u64), ("ssm.state_size", 9), ("ssm.conv_kernel", 1),
+        ("ssm.time_step_rank", 0), ("full_attention_interval", 3), ("rope.dimension_count", 10)] {
+        let f = bie.gguf.parse(tiny_hybrid("", ("qwen35.$key", value)))?
+        assert (try Model.load(f)).is_err()
+    }
+    for name in ["blk.0.ssm_a", "blk.1.attn_q_norm.weight", "blk.2.ssm_conv1d.weight", "blk.3.attn_k.weight"] {
+        let f = bie.gguf.parse(tiny_hybrid(name, ("", 0)))?
+        assert (try Model.load(f)).is_err()
+    }
+}
+
+test "hybrid copies, interleaved steps and slot restart keep every logit bit" {
+    let data = tiny_hybrid("", ("", 0))
+    let m = Model.load(bie.gguf.parse(data)?)?
+    let a = long_tokens()
+    let b = a.clone()
+    for i in 12..64 { b[i] = (i % 21).to_u32() }
+    let solo = provide { std.tasks.Tasks.Deterministic } { [all_logits(m, data, a), all_logits(m, data, b)] }
+    provide { std.tasks.PoolTasks } {
+        let c = Cache.new(m.config, 2, 64)
+        let w = Workspace.new()
+        let out: Vec<f32> = []
+        m.forward(data, mut c, mut w, prompt_steps(a[..8], 0, false), mut out)
+        c.copy_range(0, 1, 0, 8)
+        m.forward(data, mut c, mut w, [step(a[i], i, 0, false) for i in 8..12], mut out)
+        c.copy_range(0, 1, 8, 12)
+        for i in 12..64 {
+            m.forward(data, mut c, mut w, [step(b[i], i, 1, true), step(a[i], i, 0, true)], mut out)
+            assert bits(out[..64]) == bits(solo[1][i * 64..(i + 1) * 64])
+            assert bits(out[64..]) == bits(solo[0][i * 64..(i + 1) * 64])
+        }
+        m.forward(data, mut c, mut w, prompt_steps(b, 0, true), mut out)
+        assert bits(out) == bits(solo[1])
+    }
+}
+
+test "gated delta update agrees with the scalar rule including the tail" {
+    let d: u64 = 35
+    let state = [(i % 17).to_f32() / 33.0 for i in 0..d * d]
+    let q = [i.to_f32() / 62.0 for i in 0..d]
+    let k = [(d - i).to_f32() / 130.0 for i in 0..d]
+    let v = [(i % 5).to_f32() / 3.0 for i in 0..d]
+    let got = state.clone()
+    let y = Vec.filled(d, 0.0f32)
+    update_delta(mut got, q, k, v, 0.7, 0.3, mut y.view_of_mut())
+    for i in 0..d {
+        let pred: f32 = 0.0
+        for j in 0..d { pred += 0.7 * state[i * d + j] * k[j] }
+        let want: f32 = 0.0
+        for j in 0..d {
+            let value = 0.7 * state[i * d + j] + 0.3 * (v[i] - pred) * k[j]
+            assert std.f32.abs(value - got[i * d + j]) < 0.00001
+            want += value * q[j]
+        }
+        assert std.f32.abs(want - y[i]) < 0.00001
+    }
+}

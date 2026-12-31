@@ -1,0 +1,22 @@
+namespace bie.parakeet
+
+test "only parts of a second and more that begin or end loudly get hush around them" {
+    let x = Vec.filled<f32>(32000, 0.25)
+    assert edge_of(x) == EDGE
+    for i in 0..ROW { x[i] = 0.01 }
+    assert edge_of(x) == EDGE
+    for i in 32000-ROW..32000 { x[i] = 0.01 }
+    assert edge_of(x) == 0
+    assert edge_of(Vec.filled<f32>(15999, 0.25)) == 0 && edge_of(Vec.filled<f32>(409600, 0.25)) == 0
+}
+
+test "hush is faint, has no steady level and is no tone" {
+    let (sum, power) = (0.0f64, 0.0f64)
+    for i in 0..EDGE {
+        let v = hush(i).to_f64()
+        assert v.abs() < 0.000151
+        sum += v
+        power += v*v
+    }
+    assert (sum/EDGE.to_f64()).abs() < 0.000005 && power/EDGE.to_f64() > 0.000000005
+}

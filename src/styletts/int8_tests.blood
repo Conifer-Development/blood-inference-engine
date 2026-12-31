@@ -1,0 +1,125 @@
+namespace bie.styletts
+
+/// Scalar reference in the original output, input, tap order. Compute
+/// scales from the real window, including only unpadded input samples.
+priv fn reference_filter(raw: [f32], x: [f32], c: u64, taps: u64, dilation: u64,
+    t: u64, o: u64, bias: f32) -> f32 {
+    let pad = taps / 2 * dilation
+    let (a, b) = (0.0f32, 0.0f32)
+    for j in 0..taps {
+        let at = t + j*dilation
+        for i in 0..c {
+            a = std.num.max(a, raw[(o*c+i)*taps+j].abs())
+            if at >= pad && at-pad < x.len()/c {
+                b = std.num.max(b, x[(at-pad)*c+i].abs())
+            }
+        }
+    }
+    if a == 0.0 || b == 0.0 { return bias }
+    let sum: i32 = 0
+    for j in 0..taps {
+        let at = t + j*dilation
+        if at >= pad && at-pad < x.len()/c {
+            for i in 0..c {
+                let w = (raw[(o*c+i)*taps+j] * (127.0/a)).round_ties_even()
+                let v = (x[(at-pad)*c+i] * (127.0/b)).round_ties_even()
+                sum += w.to_i32() * v.to_i32()
+            }
+        }
+    }
+    sum.to_f32().fma((a/127.0)*(b/127.0), bias)
+}
+
+test "byte filters agree with scalar across padding, dilation, tail rows, wide Kokoro widths and residuals" {
+    provide { std.tasks.PoolTasks } {
+        for (c, d, taps, dilation) in [(32u64, 32u64, 1u64, 1u64), (48, 48, 11, 3),
+            (96, 96, 7, 5), (258, 32, 3, 1), (1090, 16, 3, 1), (2048, 32, 1, 1)] {
+            let n: u64 = if c > 512 { 11 } else { 35 }
+            let x: Vec<f32> = [if i < c { 0.0 } else { (i*7%41).to_f32()*0.5-10.0 } for i in 0..n*c]
+            let raw: Vec<f32> = [if i < c*taps { 0.0 } else { (i*3%37).to_f32()*0.125-2.25 } for i in 0..c*d*taps]
+            let bias: Vec<f32> = [i.to_f32()*0.125 for i in 0..d]
+            let expected: Vec<f32> = []
+            for t in 0..n {
+                for o in 0..d {
+                    expected.push(reference_filter(raw, x, c, taps, dilation, t, o, bias[o]))
+                }
+            }
+            for unit in [bie.kernel.Unit.Dot, .Madd, .Sdot] {
+                let m = pack(raw.clone(), bias.clone(), c, d, taps, dilation)?
+                compress(mut m, unit)
+                compress(mut m, unit)
+                assert m.weights.is_empty()
+                let y: Vec<f32> = []
+                apply(m, x, n, mut y)
+                assert y == expected
+                let skip = Vec.filled<f32>(n*d, 0.375)
+                range(m, x, n, 1, taps/2*dilation, 0, true, mut skip.view_of_mut())
+                for i in 0..n*d { assert skip[i] == expected[i]+0.375 }
+            }
+        }
+    }
+}
+
+test "a nonfinite input survives the scale reduction, even before a larger finite sample" {
+    let x: [f32; 32] = [0.5; 32]
+    let q: [u8; 64] = [0; 64]
+    for value in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
+        x[0] = value
+        x[16] = 1.0
+        assert !encode_window(x, .Dot, mut q).is_finite()
+    }
+}
+
+test "generator windows share a scale, including the halo, padding, 256-ch Kokoro and final partial block" {
+    provide { std.tasks.PoolTasks } {
+        // Channel zero has no weight. A peak there in each input row
+        // forces the per-window reference to use the block's scale.
+        for (c, taps, dilation, rows, before, after) in [
+            (48u64, 11u64, 5u64, 192u64, 0u64, 25u64),
+            (96, 7, 5, 96, 15, 15), (256, 11, 5, 48, 25, 25), (32, 3, 1, 13, 1, 0), (64, 11, 3, 3, 0, 0),
+        ] {
+            let n = before+rows+after
+            let pad = taps/2*dilation
+            let raw: Vec<f32> = [if i/taps%c == 0 { 0.0 } else { (i*7%41).to_f32()-20.0 } for i in 0..c*c*taps]
+            let x: Vec<f32> = [(i%19).to_f32()-9.0 for i in 0..n*c]
+            x[0] = 23.0
+            let reference = x.clone()
+            for i in 0..n { reference[i*c] = 23.0 }
+            for unit in [bie.kernel.Unit.Dot, .Madd, .Sdot] {
+                let m = pack(raw.clone(), [], c, c, taps, dilation)?
+                compress(mut m, unit)
+                assert m.packed.is_some()
+                let expected = Vec.filled<f32>(rows*c, 1.25)
+                let actual = expected.clone()
+                range(m, reference, n, 1, pad, before, true, mut expected.view_of_mut())
+                if m.packed is .Some(p) {
+                    generator_bytes(m, p, x, pad-before, true, mut actual.view_of_mut())
+                }
+                assert actual == expected
+            }
+        }
+    }
+}
+
+test "extreme byte filter weights and inputs match scalar without saturation" {
+    provide { std.tasks.PoolTasks } {
+        let (c, d, n) = (2048u64, 32u64, 5u64)
+        let x: Vec<f32> = [if i % 2 == 0 { 127.0 } else { -127.0 } for i in 0..n * c]
+        for j in 0..c { x[j] = 127.0; x[c + j] = -127.0 }
+        let raw: Vec<f32> = [if (i / c) % 3 == 0 { 127.0 } else if (i / c) % 3 == 1 { -127.0 } else if i % 2 == 0 { 127.0 } else { -127.0 } for i in 0..c * d]
+        let bias: Vec<f32> = Vec.filled<f32>(d, 0.5)
+        let expected: Vec<f32> = []
+        for t in 0..n {
+            for o in 0..d {
+                expected.push(reference_filter(raw, x, c, 1, 1, t, o, bias[o]))
+            }
+        }
+        for unit in [bie.kernel.Unit.Dot, .Madd, .Pairs, .Sdot] {
+            let m = pack(raw.clone(), bias.clone(), c, d, 1, 1)?
+            compress(mut m, unit)
+            let y: Vec<f32> = []
+            apply(m, x, n, mut y)
+            assert y == expected
+        }
+    }
+}

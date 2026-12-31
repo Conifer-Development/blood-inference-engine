@@ -97,7 +97,7 @@ def server(words):
 
 def memory(pid):
     """The most memory a process had, and what it has now that isn't a mapped file. In bytes."""
-    with open(f"/proc/{pid}/status") as f:
+    with open(f"/proc/{machine.worker(pid)}/status") as f:
         found = {k: int(v) * 1024 for k, v in re.findall(r"(VmHWM|RssAnon):\s+(\d+)", f.read())}
     return found["VmHWM"], found["RssAnon"]
 

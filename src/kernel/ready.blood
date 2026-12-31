@@ -5,7 +5,7 @@ namespace bie.kernel
 priv fn few_unit(t: DType, u: Unit, n: u64) -> Unit {
     match t {
         .Q4_0 | .Q8_0 => if n < PACK_MIN { u } else { tile_unit(u, t is .Q4_0) }
-        .Q8_0x16 | .Q8_0x16s | .Q4_0x16 | .Q4_Kx16 | .Q5_Kx16 | .Q6_Kx16 => stored_unit(t, u)
+        .Q8_0x16 | .Q8_0x16s | .Q8_0x16m | .Q4_0x16 | .Q4_Kx16 | .Q5_Kx16 | .Q6_Kx16 => stored_unit(t, u)
         // K packing only understands the original two layouts.
         _ => if u is .Sdot || u is .Pairs { .Madd } else { u }
     }
@@ -19,7 +19,7 @@ priv fn few_blocks(t: DType, cols: u64) -> u64 {
 
 /// Bytes `ready` fills for each of `n` inputs of `cols` floats.
 pub fn ready_bytes(t: DType, u: Unit, cols: u64, n: u64) -> u64 {
-    if t is .F32 || t is .F16 { 0 }
+    if t is .F32 || t is .F16 || t is .BF16 || t is .Q4_1 { 0 }
     else if t is .Q6_Kx16 { q6k_quantized_bytes(cols) }
     else { quantized_bytes(few_unit(t, u, n), few_blocks(t, cols) * BLOCK) }
 }
@@ -28,9 +28,9 @@ pub fn ready_bytes(t: DType, u: Unit, cols: u64, n: u64) -> u64 {
 pub fn ready(t: DType, unit: Unit, x: [f32], n: u64, mut out: [u8]) requires out.len() == ready_bytes(t, unit, x.len(), n) {
     let u = few_unit(t, unit, n)
     match t {
-        .F32 | .F16 => {}
+        .F32 | .F16 | .BF16 | .Q4_1 => {}
         .Q4_0 | .Q8_0 => quantize_row(u, weight_offset(u, t is .Q4_0), x, mut out)
-        .Q8_0x16 | .Q8_0x16s | .Q4_0x16 | .Q4_Kx16 | .Q5_Kx16 => quantize_row(u, stored_offset(t, u), x, mut out)
+        .Q8_0x16 | .Q8_0x16s | .Q8_0x16m | .Q4_0x16 | .Q4_Kx16 | .Q5_Kx16 => quantize_row(u, stored_offset(t, u), x, mut out)
         .Q6_Kx16 => quantize_q6k(x, mut out)
         .Q5_0 | .Q4_K | .Q5_K | .Q6_K => input_k(t, u, x, mut out)
     }
@@ -48,7 +48,6 @@ pub fn ready_rows(t: DType, unit: Unit, w: [u8], first: u64, rows: u64, x: [f32]
     requires w.len() >= (first + rows) * t.row_bytes(cols) && x.len() == n * cols && y.len() == n * rows
         && bytes.len() == n * ready_bytes(t, unit, cols, n)
 {
-    assert readable(t, unit)
     let u = few_unit(t, unit, n)
     let row = t.row_bytes(cols)
     let blocks = few_blocks(t, cols)
@@ -62,7 +61,7 @@ pub fn ready_rows(t: DType, unit: Unit, w: [u8], first: u64, rows: u64, x: [f32]
         return
     }
     let r: u64 = 0
-    if n >= PACK_MIN && !(t is .F32 || t is .F16) {
+    if n >= PACK_MIN && !(t is .F32 || t is .F16 || t is .BF16 || t is .Q4_1) {
         grow(mut p.lane.weights, blocks * tile_block(u), 0)
         grow(mut p.lane.scales, blocks * TILE, 0.0)
         while r + TILE <= rows {
@@ -84,9 +83,9 @@ pub fn ready_rows(t: DType, unit: Unit, w: [u8], first: u64, rows: u64, x: [f32]
 
 priv fn one_input(t: DType, u: Unit, w: [u8], row: u64, first: u64, x: [f32], bytes: [u8], blocks: u64, mut y: [f32]) {
     match t {
-        .F32 | .F16 => float_rows(t is .F16, w, row, first, x, mut y)
+        .F32 | .F16 | .BF16 | .Q4_1 => float_rows(t, w, row, first, x, mut y)
         .Q4_0 | .Q8_0 => rows_direct(u, t is .Q4_0, w, row, first, bytes, blocks, mut y)
-        .Q8_0x16 | .Q8_0x16s | .Q4_0x16 | .Q4_Kx16 | .Q5_Kx16 | .Q6_Kx16 => {}
+        .Q8_0x16 | .Q8_0x16s | .Q8_0x16m | .Q4_0x16 | .Q4_Kx16 | .Q5_Kx16 | .Q6_Kx16 => {}
         .Q5_0 | .Q4_K | .Q5_K | .Q6_K => rows_k(t, u, w, row, first, bytes, blocks, mut y)
     }
 }

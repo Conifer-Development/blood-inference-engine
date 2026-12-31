@@ -1,0 +1,29 @@
+/// Unpacks the embedded BSD-2-Clause CMUdict lexicon (`cmudict_data.blood`) for Kokoro English.
+namespace bie.kokoro
+
+/// Decodes and inflates the front-coded keys stream, 1-byte phoneme values stream, and symbol table.
+pub fn unpack_cmudict() -> (Vec<u8>, Vec<u8>, Vec<str>) fails { Error } {
+    let keys_defl = decode_b64_chunks(CMU_KEYS_B64)?
+    let vals_defl = decode_b64_chunks(CMU_VALS_B64)?
+    let keys = std.compress.deflate.inflate_raw(keys_defl.view_of(), CMU_KEYS_RAW_LEN + 64) catch {
+        _ => fail Error { message: "failed to inflate embedded CMUdict keys" }
+    }
+    let vals = std.compress.deflate.inflate_raw(vals_defl.view_of(), CMU_VALS_RAW_LEN + 64) catch {
+        _ => fail Error { message: "failed to inflate embedded CMUdict values" }
+    }
+    let syms: Vec<str> = [s.clone() for s in CMU_SYMS]
+    (move keys, move vals, move syms)
+}
+
+priv fn decode_b64_chunks(chunks: [str]) -> Vec<u8> fails { Error } {
+    let total: u64 = 0
+    for c in chunks { total += c.len() }
+    let out = std.bytes.Bytes.with_capacity(total * 3 / 4 + 16)
+    for c in chunks {
+        let part = std.enc.base64_decode_vec(c, .Standard) catch {
+            std.Malformed { .. } => fail Error { message: "corrupt base64 in embedded CMUdict" }
+        }
+        out.push_bytes(part.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

@@ -17,8 +17,10 @@ priv fn number_after(text: str, name: str) -> Option<u64> {
 struct Limits {
     /// `/proc/meminfo`
     meminfo: str = ""
-    /// The container's `memory.max`
+    /// A control group's `memory.max`, what it uses, and its `memory.stat`
     cgroup: str = ""
+    cgroup_used: str = ""
+    cgroup_stat: str = ""
     /// `/proc/self/limits`, for `ulimit -v`
     limits: str = ""
     /// `/proc/self/status`
@@ -29,7 +31,12 @@ struct Limits {
 fn Limits.free(l: Limits) -> Option<u64> {
     let least = std.u64.MAX
     if number_after(l.meminfo, "MemAvailable:") is .Some(kib) { least = std.num.min(least, std.num.min(kib, 1 << 50) * 1024) }
-    if (try std.num.parse_u64(l.cgroup.trim())).ok() is .Some(bytes) { least = std.num.min(least, bytes) }
+    if (try std.num.parse_u64(l.cgroup.trim())).ok() is .Some(bytes) {
+        // Files that were read count as used, such as the models, but the kernel drops them when it needs to.
+        let files = std.u64.saturating_add(number_after(l.cgroup_stat, "\nactive_file ") ?? 0, number_after(l.cgroup_stat, "\ninactive_file ") ?? 0)
+        let used = std.u64.saturating_sub((try std.num.parse_u64(l.cgroup_used.trim())).ok() ?? 0, files)
+        least = std.num.min(least, std.u64.saturating_sub(bytes, used))
+    }
     if number_after(l.limits, "Max address space") is .Some(bytes) {
         let used = std.num.min(number_after(l.status, "VmSize:") ?? 0, 1 << 50) * 1024
         least = std.num.min(least, if bytes > used { bytes - used } else { 0 })
@@ -39,12 +46,9 @@ fn Limits.free(l: Limits) -> Option<u64> {
 
 /// Bytes this process may still fill. `.None` where the system doesn't say, such as macOS.
 fn free_bytes() -> Option<u64> needs { std.sys.Fs } {
-    Limits {
-        meminfo: std.sys.Fs.read_text("/proc/meminfo") ?? ""
-        cgroup: std.sys.Fs.read_text("/sys/fs/cgroup/memory.max") ?? ""
-        limits: std.sys.Fs.read_text("/proc/self/limits") ?? ""
-        status: std.sys.Fs.read_text("/proc/self/status") ?? ""
-    }.free()
+    let own = Limits { meminfo: read_or_nothing("/proc/meminfo"), limits: read_or_nothing("/proc/self/limits"), status: read_or_nothing("/proc/self/status") }.free()
+    let group = group_memory()
+    if own is .Some(a) && group is .Some(b) { .Some(std.num.min(a, b)) } else if own.is_some() { own } else { group }
 }
 
 /// Whether a cache of `bytes` fits in `free`.

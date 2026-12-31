@@ -11,6 +11,8 @@ priv const MODEL_PATH: u32 = 7
 priv const LISTEN: u32 = 8
 priv const SPEAK: u32 = 9
 priv const REALTIME: u32 = 10
+priv const READY: u32 = 11
+priv const LIVE: u32 = 12
 
 /// How long a client may take to send a request, or to start the next one. All connections together are
 /// limited, so slow ones must not hold theirs for long.
@@ -19,10 +21,21 @@ priv const IDLE_MS: u64 = 10_000
 /// The same where recordings are uploaded.
 priv const UPLOAD_MS: u64 = 60_000
 
-/// Each connection can hold a body, so this also bounds memory. More are closed on arrival.
-priv fn max_conns(o: Options) -> u64 {
-    std.num.max(256, std.u64.saturating_mul(std.u64.saturating_add(o.slots, o.max_queue), 2))
+/// More are closed on arrival. Half of it is still enough to fill every slot and the queue, so that one address, which may be a proxy
+/// for many clients, can use all the server can do. `files` is how many the system lets it open, live streams included.
+priv fn max_conns(o: Options, files: Option<u64>) -> u64 needs { LiveEars } {
+    let most = std.num.max(256, std.u64.saturating_mul(std.u64.saturating_add(o.slots, o.max_queue), 2))
+    if files is .Some(n) { std.num.clamp(std.u64.saturating_sub(n, OWN_FILES + LiveEars.room()), 8, most) } else { most }
 }
+
+/// Files that the server needs besides its connections: some of its own, and a few for clients that come or are turned away.
+priv const OWN_FILES: u64 = 100
+
+/// How many of the largest bodies may be on their way at once. A connection is cheap, and could otherwise hold one that never ends.
+priv const BODIES: u64 = 8
+
+/// The same in bytes, where bodies are small.
+priv const SMALL_BODIES: u64 = 256 << 20
 
 /// The models this server has.
 priv fn Options.models(o: Options) -> Vec<str> {
@@ -89,8 +102,9 @@ priv fn host_part(value: str) -> str {
     value[from..end].lower()
 }
 
+/// Whether `host`, from an option or a URL, is this machine.
 priv fn is_loopback(host: str) -> bool {
-    if host == "localhost" || host == "[::1]" { return true }
+    if host == "localhost" || host == "[::1]" || host == "::1" { return true }
     http.parse_ip(host) is .Some(.V4 { addr }) && addr >> 24 == 127
 }
 
@@ -100,14 +114,14 @@ priv fn is_loopback(host: str) -> bool {
 priv fn foreign(req: http.Request, o: Options) -> bool {
     if o.api_key is .Some(_) { return false }
     let host = host_part(req.header("Host") ?? "localhost")
-    if is_loopback(host_part(o.host)) && !is_loopback(host) { return true }
+    if is_loopback(o.host.lower()) && !is_loopback(host) { return true }
     let .Some(origin) = req.header("Origin") else { return false }
     o.cors != "*" && o.cors != origin && host_part(origin) != host
 }
 
 priv fn route_name(route: u32) -> str {
     match route {
-        HEALTH => "/health"
+        HEALTH | READY | LIVE => "/health"
         MODELS | MODEL | MODEL_PATH => "/v1/models"
         CHAT => "/v1/chat/completions"
         TEXT => "/v1/completions"
@@ -130,9 +144,14 @@ priv fn unmatched(req: http.Request) -> http.Response {
 
 /// Routes. Completions go to [[EngineLane]], live streams to `lobby`, and everything else is answered on the spot. `key` is the
 /// hash of the API key.
-priv layer Site(o: view Options, desk: view std.sync.Mutex<Desk>, link: view Link, lobby: view Lobby, created: i64, key: Option<[u8; 32]>): http.Exchange {
+priv layer Site(
+    o: view Options, desk: view std.sync.Mutex<Desk>, link: view Link, lobby: view Lobby, porter: view Porter, handle: view http.ServerHandle, created: i64
+    key: Option<[u8; 32]>
+): http.Exchange needs { std.sys.Fs } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", HEALTH)?
+        b.add(.Get, "/health/live", LIVE)?
+        b.add(.Get, "/health/ready", READY)?
         b.add(.Get, "/metrics", METRICS)?
         b.add(.Get, "/v1/models", MODELS)?
         // A model's name may have a slash. Some clients escape it and some don't.
@@ -145,17 +164,27 @@ priv layer Site(o: view Options, desk: view std.sync.Mutex<Desk>, link: view Lin
         b.add(.Get, "/v1/realtime", REALTIME, http.RoutePolicy { route_kind: .Upgrade })?
     }
 
-    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         // A browser's preflight can't carry a key, and an `OPTIONS` never gets further than `handle`.
-        let open = req.route_id == HEALTH || req.method() is .Options
+        let open = req.route_id is HEALTH | READY | LIVE || req.method() is .Options
         if !open && key is .Some(k) && !has_key(req, k) { return .Reply(ApiError.no_key().response()) }
         if !(req.method() is .Options) && foreign(req, o) { return .Reply(ApiError.foreign().response()) }
-        let most = if req.route_id == LISTEN { o.largest() } else { o.max_body }
+        let most = if req.route_id == LISTEN { o.max_audio } else { o.max_body }
         if req.head.content_length > most { return .Reply(ApiError.body_too_large(most).response()) }
+        if req.route_id is CHAT | TEXT | LISTEN | SPEAK {
+            // Before the body comes, which then costs nobody anything.
+            let full = std.sync.Mutex.with(desk) { mut d =>
+                d.catch_up(link)
+                d.room(o) == 0
+            }
+            // One in chunks doesn't say how long it gets.
+            let size = if req.header("Transfer-Encoding") is .Some(_) { most } else { req.head.content_length }
+            if full || !porter.expect(meta.conn_id, size) { return .Reply(ApiError.busy().response()) }
+        }
         .Proceed
     }
 
-    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if req.route_id == REALTIME {
             return match try lobby.admit(req, o) {
                 .Ok(head) => .Upgrade { head }
@@ -163,14 +192,17 @@ priv layer Site(o: view Options, desk: view std.sync.Mutex<Desk>, link: view Lin
             }
         }
         .Reply(match req.route_id {
-            HEALTH => json_response(200, std.bytes.Bytes.from_vec(b"{\"status\":\"ok\"}"))
+            HEALTH | LIVE => json_response(200, std.bytes.Bytes.from_vec(b"{\"status\":\"ok\"}"))
+            // The listener is closed by then, so only who is connected already gets to hear it.
+            READY => if handle.is_stopping() { ApiError.stopping().response() } else { json_response(200, std.bytes.Bytes.from_vec(b"{\"status\":\"ready\"}")) }
             MODELS => models_response(o, created)
             MODEL | MODEL_PATH => model_response(o, created, req.param(0) ?? "")
             METRICS => {
+                let (connections, refused) = porter.counts()
                 let text = std.sync.Mutex.with(desk) { mut d =>
                     d.catch_up(link)
                     d.stats.heard += lobby.heard()
-                    d.stats.render(d.held.len(), o.slots, lobby.count())
+                    d.stats.render(Now { held: d.held.len(), slots: o.slots, live: lobby.count(), connections, refused, restarts: o.restarts })
                 }
                 http.Response { status: 200, content_type: "text/plain; version=0.0.4", headers: "", body: .Bytes(std.bytes.Bytes.into_vec(move text)) }
             }
@@ -187,7 +219,7 @@ priv layer Site(o: view Options, desk: view std.sync.Mutex<Desk>, link: view Lin
     fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
         let (step, piece) = std.sync.Mutex.with(desk) { mut d =>
             d.catch_up(link)
-            d.pull(meta.request_id)
+            d.pull(meta.request_id, std.perf.now_ns())
         }
         out.push_bytes(piece)
         step
@@ -211,7 +243,7 @@ priv fn random_u64() -> u64 needs { std.sys.Random, std.sys.Clock } {
 
 /// Stands in for a worker pool: a request handed to it waits, holding no thread, until the engine
 /// answers. The reactor calls it on its own thread.
-priv layer EngineLane(o: view Options, desk: view std.sync.Mutex<Desk>, link: view Link): http.WorkerLane needs { std.sys.Random, std.sys.Clock } {
+priv layer EngineLane(o: view Options, desk: view std.sync.Mutex<Desk>, link: view Link, porter: view Porter, handle: view http.ServerHandle): http.WorkerLane needs { std.sys.Random, std.sys.Clock, Pulse } {
     fn is_active() -> bool { true }
     fn is_closed() -> bool { false }
     fn max_response_bytes() -> u64 { 268_435_456 }
@@ -226,14 +258,18 @@ priv layer EngineLane(o: view Options, desk: view std.sync.Mutex<Desk>, link: vi
         let at = Arrival { unix: std.time.wall_ns() / 1_000_000_000, ns: std.perf.now_ns() }
         let kind: Kind = match req.route_id { CHAT => .Chat, LISTEN => .Listen, SPEAK => .Speak, _ => .Text }
         let media = req.header("Content-Type") ?? ""
+        porter.received(conn)
         std.sync.Mutex.with(desk) { mut d =>
             d.submit(link, o, kind, media, req.body_bytes(), conn, meta.request_id, dice, at)
+            Pulse.owe(d.held.len())
         }
         .Ok(())
     }
     fn drain_into(_reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        if handle.is_stopping() { Pulse.leave() }
         let ready = std.sync.Mutex.with(desk) { mut d =>
             d.catch_up(link)
+            Pulse.owe(d.held.len())
             std.mem.take(mut d.ready)
         }
         let n = ready.len()
@@ -256,7 +292,7 @@ fn Turn.take(mut t: Turn, mut gone: Vec<u64>, move x: Order) {
 }
 
 /// Runs `engine` until the reactor is done. Waits only while there is no work.
-priv fn run_engine(link: Link, wake: () -> (), engine: (mut Turn) -> ()) {
+priv fn run_engine(link: Link, wake: () -> (), engine: (mut Turn) -> ()) needs { Pulse } {
     let turn = Turn {}
     loop {
         let gone: Vec<u64> = []
@@ -276,16 +312,28 @@ priv fn run_engine(link: Link, wake: () -> (), engine: (mut Turn) -> ()) {
         turn.cancels.clear()
         turn.jobs.clear()
         if gone.is_empty() && fresh.is_empty() && replies.is_empty() { continue }
+        Pulse.beat()
         link.tell_reactor(Report { gone, admitted: fresh, replies })
         wake()
     }
 }
 
-priv fn address(host: str) -> u32 fails { std.sys.IoError } {
-    if host == "localhost" { return 0x7f00_0001 }
-    if http.parse_ip(host) is .Some(.V4 { addr }) { return addr }
-    fail std.sys.io(.Invalid, "'$host' isn't an IPv4 address")
+priv fn address(host: str, port: u16) -> std.sys.SocketAddr fails { std.sys.IoError } {
+    if host == "localhost" { return std.sys.SocketAddr.localhost(port) }
+    if (try std.sys.SocketAddr.parse_ip(host, port)) is .Ok(a) { return a }
+    fail std.sys.io(.Invalid, "'$host' isn't an IPv4 or IPv6 address")
 }
+
+/// Connections that wait for the server to take them, such as while it reads its models.
+priv const BACKLOG: i32 = 1024
+
+/// Starts to listen, for `Options.socket`. Clients that connect wait until [[serve]] runs.
+pub fn open_door(host: str, port: u16) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    std.os.into_raw(move std.sys.Net.listen(address(host, port)?, std.sys.ListenOptions { backlog: BACKLOG })?)
+}
+
+/// The URL of a server at `host`.
+priv fn url(host: str, port: u16) -> str { if host.contains(":") { "http://[$host]:$port" } else { "http://$host:$port" } }
 
 /// Refuses options that would leave the server open or unreachable without a word.
 priv fn check_options(o: Options) fails { std.sys.IoError } {
@@ -305,8 +353,8 @@ priv fn check_options(o: Options) fails { std.sys.IoError } {
 }
 
 /// The reactor's task. However it ends, the engine loop ends with it.
-priv fn run_reactor(o: Options, link: Link, lobby: Lobby) needs {
-    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random
+priv fn run_reactor(o: Options, link: Link, lobby: Lobby, porter: Porter, handle: http.ServerHandle) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Fs, Pulse
 } fails { std.sys.IoError } {
     defer link.hang_up()
     defer lobby.close()
@@ -319,7 +367,8 @@ priv fn run_reactor(o: Options, link: Link, lobby: Lobby) needs {
     let created = std.time.wall_ns() / 1_000_000_000
     let key: Option<[u8; 32]> = if o.api_key is .Some(k) { .Some(std.hash.blake3(k)) } else { .None }
     provide {
-        JsonRefusals(o.cors.clone(), o.largest()), Site(o, desk, link, lobby, created, key), EngineLane(o, desk, link)
+        AtTheDoor(porter), Seats(porter), JsonRefusals(o.cors.clone(), if o.listener_id == "" || o.max_audio == o.max_body { .Some(o.max_body) } else { .None })
+        Site(o, desk, link, lobby, porter, handle, created, key), EngineLane(o, desk, link, porter, handle)
         http.Ticker.None, http.SseHub.None, http.PipeLane.None
     } {
         try { server.run_on_signals(signals)? } catch {
@@ -328,6 +377,13 @@ priv fn run_reactor(o: Options, link: Link, lobby: Lobby) needs {
             _ => fail std.sys.io(.Invalid, "conflicting routes")
         }
     }
+}
+
+/// The live streams' task. `porter` hears of the connections that end there.
+priv fn run_talks(o: Options, lobby: Lobby, porter: Porter) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, LiveEars, Pulse
+} fails { std.sys.IoError } {
+    provide { AtTheDoor(porter) } { run_live(o, lobby)? }
 }
 
 priv fn drop_desk(move desk: std.sync.Mutex<Desk>) {
@@ -346,49 +402,55 @@ priv fn drop_desk(move desk: std.sync.Mutex<Desk>) {
 ///
 /// It can't transcribe while someone talks. [[serve_live]] can.
 pub fn serve(o: Options, read: (Input) -> Result<Work, Refusal>, engine: (mut Turn) -> ()) needs {
-    std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio
+    std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio, std.sys.Fs
 } fails { std.sys.IoError } {
-    provide { LiveEars.None } { serve_live(o, read, engine)? }
+    provide { LiveEars.None, Pulse.None } { serve_live(o, read, engine)? }
 }
 
 /// Like [[serve]], and passes speech that comes in while someone talks to [[LiveEars]].
 pub fn serve_live(o: Options, read: (Input) -> Result<Work, Refusal>, engine: (mut Turn) -> ()) needs {
-    std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio, LiveEars
+    std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Stdio, std.sys.Fs, LiveEars, Pulse
 } fails { std.sys.IoError } {
     check_options(o)?
     // Before the fork, so that threads started from here on have the signals blocked.
     let mask = std.sys.Signals.open([.Int, .Term])?
     defer mask.close() ?? ()
-    let (server, handle) = http.BoundServer.bind(http.ServerConfig {
-        addr: address(o.host)?
-        port: o.port
-        config: http.Config { max_body: o.largest(), idle_ms: if o.listener_id == "" { IDLE_MS } else { UPLOAD_MS } }
-        max_conns: max_conns(o)
+    let door = std.os.from_raw(o.socket ?? open_door(o.host, o.port)?)
+    let port = std.sys.Net.local_port(door) ?? o.port
+    std.sys.Net.set_nonblocking(door, true) ?? ()
+    let (server, handle) = http.BoundServer.from_listener(move door, .Tcp { addr: 0, port }, http.ServerConfig {
+        config: http.Config { max_body: o.largest(), idle_ms: if o.listener_id == "" { IDLE_MS } else { UPLOAD_MS }, read_progress_ms: IDLE_MS }
+        max_conns: max_conns(o, most_files())
         drain_ms: o.drain_ms
-    })?
+    })
     defer handle.release()
-    std.sys.Stdio.eprintln("Listening on http://${o.host}:${handle.port()}")
+    // First, so that whoever has read the line can count on it.
+    Pulse.ready(port)
+    std.sys.Stdio.eprintln("Listening on ${url(o.host, port)}")
+    if o.per_address != .Some(0) && !can_tell_places() { std.sys.Stdio.eprintln("The system doesn't tell who is connected, so one address may take every connection.") }
     run_all(o, move server, handle, read, engine)?
 }
 
 /// Runs a bound server until a signal arrives.
 priv fn run(o: Options, move server: http.BoundServer, handle: http.ServerHandle, read: (Input) -> Result<Work, Refusal>, engine: (mut Turn) -> ()) needs {
-    std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random
+    std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Fs
 } fails { std.sys.IoError } {
-    provide { LiveEars.None } { run_all(o, move server, handle, read, engine)? }
+    provide { LiveEars.None, Pulse.None } { run_all(o, move server, handle, read, engine)? }
 }
 
 /// The same with [[LiveEars]].
 priv fn run_all(o: Options, move server: http.BoundServer, handle: http.ServerHandle, read: (Input) -> Result<Work, Refusal>, engine: (mut Turn) -> ()) needs {
-    std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, LiveEars
+    std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.sys.Fs, LiveEars, Pulse
 } fails { std.sys.IoError } {
     let link = Link.new(move server)
     defer link.release()
     let lobby = Lobby.new(LiveEars.room())
     defer lobby.release()
+    let porter = Porter.new(o.per_address ?? max_conns(o, most_files()) / 2, std.num.max(BODIES * o.largest(), SMALL_BODIES))
+    defer porter.release()
     scope {
-        let reactor = fork { run_reactor(o, link, lobby)? }
-        let live = fork { if lobby.room > 0 { run_live(o, lobby)? } }
+        let reactor = fork { run_reactor(o, link, lobby, porter, handle)? }
+        let live = fork { if lobby.room > 0 { run_talks(o, lobby, porter)? } }
         let reader = fork { run_reader(link, false, { => handle.wake() }, read) }
         // Unpacking a recording can take seconds.
         let listener = fork { if o.listener_id != "" { run_reader(link, true, { => handle.wake() }, read) } }

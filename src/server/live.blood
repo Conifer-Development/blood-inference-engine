@@ -10,8 +10,8 @@ pub shareable service LiveEars {
     fn check(language: str, hint: str) -> Option<Refusal>
     /// Whom to wake when there is news.
     fn claim(move wake: std.sys.Waker)
-    /// A new stream, which wants news after every `step_ms` of sound.
-    fn open(id: u64, step_ms: u64)
+    /// A new stream, which wants news after every `step_ms` of sound. `language` may name several, separated by commas.
+    fn open(id: u64, step_ms: u64, language: str)
     /// More sound: 16-bit little-endian mono samples at 24 kHz.
     fn hear(id: u64, sound: [u8])
     /// All the sound is there. The last news of the stream follows.
@@ -41,7 +41,7 @@ pub layer LiveEars.None: LiveEars {
     fn room() -> u64 { 0 }
     fn check(_language: str, _hint: str) -> Option<Refusal> { .None }
     fn claim(move wake: std.sys.Waker) { wake.release() }
-    fn open(_id: u64, _step_ms: u64) {}
+    fn open(_id: u64, _step_ms: u64, _language: str) {}
     fn hear(_id: u64, _sound: [u8]) {}
     fn end(_id: u64) {}
     fn forget(_id: u64) {}
@@ -133,8 +133,9 @@ priv fn query_value(query: str, key: str) -> str { std.url.query_param(query, ke
 /// How long a client may say nothing, not even to a ping, before it counts as gone. It gets a ping after half of that.
 priv const SILENCE_MS: u64 = 40_000
 
-/// How long it may stay without sending an event.
+/// How long it may stay without sending an event, and how long when three quarters of all places are taken.
 priv const IDLE_LIVE_MS: u64 = 600_000
+priv const IDLE_CROWDED_MS: u64 = 30_000
 
 /// How long it may take to read anything of what waits for it.
 priv const STUCK_MS: u64 = 10_000
@@ -177,9 +178,11 @@ struct Hall {
 }
 
 /// Serves live streams until the reactor is done.
-fn run_live(o: Options, l: Lobby) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, LiveEars } fails { std.sys.IoError } {
+fn run_live(o: Options, l: Lobby) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, LiveEars, Pulse } fails { std.sys.IoError } {
     // If it ends early, nobody else is let in.
     defer { let _ = l.door.close() }
+    // With nobody here, nothing wakes this task, and the last count would stand.
+    defer Pulse.owe_live(0)
     let poller = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poller) ?? ()
     let wake = poller.waker(std.sys.Token { raw: 0 })?
@@ -207,8 +210,12 @@ fn run_live(o: Options, l: Lobby) needs { std.sys.Net, std.sys.Poll, std.sys.Clo
         let more = hall.serve(mut poller, o, l, now)
         if now >= checked + 1000 {
             hall.look_after(mut poller, l, now)
+            let waiting: u64 = 0
+            for c in hall.callers.values_view() { if c.session.waits() { waiting += 1 } }
+            Pulse.owe_live(waiting)
             checked = now
         }
+        if hall.callers.is_empty() { Pulse.owe_live(0) }
         let wait: Option<u64> = if more { .Some(0) } else if hall.callers.is_empty() { .None } else { .Some(TICK_NS) }
         let _ = std.sys.Poll.wait(mut poller, mut events, wait)?
     }
@@ -361,7 +368,7 @@ priv fn write_some(fd: i32, w: Wire) -> Flow needs { std.sys.Net } {
     flow(try std.sys.Net.send_from(f, w.tx, w.sent), .Blocked)
 }
 
-priv fn shut_writes(fd: i32) needs { std.sys.Net } {
+fn shut_writes(fd: i32) needs { std.sys.Net } {
     let f = std.os.from_raw(fd)
     defer { let _ = std.os.into_raw(move f) }
     std.sys.Net.shutdown_write(f) ?? ()
@@ -369,6 +376,7 @@ priv fn shut_writes(fd: i32) needs { std.sys.Net } {
 
 /// Pings the silent, and ends those who are gone, don't read, or have asked for nothing in a long time.
 fn Hall.look_after(mut h: Hall, mut p: std.sys.Poller, l: Lobby, now: u64) needs { std.sys.Net, std.sys.Poll, LiveEars } {
+    let crowded = 4 * h.callers.len() >= 3 * l.room
     for id in h.callers.keys() {
         let .Some(c) = h.callers.remove(id) else { continue }
         // Its own doing if it isn't read at the moment, so it can't be told from one that is gone.
@@ -377,8 +385,9 @@ fn Hall.look_after(mut h: Hall, mut p: std.sys.Poller, l: Lobby, now: u64) needs
             h.drop(mut p, l, move c)
             continue
         }
-        if !c.wire.over && now >= c.asked + IDLE_LIVE_MS {
-            c.wire.close(CLOSE_POLICY, "No events for ten minutes.")
+        let idle = if crowded { IDLE_CROWDED_MS } else { IDLE_LIVE_MS }
+        if !c.wire.over && now >= c.asked + idle {
+            c.wire.close(CLOSE_POLICY, if crowded { "No events for 30 seconds, and others need the place." } else { "No events for ten minutes." })
             c.session.leave()
         } else if now >= std.num.max(c.seen, c.pinged) + SILENCE_MS / 2 {
             c.pinged = now

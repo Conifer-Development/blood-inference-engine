@@ -14,6 +14,8 @@ import subprocess
 import threading
 import time
 
+import machine
+
 LINES = [
     "The birch canoe slid on the smooth planks.",
     "Glue the sheet to the dark blue background.",
@@ -68,7 +70,7 @@ class Server:
         self.firsts += [f * 1000 for _, f in heard]
 
     def report(self, clients):
-        with open(f"/proc/{self.process.pid}/status") as f:
+        with open(f"/proc/{machine.worker(self.process.pid)}/status") as f:
             peak = next(int(line.split()[1]) // 1024 for line in f if line.startswith("VmHWM"))
         s, f = self.speeds, sorted(self.firsts)
         print(f"{clients:3} clients  {self.name:8} {statistics.median(s):6.1f} times real time ({min(s):.1f} to {max(s):.1f}, {len(s)} rounds)"

@@ -1,0 +1,126 @@
+/// Published Whisper folders. Generation IDs differ between English, multilingual and v3.
+namespace bie.whisper
+
+@derive(Show, Eq)
+pub struct Error { pub message: str }
+
+priv const WINDOW: u64 = 480000
+priv const SOURCE: u64 = 1500
+priv const TARGET: u64 = 448
+
+priv struct Config {
+    width: u64, enc: u64, dec: u64, mels: u64
+    eos: u64, vocab: u64, stamp: u64, initial: u64
+    languages: Vec<str>, suppress: Vec<u64>, begin: Vec<u64>
+}
+
+priv fn tokens(c: std.json.Cursor, key: str, limit: u64) -> Vec<u64> fails { Error, std.json.Bad } {
+    let a = c.field(key)?
+    let ids: Vec<u64> = []
+    while a.next_elem()? is .Some(v) {
+        let id = v.as_u64()?
+        if id >= limit || ids.len() >= 512 { fail Error { message: "invalid $key" } }
+        ids.push(id)
+    }
+    ids
+}
+
+priv fn config(c: std.json.Cursor, p: std.json.Cursor, g: std.json.Cursor) -> Config fails { Error, std.json.Bad } {
+    let width = c.field("d_model")?.as_u64()?
+    let enc = c.field("encoder_layers")?.as_u64()?
+    let dec = c.field("decoder_layers")?.as_u64()?
+    let mels = c.field("num_mel_bins")?.as_u64()?
+    let vocab = c.field("vocab_size")?.as_u64()?
+    let eos = c.field("eos_token_id")?.as_u64()?
+    let english = eos == 50256
+    let large = width == 1280
+    let layers: u64 = match width { 384 => 4, 512 => 6, 768 => 12, 1024 => 24, 1280 => 32, _ => 0 }
+    if layers == 0 || enc != layers || (dec != enc && !(large && dec == 4)) ||
+        c.field("model_type")?.as_str()? != "whisper" || c.field("activation_function")?.as_str()? != "gelu" ||
+        c.field("max_source_positions")?.as_u64()? != SOURCE || c.field("max_target_positions")?.as_u64()? != TARGET ||
+        c.field("scale_embedding")?.as_bool()? ||
+        c.field("encoder_attention_heads")?.as_u64()? != width / 64 || c.field("decoder_attention_heads")?.as_u64()? != width / 64 ||
+        c.field("encoder_ffn_dim")?.as_u64()? != width * 4 || c.field("decoder_ffn_dim")?.as_u64()? != width * 4 {
+        fail Error { message: "unsupported Whisper architecture" }
+    }
+    if mels != (if large { 128 } else { 80 }) || p.field("feature_size")?.as_u64()? != mels ||
+        p.field("n_fft")?.as_u64()? != 400 || p.field("hop_length")?.as_u64()? != 160 ||
+        p.field("sampling_rate")?.as_u64()? != 16000 || p.field("chunk_length")?.as_u64()? != 30 {
+        fail Error { message: "unsupported Whisper preprocessor" }
+    }
+    let stamp = g.field("no_timestamps_token_id")?.as_u64()?
+    let initial = g.field("max_initial_timestamp_index")?.as_u64()?
+    if (eos != 50257 && !english) || (english && large) || initial > SOURCE ||
+        vocab != (if english { 51864 } else if large { 51866 } else { 51865 }) ||
+        stamp != vocab - 1502 || g.field("prev_sot_token_id")?.as_u64()? != stamp - 2 ||
+        g.field("is_multilingual")?.as_bool()? == english || g.field("eos_token_id")?.as_u64()? != eos ||
+        c.field("decoder_start_token_id")?.as_u64()? != eos + 1 || g.field("decoder_start_token_id")?.as_u64()? != eos + 1 {
+        fail Error { message: "inconsistent Whisper control tokens" }
+    }
+    let languages: Vec<str> = []
+    if !english {
+        let task = g.field("task_to_id")?
+        if task.field("transcribe")?.as_u64()? != stamp - 4 || task.field("translate")?.as_u64()? != stamp - 5 {
+            fail Error { message: "invalid Whisper task tokens" }
+        }
+        let a = g.field("lang_to_id")?
+        languages = Vec.filled(if large { 100 } else { 99 }, "")
+        while a.next_field()? is .Some(pair) {
+            let id = pair.value.as_u64()?
+            let key = pair.key_str()?
+            if id < eos + 2 || id >= eos + 2 + languages.len() || languages[id - eos - 2] != "" ||
+                !key.starts_with("<|") || !key.ends_with("|>") || key.len() < 6 || key.len() > 7 {
+                fail Error { message: "invalid Whisper language token" }
+            }
+            let code = key[2..key.len()-2].clone()
+            if code != LANGUAGES[id - eos - 2].0 { fail Error { message: "unexpected Whisper language order" } }
+            languages[id - eos - 2] = move code
+        }
+        if languages.contains("") { fail Error { message: "incomplete Whisper language list" } }
+    }
+    Config { width, enc, dec, mels, eos, vocab, stamp: stamp + 1, initial, languages: move languages,
+        suppress: tokens(g, "suppress_tokens", vocab)?, begin: tokens(g, "begin_suppress_tokens", vocab)? }
+}
+
+priv fn vocabulary(obj: std.json.Cursor, n: u64) -> Vec<Vec<u8>> fails { Error, std.json.Bad } {
+    let v = obj
+    let pieces: Vec<Vec<u8>> = [[] for _ in 0..n]
+    let seen = Vec.filled(n, false)
+    while v.next_field()? is .Some(pair) {
+        let id = pair.value.as_u64()?
+        let key = pair.key_str()?
+        if id == n && key == "<|endoftext|>" { continue }
+        if id >= n || seen[id] || key.len() > 512 || (key.is_empty() && id != 50256) {
+            fail Error { message: "invalid Whisper token $id" }
+        }
+        seen[id] = true
+        pieces[id] = std.bytes.of_str(key)
+    }
+    if seen.contains(false) { fail Error { message: "incomplete Whisper vocabulary" } }
+    pieces
+}
+
+priv fn tokenizer(data: [u8], separate: Option<str>, n: u64) -> bie.tok.Tokenizer needs { std.tasks.Tasks } fails { Error, std.json.Bad } {
+    let root = std.json.Cursor.new(data)
+    let pieces: Vec<Vec<u8>> = []
+    let merges: Vec<Vec<u8>> = []
+    if separate is .Some(lines) {
+        pieces = vocabulary(root, n)?
+        for line in lines.lines() {
+            if line.starts_with("#version:") || line.is_empty() { continue }
+            if merges.len() >= n || line.len() > 1025 { fail Error { message: "invalid merges.txt" } }
+            merges.push(std.bytes.of_str(line))
+        }
+    } else {
+        let model = root.field("model")?
+        pieces = vocabulary(model.field("vocab")?, n)?
+        let list = model.field("merges")?
+        while list.next_elem()? is .Some(pair) {
+            let line = pair.as_str()?
+            if merges.len() >= n || line.len() > 1025 { fail Error { message: "invalid Whisper merge list" } }
+            merges.push(std.bytes.of_str(line))
+        }
+    }
+    if merges.len() != 50000 { fail Error { message: "incomplete Whisper merge list" } }
+    bie.tok.Tokenizer.byte_bpe(pieces, merges) catch { bie.tok.Error { message } => fail Error { message: "Whisper BPE: $message" } }
+}

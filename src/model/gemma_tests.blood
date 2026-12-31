@@ -1,0 +1,123 @@
+namespace bie.model
+
+priv fn tiny_gemma(omit: str, move swap: (str, u64)) -> Vec<u8> {
+    let f = TinyFile {
+        meta: std.bytes.Bytes.new(), keys: 0, table: std.bytes.Bytes.new(), tensors: 0, data: std.bytes.Bytes.new()
+        seed: 4, omit: omit.clone(), swap: move swap
+    }
+    put_text(mut f.meta, "general.architecture")
+    f.meta.push_u32_le(8)
+    put_text(mut f.meta, "gemma4")
+    f.keys += 1
+    f.int("gemma4.block_count", 4)
+    f.int("gemma4.embedding_length", 24)
+    f.int("gemma4.embedding_length_per_layer_input", 8)
+    f.int("gemma4.attention.head_count", 4)
+    f.int("gemma4.attention.head_count_kv", 2)
+    f.int("gemma4.attention.key_length", 16)
+    f.int("gemma4.attention.key_length_swa", 8)
+    f.int("gemma4.attention.value_length_swa", 8)
+    f.int("gemma4.attention.shared_kv_layers", 2)
+    f.int("gemma4.attention.sliding_window", 5)
+    f.int("gemma4.rope.dimension_count_swa", 8)
+    f.real("gemma4.rope.freq_base_swa", 100.0)
+    f.int("gemma4.context_length", 64)
+    f.real("gemma4.final_logit_softcapping", 10.0)
+    f.real("gemma4.attention.layer_norm_rms_epsilon", 0.000001)
+    put_text(mut f.meta, "gemma4.attention.sliding_window_pattern")
+    f.meta.push_u32_le(9)
+    f.meta.push_u32_le(7)
+    f.meta.push_u64_le(4)
+    f.meta.push_bytes([1, 0, 1, 0])
+    f.keys += 1
+    put_text(mut f.meta, "gemma4.feed_forward_length")
+    f.meta.push_u32_le(9)
+    f.meta.push_u32_le(4)
+    f.meta.push_u64_le(4)
+    for width in [32u32, 32, 64, 64] { f.meta.push_u32_le(width) }
+    f.keys += 1
+    f.tensor("token_embd.weight", [24, 64], -0.5, 0.5, false)
+    f.tensor("output_norm.weight", [24], 0.5, 1.5, false)
+    f.tensor("per_layer_token_embd.weight", [32, 64], -0.5, 0.5, false)
+    f.tensor("per_layer_model_proj.weight", [24, 32], -0.5, 0.5, false)
+    f.tensor("per_layer_proj_norm.weight", [8], 0.5, 1.5, false)
+    f.tensor("rope_freqs.weight", [8], 1.0, 2.0, false)
+    for i in 0..4 {
+        let hd: u64 = if i % 2 == 0 { 8 } else { 16 }
+        let ff: u64 = if i < 2 { 32 } else { 64 }
+        let b = "blk.$i"
+        for name in ["attn_norm", "ffn_norm", "post_attention_norm", "post_ffw_norm", "post_norm"] {
+            f.tensor("$b.$name.weight", [24], 0.5, 1.5, false)
+        }
+        f.tensor("$b.attn_q.weight", [24, 4 * hd], -0.5, 0.5, false)
+        f.tensor("$b.attn_k.weight", [24, 2 * hd], -0.5, 0.5, false)
+        f.tensor("$b.attn_v.weight", [24, 2 * hd], -0.5, 0.5, false)
+        f.tensor("$b.attn_output.weight", [4 * hd, 24], -0.5, 0.5, false)
+        f.tensor("$b.attn_q_norm.weight", [hd], 0.5, 1.5, false)
+        f.tensor("$b.attn_k_norm.weight", [hd], 0.5, 1.5, false)
+        f.tensor("$b.ffn_gate.weight", [24, ff], -0.5, 0.5, false)
+        f.tensor("$b.ffn_up.weight", [24, ff], -0.5, 0.5, false)
+        f.tensor("$b.ffn_down.weight", [ff, 24], -0.5, 0.5, false)
+        f.tensor("$b.inp_gate.weight", [24, 8], -0.5, 0.5, false)
+        f.tensor("$b.proj.weight", [8, 24], -0.5, 0.5, false)
+        f.tensor("$b.layer_output_scale.weight", [1], 0.5, 1.5, false)
+    }
+    f.finish()
+}
+
+test "Gemma 4 checks its window, shared layers and per-layer shapes" {
+    for (key, value) in [("attention.shared_kv_layers", 1u64), ("attention.shared_kv_layers", 4),
+        ("attention.sliding_window", 0), ("attention.value_length_swa", 4), ("embedding_length_per_layer_input", 7)] {
+        let f = bie.gguf.parse(tiny_gemma("", ("gemma4.$key", value)))?
+        assert (try Model.load(f)).is_err()
+    }
+    for name in ["per_layer_token_embd.weight", "blk.1.post_norm.weight", "blk.2.layer_output_scale.weight"] {
+        let f = bie.gguf.parse(tiny_gemma(name, ("", 0)))?
+        assert (try Model.load(f)).is_err()
+    }
+}
+
+test "Gemma 4 copies both head widths and keeps the requested steps when sharing K/V" {
+    let data = tiny_gemma("", ("", 0))
+    let m = Model.load(bie.gguf.parse(data)?)?
+    let a = long_tokens()
+    let b = a.clone()
+    for i in 12..64 { b[i] = (i % 21).to_u32() }
+    let solo = provide { std.tasks.Tasks.Deterministic } { [all_logits(m, data, a), all_logits(m, data, b)] }
+    provide { std.tasks.PoolTasks } {
+        let c = Cache.new(m.config, 2, 64)
+        let w = Workspace.new()
+        let out: Vec<f32> = []
+        m.forward(data, mut c, mut w, prompt_steps(a[..12], 0, false), mut out)
+        c.copy_range(0, 1, 0, 8)
+        c.copy_range(0, 1, 8, 12)
+        for i in 12..64 {
+            let ask = i % 3 == 0
+            m.forward(data, mut c, mut w, [step(b[i], i, 1, ask), step(a[i], i, 0, true)], mut out)
+            if ask { assert bits(out[..64]) == bits(solo[1][i * 64..(i + 1) * 64]) }
+            assert bits(out[out.len() - 64..]) == bits(solo[0][i * 64..(i + 1) * 64])
+        }
+        m.forward(data, mut c, mut w, prompt_steps(b, 0, true), mut out)
+        assert bits(out) == bits(solo[1])
+    }
+}
+
+// llama.cpp 333ab2e2, F32 K/V, flash attention disabled. Same F32 tensors
+// and metadata, plus tokenizer.ggml.model=none, gemma4.vocab_size=64 and
+// the explicit defaults for value_length, dimension_count and freq_base.
+test "Gemma 4 after sliding past the window agrees with llama.cpp" {
+    let data = tiny_gemma("", ("", 0))
+    let m = Model.load(bie.gguf.parse(data)?)?
+    let expected: [f32] = [
+        -1.2865653, 0.840875566, -1.33928871, -1.27801275, -1.72311544, -1.17409539, -0.336497992, -0.927632332,
+        0.364718407, 0.97579968, -1.32422447, -0.97893858, 1.29764199, -1.38745141, 0.266740859, -2.75309038,
+        0.808824658, -0.399906158, -0.67974478, 1.79950714, 0.24499552, -0.414063811, 1.86410367, -0.948017597,
+        0.0315071046, -0.561390877, -0.0484662168, 0.766887546, 0.122593902, 1.35017526, -0.313042134, 1.06394386,
+        -0.248474151, -0.376674086, -1.34723592, 1.21853817, -1.4638164, -3.59845591, 0.542072117, -0.903413594,
+        -0.701540053, -0.561006129, -1.14469564, -0.400138557, -1.62421846, 0.460066319, -1.57675338, -1.35258496,
+        -0.27430895, 0.39949137, -2.04198575, -2.02698088, -2.61648536, 1.06527579, -1.67147946, 0.473345071,
+        1.48626924, 0.512832403, 0.545001507, 0.0509089045, -0.443449259, -2.33265543, -0.605764627, -3.08137417,
+    ]
+    let got = provide { std.tasks.PoolTasks } { all_logits(m, data, long_tokens()[..17]) }
+    assert gap(got[16 * 64..], expected) < SAME
+}

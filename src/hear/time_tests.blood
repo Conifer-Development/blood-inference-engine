@@ -104,3 +104,42 @@ test "a rounded-up resample cannot push the last word beyond the original file" 
     p.close()
     p.release()
 }
+
+test "the first sound is found after silence and noise, and not missed before a bang" {
+    let quiet = [if i % 2 == 0 { 0.001f32 } else { -0.001f32 } for i in 0..64_000u64]
+    assert first_sound([], 1.0) == 0 && first_sound(Vec.filled<f32>(16_000, 0.0), 1.0) == 16_000
+    let x = quiet.clone()
+    for i in 48_000..52_000u64 { x[i] = 0.2 }
+    assert first_sound(x, 1.0) == 46_400
+    // Speech as low as 1 % of the bang after it.
+    for i in 32_000..40_000u64 { x[i] = 0.01 }
+    for i in 52_000..52_100u64 { x[i] = 1.0 }
+    assert first_sound(x, 1.0) == 46_400 && first_sound(x, 0.003) == 30_400
+}
+
+test "a click isn't speech, and doesn't end a pause" {
+    let x = Vec.filled<f32>(160_000, 0.0)
+    x[8_000] = 0.5
+    assert first_speech(x) == .None && first_speech([]) == .None
+    for i in 64_000..72_000u64 { x[i] = 0.1 }
+    assert first_speech(x) == .Some(62_400)
+    // Two seconds of pause with a click in it, then half a second of speech.
+    x[80_000] = 0.5
+    for i in 104_000..112_000u64 { x[i] = 0.1 }
+    assert speech_after_pause(x, 72_000) == .Some(102_400) && speech_after_pause(x, 64_000) == .Some(102_400)
+    assert sound_between(x, 0, 160_000) == 1_020 && sound_between(x, 64_000, 72_000) == 500
+    // Speech that goes on without a pause, and nothing more.
+    assert speech_after_pause(x, 95_000) == .None && speech_after_pause(x, 112_000) == .None && speech_after_pause(x, 160_000) == .None
+}
+
+test "a hand that others wait for goes on without a thread of its own" {
+    provide { std.tasks.PoolTasks } {
+        let width = std.sync.Shared.new_atomic(0)
+        let others = std.sync.Shared.new_atomic(1)
+        provide { Lead(width, others) } { assert std.tasks.Tasks.width() == 1 }
+        let _ = width.with { w => w.fetch_add(3, .Relaxed) }
+        provide { Lead(width, others) } { assert std.tasks.Tasks.width() == 3 }
+        width.release_atomic()
+        others.release_atomic()
+    }
+}

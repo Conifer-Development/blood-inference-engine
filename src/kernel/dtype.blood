@@ -6,9 +6,12 @@ namespace bie.kernel
 pub enum DType {
     F32
     F16
+    BF16
     /// 32 weights in 18 bytes: an `f16` scale, then 16 bytes of 4-bit values offset by 8. Byte `j`
     /// holds weight `j` in its low nibble and weight `j + 16` in its high nibble.
     Q4_0
+    /// 32 unsigned nibbles with an f16 scale and an f16 minimum.
+    Q4_1
     /// 32 weights in 34 bytes: an `f16` scale, then 32 `i8` values.
     Q8_0
     Q5_0
@@ -17,8 +20,10 @@ pub enum DType {
     Q6_K
     /// Q8_0 in the tiles of `stored.blood`, its weights offset by 128. No file has the types from here on.
     Q8_0x16
-    /// The same with the weights signed.
+    /// The same with the weights signed, grouped by fours for `sdot`.
     Q8_0x16s
+    /// The same with the weights signed, grouped by twos for `vpmaddwd`.
+    Q8_0x16m
     /// Q4_0 in tiles.
     Q4_0x16
     /// Q4_K in tiles.
@@ -37,7 +42,9 @@ pub fn DType.from_ggml(id: u32) -> Option<DType> {
     match id {
         0 => .Some(.F32)
         1 => .Some(.F16)
+        30 => .Some(.BF16)
         2 => .Some(.Q4_0)
+        3 => .Some(.Q4_1)
         8 => .Some(.Q8_0)
         6 => .Some(.Q5_0)
         12 => .Some(.Q4_K)
@@ -50,8 +57,8 @@ pub fn DType.from_ggml(id: u32) -> Option<DType> {
 /// Weights in one block: 1 for the float types.
 pub fn DType.block_len(t: DType) -> u64 {
     match t {
-        .F32 | .F16 => 1
-        .Q4_0 | .Q5_0 | .Q8_0 | .Q8_0x16 | .Q8_0x16s | .Q4_0x16 => BLOCK
+        .F32 | .F16 | .BF16 => 1
+        .Q4_0 | .Q4_1 | .Q5_0 | .Q8_0 | .Q8_0x16 | .Q8_0x16s | .Q8_0x16m | .Q4_0x16 => BLOCK
         .Q4_K | .Q5_K | .Q6_K | .Q4_Kx16 | .Q5_Kx16 | .Q6_Kx16 => 256
     }
 }
@@ -60,10 +67,11 @@ pub fn DType.block_len(t: DType) -> u64 {
 pub fn DType.block_bytes(t: DType) -> u64 {
     match t {
         .F32 => 4
-        .F16 => 2
+        .F16 | .BF16 => 2
         // A tile has the bytes of its rows.
         .Q4_0 | .Q4_0x16 => 18
-        .Q8_0 | .Q8_0x16 | .Q8_0x16s => 34
+        .Q8_0 | .Q8_0x16 | .Q8_0x16s | .Q8_0x16m => 34
+        .Q4_1 => 20
         .Q5_0 => 22
         .Q4_K | .Q4_Kx16 => 144
         .Q5_K | .Q5_Kx16 => 176

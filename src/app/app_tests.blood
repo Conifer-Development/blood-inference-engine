@@ -24,13 +24,13 @@ struct Run { code: u8, out: str, err: str }
 /// Files and streams in memory, the rest real.
 priv layer Sandbox = {
     std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks.Deterministic, std.sys.Net.Live, std.sys.Poll.Live,
-    std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Random.Live
+    std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Random.Live, bie.server.Pulse.None
 }
 
 /// Runs `args` where `/m` holds a few bad models, with `input` on standard input.
 fn run_with(args: [str], input: str, tty: bool) -> Run needs {
     std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
-    std.sys.Signals, std.sys.Random
+    std.sys.Signals, std.sys.Random, bie.server.Pulse
 } fails { std.sys.IoError, std.Malformed } {
     std.sys.Fs.make_dir_all("/m/dir")?
     std.sys.Fs.write("/m/empty", [])?

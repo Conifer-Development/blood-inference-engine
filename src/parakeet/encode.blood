@@ -121,8 +121,8 @@ priv fn convolution(m: Pair, depth: Filter, n: u64, mut w: Workspace) needs { st
 
 priv fn check_features(features: [f32]) -> u64 fails { Error } {
     let frames = features.len() / 128
-    if frames < 100 || frames > 2560 || features.len() != frames * 128 {
-        fail Error { message: "expected 100 to 2560 rows of FastConformer features" }
+    if frames < LEAST_FRAMES || frames > 2560 || features.len() != frames * 128 {
+        fail Error { message: "expected $LEAST_FRAMES to 2560 rows of FastConformer features" }
     }
     for v in features { if !(v.abs() <= 64.0) { fail Error { message: "invalid normalized features" } } }
     frames
@@ -245,7 +245,7 @@ pub fn Encoder.encode_many(e: Encoder, mut lanes: [Lane]) needs { std.tasks.Task
     let max_n: u64 = 1
     for lane in lanes {
         let frames = lane.features.len() / 128
-        if frames >= 100 && frames <= 2560 && lane.features.len() == frames * 128 {
+        if frames >= LEAST_FRAMES && frames <= 2560 && lane.features.len() == frames * 128 {
             max_n = std.num.max(max_n, (frames + 7) / 8)
         }
     }

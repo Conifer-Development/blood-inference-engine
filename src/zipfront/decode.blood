@@ -8,6 +8,8 @@ priv const SPEC_BLOCK: u64 = 4
 pub struct Scratch {
     priv scoring: bool = false
     priv scores: Vec<f64> = []
+    /// How sure the model is of the first label.
+    priv first: f64 = 0.0
     priv fbank: FbankScratch
     priv conv: Vec<f32>
     priv pred: Vec<f32>
@@ -319,6 +321,7 @@ pub fn Front.decode(f: Front, weights: [u8], rows: [f32], mut s: Scratch, mut id
                 if best != 0 && best != 7 {
                     ids.push(best)
                     frames.push((t + b).to_u32())
+                    if ids.len() == 1 { s.first = bie.hear.logprob(s.logits[b * stride..b * stride + VOCAB_SIZE], best.to_u64()) }
                     if s.scoring { s.scores.push(bie.hear.logprob(s.logits[b * stride..b * stride + VOCAB_SIZE], best.to_u64())) }
                     h[0] = h[1]
                     h[1] = h[2]
@@ -344,6 +347,7 @@ pub fn Front.decode(f: Front, weights: [u8], rows: [f32], mut s: Scratch, mut id
             if best != 0 && best != 7 {
                 ids.push(best)
                 frames.push(t.to_u32())
+                if ids.len() == 1 { s.first = bie.hear.logprob(s.logits[0..VOCAB_SIZE], best.to_u64()) }
                 if s.scoring { s.scores.push(bie.hear.logprob(s.logits[0..VOCAB_SIZE], best.to_u64())) }
                 h[0] = h[1]
                 h[1] = h[2]
@@ -361,4 +365,19 @@ pub fn Front.decode(f: Front, weights: [u8], rows: [f32], mut s: Scratch, mut id
             t += 1
         }
     }
+    if invented(frames, total_rows, s.first) {
+        ids.clear()
+        frames.clear()
+        s.scores.clear()
+    }
+}
+
+/// For clicks, tones and the like the model writes "Thank you." at the very start and is unsure of it. That is all
+/// it writes, but for a mark in the last rows. Rows are of 40 ms.
+priv fn invented(frames: [u32], rows: u64, first: f64) -> bool {
+    if frames.is_empty() || rows < 50 || first > -0.7 { return false }
+    for t in frames {
+        if t.to_u64() > 6 && t.to_u64() + 10 < rows { return false }
+    }
+    true
 }

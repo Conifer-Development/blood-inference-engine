@@ -17,7 +17,14 @@ priv fn hear(p: Pool, threads: u64) -> Heard needs { std.tasks.Tasks } {
     scope {
         let work = fork {
             provide { Share(std.sync.Shared.new_atomic(threads)) } {
-                std.tasks.par_for(hands) { _i => p.work { mut _w, t, mut out => hum(t, mut out) } }
+                std.tasks.par_for(hands) { _i =>
+                    let sound: Vec<f32> = []
+                    while p.next_task() is .Some((t, s, _)) {
+                        sound.clear()
+                        let why = hum(t, mut sound)
+                        p.finish(t, move s, sound.view_of(), why)
+                    }
+                }
             }
         }
         while p.has_work() {
@@ -311,4 +318,67 @@ test "closing during a load discards the languages still in the queue" {
     }
     assert !p.has_work() && !p.someone_waits()
     p.release()
+}
+
+priv struct CustomWork { scratch: Vec<f32> = [], uses: u64 = 0 }
+
+test "next_task and finish stream, batch and cancel with another workspace type" {
+    provide { std.tasks.PoolTasks } {
+        for threads in [1u64, 4] {
+            let p = Pool.new(threads, true)
+            p.set_room(256)
+            for i in 0..8u64 {
+                p.open(i, i % 3, 1.0 + i.to_f32() / 20.0)
+                p.add(i, pieces(story(i)), true)
+            }
+            p.cancel(3)
+            let h = Heard { sounds: Map.new(), over: [], failed: [] }
+            scope {
+                let work = fork {
+                    let slots = std.sync.Mutex.new(Map.new<u64, CustomWork>())
+                    let hands: Vec<u64> = [i for i in 0..p.hands()]
+                    provide { Share(std.sync.Shared.new_atomic(p.hands())) } {
+                        std.tasks.par_for(hands) { _i =>
+                            let sound: Vec<f32> = []
+                            while p.next_task() is .Some((task, space, evicted)) {
+                                let slot = space.slot()
+                                let w = slots.with { mut m =>
+                                    for k in evicted { let _ = m.remove(k) }
+                                    m.remove(slot)
+                                } ?? CustomWork {}
+                                w.uses += 1
+                                sound.clear()
+                                let why = provide { Share(p.threads()) } { hum(task, mut sound) }
+                                let ret: Option<CustomWork> = .Some(move w)
+                                slots.with { mut m => if std.mem.replace(mut ret, .None) is .Some(v) { let _ = m.insert(slot, move v) } }
+                                p.finish(task, move space, sound.view_of(), why)
+                            }
+                        }
+                    }
+                    let _ = std.sync.Mutex.into_inner(move slots)
+                }
+                while p.has_work() {
+                    for e in move p.events(1_000_000) {
+                        match e {
+                            .Sound { id, bytes } => {
+                                let all = h.sounds.remove(id) ?? []
+                                all.append_move(move bytes)
+                                h.sounds.insert(id, move all)
+                            }
+                            .Done { id } => h.over.push(id)
+                            .Failed { message, .. } => h.failed.push(message)
+                        }
+                    }
+                }
+                p.close()
+                std.tasks.Task.join(move work)
+            }
+            p.release()
+            assert h.failed.is_empty() && h.over.len() == 7 && !h.over.contains(3) && !h.sounds.contains(3)
+            for i in 0..8u64 {
+                if i == 3 { continue }
+                assert (h.sounds.get_cloned(i) ?? []) == alone(story(i), i % 3, 1.0 + i.to_f32() / 20.0)
+            }
+        }
+    }
 }

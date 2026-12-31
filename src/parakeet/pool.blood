@@ -44,10 +44,10 @@ priv fn hear_part(
     part.consume { pcm =>
         clock.listen(pcm)
         match try voiced(pcm) {
-            .Ok(true) => match try front.features(pcm, mut lane.scratch, mut lane.features) {
+            .Ok(true) => if !bie.hear.wordless(pcm) { match try front.features(pcm, mut lane.scratch, mut lane.features) {
                 .Ok(_) => { is_voiced = true }
                 .Err(e) => { err = .Some(e.message.clone()) }
-            }
+            } }
             .Ok(false) => {}
             .Err(e) => { err = .Some(e.message.clone()) }
         }

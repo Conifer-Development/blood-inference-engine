@@ -5,66 +5,47 @@ namespace bie.kitten
 pub struct Kitten {
     priv dim: u64
     priv text: Vec<f32>
-    priv cnn: Vec<Layer>
-    priv phonemes: Lstm
-    priv bert: Bert
-    priv context: Vec<Lstm>
-    priv conditioning: Vec<Affine>
-    priv timing: Lstm
-    priv duration: Filter
-    priv shared: Lstm
-    priv pitch: Branch
-    priv energy: Branch
-    priv asr: Filter
-    priv decoder: Vec<Block>
-    priv source: Affine
-    priv fourier: Fourier
+    priv cnn: Vec<bie.styletts.Layer>
+    priv phonemes: bie.styletts.Lstm
+    priv bert: bie.styletts.Bert
+    priv context: Vec<bie.styletts.Lstm>
+    priv conditioning: Vec<bie.styletts.Affine>
+    priv timing: bie.styletts.Lstm
+    priv duration: bie.styletts.Filter
+    priv shared: bie.styletts.Lstm
+    priv pitch: bie.styletts.Branch
+    priv energy: bie.styletts.Branch
+    priv asr: bie.styletts.Filter
+    priv decoder: Vec<bie.styletts.Block>
+    priv source: bie.styletts.Affine
+    priv fourier: bie.styletts.Fourier
     priv generator: Vec<Stage>
-    priv post: Filter
+    priv post: bie.styletts.Filter
 }
 
-priv struct Layer { conv: Filter, norm: Affine }
-priv struct Affine { weight: Vec<f32>, bias: Vec<f32> }
-priv struct Direction { input: Filter, recurrent: Filter }
-priv struct Lstm { dirs: Vec<Direction> }
-priv struct Bert {
-    word: Vec<f32>, position: Vec<f32>, segment: Vec<f32>, norm: Affine
-    embed: Filter, qkv: Filter, project: Filter
-    attention: Affine, expand: Filter, contract: Filter, output: Affine, reduce: Filter
-}
-priv struct Adaptive {
-    fc: Affine, norm: Affine
-    alpha: Vec<f32>, inverse: Vec<f32>
-}
-priv struct Step { style: Adaptive, conv: Filter }
-priv struct Block { first: Step, second: Step, pool: Affine, skip: Option<Filter> }
-priv struct Branch { blocks: Vec<Block>, project: Filter, down: Filter }
 priv struct Stage {
-    early: Filter, late: Filter, bias: Vec<f32>, stride: u64, noise: Filter
-    shape: Vec<Step>, left: Vec<Step>, right: Vec<Step>
-}
-
-priv struct BertHead {
-    word: Vec<f32>, position: Vec<f32>, segment: Vec<f32>, norm: Affine
-    embed: Filter, qkv: Filter, project: Filter, attention: Affine
-}
-
-priv struct BertTail {
-    contract: Filter, output: Affine, reduce: Filter
+    early: bie.styletts.Filter
+    late: bie.styletts.Filter
+    bias: Vec<f32>
+    stride: u64
+    noise: bie.styletts.Filter
+    shape: Vec<bie.styletts.Step>
+    left: Vec<bie.styletts.Step>
+    right: Vec<bie.styletts.Step>
 }
 
 priv enum Part {
-    TextPhon { text: Vec<f32>, phonemes: Lstm }
-    BertH(BertHead)
-    BertExp(Filter)
-    BertT(BertTail)
-    CnnCtx { layer: Layer, ctx: Lstm, cond: Affine }
-    TimingShared { timing: Lstm, duration: Filter, shared: Lstm }
-    Pitch(Branch)
-    Energy(Branch)
-    DecBlock(Block)
+    TextPhon { text: Vec<f32>, phonemes: bie.styletts.Lstm }
+    BertH(bie.styletts.BertHead)
+    BertExp(bie.styletts.Filter)
+    BertT(bie.styletts.BertTail)
+    CnnCtx { layer: bie.styletts.Layer, ctx: bie.styletts.Lstm, cond: bie.styletts.Affine }
+    TimingShared { timing: bie.styletts.Lstm, duration: bie.styletts.Filter, shared: bie.styletts.Lstm }
+    Pitch(bie.styletts.Branch)
+    Energy(bie.styletts.Branch)
+    DecBlock(bie.styletts.Block)
     GenStage(Stage)
-    Tail { asr: Filter, source: Affine, post: Filter }
+    Tail { asr: bie.styletts.Filter, source: bie.styletts.Affine, post: bie.styletts.Filter }
 }
 
 priv fn family(config: [u8]) -> str fails { std.json.Bad } {
@@ -104,22 +85,23 @@ pub fn Kitten.load(config: [u8], weights: [u8]) -> Kitten needs { std.tasks.Task
         try load_part(f, weights, d, h, times, bert_h, ord)
     }
 
-    let cnn: Vec<Layer> = Vec.with_capacity(times)
-    let context: Vec<Lstm> = Vec.with_capacity(times)
-    let conditioning: Vec<Affine> = Vec.with_capacity(times)
-    let decoder: Vec<Block> = Vec.with_capacity(5)
+    let cnn: Vec<bie.styletts.Layer> = Vec.with_capacity(times)
+    let context: Vec<bie.styletts.Lstm> = Vec.with_capacity(times)
+    let conditioning: Vec<bie.styletts.Affine> = Vec.with_capacity(times)
+    let decoder: Vec<bie.styletts.Block> = Vec.with_capacity(5)
     let generator: Vec<Stage> = Vec.with_capacity(2)
-    let text_phon: Option<(Vec<f32>, Lstm)> = .None
-    let bh_slot: Option<BertHead> = .None
-    let bexp_slot: Option<Filter> = .None
-    let bt_slot: Option<BertTail> = .None
-    let ts_slot: Option<(Lstm, Filter, Lstm)> = .None
-    let pitch_slot: Option<Branch> = .None
-    let energy_slot: Option<Branch> = .None
-    let tail_slot: Option<(Filter, Affine, Filter)> = .None
+    let text_phon: Option<(Vec<f32>, bie.styletts.Lstm)> = .None
+    let bh_slot: Option<bie.styletts.BertHead> = .None
+    let bexp_slot: Option<bie.styletts.Filter> = .None
+    let bt_slot: Option<bie.styletts.BertTail> = .None
+    let ts_slot: Option<(bie.styletts.Lstm, bie.styletts.Filter, bie.styletts.Lstm)> = .None
+    let pitch_slot: Option<bie.styletts.Branch> = .None
+    let energy_slot: Option<bie.styletts.Branch> = .None
+    let tail_slot: Option<(bie.styletts.Filter, bie.styletts.Affine, bie.styletts.Filter)> = .None
 
     for r in move loaded {
-        match r? {
+        let part = r? catch { bie.styletts.Error { message } => fail Error { message: move message } }
+        match part {
             .TextPhon { text, phonemes } => { text_phon = .Some((move text, move phonemes)) }
             .BertH(bh) => { bh_slot = .Some(move bh) }
             .BertExp(exp) => { bexp_slot = .Some(move exp) }
@@ -150,7 +132,7 @@ pub fn Kitten.load(config: [u8], weights: [u8]) -> Kitten needs { std.tasks.Task
     Kitten {
         dim: d, text: move text,
         cnn: move cnn, phonemes: move phonemes,
-        bert: Bert {
+        bert: bie.styletts.Bert {
             word: move bh.word, position: move bh.position, segment: move bh.segment, norm: move bh.norm,
             embed: move bh.embed, qkv: move bh.qkv, project: move bh.project, attention: move bh.attention,
             expand: move expand, contract: move bt.contract, output: move bt.output, reduce: move bt.reduce,
@@ -159,368 +141,77 @@ pub fn Kitten.load(config: [u8], weights: [u8]) -> Kitten needs { std.tasks.Task
         timing: move timing, duration: move duration, shared: move shared,
         pitch: move pitch, energy: move energy,
         asr: move asr, decoder: move decoder,
-        source: move source, fourier: Fourier.new(), generator: move generator, post: move post,
+        source: move source, fourier: bie.styletts.Fourier.new(), generator: move generator, post: move post,
     }
 }
 
-priv fn load_part(f: bie.safe.File, weights: [u8], d: u64, h: u64, times: u64, bert_h: u64, ord: u64) -> Part fails { Error } {
+priv fn load_part(f: bie.safe.File, weights: [u8], d: u64, h: u64, times: u64, bert_h: u64, ord: u64) -> Part fails { bie.styletts.Error } {
     if ord == 0 {
         return .TextPhon {
-            text: read(f, weights, "text_encoder.embedding.weight", [178, d])?,
-            phonemes: lstm(f, weights, "text_encoder.lstm", d, d)?,
+            text: bie.styletts.read(f, weights, "text_encoder.embedding.weight", [178, d])?,
+            phonemes: bie.styletts.lstm(f, weights, "text_encoder.lstm", d, d)?,
         }
     }
-    if ord == 1 { return .BertH(bert_head(f, weights, bert_h)?) }
+    if ord == 1 { return .BertH(bie.styletts.bert_head(f, weights, "bert", bert_h)?) }
     if ord == 2 {
         let p = "bert.encoder.albert_layer_groups.0.albert_layers.0"
-        return .BertExp(dense(f, weights, "$p.ffn", bert_h, bert_h * 8 / 3)?)
+        return .BertExp(bie.styletts.dense(f, weights, "$p.ffn", bert_h, bert_h * 8 / 3)?)
     }
-    if ord == 3 { return .BertT(bert_tail(f, weights, d, bert_h)?) }
+    if ord == 3 { return .BertT(bie.styletts.bert_tail(f, weights, "bert", "bert_encoder", d, bert_h)?) }
     if ord < 4 + times {
         let i = ord - 4
         let prefix = "text_encoder.cnn.$i"
-        let layer = Layer {
-            conv: conv(f, weights, "$prefix.0", d, d, 5, 1)?,
-            norm: Affine {
-                weight: read(f, weights, "$prefix.1.gamma", [d])?,
-                bias: read(f, weights, "$prefix.1.beta", [d])?,
+        let layer = bie.styletts.Layer {
+            conv: bie.styletts.conv(f, weights, "$prefix.0", d, d, 5, 1)?,
+            norm: bie.styletts.Affine {
+                weight: bie.styletts.read(f, weights, "$prefix.1.gamma", [d])?,
+                bias: bie.styletts.read(f, weights, "$prefix.1.beta", [d])?,
             },
         }
         return .CnnCtx {
             layer: move layer,
-            ctx: lstm(f, weights, "predictor.text_encoder.lstms.${i * 2}", d + 128, d)?,
-            cond: affine(f, weights, "predictor.text_encoder.lstms.${i * 2 + 1}.fc", [2 * d, 128])?,
+            ctx: bie.styletts.lstm(f, weights, "predictor.text_encoder.lstms.${i * 2}", d + 128, d)?,
+            cond: bie.styletts.affine(f, weights, "predictor.text_encoder.lstms.${i * 2 + 1}.fc", [2 * d, 128])?,
         }
     }
     let k = ord - 4 - times
     if k == 0 {
         return .TimingShared {
-            timing: lstm(f, weights, "predictor.lstm", d + 128, d)?,
-            duration: dense(f, weights, "predictor.duration_proj.linear_layer", d, 50)?,
-            shared: lstm(f, weights, "predictor.shared", d + 128, d)?,
+            timing: bie.styletts.lstm(f, weights, "predictor.lstm", d + 128, d)?,
+            duration: bie.styletts.dense(f, weights, "predictor.duration_proj.linear_layer", d, 50)?,
+            shared: bie.styletts.lstm(f, weights, "predictor.shared", d + 128, d)?,
         }
     }
-    if k == 1 { return .Pitch(branch(f, weights, "F0", d)?) }
-    if k == 2 { return .Energy(branch(f, weights, "N", d)?) }
+    if k == 1 { return .Pitch(bie.styletts.branch(f, weights, "predictor", "decoder", "F0", d)?) }
+    if k == 2 { return .Energy(bie.styletts.branch(f, weights, "predictor", "decoder", "N", d)?) }
     if k < 8 {
         let di = k - 3
         let blk = if di == 0 {
-            block(f, weights, "decoder.encode", d + 2, h, false, true)?
+            bie.styletts.block(f, weights, "decoder.encode", d + 2, h, bie.styletts.BlockMode { upsample: false, learned_norm: true })?
         } else {
-            block(f, weights, "decoder.decode.${di - 1}", d + 2, h, di == 4, true)?
+            bie.styletts.block(f, weights, "decoder.decode.${di - 1}", d + 2, h, bie.styletts.BlockMode { upsample: di == 4, learned_norm: true })?
         }
         return .DecBlock(move blk)
     }
     if k < 10 { return .GenStage(load_stage(f, weights, h, k - 8)?) }
     .Tail {
-        asr: conv(f, weights, "decoder.asr_res.0", d, 64, 1, 1)?,
-        source: affine(f, weights, "decoder.generator.m_source.l_linear", [1, 9])?,
-        post: conv(f, weights, "decoder.generator.conv_post", h / 4, 22, 7, 1)?,
+        asr: bie.styletts.conv(f, weights, "decoder.asr_res.0", d, 64, 1, 1)?,
+        source: bie.styletts.affine(f, weights, "decoder.generator.m_source.l_linear", [1, 9])?,
+        post: bie.styletts.conv(f, weights, "decoder.generator.conv_post", h / 4, 22, 7, 1)?,
     }
 }
 
-priv fn checked_bytes(f: bie.safe.File, b: [u8], name: str, shape: [u64]) -> (u64, u64) fails { Error } {
-    let .Some(t) = f.find(name) else { fail Error { message: "missing $name" } }
-    if t.dtype != "F32" || t.shape.len() != shape.len() { fail Error { message: "wrong type or rank for $name" } }
-    for i in 0..shape.len() {
-        if t.shape[i] != shape[i] { fail Error { message: "wrong dimensions for $name" } }
-    }
-    if t.offset > b.len() || t.len > b.len() - t.offset { fail Error { message: "wrong dimensions for $name" } }
-    (t.offset, t.len)
-}
-
-/// Packs a `[d, c, taps]` F32 weight slice directly from little-endian bytes into 16-lane panels
-/// with zero intermediate `Vec<f32>` allocation.
-@overflow(wrap)
-priv fn pack_bytes_into(raw: [u8], mut weights: [f32], panel_offset: u64, c: u64, d: u64, taps: u64) fails { Error } {
-    if raw.len() != c * d * taps * 4 { fail Error { message: "wrong filter size" } }
-    if bie.safe.check_f32(raw).is_some() { fail Error { message: "nonfinite model data" } }
-    let panels = (d + 15) / 16
-    let span = c * taps * 16
-    if taps == 1 && c % 8 == 0 {
-        let tile: [f32; 128] = [0.0; 128]
-        for p in 0..panels {
-            let first = p * 16
-            let lanes = std.num.min(16u64, d - first)
-            let p_base = (panel_offset + p) * span
-            if lanes == 16 {
-                for cb in 0..c / 8 {
-                    let col = cb * 8
-                    for lane in 0..16u64 {
-                        let v = std.simd.f32x8.load(raw, ((first + lane) * c + col) * 4)
-                        std.simd.f32x8.store_slice(v, mut tile, lane * 8)
-                    }
-                    for k in 0..8u64 {
-                        let lo = std.simd.f32x8.from_array([
-                            tile[0 * 8 + k], tile[1 * 8 + k], tile[2 * 8 + k], tile[3 * 8 + k],
-                            tile[4 * 8 + k], tile[5 * 8 + k], tile[6 * 8 + k], tile[7 * 8 + k],
-                        ])
-                        let hi = std.simd.f32x8.from_array([
-                            tile[8 * 8 + k], tile[9 * 8 + k], tile[10 * 8 + k], tile[11 * 8 + k],
-                            tile[12 * 8 + k], tile[13 * 8 + k], tile[14 * 8 + k], tile[15 * 8 + k],
-                        ])
-                        let dst_at = p_base + (col + k) * 16
-                        std.simd.f32x8.store_slice(lo, mut weights, dst_at)
-                        std.simd.f32x8.store_slice(hi, mut weights, dst_at + 8)
-                    }
-                }
-            } else {
-                for lane in 0..lanes {
-                    let row_off = (first + lane) * c * 4
-                    for i in 0..c {
-                        weights[p_base + i * 16 + lane] = std.f32.from_bits(std.bytes.load_u32_le(raw, row_off + i * 4))
-                    }
-                }
-            }
-        }
-        return
-    }
-    for p in 0..panels {
-        let first = p * 16
-        let lanes = std.num.min(16u64, d - first)
-        let p_base = (panel_offset + p) * span
-        for lane in 0..lanes {
-            let row_base = (first + lane) * c * taps
-            for i in 0..c {
-                let ci = row_base + i * taps
-                for j in 0..taps {
-                    weights[p_base + (j * c + i) * 16 + lane] = std.f32.from_bits(std.bytes.load_u32_le(raw, (ci + j) * 4))
-                }
-            }
-        }
-    }
-}
-
-priv fn pack_bytes(raw: [u8], move bias: Vec<f32>, c: u64, d: u64, taps: u64, dilation: u64) -> Filter fails { Error } {
-    let panels = (d + 15) / 16
-    let span = c * taps * 16
-    let weights = Vec.filled<f32>(panels * span, 0.0)
-    pack_bytes_into(raw, mut weights, 0, c, d, taps)?
-    Filter { c, d, taps, dilation, weights: move weights, bias: move bias }
-}
-
-priv fn read(f: bie.safe.File, b: [u8], name: str, shape: [u64]) -> Vec<f32> fails { Error } {
-    let (off, len) = checked_bytes(f, b, name, shape)?
-    floats(b[off..off + len])?
-}
-
-priv fn affine(f: bie.safe.File, b: [u8], name: str, shape: [u64]) -> Affine fails { Error } {
-    Affine { weight: read(f, b, "$name.weight", shape)?, bias: read(f, b, "$name.bias", [shape[0]])? }
-}
-
-priv fn dense(f: bie.safe.File, b: [u8], name: str, c: u64, d: u64) -> Filter fails { Error } {
-    let (w_off, w_len) = checked_bytes(f, b, "$name.weight", [d, c])?
-    let bias = read(f, b, "$name.bias", [d])?
-    pack_bytes(b[w_off..w_off + w_len], move bias, c, d, 1, 1)?
-}
-
-priv fn plain_conv(f: bie.safe.File, b: [u8], name: str, c: u64, d: u64, taps: u64) -> Filter fails { Error } {
-    let (w_off, w_len) = checked_bytes(f, b, "$name.weight", [d, c, taps])?
-    let bias = read(f, b, "$name.bias", [d])?
-    pack_bytes(b[w_off..w_off + w_len], move bias, c, d, taps, 1)?
-}
-
-/// Weight normalization acts over all axes except the first, also on transposed filters.
-priv fn normalized(f: bie.safe.File, b: [u8], name: str, d: u64, c: u64, taps: u64) -> Vec<f32> fails { Error } {
-    let v = read(f, b, "$name.weight_v", [d, c, taps])?
-    let g = read(f, b, "$name.weight_g", [d, 1, 1])?
-    for j in 0..d {
-        let sum: f64 = 0.0
-        let at = j * c * taps
-        for i in at..at + c * taps {
-            let x = v[i].to_f64()
-            sum += x * x
-        }
-        if sum == 0.0 { fail Error { message: "zero weight norm for $name" } }
-        let scale = (g[j].to_f64() / sum.sqrt()).to_f32()
-        if !scale.is_finite() { fail Error { message: "invalid weight norm for $name" } }
-        for i in at..at + c * taps {
-            v[i] *= scale
-            if !v[i].is_finite() { fail Error { message: "invalid weight norm for $name" } }
-        }
-    }
-    v
-}
-
-/// Fused weight-norm + 16-lane panel packing directly from `b` without intermediate `v` or `g` allocations.
-priv fn conv(f: bie.safe.File, b: [u8], name: str, c: u64, d: u64, taps: u64, dilation: u64) -> Filter fails { Error } {
-    let (v_off, v_len) = checked_bytes(f, b, "$name.weight_v", [d, c, taps])?
-    let v_raw = b[v_off..v_off + v_len]
-    if bie.safe.check_f32(v_raw).is_some() { fail Error { message: "nonfinite model data" } }
-    let (g_off, g_len) = checked_bytes(f, b, "$name.weight_g", [d, 1, 1])?
-    let g_raw = b[g_off..g_off + g_len]
-    if bie.safe.check_f32(g_raw).is_some() { fail Error { message: "nonfinite model data" } }
-
-    let panels = (d + 15) / 16
-    let span = c * taps * 16
-    let weights = Vec.filled<f32>(panels * span, 0.0)
-    let row_elems = c * taps
-    for row in 0..d {
-        let sum: f64 = 0.0
-        let row_byte_off = row * row_elems * 4
-        for k in 0..row_elems {
-            let x = std.f32.from_bits(std.bytes.load_u32_le(v_raw, row_byte_off + k * 4)).to_f64()
-            sum += x * x
-        }
-        if sum == 0.0 { fail Error { message: "zero weight norm for $name" } }
-        let g_j = std.f32.from_bits(std.bytes.load_u32_le(g_raw, row * 4))
-        let scale = (g_j.to_f64() / sum.sqrt()).to_f32()
-        if !scale.is_finite() { fail Error { message: "invalid weight norm for $name" } }
-        let p_base = (row / 16) * span
-        let lane = row % 16
-        for i in 0..c {
-            let ci_off = row_byte_off + i * taps * 4
-            for j in 0..taps {
-                let val = std.f32.from_bits(std.bytes.load_u32_le(v_raw, ci_off + j * 4)) * scale
-                if !val.is_finite() { fail Error { message: "invalid weight norm for $name" } }
-                weights[p_base + (j * c + i) * 16 + lane] = val
-            }
-        }
-    }
-    let bias = if name.ends_with(".conv1x1") { Vec.filled<f32>(d, 0.0) } else { read(f, b, "$name.bias", [d])? }
-    Filter { c, d, taps, dilation, weights: move weights, bias: move bias }
-}
-
-priv fn lstm(f: bie.safe.File, b: [u8], name: str, c: u64, d: u64) -> Lstm fails { Error } {
-    let dirs: Vec<Direction> = Vec.with_capacity(2)
-    for suffix in ["", "_reverse"] {
-        let (w_off, w_len) = checked_bytes(f, b, "$name.weight_ih_l0$suffix", [2 * d, c])?
-        let (r_off, r_len) = checked_bytes(f, b, "$name.weight_hh_l0$suffix", [2 * d, d / 2])?
-        let a = read(f, b, "$name.bias_ih_l0$suffix", [2 * d])?
-        let z = read(f, b, "$name.bias_hh_l0$suffix", [2 * d])?
-        for i in 0..a.len() {
-            a[i] += z[i]
-            if !a[i].is_finite() { fail Error { message: "nonfinite LSTM bias for $name" } }
-        }
-        dirs.push(Direction {
-            input: pack_bytes(b[w_off..w_off + w_len], move a, c, 2 * d, 1, 1)?,
-            recurrent: pack_bytes(b[r_off..r_off + r_len], [], d / 2, 2 * d, 1, 1)?,
-        })
-    }
-    Lstm { dirs: move dirs }
-}
-
-priv fn bert_head(f: bie.safe.File, b: [u8], h: u64) -> BertHead fails { Error } {
-    let p = "bert.encoder.albert_layer_groups.0.albert_layers.0"
-    // All three projections consume the same input and each output is a multiple of 16 rows.
-    let panels_per = h / 16
-    let qkv_weights = Vec.filled<f32>(3 * panels_per * h * 16, 0.0)
-    let qkv_bias: Vec<f32> = Vec.with_capacity(3 * h)
-    let part_idx: u64 = 0
-    for suffix in ["query", "key", "value"] {
-        let (w_off, w_len) = checked_bytes(f, b, "$p.attention.$suffix.weight", [h, h])?
-        pack_bytes_into(b[w_off..w_off + w_len], mut qkv_weights, part_idx * panels_per, h, h, 1)?
-        let pb = read(f, b, "$p.attention.$suffix.bias", [h])?
-        qkv_bias.append_move(move pb)
-        part_idx += 1
-    }
-    let qkv = Filter { c: h, d: 3 * h, taps: 1, dilation: 1, weights: move qkv_weights, bias: move qkv_bias }
-    BertHead {
-        word: read(f, b, "bert.embeddings.word_embeddings.weight", [178, 128])?,
-        segment: read(f, b, "bert.embeddings.token_type_embeddings.weight", [2, 128])?,
-        position: read(f, b, "bert.embeddings.position_embeddings.weight", [512, 128])?,
-        norm: affine(f, b, "bert.embeddings.LayerNorm", [128])?,
-        embed: dense(f, b, "bert.encoder.embedding_hidden_mapping_in", 128, h)?,
-        qkv: move qkv,
-        project: dense(f, b, "$p.attention.dense", h, h)?,
-        attention: affine(f, b, "$p.attention.LayerNorm", [h])?,
-    }
-}
-
-priv fn bert_tail(f: bie.safe.File, b: [u8], d: u64, h: u64) -> BertTail fails { Error } {
-    let p = "bert.encoder.albert_layer_groups.0.albert_layers.0"
-    BertTail {
-        contract: dense(f, b, "$p.ffn_output", h * 8 / 3, h)?,
-        output: affine(f, b, "$p.full_layer_layer_norm", [h])?,
-        reduce: dense(f, b, "bert_encoder", h, d)?,
-    }
-}
-
-priv fn adaptive(f: bie.safe.File, b: [u8], name: str, d: u64, learned: bool, alpha: str) -> Adaptive fails { Error } {
-    let norm = if learned { affine(f, b, "$name.norm", [d])? }
-        else { Affine { weight: Vec.filled<f32>(d, 1.0), bias: Vec.filled<f32>(d, 0.0) } }
-    let a = if alpha.is_empty() { [] } else { read(f, b, alpha, [1, d, 1])? }
-    let inv: Vec<f32> = Vec.with_capacity(a.len())
-    for x in a {
-        let r = 1.0 / x
-        if x == 0.0 || !r.is_finite() { fail Error { message: "invalid Snake coefficient" } }
-        inv.push(r)
-    }
-    Adaptive { norm: move norm, fc: affine(f, b, "$name.fc", [2 * d, 128])?, alpha: move a, inverse: move inv }
-}
-
-priv fn block(f: bie.safe.File, b: [u8], p: str, c: u64, d: u64, up: bool, learned: bool) -> Block fails { Error } {
-    let pool = if up {
-        let raw = normalized(f, b, "$p.pool", c, 1, 3)?
-        let weight = Vec.filled<f32>(3 * c, 0.0)
-        for j in 0..c {
-            for k in 0..3u64 { weight[k * c + j] = raw[j * 3 + k] }
-        }
-        Affine { weight: move weight, bias: read(f, b, "$p.pool.bias", [c])? }
-    } else { Affine { weight: [], bias: [] } }
-    let skip: Option<Filter> = if c == d { .None } else { .Some(conv(f, b, "$p.conv1x1", c, d, 1, 1)?) }
-    Block {
-        first: Step { style: adaptive(f, b, "$p.norm1", c, learned, "")?, conv: conv(f, b, "$p.conv1", c, d, 3, 1)? },
-        second: Step { style: adaptive(f, b, "$p.norm2", d, learned, "")?, conv: conv(f, b, "$p.conv2", d, d, 3, 1)? },
-        pool: move pool, skip: move skip,
-    }
-}
-
-priv fn branch(f: bie.safe.File, b: [u8], p: str, d: u64) -> Branch fails { Error } {
-    let blocks: Vec<Block> = Vec.with_capacity(3)
-    blocks.push(block(f, b, "predictor.$p.0", d, d, false, false)?)
-    blocks.push(block(f, b, "predictor.$p.1", d, d / 2, true, false)?)
-    blocks.push(block(f, b, "predictor.$p.2", d / 2, d / 2, false, false)?)
-    Branch {
-        blocks: move blocks,
-        project: plain_conv(f, b, "predictor.${p}_proj", d / 2, 1, 1)?,
-        down: conv(f, b, "decoder.${p}_conv", 1, 1, 3, 1)?,
-    }
-}
-
-priv fn residual(f: bie.safe.File, b: [u8], p: str, d: u64, taps: u64) -> Vec<Step> fails { Error } {
-    let steps: Vec<Step> = Vec.with_capacity(6)
-    for i in 0..3 {
-        for j in 1..3 {
-            steps.push(Step {
-                style: adaptive(f, b, "$p.adain$j.$i", d, true, "$p.alpha$j.$i")?,
-                conv: conv(f, b, "$p.convs$j.$i", d, d, taps, if j == 1 { 2 * i + 1 } else { 1 })?,
-            })
-        }
-    }
-    steps
-}
-
-priv fn load_stage(f: bie.safe.File, weights: [u8], h: u64, i: u64) -> Stage fails { Error } {
+priv fn load_stage(f: bie.safe.File, weights: [u8], h: u64, i: u64) -> Stage fails { bie.styletts.Error } {
     let c = if i == 0 { h / 2 } else { h / 4 }
     let s: u64 = if i == 0 { 10 } else { 6 }
     let g = "decoder.generator"
-    let up = normalized(f, weights, "$g.ups.$i", 2 * c, c, 2 * s)?
-    // Pack the two overlapping strides separately into 16-lane panels.
-    let panels = (s * c + 15) / 16
-    let span = 2 * c * 16
-    let early = Vec.filled<f32>(panels * span, 0.0)
-    let late = Vec.filled<f32>(panels * span, 0.0)
-    for j in 0..2 * c {
-        for k in 0..c {
-            for p in 0..s {
-                let row = p * c + k
-                let dst = (row / 16) * span + j * 16 + row % 16
-                let from = (j * c + k) * 2 * s + p
-                early[dst] = up[from]
-                late[dst] = up[from + s]
-            }
-        }
-    }
-    let bias = read(f, weights, "$g.ups.$i.bias", [c])?
+    let (early, late, bias) = bie.styletts.load_ups(f, weights, "$g.ups.$i", c, s)?
     let noise = if i == 0 { 12u64 } else { 1u64 }
     Stage {
-        early: Filter { c: 2 * c, d: s * c, taps: 1, dilation: 1, weights: move early, bias: [] },
-        late: Filter { c: 2 * c, d: s * c, taps: 1, dilation: 1, weights: move late, bias: [] },
-        bias: move bias, stride: s,
-        noise: plain_conv(f, weights, "$g.noise_convs.$i", 22, c, noise)?,
-        shape: residual(f, weights, "$g.noise_res.$i", c, if i == 0 { 7 } else { 11 })?,
-        left: residual(f, weights, "$g.resblocks.${i * 2}", c, 3)?,
-        right: residual(f, weights, "$g.resblocks.${i * 2 + 1}", c, 3)?,
+        early: move early, late: move late, bias: move bias, stride: s,
+        noise: bie.styletts.plain_conv(f, weights, "$g.noise_convs.$i", 22, c, noise)?,
+        shape: bie.styletts.residual(f, weights, "$g.noise_res.$i", c, if i == 0 { 7 } else { 11 }, true)?,
+        left: bie.styletts.residual(f, weights, "$g.resblocks.${i * 2}", c, 3, true)?,
+        right: bie.styletts.residual(f, weights, "$g.resblocks.${i * 2 + 1}", c, 3, true)?,
     }
 }

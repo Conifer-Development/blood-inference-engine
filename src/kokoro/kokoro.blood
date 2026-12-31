@@ -1,0 +1,166 @@
+/// Kokoro-82M forward pass: phoneme IDs + voice style pack -> 24 kHz mono audio.
+/// A loaded [[Kokoro]] may be shared across concurrent utterances, each with its own [[Workspace]].
+namespace bie.kokoro
+
+pub struct Workspace {
+    priv encoder: bie.styletts.Encoder
+    priv decoder: bie.styletts.Decoder
+    priv phase: Vec<f32>
+    priv norm: Vec<f32>
+    priv acc: Vec<f32>
+}
+
+pub fn Workspace.new() -> Workspace {
+    Workspace {
+        encoder: bie.styletts.Encoder {},
+        decoder: bie.styletts.Decoder {},
+        phase: [], norm: [], acc: [],
+    }
+}
+
+/// Optional 8-bit dynamic-activation quantization for the large projections and convolutions.
+/// Keeps embeddings, LSTMs, durations, pitch, noise projections and final STFT head in float32.
+pub fn Kokoro.quantize(mut k: Kokoro) needs { std.tasks.Tasks } {
+    let unit = bie.kernel.Scratch.new().unit()
+    bie.styletts.compress(mut k.bert.qkv, unit)
+    bie.styletts.compress(mut k.bert.project, unit)
+    bie.styletts.compress(mut k.bert.expand, unit)
+    bie.styletts.compress(mut k.bert.contract, unit)
+    for layer in mut k.cnn { bie.styletts.compress(mut layer.conv, unit) }
+    for blk in mut k.energy.blocks {
+        bie.styletts.compress(mut blk.first.conv, unit)
+        bie.styletts.compress(mut blk.second.conv, unit)
+    }
+    bie.styletts.compress(mut k.encode.first.conv, unit)
+    bie.styletts.compress(mut k.encode.second.conv, unit)
+    for blk in mut k.decode {
+        bie.styletts.compress(mut blk.first.conv, unit)
+        bie.styletts.compress(mut blk.second.conv, unit)
+    }
+    for stg in mut k.generator {
+        bie.styletts.compress(mut stg.early, unit)
+        bie.styletts.compress(mut stg.late, unit)
+        for step in mut stg.shape { bie.styletts.compress(mut step.conv, unit) }
+        for step in mut stg.r0 { bie.styletts.compress(mut step.conv, unit) }
+        for step in mut stg.r1 { bie.styletts.compress(mut step.conv, unit) }
+        for step in mut stg.r2 { bie.styletts.compress(mut step.conv, unit) }
+    }
+}
+
+priv fn encode(k: Kokoro, ids: [u32], style: [f32], speed: f32, mut e: bie.styletts.Encoder) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    bie.styletts.encode(512, k.text, k.cnn, k.phonemes, k.bert, k.context, k.conditioning, k.timing, k.duration, k.shared, ids, style, speed, mut e) catch {
+        bie.styletts.Error { message } => fail Error { message }
+    }
+}
+
+priv fn decode(k: Kokoro, e: bie.styletts.Encoder, style: [f32], n: u64, mut w: bie.styletts.Decoder) needs { std.tasks.Tasks } {
+    let d: u64 = 512
+    bie.styletts.prosody(k.pitch, e.shared, style[128..256], n, true, mut w)
+    bie.styletts.prosody(k.energy, e.shared, style[128..256], n, false, mut w)
+    bie.styletts.apply(k.asr, e.aligned, n, mut w.features)
+
+    // Encode block: [aligned (512), pitch_down (1), energy_down (1)] -> 1024
+    bie.styletts.grow(mut w.x, n * 514)
+    for i in 0..n {
+        let at = i * 514
+        let _c = std.slice.copy_from(mut w.x.slice_mut(at, at + d), e.aligned.view_of()[i * d..(i + 1) * d])
+        w.x[at + d] = w.pitch_down[i]
+        w.x[at + d + 1] = w.energy_down[i]
+    }
+    bie.styletts.block_forward(k.encode, style[0..128], n, mut w)
+
+    // Decode blocks 0..3: [y (1024), asr_res (64), pitch_down (1), energy_down (1)] -> 1024 (or 512 upsampled in block 3)
+    bie.styletts.grow(mut w.x, n * 1090)
+    for s in 0..k.decode.len() {
+        for i in 0..n {
+            let at = i * 1090
+            let _c1 = std.slice.copy_from(mut w.x.slice_mut(at, at + 1024), w.y.view_of()[i * 1024..(i + 1) * 1024])
+            let _c2 = std.slice.copy_from(mut w.x.slice_mut(at + 1024, at + 1088), w.features.view_of()[i * 64..(i + 1) * 64])
+            w.x[at + 1088] = w.pitch_down[i]
+            w.x[at + 1089] = w.energy_down[i]
+        }
+        bie.styletts.block_forward(k.decode[s], style[0..128], n, mut w)
+    }
+}
+
+/// One ISTFTNet upsampling stage with 3 multi-receptive-field residual blocks averaged together.
+priv fn stage(
+    m: Stage, style: [f32], n: u64, extra: u64, input: [f32],
+    mut right: Vec<f32>, mut left: Vec<f32>, mut mid_b: Vec<f32>, mut tmp: Vec<f32>, mut norm: Vec<f32>,
+) needs { std.tasks.Tasks } {
+    let rows = n * m.stride + extra
+    let size = rows * m.bias.len()
+    bie.styletts.residual_path(m.shape, style, rows, mut right, mut norm, mut tmp)
+    bie.styletts.apply(m.early, input, n, mut left)
+    bie.styletts.apply(m.late, input, n, mut tmp)
+    bie.styletts.mix_ups(m.stride, m.bias, n, extra, left, tmp, mut right.slice_mut(0, size))
+    bie.styletts.copy_parallel(right.view_of(), mut left, size)
+    bie.styletts.copy_parallel(right.view_of(), mut mid_b, size)
+    bie.styletts.residual_path(m.r0, style, rows, mut left, mut norm, mut tmp)
+    bie.styletts.residual_path(m.r1, style, rows, mut mid_b, mut norm, mut tmp)
+    bie.styletts.residual_path(m.r2, style, rows, mut right, mut norm, mut tmp)
+    let slope = bie.styletts.splat(if extra == 0 { 0.1 } else { 0.01 })
+    let three = bie.styletts.splat(3.0)
+    bie.styletts.grow(mut tmp, size)
+    std.tasks.par_for_chunks_mut(mut tmp.slice_mut(0, size), 16384) { part, mut dst =>
+        for j in 0..dst.len() / 8 {
+            let at = part * 16384 + j * 8
+            let value = (bie.styletts.get8(left, at) + bie.styletts.get8(mid_b, at) + bie.styletts.get8(right, at)) / three
+            bie.styletts.put8(mut dst, j * 8, std.simd.f32x8.max(value, value * slope))
+        }
+    }
+}
+
+priv fn reserve_stage_buffers(n: u64, mut w: Workspace) {
+    let rows = n * 60 + 1
+    let mid = n * 10
+    let span = rows * 128
+    bie.styletts.grow(mut w.encoder.qkv, span)
+    bie.styletts.grow(mut w.encoder.b, span)
+    bie.styletts.grow(mut w.encoder.panels, span)
+    bie.styletts.grow(mut w.acc, span)
+    bie.styletts.grow(mut w.encoder.gates, std.num.max(mid * 256, n * 300))
+    let norm_rows = std.num.max(rows * 128, mid * 256)
+    bie.styletts.grow(mut w.norm, norm_rows)
+}
+
+priv fn generate(k: Kokoro, style: [f32], n: u64, mut w: Workspace) needs { std.tasks.Tasks } {
+    let rows = n * 60 + 1
+    let mid = n * 10
+    bie.styletts.excitation(k.source, w.decoder.f0, n, mut w.phase, mut w.encoder.qkv)
+    bie.styletts.spectrum(k.fourier, w.encoder.qkv, rows, mut w.encoder.panels)
+    bie.styletts.leaky(mut w.decoder.y.slice_mut(0, n * 512), 0.1)
+    bie.styletts.convolve(k.generator[0].noise, w.encoder.panels, rows, mid, 6, 3, mut w.encoder.qkv)
+    stage(k.generator[0], style, n, 0, w.decoder.y, mut w.encoder.qkv, mut w.encoder.b, mut w.acc, mut w.encoder.gates, mut w.norm)
+    bie.styletts.apply(k.generator[1].noise, w.encoder.panels, rows, mut w.encoder.qkv)
+    stage(k.generator[1], style, mid, 1, w.encoder.gates, mut w.encoder.qkv, mut w.encoder.b, mut w.acc, mut w.encoder.panels, mut w.norm)
+    bie.styletts.convolve(k.post, w.encoder.panels, rows, rows, 1, k.post.taps / 2, mut w.encoder.qkv)
+    bie.styletts.synthesize(k.fourier, w.encoder.qkv, rows, mut w.encoder.b, mut w.encoder.gates)
+}
+
+/// Appends one utterance at 24 kHz for framed phoneme `ids` (`[0, ..., 0]`).
+pub fn Kokoro.speak(k: Kokoro, mut w: Workspace, ids: [u32], voice: Voice, speed: f32, mut out: Vec<f32>) needs { std.tasks.Tasks } fails { Error } {
+    if ids.len() < 2 || ids.len() > 512 { fail Error { message: "expected 2 to 512 phoneme ids" } }
+    for id in ids { if id >= 178 { fail Error { message: "invalid phoneme id" } } }
+    if !speed.is_finite() || speed <= 0.0 { fail Error { message: "invalid speed" } }
+    let style = voice.style_for(ids.len() - 2)
+    let frames = encode(k, ids, style[128..256], speed, mut w.encoder)?
+    reserve_stage_buffers(frames * 2, mut w)
+    bie.styletts.exchange_scratch(mut w.encoder, mut w.decoder)
+    decode(k, w.encoder, style, frames, mut w.decoder)
+    bie.styletts.exchange_scratch(mut w.encoder, mut w.decoder)
+    let samples = frames * 600
+    generate(k, style[0..128], frames * 2, mut w)
+    append_wave(mut w.encoder.gates.slice_mut(0, samples), mut out)?
+}
+
+priv fn append_wave(mut wave: [f32], mut out: Vec<f32>) fails { Error } {
+    let samples = wave.len()
+    for j in 0..samples / 8 {
+        let v = bie.styletts.get8(wave, j * 8)
+        if !(std.simd.f32x8.abs(v) <= bie.styletts.splat(std.f32.MAX)).all() { fail Error { message: "nonfinite waveform" } }
+        bie.styletts.put8(mut wave, j * 8, std.simd.f32x8.clamp(v, -1.0, 1.0))
+    }
+    out.reserve(samples)
+    for x in wave { out.push(x) }
+}

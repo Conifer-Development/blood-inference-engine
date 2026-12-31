@@ -1,0 +1,155 @@
+namespace bie.whisper
+
+/// Measure power in 20 ms blocks. A varying volume alone is not evidence
+/// of speech. Compare each block's first-difference energy to its power.
+/// For white noise the ratio stays near two, for a steady tone it hardly
+/// changes even if the volume swells. Only apply those tests to a second
+/// or more of active audio, so a short utterance can still get through.
+priv fn audible(pcm: [f32]) -> bool fails { Error } {
+    let peak = 0.0f32
+    let low = std.f64.INFINITY
+    let high = 0.0
+    let power = 0.0
+    let difference = 0.0
+    let blocks: Vec<(f64,f64)> = []
+    for i in 0..pcm.len() {
+        let v = pcm[i]
+        if !(v.abs() <= 16.0) { fail Error { message: "invalid Whisper audio sample" } }
+        peak = std.num.max(peak, v.abs())
+        power += v.to_f64()*v.to_f64()
+        if i%320 != 0 {
+            let delta = v.to_f64()-pcm[i-1].to_f64()
+            difference += delta*delta
+        }
+        if i%320 == 319 {
+            low = std.num.min(low,power)
+            high = std.num.max(high,power)
+            blocks.push((power,difference))
+            power = 0.0
+            difference = 0.0
+        }
+    }
+    if peak <= 0.0005 { return false }
+    if pcm.len() < 3200 { return true }
+    if high <= low*2.5 { return false }
+    let (minimum,maximum,count) = (std.f64.INFINITY,0.0f64,0u64)
+    for (energy,delta) in blocks {
+        if energy < high*0.001 { continue }
+        let ratio = delta/energy
+        minimum = std.num.min(minimum,ratio)
+        maximum = std.num.max(maximum,ratio)
+        count += 1
+    }
+    count < 50 || (minimum < 1.25 && maximum-minimum > 0.01)
+}
+
+/// Exhausting the temperature schedule does not turn a low-confidence
+/// sample into a usable transcript.
+priv fn confident(a: Attempt) -> bool { a.ended && a.avg >= -1.0 }
+
+/// Nobody says more characters in a second. A decoder that is stuck in a loop writes until it runs out of room, which is several
+/// times as much.
+priv const FASTEST: u64 = 25
+
+/// Whether somebody can have said `text` in `samples`. Songs, chants and people who say a thing again do repeat themselves.
+priv fn sayable(text: str, samples: u64) -> bool { std.text.char_count(text) * 16000 <= samples * FASTEST }
+
+/// The words of `text`, each once, without their marks.
+priv fn words_in(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    for part in text.lower().split(" ") {
+        let bytes: Vec<u8> = [b for b in std.bytes.of_str(part) if b >= 128 || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z')]
+        let w = std.text.from_utf8_lossy(bytes)
+        if w != "" && !words.contains(w) { words.push(move w) }
+    }
+    std.slice.sort(mut words.view_of_mut())
+    words
+}
+
+/// The place of the middle one by length of three or more `texts` that say the same words, only not equally often. Nobody can tell how often from
+/// them, but that somebody said it is sure enough.
+priv fn agreed(texts: [str]) -> Option<u64> {
+    let words = [words_in(t) for t in texts]
+    for first in 0..texts.len() {
+        let alike: Vec<(u64,u64)> = [(texts[i].len(),i) for i in 0..texts.len() if words[i] == words[first]]
+        if alike.len() < 3 { continue }
+        std.slice.sort(mut alike.view_of_mut())
+        return .Some(alike[(alike.len()-1)/2].1)
+    }
+    .None
+}
+
+/// Reuse the encoder and cross keys across retries. Never carry a failed
+/// hypothesis forward. Greedy decoding is always the first attempt. A
+/// repetition stands if the next retry finds it too and there was time to say
+/// it. The model often takes speech that repeats itself for silence.
+/// `lengths` has the samples of each clip.
+priv fn listen(m: Model, mut state: [Memory], mut w: Work, hint: u64, translate: bool,
+    context: [u64], times: bool, lengths: [u64]) -> Vec<Attempt> needs { std.tasks.Tasks } fails { Error } {
+    let results = generate(m,mut state,mut w,hint,translate,context,times,0.0)?
+    for i in 0..results.len() {
+        let before = ""
+        let likely: Vec<Attempt> = []
+        for temperature in [0.2f32,0.4f32,0.6f32,0.8f32,1.0f32] {
+            if results[i].silence > 0.6 && results[i].avg < -1.0 { break }
+            let text = text_of(m,results[i].ids)
+            if confident(results[i]) && (!repeated(text) || (text == before && sayable(text,lengths[i]))) { break }
+            if confident(results[i]) && sayable(text,lengths[i]) { likely.push(results[i].clone()) }
+            before = if confident(results[i]) { move text } else { "" }
+            let next = generate(m,mut state[i..i+1],mut w,hint,translate,[],times,temperature)?
+            results[i] = next.pop() ?? fail Error { message: "empty Whisper retry" }
+        }
+        let text = text_of(m,results[i].ids)
+        if !confident(results[i]) || (repeated(text) && !(text == before && sayable(text,lengths[i]))) {
+            if agreed([text_of(m,a.ids) for a in likely]) is .Some(k) { results[i] = likely[k].clone() } else { results[i].ids.clear() }
+        }
+    }
+    results
+}
+
+/// Seek to the last complete segment when the decoder announces a new
+/// segment before running out of sound. Never seek to a stray time zero.
+priv fn seek(c: Config, mut ids: Vec<u64>) -> u64 {
+    let i = ids.len()
+    while i > 1 {
+        i -= 1
+        if ids[i] >= c.stamp && ids[i-1] >= c.stamp+500 {
+            let samples = (ids[i-1]-c.stamp)*320
+            ids.truncate(i)
+            return samples
+        }
+    }
+    WINDOW
+}
+
+/// Run up to four independent, at most 30-second clips, sharing the decoder
+/// projections. Skip silent inputs without shifting the other answers.
+pub fn Model.batch(m: Model, clips: [Vec<f32>], o: Options) -> Vec<bie.hear.Transcript> needs { std.tasks.Tasks } fails { Error } {
+    m.validate(o)?
+    if clips.len() > 4 { fail Error { message: "Whisper batch exceeds four clips" } }
+    let hint = language_id(m.cfg, o.language)?
+    let context = prompt(m, o.initial_prompt)
+    let w = Work { s: bie.kernel.Scratch.new() }
+    let states: Vec<Memory> = []
+    let places: Vec<u64> = []
+    let lengths: Vec<u64> = []
+    let out = [bie.hear.Transcript {} for _ in 0..clips.len()]
+    for i in 0..clips.len() {
+        if clips[i].len() > WINDOW { fail Error { message: "Whisper batch clip exceeds 30 seconds" } }
+        if !audible(clips[i])? { continue }
+        let hidden = encode(m,features(m.bank,clips[i],SOURCE))
+        states.push(memory(m,hidden,mut w.s))
+        places.push(i)
+        lengths.push(clips[i].len())
+    }
+    if !states.is_empty() {
+        let results = listen(m,mut states.view_of_mut(),mut w,hint,o.translate,context,false,lengths)?
+        for b in 0..states.len() { out[places[b]] = transcript(m,results[b]) }
+    }
+    out
+}
+
+priv fn transcript(m: Model, a: Attempt) -> bie.hear.Transcript {
+    let code = if a.language == 0 { "en" } else { m.cfg.languages[a.language-m.cfg.eos-2].clone() }
+    bie.hear.Transcript { text: text_of(m,a.ids), tokens: a.ids.len(), language: move code }
+}

@@ -1,21 +1,15 @@
 /// Where long recordings are cut, and which parts have sound in them.
 namespace bie.parakeet
 
-/// Choose a quiet 400 ms pause near a balanced split, aiming for 16 s per lane.
+/// Cuts in a pause near a balanced split, aiming for 16 s per lane: the quietest 400 ms within a second of it, or
+/// within 4 s if there it is less than half as loud.
 priv fn cut(x: [f32]) -> u64 {
     if x.len() <= 409600 { return x.len() }
     let parts = (x.len()+255999)/256000
     let center = x.len()/parts
-    let start = center-16000
-    let sum: f64 = 0.0
-    for i in start..start+6400 { sum += x[i].abs().to_f64() }
-    let least = sum
-    let at: u64 = start+3200
-    for i in start+6400..center+16000 {
-        sum += x[i].abs().to_f64()-x[i-6400].abs().to_f64()
-        if sum < least { least = sum; at = i-3199 }
-    }
-    at
+    let (level, at) = bie.hear.quietest(x, center-16000, center+16000)
+    let (far_level, far) = bie.hear.quietest(x, center-64000, center+64000)
+    if far_level < 0.5*level { far } else { at }
 }
 
 /// Whether any sample is louder than 16 steps of 16-bit sound. Fails for samples that are no sound at all.

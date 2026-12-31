@@ -1,0 +1,390 @@
+/// Tokenizer for Cohere Transcribe 2 (main BPE decoder + alignment BPE encoder).
+namespace bie.cohere
+
+/// Decodes decoder token IDs and builds the 6-token control prompt.
+pub struct Tokenizer {
+    pub pieces: Vec<str>
+    pub special: Vec<bool>
+    pub start_space: u32
+    pub start_context: u32
+    pub start_transcript: u32
+    pub pnc: u32
+    pub verbatim: u32
+    pub clean: u32
+    pub unklang: u32
+    pub nospeech: u32
+    pub eos: u32
+    pub lang_ids: Map<str, u32>
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) }
+    else { .None }
+}
+
+/// Parses `<0xAB>` into `.Some(0xAB)`, or `.None` for other pieces.
+fn byte_token(piece: str) -> Option<u8> {
+    if piece.len() != 6 || !piece.starts_with("<0x") || piece.byte(5) != '>' { return .None }
+    let .Some(hi) = hex_val(piece.byte(3)) else { return .None }
+    let .Some(lo) = hex_val(piece.byte(4)) else { return .None }
+    .Some((hi << 4) | lo)
+}
+
+priv fn need_token(map: Map<str, u32>, name: str) -> u32 fails { Error } {
+    let .Some(id) = map.lookup(name) else { fail Error { message: "tokenizer.json missing required token $name" } }
+    id
+}
+
+/// Parses `tokenizer.json` for a decoder vocabulary of `vocab_size` tokens.
+fn Tokenizer.parse(json_bytes: [u8], vocab_size: u64) -> Tokenizer fails { Error } {
+    if vocab_size < 16 || vocab_size > 262144 { fail Error { message: "invalid tokenizer vocab_size" } }
+    try {
+        let root = std.json.Cursor.new(json_bytes)
+        let vocab = root.field("model")?.field("vocab")?
+        let pieces = Vec.filled<str>(vocab_size, "")
+        let special = Vec.filled<bool>(vocab_size, false)
+        let seen = Vec.filled<bool>(vocab_size, false)
+        let by_name = Map.new<str, u32>()
+        let count: u64 = 0
+        while vocab.next_field()? is .Some(field) {
+            let id = field.value.as_u64()?
+            if id >= vocab_size || seen[id] { fail Error { message: "invalid or duplicate token id $id in tokenizer.json" } }
+            seen[id] = true
+            let tok = field.key_str()?
+            by_name.insert(tok.clone(), id.to_u32())
+            pieces[id] = move tok
+            count += 1
+        }
+        if count == 0 { fail Error { message: "empty vocabulary in tokenizer.json" } }
+        if root.opt_field("added_tokens")? is .Some(added) {
+            let it = added
+            while it.next_elem()? is .Some(el) {
+                let id = el.field("id")?.as_u64()?
+                if id >= vocab_size { fail Error { message: "added_token id $id out of range" } }
+                let is_sp = el.bool_or("special", false)?
+                if is_sp { special[id] = true }
+                if el.opt_str("content")? is .Some(content) {
+                    if !seen[id] {
+                        seen[id] = true
+                        by_name.insert(content.clone(), id.to_u32())
+                        pieces[id] = move content
+                    }
+                }
+            }
+        }
+        // Mark standard control tokens special even in minimal test tokenizers.
+        for i in 0..vocab_size {
+            let p = pieces[i]
+            if (p.starts_with("<|") && p.ends_with("|>")) || p == "<unk>" || p == "<pad>" {
+                special[i] = true
+            }
+        }
+        let lang_ids = Map.new<str, u32>()
+        for (_, code) in LANGUAGES {
+            if by_name.lookup("<|$code|>") is .Some(id) { lang_ids.insert(code.clone(), id) }
+        }
+        Tokenizer {
+            pieces: move pieces
+            special: move special
+            start_space: need_token(by_name, "▁")?
+            start_context: need_token(by_name, "<|startofcontext|>")?
+            start_transcript: need_token(by_name, "<|startoftranscript|>")?
+            pnc: need_token(by_name, "<|pnc|>")?
+            verbatim: need_token(by_name, "<|verbatim|>")?
+            clean: need_token(by_name, "<|clean|>")?
+            unklang: need_token(by_name, "<|unklang|>")?
+            nospeech: need_token(by_name, "<|nospeech|>")?
+            eos: need_token(by_name, "<|endoftext|>")?
+            lang_ids: move lang_ids
+        }
+    } catch {
+        std.json.Bad { at, .. } => fail Error { message: "invalid tokenizer.json at byte $at" }
+        _ => ?
+    }
+}
+
+/// Builds the 6-token decoder prompt `[▁, <|startofcontext|>, <|startoftranscript|>, <|pnc|>, mode, language]`.
+fn Tokenizer.prompt(t: Tokenizer, language: Option<str>, mode: Mode) -> Vec<u32> fails { Error } {
+    let mode_id = match mode { .Verbatim => t.verbatim, .Clean => t.clean }
+    let lang_id = match language {
+        .None => t.unklang
+        .Some(code) => {
+            let .Some(id) = t.lang_ids.lookup(code) else {
+                fail Error { message: "tokenizer.json lacks language token <|$code|>" }
+            }
+            id
+        }
+    }
+    [t.start_space, t.start_context, t.start_transcript, t.pnc, mode_id, lang_id]
+}
+
+/// Decodes generated token IDs to UTF-8 text (skipping special tokens, applying SentencePiece `▁` -> space,
+/// `<0xXX>` byte fallback, and stripping one leading space).
+fn Tokenizer.decode(t: Tokenizer, ids: [u32]) -> str {
+    let raw = std.bytes.Bytes.new()
+    for id in ids {
+        let idx = id.to_u64()
+        if idx >= t.pieces.len() || t.special[idx] { continue }
+        let piece = t.pieces[idx]
+        if byte_token(piece) is .Some(b) {
+            raw.push_byte(b)
+        } else {
+            let replaced = piece.replace("▁", " ")
+            raw.push_str(replaced)
+        }
+    }
+    let bytes = raw.view_of()
+    let start: u64 = if !bytes.is_empty() && bytes[0] == ' ' { 1 } else { 0 }
+    lossy_utf8(bytes[start..])
+}
+
+/// Lossy UTF-8 conversion: valid runs pass through verbatim, invalid bytes become U+FFFD.
+fn lossy_utf8(bytes: [u8]) -> str {
+    if (try std.text.from_utf8_slice(bytes)) is .Ok(s) { return s }
+    let out = ""
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b0 = bytes[i]
+        if b0 < 0x80 {
+            std.text.push_scalar(mut out, b0.to_u32())
+            i += 1
+            continue
+        }
+        let need: u64 = if (b0 & 0xe0) == 0xc0 { 2 }
+            else if (b0 & 0xf0) == 0xe0 { 3 }
+            else if (b0 & 0xf8) == 0xf0 { 4 }
+            else { 0 }
+        if need >= 2 && i + need <= bytes.len() {
+            if (try std.text.from_utf8_slice(bytes[i..i + need])) is .Ok(ch) {
+                out.push(ch)
+                i += need
+                continue
+            }
+        }
+        std.text.push_scalar(mut out, 0xFFFDu32)
+        i += 1
+    }
+    out
+}
+
+/// Alignment BPE tokenizer (`alignment_tokenizer/tokenizer.json`) used for CTC forced alignment.
+pub struct AlignTokenizer {
+    pub vocab_size: u64
+    pub blank_id: u32
+    pub pieces: Vec<str>
+    priv vocab: Map<str, u32>
+    priv merges: Map<str, u32>
+    priv bytes: [Option<u32>; 256]
+}
+
+priv fn merge_key(a: str, b: str) -> str {
+    let k = std.text.with_capacity(a.len() + b.len() + 1)
+    k.push(a)
+    std.text.push_scalar(mut k, 0u32)
+    k.push(b)
+    k
+}
+
+/// Parses `alignment_tokenizer/tokenizer.json` for a CTC head with `vocab_size` outputs (`blank = vocab_size - 1`).
+fn AlignTokenizer.parse(json_bytes: [u8], vocab_size: u64) -> AlignTokenizer fails { Error } {
+    if vocab_size < 2 || vocab_size > 262144 { fail Error { message: "invalid alignment vocab_size" } }
+    try {
+        let root = std.json.Cursor.new(json_bytes)
+        let model = root.field("model")?
+        let vocab_cur = model.field("vocab")?
+        let pieces = Vec.filled<str>(vocab_size, "")
+        let vocab = Map.new<str, u32>()
+        let bytes: [Option<u32>; 256] = [.None; 256]
+        while vocab_cur.next_field()? is .Some(field) {
+            let id = field.value.as_u64()?
+            if id >= vocab_size { fail Error { message: "alignment token id $id >= $vocab_size" } }
+            let tok = field.key_str()?
+            if byte_token(tok) is .Some(b) { bytes[b.to_u64()] = .Some(id.to_u32()) }
+            vocab.insert(tok.clone(), id.to_u32())
+            pieces[id] = move tok
+        }
+        let merges = Map.new<str, u32>()
+        if model.opt_field("merges")? is .Some(m_cur) {
+            let it = m_cur
+            let rank: u32 = 0
+            while it.next_elem()? is .Some(el) {
+                if el.kind()? is .Array {
+                    let pair = el
+                    let .Some(a_c) = pair.next_elem()? else { fail Error { message: "short BPE merge pair" } }
+                    let a = a_c.as_str()?
+                    let .Some(b_c) = pair.next_elem()? else { fail Error { message: "short BPE merge pair" } }
+                    let b = b_c.as_str()?
+                    merges.insert(merge_key(a, b), rank)
+                } else {
+                    let s = el.as_str()?
+                    let parts = s.split(" ")
+                    if parts.len() == 2 { merges.insert(merge_key(parts[0], parts[1]), rank) }
+                }
+                rank += 1
+            }
+        }
+        AlignTokenizer { vocab_size, blank_id: (vocab_size - 1).to_u32(), pieces: move pieces, vocab: move vocab, merges: move merges, bytes }
+    } catch {
+        std.json.Bad { at, .. } => fail Error { message: "invalid alignment tokenizer.json at byte $at" }
+        _ => ?
+    }
+}
+
+priv fn is_digit_char(c: u32) -> bool {
+    (c >= 0x30 && c <= 0x39) ||
+    (c >= 0x0660 && c <= 0x0669) ||
+    (c >= 0x06F0 && c <= 0x06F9) ||
+    (c >= 0xFF10 && c <= 0xFF19)
+}
+
+priv fn is_ws_char(c: u32) -> bool {
+    c == 0x20 || (c >= 0x09 && c <= 0x0D) || (c >= 0x1C && c <= 0x1F) || c == 0xA0 || c == 0x3000
+}
+
+/// Strips punctuation, symbols, and control characters matching `alignment_tokenizer`'s normalizer,
+/// keeping `.` (and Arabic decimal `\u066B` -> `.`) when flanked by digits.
+priv fn is_stripped_punct(c: u32) -> bool {
+    if c < 0x20 || (c >= 0x7F && c <= 0x9F) { return true }
+    if (c >= 0x21 && c <= 0x2F) || (c >= 0x3A && c <= 0x40) || (c >= 0x5B && c <= 0x60) || (c >= 0x7B && c <= 0x7E) {
+        return true
+    }
+    // General punctuation, quotes, CJK punctuation, Arabic punctuation, fullwidth ASCII punctuation.
+    if (c >= 0x00A1 && c <= 0x00BF) || (c >= 0x060C && c <= 0x061F) || (c >= 0x2000 && c <= 0x206F) ||
+        (c >= 0x3001 && c <= 0x303F) || (c >= 0xFE10 && c <= 0xFE6F) ||
+        (c >= 0xFF01 && c <= 0xFF0F) || (c >= 0xFF1A && c <= 0xFF20) ||
+        (c >= 0xFF3B && c <= 0xFF40) || (c >= 0xFF5B && c <= 0xFF65)
+    {
+        return true
+    }
+    false
+}
+
+/// Lowercases Latin (ASCII, Latin-1, Extended-A/B, Vietnamese Extended Additional) and Greek uppercase scalars
+/// to match Cohere Transcribe 2's lowercase CTC alignment vocabulary.
+priv fn lower_scalar(c: u32) -> u32 {
+    if c >= 0x41 && c <= 0x5A { return c + 0x20 }
+    if (c >= 0xC0 && c <= 0xD6) || (c >= 0xD8 && c <= 0xDE) { return c + 0x20 }
+    if c >= 0x0100 && c <= 0x017E {
+        if c == 0x0178 { return 0x00FF }
+        if c == 0x0130 { return 0x0069 }
+        if (c <= 0x012E || (c >= 0x0132 && c <= 0x0136) || (c >= 0x014A && c <= 0x0176)) && (c % 2 == 0) {
+            return c + 1
+        }
+        if ((c >= 0x0139 && c <= 0x0147) || (c >= 0x0179 && c <= 0x017D)) && (c % 2 == 1) {
+            return c + 1
+        }
+    }
+    if c == 0x01A0 || c == 0x01AF { return c + 1 }
+    if (c >= 0x0391 && c <= 0x03A1) || (c >= 0x03A3 && c <= 0x03AB) { return c + 0x20 }
+    if c == 0x0386 { return 0x03AC }
+    if c == 0x0388 { return 0x03AD }
+    if c == 0x0389 { return 0x03AE }
+    if c == 0x038A { return 0x03AF }
+    if c == 0x038C { return 0x03CC }
+    if c == 0x038E { return 0x03CD }
+    if c == 0x038F { return 0x03CE }
+    if ((c >= 0x1E00 && c <= 0x1E94) || (c >= 0x1EA0 && c <= 0x1EFE)) && (c % 2 == 0) { return c + 1 }
+    c
+}
+
+/// Whether the letter at `i` has a sound to align. Of the marks, only a point between two digits has.
+fn is_aligned(chars: [u32], i: u64) -> bool {
+    let c = chars[i]
+    if c == 0x2E || c == 0x066B { return i > 0 && is_digit_char(chars[i - 1]) && i + 1 < chars.len() && is_digit_char(chars[i + 1]) }
+    !is_ws_char(c) && !is_stripped_punct(c)
+}
+
+/// Normalizes a word or phrase for alignment encoding (NFKC-like fullwidth fold + lowercase + punct strip + `▁` prefix).
+fn normalize_for_alignment(text: str) -> str {
+    let chars: Vec<u32> = []
+    for c in text.chars() { chars.push(c.to_u64().to_u32()) }
+    let clean: Vec<u32> = []
+    let prev_ws = true
+    for i in 0..chars.len() {
+        let c = chars[i]
+        // Fullwidth ASCII letters/digits fold to ASCII (matches SentencePiece NFKC).
+        if c >= 0xFF10 && c <= 0xFF19 { c = c - 0xFF10 + 0x30 }
+        else if c >= 0xFF21 && c <= 0xFF3A { c = c - 0xFF21 + 0x41 }
+        else if c >= 0xFF41 && c <= 0xFF5A { c = c - 0xFF41 + 0x61 }
+        c = lower_scalar(c)
+
+        if is_ws_char(c) {
+            if !prev_ws { clean.push(0x20); prev_ws = true }
+            continue
+        }
+        if !is_aligned(chars, i) { continue }
+        clean.push(if c == 0x066B { 0x2E } else { c })
+        prev_ws = false
+    }
+    while !clean.is_empty() && clean[clean.len() - 1] == 0x20 { clean.truncate(clean.len() - 1) }
+    if clean.is_empty() { return "" }
+    let out = "▁"
+    for c in clean {
+        if c == 0x20 { out.push("▁") } else { std.text.push_scalar(mut out, c) }
+    }
+    out
+}
+
+/// Encodes one word or segment with `at`'s BPE merges and `<0xXX>` byte fallback.
+fn AlignTokenizer.encode(at: AlignTokenizer, text: str) -> Vec<u32> {
+    let norm = normalize_for_alignment(text)
+    if norm.is_empty() { return [] }
+    // Initial symbol list: one UTF-8 scalar per symbol (byte-expanded if missing from vocab).
+    let syms: Vec<str> = []
+    for c in norm.chars() {
+        let s = ""
+        std.text.push_scalar(mut s, c)
+        if at.vocab.contains(s) {
+            syms.push(move s)
+        } else {
+            let bytes = std.bytes.of_str(s)
+            for b in bytes {
+                if at.bytes[b.to_u64()] is .Some(id) {
+                    syms.push(at.pieces[id.to_u64()].clone())
+                }
+            }
+        }
+    }
+    if syms.is_empty() { return [] }
+    // Standard greedy BPE merge loop by lowest rank.
+    loop {
+        if syms.len() < 2 { break }
+        let best_rank = std.u32.MAX
+        let best_pos: u64 = 0
+        for i in 0..syms.len() - 1 {
+            if at.merges.lookup(merge_key(syms[i], syms[i + 1])) is .Some(r) && r < best_rank {
+                best_rank = r
+                best_pos = i
+            }
+        }
+        if best_rank == std.u32.MAX { break }
+        let merged = syms[best_pos].clone()
+        merged.push(syms[best_pos + 1])
+        syms[best_pos] = move merged
+        let _ = syms.try_remove(best_pos + 1)
+    }
+    let out: Vec<u32> = []
+    for s in syms {
+        if at.vocab.lookup(s) is .Some(id) {
+            out.push(id)
+        } else {
+            for b in std.bytes.of_str(s) {
+                if at.bytes[b.to_u64()] is .Some(id) { out.push(id) }
+            }
+        }
+    }
+    out
+}
+
+/// Decodes a single alignment token piece to display text (for CJK token-level timing).
+fn AlignTokenizer.piece_text(at: AlignTokenizer, id: u32) -> str {
+    let idx = id.to_u64()
+    if idx >= at.pieces.len() { return "" }
+    let p = at.pieces[idx]
+    if byte_token(p) is .Some(b) {
+        return lossy_utf8([b])
+    }
+    p.replace("▁", "")
+}

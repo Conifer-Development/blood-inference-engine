@@ -47,6 +47,11 @@ jobs:
         run: |
           blood build --release bie.server.fake.main -o /tmp/bie-fake
           /tmp/venv/bin/python src/server/e2e.py /tmp/bie-fake
+      - name: Crash, hang, starve and stop the server
+        run: |
+          blood build --release bie.app.crash.main -o /tmp/bie-crash
+          python3 tests/crash.py /tmp/bie-crash
+          python3 tests/survive_real.py /tmp/bie ~/models/SmolLM2-135M-Instruct-Q8_0.gguf
 
   voice:
     strategy:
